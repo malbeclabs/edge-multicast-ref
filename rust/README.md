@@ -15,6 +15,7 @@ The receivers are binaries with their own dependency trees; see [kernel-receiver
 | | |
 |---|---|
 | [`codec/`](codec/) | The wire format ([README](codec/README.md)) |
+| [`multicast-fec`](codec/multicast-fec/) | Systematic Reed–Solomon cells for UDP and AF_XDP applications |
 | [`adapter/`](adapter/) | The boundary a venue implements ([README](adapter/README.md)) |
 | [`ingress/`](ingress/) | The transports that drive it ([README](ingress/README.md)) |
 | [`publisher/`](publisher/) | Everything else a publisher needs ([README](publisher/README.md)) |

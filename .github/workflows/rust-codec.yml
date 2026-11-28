@@ -68,6 +68,33 @@ jobs:
       - name: Test (dz-ingress-poll, tls)
         run: cargo test -p dz-ingress-poll --features tls
 
+  fec-transport:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-10-16
+        with:
+          toolchain: 1.88.0
+      - name: Install Linux transport test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang ethtool iproute2 libbpf-dev libxdp-dev
+      - name: Test the standalone Cargo package over UDP and AF_XDP
+        working-directory: rust
+        run: |
+          cargo package --locked -p multicast-fec --target-dir "$RUNNER_TEMP/fec-build"
+          mkdir "$RUNNER_TEMP/fec-source"
+          tar -xzf "$RUNNER_TEMP"/fec-build/package/multicast-fec-*.crate \
+            --strip-components=1 -C "$RUNNER_TEMP/fec-source"
+          cd "$RUNNER_TEMP/fec-source"
+          export CARGO_NET_OFFLINE=true
+          cargo test --locked --all-targets
+          cargo test --locked --doc
+          bash tests/transport/ci.sh
+
   # AF_PACKET mode is a separate job because it needs libpcap-dev at build
   # time, and the job above must stay the gate that needs no system package:
   # that independence is the whole reason socket mode was built first.
