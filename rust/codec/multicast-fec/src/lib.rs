@@ -30,7 +30,7 @@ impl std::fmt::Display for Error {
             Self::Allocation => "cell storage allocation failed",
             Self::CellLength => "cell length differs from the code profile",
             Self::InvalidIndex => "row index outside the transmitted code",
-            Self::InvalidExtent => "missing or invalid source count",
+            Self::InvalidExtent => "missing or invalid input count",
             Self::Conflict => "row or extent conflicts with the stored block",
             Self::InsufficientRank => "more independent rows are needed",
             Self::ScratchLength => "recovery scratch is too short",

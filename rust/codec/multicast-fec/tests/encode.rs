@@ -1,7 +1,7 @@
 use multicast_fec::{Code, Encoder};
 
 #[test]
-fn full_and_shortened_lane_vectors() {
+fn full_and_shortened_byte_vectors() {
     let mut encoder = Encoder::new(Code::new(2, 1, 1).unwrap()).unwrap();
     for line in include_str!("vectors/k2-r1.txt")
         .lines()

@@ -1,6 +1,6 @@
 use crate::{field, zeroed, Code, Error};
 
-/// Incremental block encoder. Source slices are consumed within `push`.
+/// Incremental block encoder. Input slices are consumed within `push`.
 pub struct Encoder {
     code: Code,
     parity: Vec<u8>,
@@ -13,7 +13,7 @@ impl Encoder {
         Ok(Self { code, parity, n: 0 })
     }
 
-    /// Adds one source and returns its systematic index.
+    /// Adds one input cell and returns its systematic index.
     pub fn push(&mut self, cell: &[u8]) -> Result<u8, Error> {
         if cell.len() != self.code.cell_bytes() {
             return Err(Error::CellLength);
@@ -29,7 +29,7 @@ impl Encoder {
         Ok(index)
     }
 
-    /// Visits each transmitted repair synchronously, returns the source count,
+    /// Visits each transmitted repair synchronously, returns the input count,
     /// and opens a fresh block. An empty block yields no repair.
     pub fn finish(&mut self, mut repair: impl FnMut(u8, &[u8])) -> u8 {
         let n = self.n;

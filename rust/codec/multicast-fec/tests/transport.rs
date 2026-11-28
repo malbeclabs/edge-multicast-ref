@@ -24,12 +24,12 @@ fn send_rows(code: &Code) -> Vec<Vec<u8>> {
         let mut encoder = Encoder::new(code.clone()).unwrap();
         let mut rows = Vec::new();
         for i in 0..n {
-            let source = cell(block, i);
-            let index = encoder.push(&source).unwrap();
-            rows.push(packet(block, index, n, &source));
+            let input_cell = cell(block, i);
+            let index = encoder.push(&input_cell).unwrap();
+            rows.push(packet(block, index, n, &input_cell));
         }
         encoder.finish(|index, bytes| rows.push(packet(block, index, n, bytes)));
-        // Present repair rows first. Omit source rows 2 and 5 and repeat row 0.
+        // Present repair rows first. Omit input rows 2 and 5 and repeat row 0.
         for row in rows.into_iter().rev() {
             let i = row[1];
             if matches!(i, 2 | 5) || (!with_repair && i >= 8) {

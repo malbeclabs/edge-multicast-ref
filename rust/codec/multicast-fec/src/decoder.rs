@@ -14,9 +14,9 @@ pub struct Decoder {
     present: [bool; 255],
     extent: Option<u8>,
     count: u8,
-    sources: u8,
+    stored_inputs: u8,
     // Exclusive end of the highest systematic row received.
-    source_end: u8,
+    input_end: u8,
 }
 
 impl Decoder {
@@ -28,8 +28,8 @@ impl Decoder {
             present: [false; 255],
             extent: None,
             count: 0,
-            sources: 0,
-            source_end: 0,
+            stored_inputs: 0,
+            input_end: 0,
         })
     }
 
@@ -37,20 +37,20 @@ impl Decoder {
         if n == 0 || n > self.code.k() {
             return Err(Error::InvalidExtent);
         }
-        if self.extent.is_some_and(|known| known != n) || self.source_end > n {
+        if self.extent.is_some_and(|known| known != n) || self.input_end > n {
             return Err(Error::Conflict);
         }
         Ok(())
     }
 
-    /// Fixes the source count. Repeating the same extent is idempotent.
+    /// Fixes the input count. Repeating the same extent is idempotent.
     pub fn shorten(&mut self, n: u8) -> Result<(), Error> {
         self.validate_extent(n)?;
         self.extent = Some(n);
         Ok(())
     }
 
-    /// Copies a received row. A first repair needs the closed source count,
+    /// Copies a received row. A first repair needs the closed input count,
     /// either supplied here or installed through `shorten`.
     pub fn insert(&mut self, index: u8, cell: &[u8], n: Option<u8>) -> Result<Insert, Error> {
         let k = self.code.k();
@@ -88,8 +88,8 @@ impl Decoder {
             self.present[slot] = true;
             self.count += 1;
             if index < k {
-                self.sources += 1;
-                self.source_end = self.source_end.max(index + 1);
+                self.stored_inputs += 1;
+                self.input_end = self.input_end.max(index + 1);
             }
             Insert::New
         };
@@ -97,7 +97,7 @@ impl Decoder {
         Ok(result)
     }
 
-    /// Reconstructs and stores missing sources, calling the sink in increasing
+    /// Reconstructs and stores missing input cells, calling the sink in increasing
     /// index order. A second successful call yields zero cells. Insufficient
     /// rank leaves the block untouched and invokes no callbacks.
     pub fn recover_into(
@@ -110,14 +110,14 @@ impl Decoder {
         if self.count < n {
             return Err(Error::InsufficientRank);
         }
-        if self.sources == n {
+        if self.stored_inputs == n {
             return Ok(0);
         }
         let width = self.code.cell_bytes();
         let output = scratch.get_mut(..width).ok_or(Error::ScratchLength)?;
 
         // Interpolate at the missing x coordinates using K distinct points:
-        // all received sources, the virtual zeros, and just enough repairs.
+        // all received input cells, the virtual zeros, and just enough repairs.
         let mut points = [0; 255];
         let points = &mut points[..usize::from(k)];
         let slots =
@@ -145,7 +145,7 @@ impl Decoder {
             let start = usize::from(i) * width;
             self.cells[start..start + width].copy_from_slice(output);
             self.present[usize::from(i)] = true;
-            self.sources += 1;
+            self.stored_inputs += 1;
             self.count += 1;
             recovered += 1;
             missing(i, output);
@@ -158,7 +158,7 @@ impl Decoder {
         self.present.fill(false);
         self.extent = None;
         self.count = 0;
-        self.sources = 0;
-        self.source_end = 0;
+        self.stored_inputs = 0;
+        self.input_end = 0;
     }
 }

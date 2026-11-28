@@ -16,7 +16,10 @@ with open(sys.argv[1]) as lines:
 print(artifact["executable"])
 PY
 )
+result=0
 sudo env FEC_XSK="$work/xsk" FEC_BPF="$work/redirect.o" \
-    "$binary" --include-ignored --exact kernel_and_xsk --nocapture | tee "$work/result"
+    "$binary" --include-ignored --exact kernel_and_xsk --nocapture >"$work/result" 2>&1 || result=$?
+cat "$work/result"
+if ((result != 0)); then exit "$result"; fi
 # libtest also exits successfully when its filter selects zero tests.
 grep -Fq '1 passed; 0 failed; 0 ignored' "$work/result"

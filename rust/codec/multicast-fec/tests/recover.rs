@@ -74,19 +74,21 @@ fn every_small_survivor_subset() {
             let mut decoder = Decoder::new(code.clone()).unwrap();
             let mut scratch = vec![0; code.scratch_bytes()];
             for n in 1..=k {
-                let sources: Vec<[u8; 4]> = (0..n)
+                let input_cells: Vec<[u8; 4]> = (0..n)
                     .map(|i| [i as u8, (170 + i) as u8, 255 - 13 * i as u8, 0])
                     .collect();
                 let indices: Vec<_> = (0..n).chain(k..k + (n * r).div_ceil(k)).collect();
                 let encoded: Vec<[u8; 4]> = indices
                     .iter()
                     .map(|&i| {
-                        std::array::from_fn(|lane| {
-                            (0..n).fold(0, |p, j| p ^ multiply(matrix[i][j], sources[j][lane]))
+                        std::array::from_fn(|byte_index| {
+                            (0..n).fold(0, |p, j| {
+                                p ^ multiply(matrix[i][j], input_cells[j][byte_index])
+                            })
                         })
                     })
                     .collect();
-                for cell in &sources {
+                for cell in &input_cells {
                     encoder.push(cell).unwrap();
                 }
                 let mut produced = 0;
@@ -116,7 +118,7 @@ fn every_small_survivor_subset() {
                     decoder.shorten(n as u8).unwrap();
                     let mut delivered = Vec::new();
                     let result = decoder.recover_into(&mut scratch, |i, cell| {
-                        assert_eq!(cell, sources[usize::from(i)]);
+                        assert_eq!(cell, input_cells[usize::from(i)]);
                         delivered.push(usize::from(i));
                     });
                     if eliminate(&mut rows, n) < n {

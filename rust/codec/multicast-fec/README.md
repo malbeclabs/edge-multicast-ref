@@ -6,19 +6,19 @@ checks, block identity and deadlines.
 
 ## Wire-compatible rows
 
-A code has `K` source rows, `R` repair rows and `C` bytes per cell.
-All three dimensions are positive and `K + R ≤ 255`. Each byte lane uses
+A code has `K` input rows, `R` repair rows and `C` bytes per cell.
+All three dimensions are positive and `K + R ≤ 255`. Each byte position uses
 GF(256) with polynomial 0x11d and the integer byte as polynomial coefficients.
-Bits 0 through 7 represent powers 0 through 7. Source values at field points
+Bits 0 through 7 represent powers 0 through 7. Input values at field points
 0 through K−1 determine the unique polynomial of degree less than K. Repair j
 evaluates it at K+j. Equivalently the generator is V times the inverse of its
 first K rows, with V[i,j] = i^j and 0^0 = 1.
 
-A block closed after n sources implicitly assigns zero to source positions
+A block closed after n input cells implicitly assigns zero to input positions
 n through K−1. It sends ceil(nR/K) repair rows beginning at index K. The
 receiver needs any n distinct transmitted rows plus the known virtual zeros to
-recover all real sources. Every repair carries the same closed extent in the
-caller's framing. For K=2, R=1 and one-byte cells, sources 01 and 02 yield
+recover all n input cells. Every repair carries the same closed extent in the
+caller's framing. For K=2, R=1 and one-byte cells, input cells 01 and 02 yield
 repair 07 at index 2. Closing after 01 yields repair 03 at the same index.
 
 ## Reuse
@@ -32,26 +32,26 @@ let mut decoder = Decoder::new(code.clone())?;
 let mut scratch = vec![0; code.scratch_bytes()];
 
 for block in [[1, 2], [8, 9]] {
-    encoder.push(&block[..1])?; // source 0 lost in transit
+    encoder.push(&block[..1])?; // input cell 0 lost in transit
     let index = encoder.push(&block[1..])?;
     decoder.insert(index, &block[1..], None)?;
     encoder.finish(|index, repair| {
         assert_eq!(decoder.insert(index, repair, Some(2)), Ok(Insert::New));
     });
-    decoder.recover_into(&mut scratch, |index, source| {
+    decoder.recover_into(&mut scratch, |index, input_cell| {
         assert_eq!(index, 0);
-        assert_eq!(source, &block[..1]);
+        assert_eq!(input_cell, &block[..1]);
     })?;
     decoder.reset();
 }
 # Ok::<(), Error>(())
 ```
 
-The encoder consumes each source synchronously. A decoder copies inserted rows
+The encoder consumes each input cell synchronously. A decoder copies inserted rows
 and fixes the extent on the first valid announcement. A repair may arrive first.
 Pass its n in `insert`, or call `shorten(n)` beforehand. The receiver can forward
 an intact systematic input immediately. Recovery invokes its callback only for
-missing sources and in increasing order. It retains reconstructed bytes for
+missing input cells and in increasing order. It retains reconstructed bytes for
 subsequent duplicate checks. A blocked attempt returns `Error::InsufficientRank`
 and invokes zero callbacks. Repeating a successful attempt returns `Ok(0)`.
 Borrowed callback slices last through the callback.
@@ -78,13 +78,13 @@ Run `cargo test --all-targets`, `cargo test --doc` and
 
 ## Using the same code with UDP and AF_XDP
 
-Feed each source cell to `Encoder::push` and transmit it immediately. On block
+Feed each input cell to `Encoder::push` and transmit it immediately. On block
 close, `finish` supplies repair bytes. A UDP sender can submit the slice before
 the callback returns. An AF_XDP sender writes it into a TX UMEM frame and
 reuses that frame after completion. On receive, validate the enclosing
 datagram and pass its cell slice, row index and closed extent (when known)
 to `Decoder::insert`. Once it returns, either backend can reuse the receive
-buffer. The decoder owns the bytes it needs to recover missing sources.
+buffer. The decoder owns the bytes it needs to recover missing input cells.
 
 The application supplies block identity and carries row metadata on the wire.
 The three metadata bytes used by the interoperability fixture are local to

@@ -1,3 +1,3 @@
-# n, source cells (one hex byte each), repair index (decimal), repair byte
+# n, input cells (one hex byte each), repair index (decimal), repair byte
 2 01 02 2 07
 1 01 2 03

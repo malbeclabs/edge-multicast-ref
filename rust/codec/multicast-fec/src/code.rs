@@ -15,7 +15,7 @@ struct Profile {
 pub struct Code(Arc<Profile>);
 
 impl Code {
-    /// Constructs a systematic code with K source rows, R repair rows and
+    /// Constructs a systematic code with K input rows, R repair rows and
     /// equally sized, nonempty cells. K + R must fit in 255 field points.
     pub fn new(k: u8, r: u8, cell_bytes: usize) -> Result<Self, Error> {
         let rows = usize::from(k) + usize::from(r);
@@ -76,7 +76,7 @@ impl Code {
         (u16::from(n) * u16::from(self.r())).div_ceil(u16::from(self.k())) as u8
     }
 
-    pub(crate) fn coefficient(&self, repair: usize, source: u8) -> u8 {
-        self.0.repairs[repair * usize::from(self.k()) + usize::from(source)]
+    pub(crate) fn coefficient(&self, repair: usize, input_index: u8) -> u8 {
+        self.0.repairs[repair * usize::from(self.k()) + usize::from(input_index)]
     }
 }

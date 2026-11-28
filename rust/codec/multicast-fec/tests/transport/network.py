@@ -76,7 +76,7 @@ def kernel(direction, count):
             for _ in range(count):
                 data, peer = sock.recvfrom(2048)
                 if peer != (ADDR[0], SPORT):
-                    raise ValueError(f"unexpected UDP source {peer}")
+                    raise ValueError(f"unexpected UDP sender endpoint {peer}")
                 sys.stdout.buffer.write(record(data))
         else:
             sock.bind((ADDR[0], SPORT))
