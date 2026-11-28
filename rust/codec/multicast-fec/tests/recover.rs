@@ -178,3 +178,55 @@ fn short_scratch_does_not_consume_recovery() {
     assert_eq!(decoder.insert(0, &[2], None), Err(Error::Conflict));
     assert_eq!(decoder.insert(0, &[1], None), Ok(Insert::Duplicate));
 }
+
+#[test]
+fn high_field_points_match_independent_polynomial() {
+    // Evaluate a polynomial of degree K-1 directly in the reference field.
+    // Roots at the virtual zero rows make the same oracle valid after shortening.
+    let code = Code::new(200, 55, 1).unwrap();
+    for n in [200u8, 173] {
+        let evaluate = |x: u8| {
+            let mut value = 1;
+            for coefficient in 1..n {
+                value = multiply(value, x) ^ coefficient;
+            }
+            for root in n..200 {
+                value = multiply(value, x ^ root);
+            }
+            value
+        };
+        let mut encoder = Encoder::new(code.clone()).unwrap();
+        let mut decoder = Decoder::new(code.clone()).unwrap();
+        let missing = [1, n / 2, n - 1];
+        for index in 0..n {
+            let cell = [evaluate(index)];
+            assert_eq!(encoder.push(&cell), Ok(index));
+            if !missing.contains(&index) {
+                decoder.insert(index, &cell, None).unwrap();
+            }
+        }
+        let repairs = (u16::from(n) * 55).div_ceil(200) as u8;
+        let mut seen = 0;
+        assert_eq!(
+            encoder.finish(|index, bytes| {
+                assert_eq!(index, 200 + seen);
+                assert_eq!(bytes, [evaluate(index)]);
+                seen += 1;
+            }),
+            n
+        );
+        assert_eq!(seen, repairs);
+        for index in (200..200 + repairs).rev().take(missing.len()) {
+            decoder.insert(index, &[evaluate(index)], Some(n)).unwrap();
+        }
+        let mut recovered = Vec::new();
+        assert_eq!(
+            decoder.recover_into(&mut [0], |index, bytes| {
+                assert_eq!(bytes, [evaluate(index)]);
+                recovered.push(index);
+            }),
+            Ok(3)
+        );
+        assert_eq!(recovered, missing);
+    }
+}

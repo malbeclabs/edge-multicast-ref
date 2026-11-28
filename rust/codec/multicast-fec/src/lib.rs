@@ -51,5 +51,9 @@ fn zeroed(bytes: usize) -> Result<Vec<u8>, Error> {
         // Commit writable cell storage at construction, including lazy zero pages.
         unsafe { std::ptr::write_volatile(&mut page[0], 0) };
     }
+    // An unaligned allocation can end on a page beyond the last stride.
+    if let Some(last) = storage.last_mut() {
+        unsafe { std::ptr::write_volatile(last, 0) };
+    }
     Ok(storage)
 }

@@ -1,4 +1,4 @@
-use multicast_fec::{Code, Decoder, Encoder};
+use multicast_fec::{Code, Decoder, Encoder, Error};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -27,8 +27,12 @@ fn allocation_free_after_construction() {
     ALLOCATIONS.with(|count| count.set(Some(0)));
     for cycle in 0..100 {
         let n = [1, 9, 16][cycle % 3];
+        encoder.push(&[99; 1152]).unwrap();
+        encoder.reset();
+        decoder.shorten(n).unwrap();
+        assert_eq!(decoder.insert(0, &[], None), Err(Error::CellLength));
         for i in 0..n {
-            let cell = [i; 1152];
+            let cell = [i + 1; 1152];
             encoder.push(&cell).unwrap();
             if i != 0 {
                 decoder.insert(i, &cell, None).unwrap();
@@ -43,7 +47,7 @@ fn allocation_free_after_construction() {
         assert_eq!(
             decoder.recover_into(&mut scratch, |i, cell| {
                 assert_eq!(i, 0);
-                assert!(cell.iter().all(|&b| b == 0));
+                assert!(cell.iter().all(|&b| b == 1));
             }),
             Ok(1)
         );
