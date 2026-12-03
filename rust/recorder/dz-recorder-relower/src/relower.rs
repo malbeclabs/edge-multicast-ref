@@ -10,7 +10,7 @@
 //! two sides is the publisher's behaviour rather than two implementations of one
 //! rule.
 //!
-//! Three things about the driving are load-bearing:
+//! Four things about the driving are load-bearing:
 //!
 //! - **The payloads are replayed in receive order.** An adapter keeps a book and
 //!   the lowering keeps `Per-Instrument Seq`; both are functions of the order
@@ -23,13 +23,22 @@
 //!   the join key outright.
 //! - **The instrument table is the archive's**, and there is no way to pass in
 //!   another. See [`crate::refdata`].
+//! - **Ticks come from the recorded stamps.** An adapter that closes a unit of
+//!   work by time does it in [`Adapter::on_tick`], and a tick read from the
+//!   host clock would make each re-lowering of one archive differ. So every
+//!   tick is derived from the receive stamps by [`RecordedTicks`], the one
+//!   schedule every offline run uses: a tick at exactly a payload's stamp comes
+//!   before that payload, and ticks run on for [`RECORDED_TICK_TAIL`] after
+//!   the last one. One archive gives one re-lowering.
 //!
 //! [`Adapter::on_payload`]: dz_adapter_core::Adapter::on_payload
+//! [`Adapter::on_tick`]: dz_adapter_core::Adapter::on_tick
 
 use std::collections::BTreeMap;
 
 use dz_adapter_core::{
     Adapter, Event, EventSink, InstrumentRef, InstrumentSpec, ListingSink, ParseError,
+    RecordedTicks, RECORDED_TICK_TAIL, TICK_INTERVAL,
 };
 use dz_edge_refdata::SYMBOL_LEN;
 use dz_publisher_lowering::{DepthLowering, InstrumentTable, Lowering, LoweringError, SourceId};
@@ -216,6 +225,13 @@ impl ReLowered {
 /// others are declined, because admitting them would lower another engine's
 /// events as this archive's instrument.
 ///
+/// The adapter is ticked from the recorded stamps, by [`RecordedTicks`] at
+/// [`TICK_INTERVAL`]: before each payload, every tick at or before its stamp;
+/// after the last, every tick through the latest stamp plus
+/// [`RECORDED_TICK_TAIL`]. What a tick emits takes the provenance of the last
+/// payload handed over, with `event_index` continuing after that payload's own
+/// events, so a finding still leads back to bytes.
+///
 /// [`DEFAULT_SHARD`]: dz_adapter_core::DEFAULT_SHARD
 ///
 /// # Errors
@@ -238,6 +254,13 @@ pub fn relower<A: Adapter + ?Sized, P: PayloadArchive + ?Sized>(
     let mut depth = DepthLowering::new();
     let mut out = ReLowered::default();
 
+    // Ticks from the stamps and never from this host's clock, so one archive
+    // gives one re-lowering.
+    let mut ticks = RecordedTicks::new(TICK_INTERVAL);
+    // Where the last payload left off, which is the provenance a tick's events
+    // take. `None` only before the first payload, when no tick is due.
+    let mut after: Option<Resume> = None;
+
     // Before the first payload, because an adapter that has already loaded its
     // universe offers it before it has seen anything.
     admissions.poll(adapter, 0);
@@ -247,6 +270,25 @@ pub fn relower<A: Adapter + ?Sized, P: PayloadArchive + ?Sized>(
         let Some(archived) = archived else { break };
         let payload_index = out.payloads;
         out.payloads += 1;
+
+        // Before the payload, and a tick at exactly its stamp too: a unit
+        // whose deadline is that stamp closes before the payload is read.
+        if let Some(resume) = after.as_mut() {
+            for now_ns in ticks.up_to(archived.recv_ts_ns) {
+                tick(
+                    adapter,
+                    now_ns,
+                    &admissions.table,
+                    &tob,
+                    &mut depth,
+                    resume,
+                    &mut out,
+                );
+            }
+        } else {
+            // The first stamp starts the schedule and yields nothing.
+            let _ = ticks.up_to(archived.recv_ts_ns).count();
+        }
 
         let payload = archived.as_payload();
         let mut sink = Collector {
@@ -258,7 +300,9 @@ pub fn relower<A: Adapter + ?Sized, P: PayloadArchive + ?Sized>(
             event_index: 0,
             out: &mut out,
         };
-        if let Err(error) = adapter.on_payload(&payload, &mut sink) {
+        let parsed = adapter.on_payload(&payload, &mut sink);
+        let sink_events = sink.event_index;
+        if let Err(error) = parsed {
             let failure = ParseFailure {
                 payload_index,
                 reason: error.as_str(),
@@ -266,6 +310,11 @@ pub fn relower<A: Adapter + ?Sized, P: PayloadArchive + ?Sized>(
             };
             out.parse_failures.push(failure);
         }
+        after = Some(Resume {
+            payload_index,
+            recv_ts_ns: archived.recv_ts_ns,
+            event_index: sink_events,
+        });
 
         // After every payload, because an instrument the venue listed in it must
         // be admitted before the events that follow. The runtime polls on its
@@ -274,9 +323,58 @@ pub fn relower<A: Adapter + ?Sized, P: PayloadArchive + ?Sized>(
         admissions.poll(adapter, out.payloads);
     }
 
+    // After the last payload, so a unit held at the end of the window is
+    // released rather than missing from the re-lowering.
+    if let Some(resume) = after.as_mut() {
+        for now_ns in ticks.tail(RECORDED_TICK_TAIL) {
+            tick(
+                adapter,
+                now_ns,
+                &admissions.table,
+                &tob,
+                &mut depth,
+                resume,
+                &mut out,
+            );
+        }
+    }
+
     out.missing_definitions = admissions.missing_definitions();
     out.caveats = admissions.caveats;
     Ok(out)
+}
+
+/// Where the last payload handed over left off: the provenance a tick's events
+/// take.
+struct Resume {
+    payload_index: u64,
+    recv_ts_ns: u64,
+    /// The next event's index, after that payload's own events and any earlier
+    /// tick's.
+    event_index: u32,
+}
+
+/// One tick, lowered and kept like a payload's events.
+fn tick<A: Adapter + ?Sized>(
+    adapter: &mut A,
+    now_ns: u64,
+    table: &InstrumentTable,
+    tob: &Lowering,
+    depth: &mut DepthLowering,
+    resume: &mut Resume,
+    out: &mut ReLowered,
+) {
+    let mut sink = Collector {
+        table,
+        tob,
+        depth,
+        payload_index: resume.payload_index,
+        recv_ts_ns: resume.recv_ts_ns,
+        event_index: resume.event_index,
+        out,
+    };
+    adapter.on_tick(now_ns, &mut sink);
+    resume.event_index = sink.event_index;
 }
 
 /// The detail string off a parse error, which is `&'static str` inside the error
