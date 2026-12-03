@@ -1,20 +1,48 @@
-//! An `Input` that reads payloads from a directory instead of a connection.
+//! Replay: recorded upstream bytes in place of a live venue.
 //!
-//! `[adapter.replay]` was a configuration key with nothing behind it: it
-//! parsed, and [`run`](crate::run()) did not read it. This is what it now
-//! selects, and it exists so that the one path a venue's `main` actually calls
-//! can be exercised end to end without a network — the real config, the real
-//! registry, the real adapter, the real lowering, the real sockets, and
+//! `[adapter.replay]` exists so that the one path a venue's `main` actually
+//! calls can be exercised end to end without a network — the real config, the
+//! real registry, the real adapter, the real lowering, the real sockets, and
 //! recorded upstream bytes in place of a live venue.
 //!
-//! # Why this is an `Input` and not something new
+//! # Why a replay is an `Input` and not something new
 //!
 //! Because a replay *is* a transport: it produces payloads and knows nothing
 //! about what they mean. Making it anything else would have put a second way to
 //! reach an adapter beside the one the boundary defines, and then two paths to
 //! keep in step. The adapter cannot tell the difference, which is the property
-//! that makes the exercise worth anything — and it is the same property that
-//! lets the same adapter be re-run offline over an archive.
+//! that makes the exercise worth anything.
+//!
+//! # Two shapes
+//!
+//! What `[adapter.replay] path` names decides the shape:
+//!
+//! - **A directory** is [`ReplayInput`]: every file one payload, in name order,
+//!   under the primary's connection, stamped by the host clock. One connection,
+//!   however many `[[source]]` blocks a document declares: a fixture directory
+//!   is one recording, and replaying it once per block would publish every
+//!   payload as many times as there are enabled blocks. So nothing that turns on
+//!   *which* connection delivered a payload is exercised by it.
+//! - **A regular file** is a [`Recording`]: an upstream object, the format the
+//!   recorder writes, holding every connection's payloads with their receive
+//!   stamps and the connects and disconnects between them. Every connection
+//!   replays under the `[[source]]` name it was recorded under.
+//!   [`Recording::steps`] is the single statement of the order it replays in:
+//!   opening connects, the recorded steps merged by stamp with ties to the
+//!   earlier record, ticks from [`RecordedTicks`] starting at the first
+//!   payload's stamp, the tail, and the closing disconnects.
+//!
+//! # Why a recording has a cursor
+//!
+//! Drivers polled in turn interleave their payloads in the order they are
+//! woken, which is the scheduler's order and not the recording's. So every
+//! [`RecordingInput`] and the [`RecordedTickSource`] take their turn from one
+//! shared cursor over the steps, and a step is released only to its owner. The
+//! adapter then sees one sequence of calls per recording on every run. The
+//! drivers read [`RecordedClock`], so backoffs and `poll_upstream` run on
+//! recorded time too, and the tick hands the adapter's hook recorded time. A
+//! recording runs the inline loop, [`crate::inline`]'s, and never worker
+//! threads, whose order across a queue no recording can fix.
 //!
 //! # What a venue has to link for it
 //!
@@ -28,35 +56,8 @@
 //! startup refuses and names what the binary does link, which is the honest
 //! failure and not an obvious one to read the first time.
 //!
-//! # One connection, however many `[[source]]` blocks a document declares
-//!
-//! [`run`](crate::run()) replaces **every** enabled block with a single one of
-//! these, named after the primary: a fixture directory is one recording, so
-//! replaying it once per block would publish every payload as many times as
-//! there are enabled blocks. A replay therefore drives one connection. Every
-//! payload reaches the adapter on that [`ConnectionId`], only that connection
-//! sees `on_connected` and `on_disconnected`, and the ingress metric families
-//! labelled by `connection` are pre-created from the substituted list — one
-//! `connection` value, not one per enabled block. So the primary's own entry is
-//! all an offline run exercises, and nothing that turns on *which* connection
-//! delivered a payload is exercised at all. `BRINGING-UP-A-FEED.md` states the
-//! whole of it for a venue planning an offline proof, the exit code a spent
-//! recording produces included.
-//!
-//! # What it does not pretend to be
-//!
-//! It is not the archive format the offline re-lowering will read. That format
-//! has to guarantee receive order and carry the connection each payload arrived
-//! on; this reads files in name order and calls that the order. It is a
-//! development and validation vehicle, and the doc on
-//! [`ReplayInput::open`] says what it assumes.
-//!
-//! # A recording of several connections
-//!
-//! [`Recording`] is the other shape: one upstream object, the format the
-//! recorder writes, holding every connection's payloads with their receive
-//! stamps and the connects and disconnects between them. [`Recording::steps`]
-//! is the single statement of the order a recording replays in.
+//! `BRINGING-UP-A-FEED.md` states both shapes for a venue planning an offline
+//! proof, the exit code a spent recording produces included.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -377,7 +378,7 @@ pub enum Step {
         reason: DisconnectReason,
     },
     /// The runtime's tick, at a recorded time from
-    /// [`RecordedTicks`](dz_adapter_core::RecordedTicks).
+    /// [`RecordedTicks`].
     Tick { at_ns: u64 },
 }
 
@@ -413,7 +414,7 @@ impl Step {
 ///    did, and a book built from them is corrupt. For an object written in
 ///    yield order with stamps that never decrease, the merge is record order.
 /// 3. **Ticks.** The `Tick` steps come from one
-///    [`RecordedTicks`](dz_adapter_core::RecordedTicks), the one definition
+///    [`RecordedTicks`], the one definition
 ///    of when an offline run ticks. **The grid starts at the first payload's
 ///    stamp**, in replay order, as the re-lowering's does, so one object
 ///    ticks on one grid in both places. Connection steps before the first
@@ -422,7 +423,7 @@ impl Step {
 ///    `t_payload + k * TICK_INTERVAL`, a tick at exactly a step's stamp comes
 ///    before that step, and ticks never go backwards. After the last recorded
 ///    step, the ticks through the largest stamp plus
-///    [`RECORDED_TICK_TAIL`](dz_adapter_core::RECORDED_TICK_TAIL) follow, so a
+///    [`RECORDED_TICK_TAIL`] follow, so a
 ///    unit an adapter held at the end of the recording is released. Ticks are
 ///    produced as they are asked for, not stored: an hour of silence is
 ///    360,000 of them.
@@ -2098,7 +2099,9 @@ mod replay_tests {
         Scalar, SettleType, SideUpdate, UpstreamSink, TICK_INTERVAL,
     };
     use dz_ingress_core::{BackoffPolicy, ConnectFailureReason, IngressObserver, Input, Policy};
-    use dz_recorder_upstream::{RecvTsKindLabel, UpstreamConnection, UpstreamRecord};
+    use dz_recorder_upstream::{
+        RecvTsKindLabel, UpstreamConnection, UpstreamRecord, UpstreamSegmentWriter,
+    };
 
     const T0: u64 = 1_700_000_000_000_000_000;
     const TICK: u64 = TICK_INTERVAL.as_nanos() as u64;
@@ -2723,5 +2726,395 @@ mod replay_tests {
                 "on_tick 40000007",
             ]
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Replay against the live run it recorded
+    // -----------------------------------------------------------------------
+
+    /// An adapter whose events depend on how two connections interleave: it
+    /// quotes an instrument only once both `a` and `b` have reported it, and
+    /// copies the receive stamp into `source_ts_ns`. Its listings are static,
+    /// admitted by the startup poll.
+    #[derive(Default)]
+    struct Joins {
+        reported: HashMap<String, [bool; 2]>,
+        handles: HashMap<String, InstrumentRef>,
+    }
+
+    impl Adapter for Joins {
+        fn message_types(&self) -> &[&'static str] {
+            &["quote"]
+        }
+
+        fn poll_listings(&mut self, out: &mut dyn ListingSink) {
+            for symbol in ["X-Y", "Z-W"] {
+                if let Some(handle) = out.list(&spec(symbol)) {
+                    self.handles.insert(symbol.to_owned(), handle);
+                }
+            }
+        }
+
+        fn on_payload(
+            &mut self,
+            payload: &Payload<'_>,
+            out: &mut dyn EventSink,
+        ) -> Result<(), ParseError> {
+            let symbol = String::from_utf8_lossy(payload.bytes).into_owned();
+            let side = usize::from(payload.connection != A);
+            let seen = self.reported.entry(symbol.clone()).or_default();
+            seen[side] = true;
+            if seen == &[true, true] {
+                if let Some(&instrument) = self.handles.get(&symbol) {
+                    out.upstream_message("quote");
+                    out.event(Event::Quote {
+                        instrument,
+                        source_ts_ns: payload.recv_ts_ns,
+                        bid: SideUpdate::Gone,
+                        ask: SideUpdate::Gone,
+                        venue_update_id: None,
+                    });
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Each event's `Debug` text, tagged with the connection and the payload
+    /// stamp it arrived under.
+    struct Tagged {
+        connection: &'static str,
+        scope: Option<u64>,
+        log: Log,
+    }
+
+    impl EventSink for Tagged {
+        fn upstream_message(&mut self, _message_type: &'static str) {}
+
+        fn payload_scope(&mut self, recv_ts_ns: Option<u64>) {
+            self.scope = recv_ts_ns;
+        }
+
+        fn event(&mut self, event: Event<'_>) {
+            line(
+                &self.log,
+                format!(
+                    "{} {:?} {event:?}",
+                    self.connection,
+                    self.scope.map(|at| at - T0)
+                ),
+            );
+        }
+    }
+
+    /// One sink per input, in input order: `a`'s, then `b`'s.
+    fn tagged(log: &Log) -> impl FnMut() -> Tagged + '_ {
+        let mut next = 0;
+        move || {
+            let connection = ["a", "b"][next];
+            next += 1;
+            Tagged {
+                connection,
+                scope: None,
+                log: Arc::clone(log),
+            }
+        }
+    }
+
+    /// The live run's clock: the paused tokio clock, on the recording's
+    /// timeline.
+    struct Paused {
+        base: tokio::time::Instant,
+    }
+
+    impl Paused {
+        fn elapsed_ns(&self) -> u64 {
+            u64::try_from(self.base.elapsed().as_nanos()).expect("small")
+        }
+    }
+
+    impl dz_ingress_core::Clock for Paused {
+        fn wall_ns(&self) -> u64 {
+            T0 + self.elapsed_ns()
+        }
+
+        fn steady_ns(&self) -> u64 {
+            self.elapsed_ns()
+        }
+
+        fn sleep(&self, duration: Duration) -> dz_ingress_core::BoxFuture<'_, ()> {
+            Box::pin(tokio::time::sleep(duration))
+        }
+    }
+
+    /// One scripted step of a live connection, in milliseconds after the
+    /// run starts.
+    #[derive(Clone, Copy)]
+    enum Live {
+        /// Wake at `wake`, and deliver `bytes` stamped `stamp`. A stamp below
+        /// the wake is a kernel stamp read late.
+        Payload {
+            wake: u64,
+            stamp: u64,
+            bytes: &'static [u8],
+        },
+        /// Wake at `wake`, and end with `timeout`.
+        End { wake: u64 },
+    }
+
+    const MS: u64 = 1_000_000;
+
+    /// When every live connection gives up, after its script.
+    const FINISH_MS: u64 = 3_000;
+
+    /// A live connection: it sleeps until each step's time, and writes what it
+    /// delivered, and its connects and ends, into one shared object as a
+    /// recorder would.
+    struct Scripted {
+        connection: ConnectionId,
+        index: u16,
+        script: std::collections::VecDeque<Live>,
+        writer: Arc<Mutex<UpstreamSegmentWriter<Vec<u8>>>>,
+        base: tokio::time::Instant,
+    }
+
+    impl Scripted {
+        fn now_ns(&self) -> u64 {
+            T0 + u64::try_from(self.base.elapsed().as_nanos()).expect("small")
+        }
+
+        fn writer(&self) -> std::sync::MutexGuard<'_, UpstreamSegmentWriter<Vec<u8>>> {
+            self.writer.lock().expect("the writer")
+        }
+    }
+
+    impl Input for Scripted {
+        fn connection(&self) -> ConnectionId {
+            self.connection
+        }
+
+        fn connect(
+            &mut self,
+            _timeout: Duration,
+        ) -> dz_ingress_core::BoxFuture<'_, Result<(), dz_ingress_core::IngressError>> {
+            Box::pin(async move {
+                let now_ns = self.now_ns();
+                self.writer()
+                    .write_connected(self.index, now_ns)
+                    .expect("recorded");
+                Ok(())
+            })
+        }
+
+        fn send<'a>(
+            &'a mut self,
+            _message: dz_ingress_core::UpstreamMessage<'a>,
+        ) -> dz_ingress_core::BoxFuture<'a, Result<(), dz_ingress_core::IngressError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn recv<'a>(
+            &'a mut self,
+            _budget: Option<Duration>,
+        ) -> dz_ingress_core::BoxFuture<
+            'a,
+            Result<dz_ingress_core::Received<'a>, dz_ingress_core::IngressError>,
+        > {
+            Box::pin(async move {
+                match self.script.pop_front() {
+                    Some(Live::Payload { wake, stamp, bytes }) => {
+                        tokio::time::sleep_until(self.base + Duration::from_nanos(wake * MS)).await;
+                        self.writer()
+                            .write_message(self.index, T0 + stamp * MS, bytes)
+                            .expect("recorded");
+                        Ok(dz_ingress_core::Received::Payload {
+                            bytes,
+                            ts_ns: Some(T0 + stamp * MS),
+                        })
+                    }
+                    Some(Live::End { wake }) => {
+                        tokio::time::sleep_until(self.base + Duration::from_nanos(wake * MS)).await;
+                        let now_ns = self.now_ns();
+                        self.writer()
+                            .write_disconnected(self.index, now_ns, DisconnectReason::Timeout)
+                            .expect("recorded");
+                        Err(dz_ingress_core::IngressError::ended(
+                            DisconnectReason::Timeout,
+                            "scripted",
+                        ))
+                    }
+                    None => {
+                        tokio::time::sleep_until(self.base + Duration::from_nanos(FINISH_MS * MS))
+                            .await;
+                        Err(dz_ingress_core::IngressError::fatal("the script is spent"))
+                    }
+                }
+            })
+        }
+
+        fn shutdown(&mut self) -> dz_ingress_core::BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    /// `a` and `b`'s scripts. `a`'s third payload woke at 40 ms with a kernel
+    /// stamp of 25 ms, below `a`'s 30 ms before it. `b` reports next at 42 ms,
+    /// after that wake and above that stamp, so the merge keeps the live order:
+    /// a stamp that goes back is replayed where its connection read it, as
+    /// long as no other connection read something stamped between the two. `b` times out at 50 ms and
+    /// reconnects after its backoff, and `a` delivers in between.
+    fn scripts() -> [Vec<Live>; 2] {
+        let payload = |wake, stamp, bytes| Live::Payload { wake, stamp, bytes };
+        [
+            vec![
+                payload(10, 10, b"X-Y"),
+                payload(30, 30, b"Z-W"),
+                payload(40, 25, b"X-Y"),
+                payload(60, 60, b"X-Y"),
+                payload(1_200, 1_200, b"X-Y"),
+                payload(2_100, 2_100, b"Z-W"),
+            ],
+            vec![
+                payload(20, 20, b"X-Y"),
+                payload(42, 42, b"Z-W"),
+                payload(45, 45, b"X-Y"),
+                Live::End { wake: 50 },
+                payload(2_000, 2_000, b"X-Y"),
+            ],
+        ]
+    }
+
+    /// The live run: both scripted connections through the inline loop under
+    /// the paused clock. The event log, and the object it recorded.
+    async fn live() -> (Vec<String>, Vec<u8>) {
+        let header: Vec<UpstreamConnection> = [A, B]
+            .iter()
+            .map(|c| UpstreamConnection {
+                name: c.as_str().to_owned(),
+                recv_ts_kind: RecvTsKindLabel::KernelSoftware,
+            })
+            .collect();
+        let writer = Arc::new(Mutex::new(
+            UpstreamSegmentWriter::open(Vec::new(), &header).expect("a header"),
+        ));
+        let base = tokio::time::Instant::now();
+        let clock = Paused { base };
+        let inputs: Vec<(Box<dyn Input>, bool, Policy)> = [A, B]
+            .into_iter()
+            .zip(scripts())
+            .enumerate()
+            .map(|(index, (connection, script))| {
+                let input = Scripted {
+                    connection,
+                    index: u16::try_from(index).expect("two"),
+                    script: script.into(),
+                    writer: Arc::clone(&writer),
+                    base,
+                };
+                (Box::new(input) as Box<dyn Input>, true, policy())
+            })
+            .collect();
+
+        let log: Log = Arc::default();
+        let adapter: Arc<Mutex<Box<dyn Adapter>>> =
+            Arc::new(Mutex::new(Box::new(Joins::default())));
+        let mut listings = Listings::default();
+        adapter.lock().expect("held").poll_listings(&mut listings);
+        let tick_adapter = Arc::clone(&adapter);
+        let mut ticks = crate::inline::WallTicks::new(&clock);
+        publish_with(
+            &adapter,
+            inputs,
+            tagged(&log),
+            &clock,
+            &NoMetrics,
+            &mut ticks,
+            |_tick| {
+                tick_adapter
+                    .lock()
+                    .expect("held")
+                    .poll_listings(&mut listings);
+                None
+            },
+        )
+        .await;
+
+        let object = Arc::try_unwrap(writer)
+            .expect("the inputs are gone")
+            .into_inner()
+            .expect("the writer")
+            .finish()
+            .expect("flushed");
+        let events = log.lock().expect("the log").clone();
+        (events, object)
+    }
+
+    /// The event log of a replay of `object`, through the same loop.
+    async fn replayed_events(object: &[u8]) -> Vec<String> {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("live.dzus");
+        std::fs::write(&path, object).expect("written");
+        let recording = Recording::open(&path, &[A, B]).expect("the live run's object replays");
+        let (inputs, clock, mut ticks) = recording.into_parts();
+        let inputs: Vec<(Box<dyn Input>, bool, Policy)> = inputs
+            .into_iter()
+            .map(|input| (Box::new(input) as Box<dyn Input>, true, policy()))
+            .collect();
+
+        let log: Log = Arc::default();
+        let adapter: Arc<Mutex<Box<dyn Adapter>>> =
+            Arc::new(Mutex::new(Box::new(Joins::default())));
+        let mut listings = Listings::default();
+        adapter.lock().expect("held").poll_listings(&mut listings);
+        let tick_adapter = Arc::clone(&adapter);
+        publish_with(
+            &adapter,
+            inputs,
+            tagged(&log),
+            &clock,
+            &NoMetrics,
+            &mut ticks,
+            |_tick| {
+                tick_adapter
+                    .lock()
+                    .expect("held")
+                    .poll_listings(&mut listings);
+                None
+            },
+        )
+        .await;
+        let events = log.lock().expect("the log").clone();
+        events
+    }
+
+    /// **A replay emits what the live run it recorded emitted.** The adapter
+    /// joins two connections, so the events depend on their interleaving, and
+    /// one of `a`'s stamps goes backwards, so a replay that let the driver
+    /// stamp the payload would quote it at the largest stamp taken so far.
+    #[tokio::test(start_paused = true)]
+    async fn a_replay_emits_what_the_live_run_emitted() {
+        let (live_events, object) = live().await;
+        assert!(
+            live_events.len() >= 6,
+            "the live run quoted too little to compare: {live_events:?}"
+        );
+        assert!(
+            live_events
+                .iter()
+                .any(|e| e.starts_with("a Some(25000000)")),
+            "the stamp that went back produced no quote: {live_events:?}"
+        );
+        let replayed = replayed_events(&object).await;
+        assert_eq!(replayed, live_events);
+    }
+
+    /// **Replaying the same object twice emits the same events.**
+    #[tokio::test(start_paused = true)]
+    async fn replaying_twice_emits_the_same_events() {
+        let (_, object) = live().await;
+        let first = replayed_events(&object).await;
+        let second = replayed_events(&object).await;
+        assert!(!first.is_empty());
+        assert_eq!(first, second);
     }
 }
