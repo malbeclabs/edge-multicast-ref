@@ -1,6 +1,7 @@
 //! `Venue::threaded`: the variant a runtime picks the input model from, and the
 //! inline handle it leaves in `adapter`.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dz_adapter_core::threaded::{ClaimTable, DecodedSink, Decoder, Inline, Order, ThreadedAdapter};
@@ -148,4 +149,52 @@ fn a_threaded_venue_is_picked_by_its_variant_and_still_drives_inline() {
     let shared = venue.threaded.as_ref().expect("threaded");
     let held = shared.lock().expect("uncontended");
     let _decoder = held.decoder(ConnectionId::new("primary"), ClaimTable::new());
+}
+
+/// A threaded adapter that keeps every tick time it is handed, where the test
+/// can read them through the inline handle's lock.
+struct CountsTicks(Arc<Mutex<Vec<u64>>>);
+
+impl ThreadedAdapter for CountsTicks {
+    fn decoder(&self, _conn: ConnectionId, _claims: ClaimTable) -> Box<dyn Decoder> {
+        Box::new(OneQuoteDecoder)
+    }
+}
+
+impl Adapter for CountsTicks {
+    fn message_types(&self) -> &[&'static str] {
+        &["quote"]
+    }
+
+    fn poll_listings(&mut self, _out: &mut dyn ListingSink) {}
+
+    fn on_tick(&mut self, now_ns: u64, _out: &mut dyn EventSink) {
+        self.0.lock().expect("uncontended").push(now_ns);
+    }
+
+    fn on_payload(
+        &mut self,
+        _payload: &Payload<'_>,
+        _out: &mut dyn EventSink,
+    ) -> Result<(), ParseError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_threaded_venues_inline_handle_forwards_the_tick() {
+    // The threaded runtime's tick reaches the venue through `adapter`, not
+    // through the threaded handle. A handle that inherited the default would
+    // answer every tick with nothing, and the venue would never release a
+    // unit it holds for time.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut venue = Venue::threaded(
+        Box::new(CountsTicks(Arc::clone(&seen))),
+        vec![Box::new(Unused)],
+    );
+    let mut events = Events::default();
+
+    venue.adapter.on_tick(7, &mut events);
+
+    assert_eq!(*seen.lock().expect("uncontended"), [7]);
 }

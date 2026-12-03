@@ -289,6 +289,12 @@ impl<O: IngressObserver + Send + Sync> Adapter for ConnectionAdapter<O> {
         self.held().on_disconnected(conn, reason);
     }
 
+    /// Written out for the rule, and never called: the runtime never ticks a
+    /// connection. It ticks the shared box, on the publisher loop.
+    fn on_tick(&mut self, now_ns: u64, out: &mut dyn EventSink) {
+        self.held().on_tick(now_ns, out);
+    }
+
     /// The decode, on this connection's task, with no lock taken.
     fn on_payload(
         &mut self,

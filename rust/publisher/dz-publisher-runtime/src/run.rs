@@ -1762,6 +1762,13 @@ impl Adapter for SharedAdapter {
         self.held().on_disconnected(conn, reason);
     }
 
+    /// Written out for the rule, and never called: the runtime ticks the
+    /// shared box, not this delegate. A delegate that inherited the default
+    /// would silently stop the venue's ticks the day something did tick it.
+    fn on_tick(&mut self, now_ns: u64, out: &mut dyn EventSink) {
+        self.held().on_tick(now_ns, out);
+    }
+
     fn on_payload(
         &mut self,
         payload: &Payload<'_>,
@@ -2471,6 +2478,67 @@ mod tests {
             wrote.0,
             vec!["subscribe:A-B".to_owned()],
             "what the venue's adapter queued has to reach the queue the driver flushes"
+        );
+    }
+
+    /// An adapter that keeps every tick time it is handed, where the test that
+    /// ticks it through a wrapper can read them.
+    struct Ticked(Arc<Mutex<Vec<u64>>>);
+
+    impl Adapter for Ticked {
+        fn message_types(&self) -> &[&'static str] {
+            &["A-B"]
+        }
+
+        fn poll_listings(&mut self, _out: &mut dyn ListingSink) {}
+
+        fn on_tick(&mut self, now_ns: u64, out: &mut dyn EventSink) {
+            self.0.lock().expect("uncontended").push(now_ns);
+            out.upstream_message("A-B");
+        }
+
+        fn on_payload(
+            &mut self,
+            _payload: &Payload<'_>,
+            _out: &mut dyn EventSink,
+        ) -> Result<(), ParseError> {
+            Ok(())
+        }
+    }
+
+    /// Keeps the message types an adapter named, so a forwarded sink can be
+    /// told from a dropped one.
+    #[derive(Default)]
+    struct Named(Vec<&'static str>);
+
+    impl EventSink for Named {
+        fn upstream_message(&mut self, message_type: &'static str) {
+            self.0.push(message_type);
+        }
+
+        fn event(&mut self, _event: Event<'_>) {}
+    }
+
+    /// The delegate forwards the tick, with its time and its sink.
+    ///
+    /// The runtime ticks the shared box and never this delegate, so nothing
+    /// else would notice a delegate that inherited the default. It is written
+    /// out for the rule every forwarder here follows, and this holds it.
+    #[test]
+    fn the_delegate_forwards_the_tick() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let inner: Arc<Mutex<Box<dyn Adapter>>> =
+            Arc::new(Mutex::new(Box::new(Ticked(Arc::clone(&seen)))));
+        let mut shared = SharedAdapter::new(inner, vec!["A-B"]);
+        let mut named = Named::default();
+
+        shared.on_tick(7, &mut named);
+
+        assert_eq!(*seen.lock().expect("uncontended"), [7]);
+        assert_eq!(
+            named.0,
+            ["A-B"],
+            "the venue's adapter wrote into the sink it was handed"
         );
     }
 
