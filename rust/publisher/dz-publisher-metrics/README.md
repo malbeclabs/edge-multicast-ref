@@ -101,4 +101,12 @@ and ignoring(channel_id, feed, source_id) dz_publisher_uptime_seconds > 3600
 
 That guard is also the whole of this rule's coverage, and it buys the silence at startup at a price worth saying out loud: uptime resets with the process, so a channel that has published nothing is invisible for the first hour of every process life, and on a publisher restarting more often than hourly it is invisible always. Pick the hour against how often this publisher actually restarts as well as against the venue's calendar, and treat a restart loop as hiding this rule rather than as a separate incident.
 
+`dz_publisher_tick_lateness_seconds` is how late each tick body started. Under the inline model a driver ends its turn after a millisecond, so a healthy loop keeps nearly every observation at or below `le="0.002"`, and above `le="0.010"` a whole tick was lost. The suggested rule:
+
+```promql
+histogram_quantile(0.99, rate(dz_publisher_tick_lateness_seconds_bucket[5m])) > 0.005
+```
+
+It reads *more than one tick in a hundred started over five milliseconds late*. A firing is an input or a tick body holding the loop, and heartbeats, manifests and snapshots are late by that much. Under the threaded model the bound is one batch of `on_decoded` calls rather than a millisecond, so set the threshold from what that batch costs.
+
 Use `LATENCY_BUCKETS` and `REFDATA_LOAD_DURATION_BUCKETS` rather than local buckets, or two venues' percentiles will not compare.

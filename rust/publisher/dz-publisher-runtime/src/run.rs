@@ -19,7 +19,12 @@
 //!
 //! So both run as futures in one task on a current-thread runtime, and they
 //! reach the publisher through a [`RefCell`] and the adapter through a
-//! [`Mutex`]. That is sound for one specific reason and it is a reason worth
+//! [`Mutex`]. One task means one input that stays ready could hold it, so each
+//! driver ends its turn after
+//! [`TURN_BUDGET`](dz_ingress_core::TURN_BUDGET) and yields, and the loop in
+//! [`crate::inline`] reads the clock to check whether the tick is due before
+//! every driver's turn. The tick body therefore starts within one turn of the
+//! moment it is due, however many inputs are ready. That is sound for one specific reason and it is a reason worth
 //! stating: **neither borrow is ever held across an `await`.** Every
 //! [`EventSink`] method and every tick body is synchronous, and the awaiting —
 //! the receive, the send, the sleep — happens with nothing borrowed. A borrow

@@ -276,10 +276,10 @@ fn a_top_of_book_quote_is_published_and_measured_at_its_send() {
 /// A payload that publishes no depth still ends a hold that has run out.
 ///
 /// The case the drain cannot see: the input stays ready — here, a payload that
-/// carried nothing for this feed — so it never drains, and the tick shares a
-/// task with the drivers and does not run either. Without a bound on the event
-/// path the delta waits for whichever comes first of a quiet input and a full
-/// MTU.
+/// carried nothing for this feed — so it never drains, and the tick, which
+/// runs between the drivers' turns, is due only every `TICK`. Without a bound
+/// on the event path the delta waits for whichever comes first of a quiet
+/// input, the next tick and a full MTU.
 #[test]
 fn a_packed_delta_leaves_once_it_has_waited_the_hold_though_the_input_never_drains() {
     let mut h = depth();
