@@ -736,6 +736,7 @@ dependencies = [
  "dz-edge-mbp",
  "dz-edge-tob",
  "dz-ingress-core",
+ "dz-ingress-filetail",
  "prometheus",
  "serde",
  "serde_json",

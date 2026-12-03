@@ -96,6 +96,8 @@
 pub mod builtin;
 pub mod config;
 pub mod context;
+#[cfg(feature = "filetail")]
+pub mod filetail;
 pub mod registry;
 
 /// The metrics client [`Venue::collectors`] is typed in, re-exported so a
