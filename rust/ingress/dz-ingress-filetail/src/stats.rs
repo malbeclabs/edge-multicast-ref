@@ -103,6 +103,15 @@ impl FileTailStats {
         self.0.abandoned_bytes.fetch_add(n, Ordering::Relaxed);
     }
 
+    pub(crate) fn jump(&self, skipped: u64) {
+        self.0.jumps.fetch_add(1, Ordering::Relaxed);
+        self.0.skipped_bytes.fetch_add(skipped, Ordering::Relaxed);
+    }
+
+    pub(crate) fn oversize_line(&self) {
+        self.0.oversize_lines.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn slow_read(&self) {
         self.0.slow_reads.fetch_add(1, Ordering::Relaxed);
     }

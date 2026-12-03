@@ -59,6 +59,9 @@ struct Position {
 enum Restart {
     /// The file was truncated or replaced: byte 0 of what is there now.
     FromZero,
+    /// A line was longer than `max_line_bytes`: the cursor, which is that
+    /// line's start, then forward past its `\n`.
+    SkipLine,
 }
 
 /// One open file of the series.
@@ -136,11 +139,17 @@ pub struct FileTailInput {
     start_byte: Option<u64>,
     at_end: AtEnd,
     rotation_grace_ns: u64,
+    jump_after_ns: Option<u64>,
+    max_line_bytes: u64,
     clock: Arc<dyn Clock>,
     stats: FileTailStats,
 
     position: Option<Position>,
     restart: Option<Restart>,
+    /// When the reader last stood at the live edge, on
+    /// [`Clock::steady_ns`]. The position of the series, kept across a
+    /// reconnect, because a stall is measured across the outage too.
+    last_at_edge_ns: Option<u64>,
     /// `at_end = "stop"` read the series to its end.
     spent: bool,
 
@@ -185,10 +194,13 @@ impl FileTailInput {
             start_byte: config.start_byte,
             at_end: config.at_end,
             rotation_grace_ns: nanos(config.rotation_grace),
+            jump_after_ns: config.jump_after.duration().map(nanos),
+            max_line_bytes: config.max_line_bytes,
             clock,
             stats: FileTailStats::default(),
             position: None,
             restart: None,
+            last_at_edge_ns: None,
             spent: false,
             current: None,
             current_buf: LineBuffer::new(max_line),
@@ -210,10 +222,20 @@ impl FileTailInput {
 
     /// Chooses where this connection starts, opens that file, and leaves the
     /// buffer ready for it.
-    fn attach(&mut self) -> Result<(), IngressError> {
+    ///
+    /// In this order: a restart the previous ending flagged; a jump, when the
+    /// reader has not stood at the live edge for `jump_after`; `start` on the
+    /// first connect; and otherwise the cursor.
+    fn attach(&mut self, now: u64) -> Result<(), IngressError> {
         let (file, offset, skip) = match (self.restart, self.position.clone()) {
             (Some(Restart::FromZero), Some(position)) => self.restart_from_zero(&position)?,
-            (_, Some(position)) => self.resume(&position)?,
+            (Some(Restart::SkipLine), Some(position)) => self.resume(&position, true)?,
+            (None, Some(position)) if self.stalled(now) => {
+                let jumped = self.jump(&position)?;
+                self.last_at_edge_ns = Some(now);
+                jumped
+            }
+            (_, Some(position)) => self.resume(&position, false)?,
             (_, None) => self.first()?,
         };
         let (found, file) = file;
@@ -278,19 +300,71 @@ impl FileTailInput {
     ) -> Result<((Found, File), u64, bool), IngressError> {
         match open_path(&position.path, position.key) {
             Ok(opened) => Ok((opened, 0, false)),
-            Err(_) => self.resume(position),
+            Err(_) => self.resume(position, false),
         }
+    }
+
+    /// Whether the reader has been away from the live edge for `jump_after`.
+    fn stalled(&self, now: u64) -> bool {
+        match (self.jump_after_ns, self.last_at_edge_ns) {
+            (Some(jump_after), Some(at_edge)) => now.saturating_sub(at_edge) >= jump_after,
+            _ => false,
+        }
+    }
+
+    /// The jump after a stall: the newest file, at its end, aligned as
+    /// `start = "end"` aligns. Every byte between the cursor and the attach
+    /// point is counted as skipped, and one line on stderr says so.
+    fn jump(&self, position: &Position) -> Result<((Found, File), u64, bool), IngressError> {
+        let newest = self.newest()?;
+        let size = newest.size;
+        let skipped = if newest.path == position.path && newest.id == position.id {
+            size.saturating_sub(position.cursor)
+        } else {
+            let rest_of_old = open_path(&position.path, position.key)
+                .ok()
+                .filter(|(found, _)| found.id == position.id)
+                .map_or(0, |(found, _)| found.size.saturating_sub(position.cursor));
+            let between: u64 = self
+                .pattern
+                .newer_than(&position.key, &mut |_| {})
+                .unwrap_or_default()
+                .iter()
+                .filter(|found| found.key < newest.key)
+                .map(|found| found.size)
+                .sum();
+            rest_of_old.saturating_add(between).saturating_add(size)
+        };
+        let newest_path = newest.path.clone();
+        let (found, file) = open(newest)?;
+        let skip = mid_line(&file, size)?;
+        self.stats.jump(skipped);
+        eprintln!(
+            "dz-ingress-filetail: `{}` fell behind the writer and jumps from {} at byte {} to the              end of {}, skipping {skipped} bytes",
+            self.connection,
+            position.path.display(),
+            position.cursor,
+            newest_path.display()
+        );
+        Ok(((found, file), size, skip))
     }
 
     /// The cursor, in the file it belongs to. A file that is no longer the
     /// one the cursor was in, or that is now shorter than the cursor, is read
     /// from byte 0. A file that has gone is followed by byte 0 of the next
     /// one, when there is a next one.
-    fn resume(&self, position: &Position) -> Result<((Found, File), u64, bool), IngressError> {
+    ///
+    /// `skip_line` passes over the line at the cursor: it was longer than
+    /// `max_line_bytes`.
+    fn resume(
+        &self,
+        position: &Position,
+        skip_line: bool,
+    ) -> Result<((Found, File), u64, bool), IngressError> {
         match open_path(&position.path, position.key) {
             Ok((found, file)) => {
                 if found.id == position.id && found.size >= position.cursor {
-                    Ok(((found, file), position.cursor, position.skip))
+                    Ok(((found, file), position.cursor, position.skip || skip_line))
                 } else {
                     Ok(((found, file), 0, false))
                 }
@@ -371,13 +445,13 @@ impl FileTailInput {
             match self.previous_buf.next_line() {
                 Ok(Some(line)) => return Ok(Step::Line(Which::Previous, line)),
                 Ok(None) => {}
-                Err(Oversize) => return Err(self.end("oversize".to_string())),
+                Err(Oversize) => return Err(self.oversize(Which::Previous)),
             }
         }
         match self.current_buf.next_line() {
             Ok(Some(line)) => return Ok(Step::Line(Which::Current, line)),
             Ok(None) => {}
-            Err(Oversize) => return Err(self.end("oversize".to_string())),
+            Err(Oversize) => return Err(self.oversize(Which::Current)),
         }
         if self.previous.as_ref().is_some_and(|previous| {
             previous.file.at_end && self.clock.steady_ns() >= previous.deadline_ns
@@ -404,7 +478,7 @@ impl FileTailInput {
                             .saturating_add(self.rotation_grace_ns);
                         return Ok(Step::Read);
                     }
-                    Err(ReadFailed::Oversize) => return Err(self.end("oversize".to_string())),
+                    Err(ReadFailed::Oversize) => return Err(self.oversize(Which::Previous)),
                     Err(ReadFailed::Io(error)) => {
                         let detail = format!("{}: {error}", previous.file.path.display());
                         return Err(self.end(detail));
@@ -426,12 +500,40 @@ impl FileTailInput {
                 Ok(Step::AtEnd)
             }
             Ok(_) => Ok(Step::Read),
-            Err(ReadFailed::Oversize) => Err(self.end("oversize".to_string())),
+            Err(ReadFailed::Oversize) => Err(self.oversize(Which::Current)),
             Err(ReadFailed::Io(error)) => {
                 let detail = format!("{}: {error}", current.path.display());
                 Err(self.end(detail))
             }
         }
+    }
+
+    /// A line longer than `max_line_bytes`: never delivered truncated, so the
+    /// connection ends, the adapter is told, and the next connect resumes
+    /// after that line.
+    ///
+    /// In the previous file the line is abandoned with the rest of that file,
+    /// and the next connect resumes at the current file's cursor: the
+    /// previous file is the connection's, not the series' position.
+    fn oversize(&mut self, which: Which) -> IngressError {
+        self.stats.oversize_line();
+        let (file, buf) = match which {
+            Which::Previous => (self.previous.as_ref().map(|p| &p.file), &self.previous_buf),
+            Which::Current => (self.current.as_ref(), &self.current_buf),
+        };
+        let (path, byte) = file.map_or((String::new(), 0), |file| {
+            (file.path.display().to_string(), file.cursor(buf))
+        });
+        let detail = format!(
+            "a line in {path} at byte {byte} is longer than max_line_bytes ({}); the next \
+             connect resumes after it",
+            self.max_line_bytes
+        );
+        let error = self.end(detail);
+        if which == Which::Current {
+            self.restart = Some(Restart::SkipLine);
+        }
+        error
     }
 
     /// Walks the series for files newer than the current one, refreshes the
@@ -657,8 +759,9 @@ impl Input for FileTailInput {
                 )
             })?;
             self.wake = Some(wake);
-            self.attach()?;
             let now = self.clock.steady_ns();
+            self.attach(now)?;
+            self.last_at_edge_ns.get_or_insert(now);
             self.rescan(now)?;
             self.liveness_from_ns = now;
             Ok(())
@@ -689,6 +792,16 @@ impl Input for FileTailInput {
             let clock = Arc::clone(&self.clock);
             let deadline_ns = budget.map(|budget| clock.steady_ns().saturating_add(nanos(budget)));
             loop {
+                if self.stalled(clock.steady_ns()) {
+                    let behind = clock
+                        .steady_ns()
+                        .saturating_sub(self.last_at_edge_ns.unwrap_or_default())
+                        / 1_000_000_000;
+                    return Err(self.end(format!(
+                        "fell {behind} s behind the writer; the next connect jumps to the newest \
+                         file"
+                    )));
+                }
                 match self.step()? {
                     Step::Line(which, line) => {
                         self.stats.line();
@@ -722,6 +835,7 @@ impl Input for FileTailInput {
                 }
                 // The live edge: no newer file known, and every open file read
                 // to its end.
+                self.last_at_edge_ns = Some(now);
                 if self.at_end == AtEnd::Stop {
                     return Err(self.stop());
                 }
@@ -758,6 +872,9 @@ impl Input for FileTailInput {
                     Some(wake) => wake.wait(clock.as_ref(), wait).await,
                     None => clock.sleep(wait).await,
                 }
+                // The wait began at the live edge and found nothing newer
+                // before it ended, so the reader stood there throughout.
+                self.last_at_edge_ns = Some(clock.steady_ns());
                 self.woke();
             }
         })
