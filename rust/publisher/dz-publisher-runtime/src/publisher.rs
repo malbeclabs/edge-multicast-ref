@@ -1623,6 +1623,17 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         &self.metrics
     }
 
+    /// The wall clock, in nanoseconds since the Unix epoch, read from this
+    /// publisher's own clock.
+    ///
+    /// What the tick body hands [`Adapter::on_tick`](dz_adapter_core::Adapter::on_tick),
+    /// so a test's [`ManualClock`](crate::ManualClock) states the time the
+    /// adapter sees as well as the time the publisher stamps.
+    #[must_use]
+    pub fn unix_ns(&self) -> u64 {
+        self.clock.unix_ns()
+    }
+
     /// The depth lowering, which carries `Per-Instrument Seq`.
     ///
     /// Exposed so that a `Reset Count` change can end the era, which is the one
