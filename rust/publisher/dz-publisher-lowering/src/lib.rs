@@ -27,9 +27,9 @@
 //!   [`PerInstrumentSeq`].
 //! - **Trade qualifiers and the aggressor byte**, from the boundary's booleans
 //!   and its three-case enum, so a bit nobody defined has no way to be set.
-//! - **The publisher's own `Source ID`**, checked once against the registry's
-//!   reserved ranges rather than passed as a `u16` per message. See
-//!   [`SourceId`].
+//! - **The `Source ID`**, the instrument's shard's, checked once against the
+//!   registry's reserved ranges and set at admission rather than passed as a
+//!   `u16` per message. See [`SourceId`] and [`Instrument::source_id`].
 //!
 //! # Why this is not part of the runtime
 //!

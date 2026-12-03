@@ -24,9 +24,11 @@ use dz_edge_tob::{
 use crate::error::LoweringError;
 use crate::instrument::InstrumentTable;
 use crate::scale::{price_for, qty_for};
-use crate::source::SourceId;
 
 /// `Event::Trade` to `0x04 Trade`.
+///
+/// The `Source ID` is the instrument's own, so a trade lowered for one
+/// instrument carries the same bytes whichever feed's lowering called this.
 ///
 /// The three sentinels are the specification's own, and each is what the venue
 /// not publishing something looks like on the wire: no trade identifier is `0`,
@@ -44,7 +46,6 @@ use crate::source::SourceId;
 // prevent, traded for one lint.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn lower(
-    source_id: SourceId,
     instruments: &InstrumentTable,
     instrument: InstrumentRef,
     source_ts_ns: u64,
@@ -64,7 +65,7 @@ pub(crate) fn lower(
 
     Ok(Trade {
         instrument_id: inst.instrument_id,
-        source_id: source_id.get(),
+        source_id: inst.source_id.get(),
         aggressor_side: aggressor_byte(aggressor),
         trade_flags: trade_flags_byte(flags),
         source_timestamp_ns: source_ts_ns,

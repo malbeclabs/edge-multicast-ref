@@ -219,11 +219,11 @@ pub fn relower<A: Adapter + ?Sized, P: PayloadArchive + ?Sized>(
     refdata: &ArchivedRefdata,
     source_id: SourceId,
 ) -> Result<ReLowered, RelowerError> {
-    let mut admissions = Admissions::new(refdata);
-    let tob = Lowering::new(source_id);
+    let mut admissions = Admissions::new(refdata, source_id);
+    let tob = Lowering::new();
     // One for the whole window: it carries `Per-Instrument Seq`, and rebuilding
     // it would restart the series the depth join key *is*.
-    let mut depth = DepthLowering::new(source_id);
+    let mut depth = DepthLowering::new();
     let mut out = ReLowered::default();
 
     // Before the first payload, because an adapter that has already loaded its
@@ -281,6 +281,8 @@ fn parse_detail(error: &ParseError) -> String {
 /// capture states**, and a symbol the capture did not define is declined.
 struct Admissions<'a> {
     refdata: &'a ArchivedRefdata,
+    /// The archive's `Source ID`, stamped on every instrument admitted here.
+    source_id: SourceId,
     table: InstrumentTable,
     handles: BTreeMap<[u8; SYMBOL_LEN], InstrumentRef>,
     missing: BTreeMap<String, u64>,
@@ -291,9 +293,10 @@ struct Admissions<'a> {
 }
 
 impl<'a> Admissions<'a> {
-    fn new(refdata: &'a ArchivedRefdata) -> Self {
+    fn new(refdata: &'a ArchivedRefdata, source_id: SourceId) -> Self {
         Self {
             refdata,
+            source_id,
             table: InstrumentTable::new(),
             handles: BTreeMap::new(),
             missing: BTreeMap::new(),
@@ -352,7 +355,7 @@ impl ListingSink for Admissions<'_> {
         // they differ, the archive wins — that is what "reference data comes
         // from the archive" means — and the difference itself is a finding for
         // the reference-data tier rather than for this join.
-        let handle = self.table.admit(archived.as_instrument());
+        let handle = self.table.admit(archived.as_instrument(self.source_id));
         self.handles.insert(field, handle);
         if self.at_payload > 0 {
             let caveat = Caveat::InstrumentAdmittedInsideWindow {

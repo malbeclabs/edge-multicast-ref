@@ -12,6 +12,7 @@ fn table() -> InstrumentTable {
     let mut instruments = InstrumentTable::new();
     instruments.admit(Instrument {
         instrument_id: 41,
+        source_id: source_id(),
         price_exponent: -4,
         qty_exponent: -2,
         quoted_per_contract: None,
@@ -22,7 +23,7 @@ fn table() -> InstrumentTable {
 #[test]
 fn a_trade_lowers_its_price_quantity_and_identity() {
     let instruments = table();
-    let lowering = Lowering::new(source_id());
+    let lowering = Lowering::new();
 
     let trade = lowering
         .lower_trade(
@@ -56,7 +57,7 @@ fn what_a_venue_does_not_publish_reaches_the_wire_as_the_specifications_sentinel
     // one of them has no venue trade identifier to pass through either. Each
     // absence has a defined value, and none of them is a guess.
     let instruments = table();
-    let lowering = Lowering::new(source_id());
+    let lowering = Lowering::new();
 
     let trade = lowering
         .lower_trade(
@@ -84,7 +85,7 @@ fn what_a_venue_does_not_publish_reaches_the_wire_as_the_specifications_sentinel
 #[test]
 fn each_aggressor_reaches_its_own_byte() {
     let instruments = table();
-    let lowering = Lowering::new(source_id());
+    let lowering = Lowering::new();
 
     for (aggressor, expected) in [
         (Aggressor::Unknown, AGGRESSOR_UNKNOWN),
@@ -113,7 +114,7 @@ fn each_qualifier_sets_its_own_bit_and_nothing_else() {
     // Three booleans in, three defined bits out. A bit nobody defined has no
     // way to be set because there is no fourth boolean to set it with.
     let instruments = table();
-    let lowering = Lowering::new(source_id());
+    let lowering = Lowering::new();
 
     let cases = [
         (
@@ -170,7 +171,7 @@ fn a_cumulative_volume_too_precise_for_the_exponent_names_its_own_field() {
     // The field name is what sends an operator to the right place, and a
     // running total is scaled at the quantity exponent like any other quantity.
     let instruments = table();
-    let lowering = Lowering::new(source_id());
+    let lowering = Lowering::new();
 
     let error = lowering
         .lower_trade(

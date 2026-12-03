@@ -50,7 +50,8 @@ fn the_reconstructed_table_matches_what_the_definitions_said() {
 
     // And what the lowering will be handed: the archive's id and exponents, and
     // no contract factor, because the wire does not carry one.
-    let instrument = second.as_instrument();
+    let source_id = dz_publisher_lowering::SourceId::new(SOURCE_ID).expect("an assigned id");
+    let instrument = second.as_instrument(source_id);
     assert_eq!(instrument.instrument_id, 12);
     assert_eq!(instrument.price_exponent, -6);
     assert_eq!(instrument.qty_exponent, -3);

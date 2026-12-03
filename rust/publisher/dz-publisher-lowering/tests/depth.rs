@@ -19,6 +19,7 @@ fn table() -> InstrumentTable {
     let mut instruments = InstrumentTable::new();
     instruments.admit(Instrument {
         instrument_id: 41,
+        source_id: source_id(),
         price_exponent: PRICE_EXPONENT,
         qty_exponent: QTY_EXPONENT,
         quoted_per_contract: None,
@@ -44,7 +45,7 @@ fn the_action_table_is_exhausted_against_zero_and_non_zero_quantity() {
     // it. The values below are transcribed from the specification's own table,
     // not read off the derivation they check.
     let instruments = table();
-    let mut lowering = DepthLowering::new(source_id());
+    let mut lowering = DepthLowering::new();
 
     let cases = [
         (Presence::Unknown, "0", ACTION_DELETE),
@@ -94,7 +95,7 @@ fn a_removal_is_reachable_from_every_presence_and_no_other_action_is() {
     // then sends a zero quantity does not get `New` on the wire. It cannot,
     // because the quantity is read first and unconditionally.
     let instruments = table();
-    let mut lowering = DepthLowering::new(source_id());
+    let mut lowering = DepthLowering::new();
 
     for presence in [Presence::Unknown, Presence::New, Presence::Change] {
         let level = lowering
@@ -122,7 +123,7 @@ fn order_count_absent_is_this_feeds_sentinel_and_not_top_of_books() {
     // fact on one plane and as absence on the other, so the two must never
     // share a helper that picks a side.
     let instruments = table();
-    let mut lowering = DepthLowering::new(source_id());
+    let mut lowering = DepthLowering::new();
 
     let absent = lowering
         .lower_level(
@@ -167,7 +168,7 @@ fn the_sequence_starts_at_one_is_dense_and_is_shared_with_clears() {
     // numbers are contiguous and if both message types that mutate the book
     // take theirs from the same counter.
     let instruments = table();
-    let mut lowering = DepthLowering::new(source_id());
+    let mut lowering = DepthLowering::new();
 
     let first = lowering
         .lower_level(
@@ -216,17 +217,19 @@ fn each_instrument_has_its_own_series() {
     let mut instruments = InstrumentTable::new();
     let first = instruments.admit(Instrument {
         instrument_id: 41,
+        source_id: source_id(),
         price_exponent: PRICE_EXPONENT,
         qty_exponent: QTY_EXPONENT,
         quoted_per_contract: None,
     });
     let second = instruments.admit(Instrument {
         instrument_id: 42,
+        source_id: source_id(),
         price_exponent: PRICE_EXPONENT,
         qty_exponent: QTY_EXPONENT,
         quoted_per_contract: None,
     });
-    let mut lowering = DepthLowering::new(source_id());
+    let mut lowering = DepthLowering::new();
 
     for instrument in [first, second, first] {
         let _ = lowering.lower_clear(&instruments, instrument, 1, ClearScope::BothSides);
@@ -249,7 +252,7 @@ fn a_refused_message_consumes_no_sequence_number() {
     // theoretical: a price the instrument's exponent cannot state exactly is
     // refused rather than rounded.
     let instruments = table();
-    let mut lowering = DepthLowering::new(source_id());
+    let mut lowering = DepthLowering::new();
 
     let refused = lowering.lower_level(
         &instruments,
@@ -284,7 +287,7 @@ fn a_refused_message_consumes_no_sequence_number() {
 #[test]
 fn ending_an_era_restarts_every_series_at_one() {
     let instruments = table();
-    let mut lowering = DepthLowering::new(source_id());
+    let mut lowering = DepthLowering::new();
 
     let _ = lowering.lower_clear(&instruments, handle(), 1, ClearScope::BothSides);
     let _ = lowering.lower_clear(&instruments, handle(), 2, ClearScope::BothSides);
@@ -303,7 +306,7 @@ fn ending_an_era_restarts_every_series_at_one() {
 #[test]
 fn every_clear_scope_reaches_its_own_pair_of_bytes() {
     let instruments = table();
-    let mut lowering = DepthLowering::new(source_id());
+    let mut lowering = DepthLowering::new();
 
     let cases = [
         (
@@ -351,7 +354,7 @@ fn a_price_bounded_clear_of_both_sides_cannot_be_lowered_because_it_cannot_be_st
     // carries a price is lowered and then validated, and the validation the
     // codec would have failed passes for all of them.
     let instruments = table();
-    let mut lowering = DepthLowering::new(source_id());
+    let mut lowering = DepthLowering::new();
 
     for side in [Side::Bid, Side::Ask] {
         let clear = lowering
@@ -375,7 +378,7 @@ fn a_price_bounded_clear_of_both_sides_cannot_be_lowered_because_it_cannot_be_st
 #[test]
 fn an_unheld_handle_is_refused_before_a_number_is_taken() {
     let instruments = table();
-    let mut lowering = DepthLowering::new(source_id());
+    let mut lowering = DepthLowering::new();
     let forged = InstrumentRef::from_admission(9_999);
 
     assert_eq!(
@@ -413,7 +416,7 @@ fn an_unheld_handle_is_refused_before_a_number_is_taken() {
 #[test]
 fn a_side_reaches_its_own_byte() {
     let instruments = table();
-    let mut lowering = DepthLowering::new(source_id());
+    let mut lowering = DepthLowering::new();
 
     for (side, expected) in [(Side::Bid, SIDE_BID), (Side::Ask, SIDE_ASK)] {
         let level = lowering

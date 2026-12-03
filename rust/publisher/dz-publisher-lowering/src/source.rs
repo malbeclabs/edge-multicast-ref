@@ -1,4 +1,9 @@
-//! The publisher's own identity on the wire.
+//! A matching engine's identity on the wire.
+//!
+//! Each instrument carries its shard's `Source ID`, set at admission (see
+//! [`Instrument::source_id`](crate::Instrument::source_id)). A process that
+//! publishes one engine stamps one value; a process whose shards publish
+//! several engines stamps each instrument's own.
 
 /// A `Source ID` that the source registry's reserved ranges admit.
 ///

@@ -24,6 +24,7 @@ fn table() -> InstrumentTable {
     let mut instruments = InstrumentTable::new();
     instruments.admit(Instrument {
         instrument_id: 41,
+        source_id: source_id(),
         price_exponent: -4,
         qty_exponent: -2,
         quoted_per_contract: None,
@@ -34,7 +35,7 @@ fn table() -> InstrumentTable {
 #[test]
 fn every_pair_of_sides_produces_the_byte_the_live_publishers_produce() {
     let instruments = table();
-    let lowering = Lowering::new(source_id());
+    let lowering = Lowering::new();
     let instrument = dz_adapter_core::InstrumentRef::from_admission(0);
 
     // | book state    | update_flags                  |
@@ -92,7 +93,7 @@ fn an_encoder_writing_both_updated_bits_is_wrong_for_three_of_the_four() {
     let unconditional = QUOTE_BID_UPDATED | QUOTE_ASK_UPDATED;
 
     let instruments = table();
-    let lowering = Lowering::new(source_id());
+    let lowering = Lowering::new();
     let instrument = dz_adapter_core::InstrumentRef::from_admission(0);
 
     let one_sided_or_empty = [
@@ -131,7 +132,7 @@ fn a_side_never_sets_both_of_its_bits() {
     // derivation that ever set both would make a gone side indistinguishable
     // from a quoted one for any subscriber testing a single bit.
     let instruments = table();
-    let lowering = Lowering::new(source_id());
+    let lowering = Lowering::new();
     let instrument = dz_adapter_core::InstrumentRef::from_admission(0);
 
     for bid in [present("0.41"), SideUpdate::Gone] {
@@ -170,7 +171,7 @@ fn no_pair_of_sides_can_produce_an_empty_flags_byte() {
     // sets a bit. A third case meaning "unchanged" would have set none, and a
     // quote with both sides unchanged would have been a violation on the wire.
     let instruments = table();
-    let lowering = Lowering::new(source_id());
+    let lowering = Lowering::new();
     let instrument = dz_adapter_core::InstrumentRef::from_admission(0);
 
     for bid in [present("0.41"), SideUpdate::Gone] {
@@ -202,7 +203,7 @@ fn a_gone_side_is_zeroed_and_only_the_flag_says_so() {
     // publishers write it and a subscriber reading size without checking the
     // flag is better served by a zero than by a stale number.
     let instruments = table();
-    let lowering = Lowering::new(source_id());
+    let lowering = Lowering::new();
     let instrument = dz_adapter_core::InstrumentRef::from_admission(0);
 
     let quote = lowering
@@ -244,7 +245,7 @@ fn a_gone_side_is_zeroed_and_only_the_flag_says_so() {
 #[test]
 fn a_venues_source_count_reaches_the_wire_and_its_absence_is_zero() {
     let instruments = table();
-    let lowering = Lowering::new(source_id());
+    let lowering = Lowering::new();
     let instrument = dz_adapter_core::InstrumentRef::from_admission(0);
 
     let counted = lowering

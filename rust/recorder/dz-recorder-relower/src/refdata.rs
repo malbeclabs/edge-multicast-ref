@@ -31,7 +31,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use dz_edge_refdata::{InstrumentDefinition, ManifestSummary, SYMBOL_LEN};
-use dz_publisher_lowering::Instrument;
+use dz_publisher_lowering::{Instrument, SourceId};
 
 use crate::finding::Caveat;
 
@@ -83,10 +83,17 @@ impl ArchivedInstrument {
     /// `quoted_per_contract` is `None` and can only be `None`: the wire does not
     /// carry the factor. See this module's note, and
     /// [`Caveat::ContractFactorNotOnTheWire`] for how a reader is told.
+    ///
+    /// `source_id` is the archive's, as [`WireCapture::source_id`] checked it:
+    /// an archive is one recorder feed, so one shard and one `Source ID`, and
+    /// every message re-lowered from it carries that one.
+    ///
+    /// [`WireCapture::source_id`]: crate::WireCapture::source_id
     #[must_use]
-    pub const fn as_instrument(&self) -> Instrument {
+    pub const fn as_instrument(&self, source_id: SourceId) -> Instrument {
         Instrument {
             instrument_id: self.instrument_id,
+            source_id,
             price_exponent: self.price_exponent,
             qty_exponent: self.qty_exponent,
             quoted_per_contract: None,

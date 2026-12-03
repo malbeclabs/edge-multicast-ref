@@ -25,6 +25,7 @@ fn table() -> InstrumentTable {
     let mut instruments = InstrumentTable::new();
     instruments.admit(Instrument {
         instrument_id: 41,
+        source_id: source_id(),
         price_exponent: -4,
         qty_exponent: -2,
         quoted_per_contract: None,
@@ -39,7 +40,7 @@ fn handle() -> InstrumentRef {
 #[test]
 fn each_thing_a_venue_can_say_reaches_its_own_wire_reason() {
     let instruments = table();
-    let mut depth = DepthLowering::new(source_id());
+    let mut depth = DepthLowering::new();
 
     for (reason, expected) in [
         (Desync::Unspecified, RESET_UNSPECIFIED),
@@ -62,7 +63,7 @@ fn a_silence_is_not_upgraded_into_a_claim_about_which_reason_it_was() {
     // one for it would put a claim on the wire nobody made — the same rule
     // `Presence::Unknown` follows on the action table.
     let instruments = table();
-    let mut depth = DepthLowering::new(source_id());
+    let mut depth = DepthLowering::new();
     let reset = depth
         .lower_instrument_reset(&instruments, handle(), 1, Desync::Unspecified, 1)
         .expect("lowers");
@@ -82,7 +83,7 @@ fn the_anchor_is_the_sequence_the_send_path_gave_it() {
     // own conformance subscriber grades a mismatch a violation, and the
     // off-by-one it catches is reading the number off the last delta instead.
     let instruments = table();
-    let mut depth = DepthLowering::new(source_id());
+    let mut depth = DepthLowering::new();
 
     for sequence in [0, 1, 9_001, u64::MAX] {
         let reset = depth
@@ -100,7 +101,7 @@ fn a_reset_does_not_restart_the_per_instrument_series() {
     // per-instrument signal. A restart would make the next delta look like the
     // first of an era to every subscriber on the channel.
     let instruments = table();
-    let mut depth = DepthLowering::new(source_id());
+    let mut depth = DepthLowering::new();
 
     let first = depth
         .lower_clear(&instruments, handle(), 1, ClearScope::BothSides)
@@ -132,7 +133,7 @@ fn a_reset_does_not_restart_the_per_instrument_series() {
 #[test]
 fn an_unheld_handle_cannot_announce_a_reset() {
     let instruments = table();
-    let mut depth = DepthLowering::new(source_id());
+    let mut depth = DepthLowering::new();
     assert_eq!(
         depth
             .lower_instrument_reset(

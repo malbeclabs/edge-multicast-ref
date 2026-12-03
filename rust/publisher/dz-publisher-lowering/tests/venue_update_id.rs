@@ -10,6 +10,7 @@ fn table() -> InstrumentTable {
     let mut instruments = InstrumentTable::new();
     instruments.admit(Instrument {
         instrument_id: 41,
+        source_id: SourceId::new(7).expect("7 is in the assigned range"),
         price_exponent: -4,
         qty_exponent: -2,
         quoted_per_contract: None,
@@ -18,7 +19,7 @@ fn table() -> InstrumentTable {
 }
 
 fn lowered(venue_update_id: Option<u64>) -> Quote {
-    Lowering::new(SourceId::new(7).expect("7 is in the assigned range"))
+    Lowering::new()
         .lower_quote(
             &table(),
             InstrumentRef::from_admission(0),
