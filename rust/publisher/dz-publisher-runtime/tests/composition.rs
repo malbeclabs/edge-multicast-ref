@@ -409,7 +409,6 @@ fn a_send_for_a_shard_with_no_pipeline_is_refused_before_the_lowering() {
         Arc::clone(&metrics),
         refdata,
         ManualClock::at_unix_ns(1_700_000_000_000_000_000),
-        feeds_list[0].source_id,
         feeds,
         Duration::from_secs(3_600),
     );

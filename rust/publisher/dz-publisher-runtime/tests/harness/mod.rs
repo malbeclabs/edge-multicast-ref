@@ -672,9 +672,18 @@ fn harness_inner(configured: &[Feed], break_writes: bool) -> Harness {
         })
         .collect();
 
+    // Every distinct `Source ID` the blocks state, in document order, as
+    // `Config::source_ids` answers.
+    let mut source_ids: Vec<u16> = Vec::new();
+    for feed in configured {
+        if !source_ids.contains(&feed.source_id.get()) {
+            source_ids.push(feed.source_id.get());
+        }
+    }
+
     let metrics = Arc::new(PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "a-venue",
-        source_ids: &[identity.source_id.get()],
+        source_ids: &source_ids,
         port_roles: &port_roles,
         connections: &["upstream"],
         channels: &channels,
@@ -728,17 +737,20 @@ fn harness_inner(configured: &[Feed], break_writes: bool) -> Harness {
             // index this registry answers with is the index those vectors are
             // read at. Each shard's `Channel ID` is its first block's: the
             // builder stamps the header's copy per datagram, so this one is
-            // only what a manifest composed without a builder would state.
+            // only what a manifest composed without a builder would state. Its
+            // `Source ID` is its first block's, which every block of it states.
             shards: shards
                 .iter()
-                .map(|shard| ShardConfig {
-                    name: shard.as_str().to_owned(),
-                    channel_id: configured
+                .map(|shard| {
+                    let first = configured
                         .iter()
                         .find(|feed| &feed.shard == shard)
-                        .expect("a shard came from a feed")
-                        .channel_id,
-                    source_id: identity.source_id,
+                        .expect("a shard came from a feed");
+                    ShardConfig {
+                        name: shard.as_str().to_owned(),
+                        channel_id: first.channel_id,
+                        source_id: first.source_id,
+                    }
                 })
                 .collect(),
             selection: SelectionPolicy::new(8, 16, 8).expect("a coherent policy"),
@@ -757,7 +769,6 @@ fn harness_inner(configured: &[Feed], break_writes: bool) -> Harness {
         Arc::clone(&metrics),
         registry,
         clock.clone(),
-        identity.source_id,
         feeds,
         identity.idle_guard,
     );

@@ -304,7 +304,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&metrics),
         registry,
         clock.clone(),
-        source_id,
         feeds,
         feed.idle_guard,
     );

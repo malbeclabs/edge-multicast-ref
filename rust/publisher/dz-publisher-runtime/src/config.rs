@@ -1236,6 +1236,23 @@ impl Config {
         specs
     }
 
+    /// Every distinct `Source ID` the enabled blocks state, in document order.
+    ///
+    /// One for a document whose shards publish one matching engine, which is
+    /// every document a one-engine process states. More than one changes how
+    /// the metrics label `source_id`; see
+    /// [`PublisherMetricsConfig::source_ids`](dz_publisher_metrics::PublisherMetricsConfig::source_ids).
+    #[must_use]
+    pub fn source_ids(&self) -> Vec<SourceId> {
+        let mut ids: Vec<SourceId> = Vec::new();
+        for feed in &self.feeds {
+            if !ids.contains(&feed.source_id) {
+                ids.push(feed.source_id);
+            }
+        }
+        ids
+    }
+
     /// The distinct shards this publisher carries, in the document's own order.
     ///
     /// One entry however many specifications carry it: a shard is a partition of

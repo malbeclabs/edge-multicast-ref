@@ -836,12 +836,18 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// `Manifest Seq` that describes it and the pacer that emits it — because
     /// those are properties of a channel and the identity is a property of the
     /// process.
+    ///
+    /// **No `Source ID` here.** It is each shard's, held by the registry's
+    /// shard configuration and set on every instrument at admission, so the
+    /// lowering reads it off the instrument a message names. Two shards may
+    /// publish two matching engines through this one publisher, and the one ID
+    /// space is what keeps `(Channel ID, Instrument ID)` unique when they share
+    /// a `Channel ID`.
     #[must_use]
     pub fn new(
         metrics: Arc<PublisherMetrics>,
         refdata: Registry<S, K>,
         clock: K,
-        _source_id: SourceId,
         feeds: Feeds,
         idle_guard: std::time::Duration,
     ) -> Self {
