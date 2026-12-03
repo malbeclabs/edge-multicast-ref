@@ -60,7 +60,11 @@
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use dz_adapter_core::{
@@ -71,6 +75,10 @@ use dz_recorder_upstream::{
     RecvTsKindLabel, UpstreamConnection, UpstreamFormatError, UpstreamObjectReader, UpstreamRecord,
 };
 use thiserror::Error;
+use tokio::time::{Instant, Sleep};
+
+use crate::inline::TickSource;
+use crate::run::Tick;
 
 /// One recorded upstream payload.
 struct Recorded {
@@ -497,6 +505,57 @@ impl Recording {
         }
     }
 
+    /// One input per declared connection, in declared order, the clock their
+    /// drivers use, and the ticks the loop waits on. All share one cursor
+    /// over [`steps`](Self::steps).
+    ///
+    /// Run them in the inline loop, never on worker threads: the cursor
+    /// advances when a step is taken, which is sound only because nothing
+    /// else in the task runs between a driver's `recv` returning and its
+    /// `on_payload` call.
+    #[must_use]
+    pub fn into_parts(self) -> (Vec<RecordingInput>, RecordedClock, RecordedTickSource) {
+        let recording = Arc::new(self);
+        let mut order = Order::new();
+        let head = order.next(&recording);
+        let n = recording.connections.len();
+        let cursor = Arc::new(Mutex::new(Cursor {
+            recording: Arc::clone(&recording),
+            order,
+            head,
+            wakers: vec![None; n],
+            tick_waker: None,
+            latest_ns: recording.first_ns,
+            settle_until: None,
+            up: vec![false; n],
+            passed_over: vec![None; n],
+            passed_over_total: 0,
+            payloads_taken: 0,
+        }));
+        let inputs = recording
+            .connections
+            .iter()
+            .enumerate()
+            .map(|(index, &connection)| RecordingInput {
+                cursor: Arc::clone(&cursor),
+                recording: Arc::clone(&recording),
+                index,
+                connection,
+                sent: Vec::new(),
+            })
+            .collect();
+        let clock = RecordedClock {
+            cursor: Arc::clone(&cursor),
+        };
+        let ticks = RecordedTickSource {
+            cursor,
+            wall_due: None,
+            last_was_wall: false,
+            sleep: None,
+        };
+        (inputs, clock, ticks)
+    }
+
     /// The declared connections, in declared order.
     #[must_use]
     pub fn connections(&self) -> &[ConnectionId] {
@@ -637,6 +696,467 @@ impl Order {
         }
     }
 }
+
+/// Who takes a step: one connection's input, or the tick loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    Connection(usize),
+    Ticks,
+}
+
+/// The one cursor every input of a replay and its tick source take their
+/// turn from.
+///
+/// **A step is released only to its owner**, so the adapter sees the same
+/// sequence of calls on every run, whatever order the loop polls the drivers
+/// in. A step is taken when its owner's call returns it. Taking it advances
+/// the cursor and wakes the owner of the next one.
+///
+/// Behind a lock because [`Input`] is `Send`. No lock is held across an
+/// await.
+struct Cursor {
+    recording: Arc<Recording>,
+    order: Order,
+    /// The next step not yet taken, or `None` when every step has been.
+    head: Option<Step>,
+    /// Each connection's input, waiting for a step of its own.
+    wakers: Vec<Option<Waker>>,
+    /// The tick loop, waiting for a `Tick` step.
+    tick_waker: Option<Waker>,
+    /// The largest stamp taken so far, which [`RecordedClock`] reads.
+    latest_ns: u64,
+    /// The end of the settle window, set on first use.
+    settle_until: Option<Instant>,
+    /// Whether the recording holds each connection up, as of the steps taken.
+    up: Vec<bool>,
+    /// For each connection the driver dropped while the recording held it
+    /// up, how many of its steps have been taken silently since.
+    passed_over: Vec<Option<usize>>,
+    /// Every step taken silently, over the whole run.
+    passed_over_total: usize,
+    payloads_taken: usize,
+}
+
+impl Cursor {
+    fn owner(&self, step: &Step) -> Owner {
+        let connection = match *step {
+            Step::Tick { .. } => return Owner::Ticks,
+            Step::Connected { connection, .. }
+            | Step::Payload { connection, .. }
+            | Step::Disconnected { connection, .. } => connection,
+        };
+        Owner::Connection(
+            self.recording
+                .connections
+                .iter()
+                .position(|c| *c == connection)
+                .expect("every step names a declared connection"),
+        )
+    }
+
+    fn head_owner(&self) -> Option<Owner> {
+        self.head.as_ref().map(|step| self.owner(step))
+    }
+
+    /// The end of the settle window: [`SETTLE`] after the first time anything
+    /// asks.
+    ///
+    /// The window is today's directory replay's, for its reason: the
+    /// publisher spends it publishing reference data, so definitions go out
+    /// before market data.
+    fn settle_deadline(&mut self) -> Instant {
+        *self
+            .settle_until
+            .get_or_insert_with(|| Instant::now() + SETTLE)
+    }
+
+    /// Take the head, advance, and wake whoever owns the next step.
+    fn take(&mut self) -> Step {
+        let step = self.head.expect("only a step that is there is taken");
+        self.latest_ns = self.latest_ns.max(step.at_ns());
+        match (step, self.owner(&step)) {
+            (Step::Connected { .. }, Owner::Connection(index)) => self.up[index] = true,
+            (Step::Disconnected { .. }, Owner::Connection(index)) => self.up[index] = false,
+            (Step::Payload { .. }, _) => self.payloads_taken += 1,
+            _ => {}
+        }
+        self.head = self.order.next(&self.recording);
+        match self.head_owner() {
+            Some(Owner::Connection(index)) => {
+                if let Some(waker) = self.wakers[index].take() {
+                    waker.wake();
+                }
+            }
+            Some(Owner::Ticks) => {
+                if let Some(waker) = self.tick_waker.take() {
+                    waker.wake();
+                }
+            }
+            // Spent: everyone waiting for the end is owed a look.
+            None => {
+                for waker in self.wakers.iter_mut().filter_map(Option::take) {
+                    waker.wake();
+                }
+                if let Some(waker) = self.tick_waker.take() {
+                    waker.wake();
+                }
+            }
+        }
+        step
+    }
+}
+
+fn lock(cursor: &Mutex<Cursor>) -> MutexGuard<'_, Cursor> {
+    cursor.lock().unwrap_or_else(|held| held.into_inner())
+}
+
+/// What one input's `recv` took.
+enum Taken {
+    Payload {
+        index: usize,
+        at_ns: u64,
+    },
+    Ended {
+        reason: DisconnectReason,
+        at_ns: u64,
+    },
+}
+
+/// One recorded connection, as a transport.
+///
+/// It hands the driver its connection's steps from the shared cursor, and
+/// only when the cursor reaches them: a payload as `Received::Payload` with
+/// its recorded stamp, a recorded disconnect as `IngressError::Ended` with its
+/// recorded reason, and a recorded connect as the end of `connect`.
+pub struct RecordingInput {
+    cursor: Arc<Mutex<Cursor>>,
+    recording: Arc<Recording>,
+    /// This connection's position in the declared set.
+    index: usize,
+    connection: ConnectionId,
+    /// What the adapter wrote upstream, kept as [`ReplayInput`] keeps it.
+    sent: Vec<String>,
+}
+
+impl RecordingInput {
+    /// What the adapter wrote upstream, in order.
+    #[must_use]
+    pub fn sent(&self) -> &[String] {
+        &self.sent
+    }
+
+    fn poll_connect(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), IngressError>> {
+        let mut cursor = lock(&self.cursor);
+        let index = self.index;
+        // The driver is connecting while the recording holds this connection
+        // up: it dropped the connection itself, because `on_connected`
+        // refused. A live connection that is down delivers nothing, so its
+        // steps until its next recorded connect are taken silently.
+        if cursor.up[index] && cursor.passed_over[index].is_none() {
+            cursor.passed_over[index] = Some(0);
+        }
+        loop {
+            if cursor.head_owner() != Some(Owner::Connection(index)) {
+                if cursor.head.is_none() {
+                    self.report_passed_over(&mut cursor, "the recording ended");
+                    // Only now, with every step taken, so every closing
+                    // disconnect has been delivered before any driver gives
+                    // up and ends the process.
+                    return Poll::Ready(Err(IngressError::fatal(format!(
+                        "a replay does not reconnect; the recording holds no further connect \
+                         for `{}`",
+                        self.connection
+                    ))));
+                }
+                cursor.wakers[index] = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            let step = cursor.take();
+            match step {
+                Step::Connected { at_ns, .. } => {
+                    self.report_passed_over(&mut cursor, "its recorded connect");
+                    eprintln!("  replayed a connect on `{}` at {at_ns}", self.connection);
+                    return Poll::Ready(Ok(()));
+                }
+                _ => {
+                    *cursor.passed_over[index].get_or_insert(0) += 1;
+                    cursor.passed_over_total += 1;
+                }
+            }
+        }
+    }
+
+    /// One line for the steps taken silently while the driver had dropped
+    /// this connection, if there were any.
+    fn report_passed_over(&self, cursor: &mut Cursor, until: &str) {
+        if let Some(count) = cursor.passed_over[self.index].take() {
+            if count > 0 {
+                eprintln!(
+                    "  `{}` was dropped by the adapter's refused `on_connected` while the \
+                     recording held it up: its {count} recorded steps until {until} were not \
+                     delivered",
+                    self.connection
+                );
+            }
+        }
+    }
+
+    fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Taken> {
+        let mut cursor = lock(&self.cursor);
+        match (cursor.head, cursor.head_owner()) {
+            (Some(Step::Payload { .. } | Step::Disconnected { .. }), Some(owner))
+                if owner == Owner::Connection(self.index) =>
+            {
+                match cursor.take() {
+                    Step::Payload { at_ns, payload, .. } => {
+                        eprintln!(
+                            "  replayed {}/{} on `{}` at {at_ns} ({} bytes)",
+                            cursor.payloads_taken,
+                            self.recording.payloads.len(),
+                            self.connection,
+                            self.recording.payload(payload).len()
+                        );
+                        Poll::Ready(Taken::Payload {
+                            index: payload,
+                            at_ns,
+                        })
+                    }
+                    Step::Disconnected { at_ns, reason, .. } => {
+                        eprintln!(
+                            "  replayed a disconnect on `{}` at {at_ns} ({})",
+                            self.connection,
+                            reason.as_str()
+                        );
+                        Poll::Ready(Taken::Ended { reason, at_ns })
+                    }
+                    _ => unreachable!("the head was a payload or a disconnect"),
+                }
+            }
+            // A recorded connect while the driver holds the connection up
+            // cannot be reached: the object was checked for it at open. Ended
+            // rather than waited on, so the driver reconnects and `connect`
+            // takes it, rather than the replay stopping here.
+            (Some(Step::Connected { at_ns, .. }), Some(owner))
+                if owner == Owner::Connection(self.index) =>
+            {
+                Poll::Ready(Taken::Ended {
+                    reason: DisconnectReason::RemoteClose,
+                    at_ns,
+                })
+            }
+            (None, _) => Poll::Ready(Taken::Ended {
+                reason: DisconnectReason::RemoteClose,
+                at_ns: cursor.latest_ns,
+            }),
+            _ => {
+                cursor.wakers[self.index] = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl Input for RecordingInput {
+    fn connection(&self) -> ConnectionId {
+        self.connection
+    }
+
+    fn stamp_source(&self) -> StampSource {
+        self.recording.stamp_sources[self.index]
+    }
+
+    /// Waits for the settle window, then for a recorded connect of this
+    /// connection's own, and takes it.
+    fn connect(&mut self, _timeout: Duration) -> BoxFuture<'_, Result<(), IngressError>> {
+        Box::pin(async move {
+            let settled = lock(&self.cursor).settle_deadline();
+            tokio::time::sleep_until(settled).await;
+            std::future::poll_fn(|cx| self.poll_connect(cx)).await
+        })
+    }
+
+    fn send<'a>(
+        &'a mut self,
+        message: UpstreamMessage<'a>,
+    ) -> BoxFuture<'a, Result<(), IngressError>> {
+        Box::pin(async move {
+            self.sent.push(match message {
+                UpstreamMessage::Text(text) => text.to_string(),
+                UpstreamMessage::Binary(bytes) => format!("{} binary bytes", bytes.len()),
+            });
+            Ok(())
+        })
+    }
+
+    /// Waits for a payload or a recorded disconnect of this connection's own.
+    ///
+    /// The budget is ignored, so a replay never reports `Received::Idle`: a
+    /// timeout is only ever a recorded `disconnected` with reason `timeout`.
+    fn recv<'a>(
+        &'a mut self,
+        _budget: Option<Duration>,
+    ) -> BoxFuture<'a, Result<Received<'a>, IngressError>> {
+        Box::pin(async move {
+            match std::future::poll_fn(|cx| self.poll_recv(cx)).await {
+                Taken::Payload { index, at_ns } => Ok(Received::Payload {
+                    bytes: self.recording.payload(index),
+                    // The recorded stamp. The driver would otherwise read its
+                    // clock, which in a replay is the largest stamp taken so
+                    // far: equal for a connection whose stamps rise, and wrong
+                    // for one whose stamps went back.
+                    ts_ns: Some(at_ns),
+                }),
+                Taken::Ended { reason, at_ns } => Err(IngressError::ended(
+                    reason,
+                    format!("the recording's disconnect at {at_ns}"),
+                )),
+            }
+        })
+    }
+
+    fn shutdown(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// The clock a replay's drivers read: recorded time.
+///
+/// `wall_ns` and `steady_ns` are both the largest stamp taken so far, or the
+/// object's smallest stamp before the first, so `steady_ns` never decreases.
+/// `sleep` yields once and returns. So a backoff after a recorded disconnect
+/// costs no wall time, the backoff seed is the same on every run, and
+/// `poll_upstream` is asked every `UPSTREAM_POLL` of recorded time.
+pub struct RecordedClock {
+    cursor: Arc<Mutex<Cursor>>,
+}
+
+impl dz_ingress_core::Clock for RecordedClock {
+    fn wall_ns(&self) -> u64 {
+        lock(&self.cursor).latest_ns
+    }
+
+    fn steady_ns(&self) -> u64 {
+        lock(&self.cursor).latest_ns
+    }
+
+    fn sleep(&self, _duration: Duration) -> BoxFuture<'_, ()> {
+        Box::pin(YieldOnce(false))
+    }
+}
+
+/// `Pending` once, having woken its own waker, then `Ready`.
+struct YieldOnce(bool);
+
+impl Future for YieldOnce {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if std::mem::replace(&mut self.0, true) {
+            Poll::Ready(())
+        } else {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+}
+
+/// The ticks of a replay, for the inline loop.
+///
+/// - **Before the settle deadline:** a tick every `TICK` of wall time, with no
+///   time for the adapter's hook. The adapter has seen only the startup poll,
+///   so polling listings during them changes nothing a later step sees.
+/// - **From the deadline until every step is taken:** one tick per `Tick`
+///   step, taken from the cursor, the hook handed that step's recorded time.
+/// - **After every step is taken:** a tick every `TICK` of wall time again,
+///   with no hook time, until the process exits.
+pub struct RecordedTickSource {
+    cursor: Arc<Mutex<Cursor>>,
+    /// When the next wall tick is due, in the two wall phases.
+    wall_due: Option<Instant>,
+    /// Whether the tick [`due`](TickSource::due) last handed out was a wall
+    /// tick, so [`ran`](TickSource::ran) schedules the next one.
+    last_was_wall: bool,
+    sleep: Option<Pin<Box<Sleep>>>,
+}
+
+impl TickSource for RecordedTickSource {
+    fn due(&mut self) -> Option<Tick> {
+        let now = Instant::now();
+        let mut cursor = lock(&self.cursor);
+        if now >= cursor.settle_deadline() {
+            match cursor.head {
+                Some(Step::Tick { at_ns }) => {
+                    cursor.take();
+                    self.last_was_wall = false;
+                    self.wall_due = None;
+                    return Some(Tick {
+                        now_ns: Some(at_ns),
+                        late: Duration::ZERO,
+                    });
+                }
+                // A driver's step is next: the tick waits for it.
+                Some(_) => return None,
+                None => {}
+            }
+        }
+        drop(cursor);
+        let due = *self.wall_due.get_or_insert(now + SETTLE_TICK);
+        (now >= due).then(|| {
+            self.last_was_wall = true;
+            Tick {
+                now_ns: None,
+                late: now - due,
+            }
+        })
+    }
+
+    fn ran(&mut self) {
+        if self.last_was_wall {
+            self.wall_due = Some(Instant::now() + SETTLE_TICK);
+            self.sleep = None;
+        }
+    }
+
+    fn poll_wait(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        loop {
+            let now = Instant::now();
+            let until = {
+                let mut cursor = lock(&self.cursor);
+                let settled = cursor.settle_deadline();
+                if now >= settled && cursor.head.is_some() {
+                    if matches!(cursor.head, Some(Step::Tick { .. })) {
+                        return Poll::Ready(());
+                    }
+                    cursor.tick_waker = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                let due = *self.wall_due.get_or_insert(now + SETTLE_TICK);
+                if now >= due {
+                    return Poll::Ready(());
+                }
+                if now < settled {
+                    due.min(settled)
+                } else {
+                    due
+                }
+            };
+            let sleep = match &mut self.sleep {
+                Some(sleep) if sleep.deadline() == until => sleep,
+                held => held.insert(Box::pin(tokio::time::sleep_until(until))),
+            };
+            if sleep.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            // Over: the settle deadline passed, or a wall tick is due. Look
+            // again.
+            self.sleep = None;
+        }
+    }
+}
+
+/// The wall-time tick of a replay's settle window and of its end: the
+/// runtime's live cadence.
+const SETTLE_TICK: Duration = TICK_INTERVAL;
 
 /// Whether a connection is up, as the records read so far say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1557,5 +2077,636 @@ mod recording_tests {
             Err(error) => error,
         };
         assert!(matches!(error, ReplayError::Format { .. }), "{error:?}");
+    }
+}
+
+/// The cursor, the inputs, the clock and the tick source, driven through the
+/// inline loop with an adapter that logs every call.
+#[cfg(test)]
+mod replay_tests {
+    use super::{RecordedClock, Recording};
+    use crate::guard::Exit;
+    use crate::inline::publish_with;
+
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use dz_adapter_core::{
+        Adapter, AdapterError, AssetClass, ConnectionId, DisconnectReason, Event, EventSink,
+        InstrumentRef, InstrumentSpec, ListingSink, MarketModel, ParseError, Payload, PriceBound,
+        Scalar, SettleType, SideUpdate, UpstreamSink, TICK_INTERVAL,
+    };
+    use dz_ingress_core::{BackoffPolicy, ConnectFailureReason, IngressObserver, Input, Policy};
+    use dz_recorder_upstream::{RecvTsKindLabel, UpstreamConnection, UpstreamRecord};
+
+    const T0: u64 = 1_700_000_000_000_000_000;
+    const TICK: u64 = TICK_INTERVAL.as_nanos() as u64;
+
+    type Log = Arc<Mutex<Vec<String>>>;
+
+    fn line(log: &Log, text: String) {
+        log.lock().expect("the log").push(text);
+    }
+
+    fn spec(symbol: &str) -> InstrumentSpec<'_> {
+        InstrumentSpec {
+            symbol,
+            venue_key: None,
+            leg1: None,
+            leg2: None,
+            asset_class: AssetClass::CryptoSpot,
+            price_exponent: -2,
+            qty_exponent: -3,
+            market_model: MarketModel::Clob,
+            tick_size: Scalar::text("0.01"),
+            lot_size: Scalar::text("0.001"),
+            contract_value: None,
+            quoted_per_contract: None,
+            expiry_ns: None,
+            settle_type: SettleType::NotApplicable,
+            price_bound: PriceBound::NonNegative,
+        }
+    }
+
+    /// Admits every symbol offered, one handle per symbol.
+    #[derive(Default)]
+    struct Listings {
+        admitted: HashMap<String, InstrumentRef>,
+    }
+
+    impl ListingSink for Listings {
+        fn list_on(&mut self, _shard: &str, spec: &InstrumentSpec<'_>) -> Option<InstrumentRef> {
+            let next = u32::try_from(self.admitted.len()).expect("few");
+            Some(
+                *self
+                    .admitted
+                    .entry(spec.symbol.to_owned())
+                    .or_insert(InstrumentRef::from_admission(next)),
+            )
+        }
+
+        fn delist(&mut self, _instrument: InstrumentRef) {}
+    }
+
+    /// Logs every call, with the connection and the receive stamp.
+    ///
+    /// A payload on `catalogue` lists the symbols its bytes name; the next
+    /// `poll_listings` offers them. A payload on any other connection is a
+    /// symbol: it emits a quote when the symbol has been admitted and logs a
+    /// drop when it has not. `refuse` names a connection whose next
+    /// `on_connected` errs.
+    #[derive(Default)]
+    struct Logs {
+        log: Log,
+        catalogue: Vec<String>,
+        handles: HashMap<String, InstrumentRef>,
+        refuse: Option<ConnectionId>,
+    }
+
+    impl Adapter for Logs {
+        fn message_types(&self) -> &[&'static str] {
+            &["quote"]
+        }
+
+        fn poll_listings(&mut self, out: &mut dyn ListingSink) {
+            line(&self.log, "poll_listings".to_owned());
+            for symbol in &self.catalogue {
+                if let Some(handle) = out.list(&spec(symbol)) {
+                    self.handles.insert(symbol.clone(), handle);
+                }
+            }
+        }
+
+        fn on_connected(
+            &mut self,
+            conn: ConnectionId,
+            _out: &mut dyn UpstreamSink,
+        ) -> Result<(), AdapterError> {
+            line(&self.log, format!("on_connected {conn}"));
+            if self.refuse == Some(conn) {
+                self.refuse = None;
+                return Err(AdapterError::NotReady {
+                    detail: "no credential yet",
+                });
+            }
+            Ok(())
+        }
+
+        fn poll_upstream(
+            &mut self,
+            conn: ConnectionId,
+            _out: &mut dyn UpstreamSink,
+        ) -> Result<(), AdapterError> {
+            line(&self.log, format!("poll_upstream {conn}"));
+            Ok(())
+        }
+
+        fn on_disconnected(&mut self, conn: ConnectionId, reason: DisconnectReason) {
+            line(
+                &self.log,
+                format!("on_disconnected {conn} {}", reason.as_str()),
+            );
+        }
+
+        fn on_payload(
+            &mut self,
+            payload: &Payload<'_>,
+            out: &mut dyn EventSink,
+        ) -> Result<(), ParseError> {
+            let text = String::from_utf8_lossy(payload.bytes).into_owned();
+            line(
+                &self.log,
+                format!(
+                    "on_payload {} {} {text}",
+                    payload.connection,
+                    payload.recv_ts_ns - T0
+                ),
+            );
+            if payload.connection.as_str() == "catalogue" {
+                self.catalogue.push(text);
+            } else if let Some(&instrument) = self.handles.get(&text) {
+                out.upstream_message("quote");
+                out.event(Event::Quote {
+                    instrument,
+                    source_ts_ns: payload.recv_ts_ns,
+                    bid: SideUpdate::Gone,
+                    ask: SideUpdate::Gone,
+                    venue_update_id: None,
+                });
+            } else {
+                line(&self.log, format!("dropped {text}"));
+            }
+            Ok(())
+        }
+
+        fn on_tick(&mut self, now_ns: u64, _out: &mut dyn EventSink) {
+            line(&self.log, format!("on_tick {}", now_ns - T0));
+        }
+    }
+
+    /// Logs every event the adapter emits.
+    struct LogsEvents(Log);
+
+    impl EventSink for LogsEvents {
+        fn upstream_message(&mut self, _message_type: &'static str) {}
+
+        fn event(&mut self, event: Event<'_>) {
+            line(&self.0, format!("event {event:?}"));
+        }
+    }
+
+    struct NoMetrics;
+
+    impl IngressObserver for NoMetrics {
+        fn message(&self, _message_type: &'static str, _connection: &'static str) {}
+        fn bytes(&self, _count: u64) {}
+        fn duplicate(&self) {}
+        fn parse_error(&self, _error: ParseError) {}
+        fn connection_state(&self, _connection: &'static str, _connected: bool) {}
+        fn reconnect(&self, _reason: DisconnectReason) {}
+        fn connect_failure(&self, _reason: ConnectFailureReason) {}
+        fn rate_limited(&self) {}
+        fn adapter_error(&self, _error: AdapterError) {}
+    }
+
+    fn policy() -> Policy {
+        Policy {
+            connect_timeout: Duration::from_secs(5),
+            backoff: BackoffPolicy::new(Duration::from_millis(500), Duration::from_secs(30))
+                .expect("a valid pair"),
+            rate_limit_per_second: 0,
+            idle_timeout: None,
+        }
+    }
+
+    fn message(connection: &'static str, at: u64, bytes: &'static [u8]) -> UpstreamRecord<'static> {
+        UpstreamRecord::Message(dz_recorder_upstream::UpstreamMessage {
+            connection,
+            recv_ts_kind: RecvTsKindLabel::KernelSoftware.kind(),
+            recv_ts_ns: T0 + at,
+            bytes,
+        })
+    }
+
+    fn connected(connection: &'static str, at: u64) -> UpstreamRecord<'static> {
+        UpstreamRecord::Connected {
+            connection,
+            recv_ts_ns: T0 + at,
+        }
+    }
+
+    fn disconnected(
+        connection: &'static str,
+        at: u64,
+        reason: DisconnectReason,
+    ) -> UpstreamRecord<'static> {
+        UpstreamRecord::Disconnected {
+            connection,
+            recv_ts_ns: T0 + at,
+            reason,
+        }
+    }
+
+    fn recording(declared: &[ConnectionId], records: Vec<UpstreamRecord<'static>>) -> Recording {
+        let header: Vec<UpstreamConnection> = declared
+            .iter()
+            .map(|c| UpstreamConnection {
+                name: c.as_str().to_owned(),
+                recv_ts_kind: RecvTsKindLabel::KernelSoftware,
+            })
+            .collect();
+        Recording::from_records(&header, records, declared).expect("a valid recording")
+    }
+
+    /// One replay, as `compose_and_run` runs one: a startup poll, then the
+    /// inline loop with a tick body that polls listings and calls the hook
+    /// when the tick has a time. The log starts after the startup poll.
+    struct Replayed {
+        log: Vec<String>,
+        exit: Exit,
+        clock: RecordedClock,
+    }
+
+    async fn replay(recording: Recording, adapter: Logs) -> Replayed {
+        let log = Arc::clone(&adapter.log);
+        let (inputs, clock, mut ticks) = recording.into_parts();
+        let adapter: Arc<Mutex<Box<dyn Adapter>>> = Arc::new(Mutex::new(Box::new(adapter)));
+        let mut listings = Listings::default();
+        adapter
+            .lock()
+            .expect("the adapter")
+            .poll_listings(&mut listings);
+        log.lock().expect("the log").clear();
+
+        let inputs: Vec<(Box<dyn Input>, bool, Policy)> = inputs
+            .into_iter()
+            .map(|input| (Box::new(input) as Box<dyn Input>, true, policy()))
+            .collect();
+        let tick_adapter = Arc::clone(&adapter);
+        let mut tick_sink = LogsEvents(Arc::clone(&log));
+        let exit = publish_with(
+            &adapter,
+            inputs,
+            || LogsEvents(Arc::clone(&log)),
+            &clock,
+            &NoMetrics,
+            &mut ticks,
+            |tick| {
+                let mut held = tick_adapter.lock().expect("the adapter");
+                held.poll_listings(&mut listings);
+                if let Some(now_ns) = tick.now_ns {
+                    held.on_tick(now_ns, &mut tick_sink);
+                }
+                None
+            },
+        )
+        .await;
+        let log = log.lock().expect("the log").clone();
+        Replayed { log, exit, clock }
+    }
+
+    /// The settle ticks' polls, then everything after them, with every run of
+    /// `poll_listings` collapsed to one line naming its length.
+    fn collapsed(log: &[String]) -> (usize, Vec<String>) {
+        let settle = log.iter().take_while(|l| *l == "poll_listings").count();
+        let mut out: Vec<String> = Vec::new();
+        let mut run = 0;
+        for entry in &log[settle..] {
+            if entry == "poll_listings" {
+                run += 1;
+                continue;
+            }
+            if run > 0 {
+                out.push(format!("poll_listings x{run}"));
+                run = 0;
+            }
+            out.push(entry.clone());
+        }
+        if run > 0 {
+            out.push(format!("poll_listings x{run}"));
+        }
+        (settle, out)
+    }
+
+    fn strings(lines: &[&str]) -> Vec<String> {
+        lines.iter().map(|l| (*l).to_owned()).collect()
+    }
+
+    const A: ConnectionId = ConnectionId::new("a");
+    const B: ConnectionId = ConnectionId::new("b");
+
+    /// Two connections, interleaved, and one tie: what `a_tie...` and the
+    /// merge state, as the adapter sees it.
+    fn interleaved() -> Recording {
+        recording(
+            &[A, B],
+            vec![
+                message("a", 0, b"a0"),
+                message("b", 1, b"b1"),
+                message("a", TICK + 5, b"a2"),
+                // A tie with `a`'s, written after it, so it goes after it.
+                message("b", TICK + 5, b"b3"),
+            ],
+        )
+    }
+
+    /// **The adapter sees the recording's order**: the opening connects in
+    /// declared order, payloads in step order with their recorded stamps,
+    /// `poll_listings` exactly where the ticks fall, then the closing
+    /// disconnects.
+    #[tokio::test(start_paused = true)]
+    async fn the_adapter_sees_the_recordings_order() {
+        let replayed = replay(interleaved(), Logs::default()).await;
+        let (settle, log) = collapsed(&replayed.log);
+        assert!(settle > 0, "no settle tick ran");
+        assert_eq!(
+            log[..12],
+            strings(&[
+                "on_connected a",
+                "on_connected b",
+                "on_payload a 0 a0",
+                "dropped a0",
+                "on_payload b 1 b1",
+                "dropped b1",
+                // The tick at `t + TICK`, between the payloads it falls
+                // between.
+                "poll_listings x1",
+                "on_tick 10000000",
+                "on_payload a 10000005 a2",
+                "dropped a2",
+                "on_payload b 10000005 b3",
+                "dropped b3",
+                // The tail: 100 ticks, through the last stamp plus one second,
+                // each a poll and a hook. Collapsed by the hook lines between.
+            ])[..],
+        );
+        let tail = &log[12..log.len() - 2];
+        assert_eq!(tail.len(), 200, "{tail:?}");
+        assert_eq!(
+            log[log.len() - 2..],
+            strings(&[
+                "on_disconnected a remote_close",
+                "on_disconnected b remote_close"
+            ])[..]
+        );
+    }
+
+    /// **Nothing connects before the settle ticks.** At least one tick's
+    /// `poll_listings` runs first, and no `on_connected` or `on_payload`.
+    /// The startup poll before every driver is `compose_and_run`'s; this test
+    /// makes it and starts the log after it.
+    #[tokio::test(start_paused = true)]
+    async fn nothing_connects_before_the_settle_ticks() {
+        let started = tokio::time::Instant::now();
+        let replayed = replay(interleaved(), Logs::default()).await;
+        let first_connect = replayed
+            .log
+            .iter()
+            .position(|l| l.starts_with("on_connected"))
+            .expect("a connect");
+        assert!(first_connect > 0, "a connect came before every settle tick");
+        assert!(replayed.log[..first_connect]
+            .iter()
+            .all(|l| l == "poll_listings"));
+        assert!(
+            tokio::time::Instant::now() - started >= super::SETTLE,
+            "the replay ended inside the settle window"
+        );
+    }
+
+    /// **A catalogue payload is admitted at the next recorded tick** (#152),
+    /// as a live run would admit it. A market-data payload half a tick after
+    /// the catalogue is dropped; one two ticks after it is quoted.
+    #[tokio::test(start_paused = true)]
+    async fn a_catalogue_payload_is_admitted_at_the_next_recorded_tick() {
+        const CATALOGUE: ConnectionId = ConnectionId::new("catalogue");
+        const BOOK: ConnectionId = ConnectionId::new("book");
+        let recording = recording(
+            &[CATALOGUE, BOOK],
+            vec![
+                message("catalogue", 0, b"X-Y"),
+                message("book", TICK / 2, b"X-Y"),
+                message("book", 2 * TICK, b"X-Y"),
+            ],
+        );
+        let replayed = replay(recording, Logs::default()).await;
+        let (_, log) = collapsed(&replayed.log);
+        let book: Vec<&String> = log
+            .iter()
+            .filter(|l| {
+                l.starts_with("on_payload book")
+                    || l.starts_with("dropped")
+                    || l.starts_with("event")
+            })
+            .collect();
+        assert_eq!(book.len(), 4, "{log:?}");
+        assert_eq!(book[0], "on_payload book 5000000 X-Y");
+        assert_eq!(book[1], "dropped X-Y", "admitted before the next tick");
+        assert_eq!(book[2], "on_payload book 20000000 X-Y");
+        assert!(book[3].starts_with("event Quote"), "{}", book[3]);
+    }
+
+    /// **A connection that closes and reopens mid-window** gets its
+    /// disconnect and its reconnect at their recorded places, and the other
+    /// connection's payloads in between are delivered.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_closes_and_reopens_mid_window() {
+        let recording = recording(
+            &[A, B],
+            vec![
+                message("b", 0, b"b0"),
+                disconnected("b", 1, DisconnectReason::Timeout),
+                message("a", 2, b"a2"),
+                message("a", 3, b"a3"),
+                connected("b", 4),
+                message("b", 5, b"b5"),
+            ],
+        );
+        let replayed = replay(recording, Logs::default()).await;
+        let (_, log) = collapsed(&replayed.log);
+        let calls: Vec<&str> = log
+            .iter()
+            .map(String::as_str)
+            .filter(|l| {
+                !l.starts_with("dropped") && !l.starts_with("poll_") && !l.starts_with("on_tick")
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                "on_connected a",
+                "on_connected b",
+                "on_payload b 0 b0",
+                "on_disconnected b timeout",
+                "on_payload a 2 a2",
+                "on_payload a 3 a3",
+                "on_connected b",
+                "on_payload b 5 b5",
+                "on_disconnected a remote_close",
+                "on_disconnected b remote_close",
+            ]
+        );
+    }
+
+    /// **A connection the adapter refuses is passed over until its next
+    /// recorded connect.** `on_connected(b)` errs once. Its payloads until the
+    /// next recorded connect are not delivered, and counted.
+    ///
+    /// The `on_disconnected(b, remote_close)` right after the refusal is not
+    /// in the recording. It is the driver's own: an `on_connected` that errs
+    /// is torn down and owed its pairing (`Driver::cycle`), exactly as in a
+    /// live run.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_connect_passes_the_connection_over() {
+        let recording = recording(
+            &[A, B],
+            vec![
+                message("a", 0, b"a0"),
+                message("b", 1, b"b1"),
+                message("a", 2, b"a2"),
+                message("b", 3, b"b3"),
+                disconnected("b", 4, DisconnectReason::Timeout),
+                connected("b", 5),
+                message("b", 6, b"b6"),
+                message("a", 7, b"a7"),
+            ],
+        );
+        let adapter = Logs {
+            refuse: Some(B),
+            ..Logs::default()
+        };
+        let replayed = replay(recording, adapter).await;
+        let (_, log) = collapsed(&replayed.log);
+        let calls: Vec<&str> = log
+            .iter()
+            .map(String::as_str)
+            .filter(|l| {
+                !l.starts_with("dropped") && !l.starts_with("poll_") && !l.starts_with("on_tick")
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                "on_connected a",
+                "on_connected b",
+                // The driver's own, for the refusal: see above.
+                "on_disconnected b remote_close",
+                "on_payload a 0 a0",
+                "on_payload a 2 a2",
+                "on_connected b",
+                "on_payload b 6 b6",
+                "on_payload a 7 a7",
+                "on_disconnected a remote_close",
+                "on_disconnected b remote_close",
+            ]
+        );
+        // `b1`, `b3` and `b`'s recorded disconnect.
+        assert_eq!(super::lock(&replayed.clock.cursor).passed_over_total, 3);
+    }
+
+    /// **Every close is delivered before the process ends.** The run returns
+    /// the consistency guard only after both closing `on_disconnected` calls.
+    #[tokio::test(start_paused = true)]
+    async fn every_close_is_delivered_before_the_process_ends() {
+        let replayed = replay(interleaved(), Logs::default()).await;
+        assert!(
+            matches!(replayed.exit, Exit::ConsistencyGuard(_)),
+            "{:?}",
+            replayed.exit
+        );
+        let closes: Vec<&String> = replayed
+            .log
+            .iter()
+            .filter(|l| l.starts_with("on_disconnected"))
+            .collect();
+        assert_eq!(
+            closes,
+            [
+                "on_disconnected a remote_close",
+                "on_disconnected b remote_close"
+            ]
+        );
+    }
+
+    /// **Two replays of one object log the same calls.**
+    ///
+    /// Compared up to the last closing disconnect. After it every step is
+    /// taken, the ticks are wall ticks again, and how many of their
+    /// `poll_listings` run before a driver gives up is the host's, not the
+    /// recording's.
+    #[tokio::test(start_paused = true)]
+    async fn two_replays_log_the_same_calls() {
+        let records = || {
+            vec![
+                message("catalogue", 0, b"X-Y"),
+                message("book", 3, b"X-Y"),
+                message("book", 2 * TICK, b"X-Y"),
+                disconnected("book", 3 * TICK, DisconnectReason::RateLimit),
+                connected("book", 4 * TICK),
+                message("book", 4 * TICK + 1, b"X-Y"),
+                message("catalogue", 4 * TICK + 1, b"Z-W"),
+            ]
+        };
+        let declared = [ConnectionId::new("catalogue"), ConnectionId::new("book")];
+        let until_closed = |log: Vec<String>| {
+            let last = log
+                .iter()
+                .rposition(|l| l.starts_with("on_disconnected"))
+                .expect("a close");
+            log[..=last].to_vec()
+        };
+        let first = until_closed(
+            replay(recording(&declared, records()), Logs::default())
+                .await
+                .log,
+        );
+        let second = until_closed(
+            replay(recording(&declared, records()), Logs::default())
+                .await
+                .log,
+        );
+        assert_eq!(collapsed(&first).1, collapsed(&second).1);
+        assert!(first.iter().any(|l| l.starts_with("event Quote")));
+    }
+
+    /// **The time hook sees recorded times**: at `t_payload + k * TICK`,
+    /// between the same payloads as the ticks, and never during the settle
+    /// ticks, which carry no time.
+    #[tokio::test(start_paused = true)]
+    async fn the_time_hook_sees_recorded_times() {
+        let recording = recording(
+            &[A],
+            vec![message("a", 7, b"a0"), message("a", 7 + 3 * TICK, b"a1")],
+        );
+        let replayed = replay(recording, Logs::default()).await;
+        let first_connect = replayed
+            .log
+            .iter()
+            .position(|l| l.starts_with("on_connected"))
+            .expect("a connect");
+        assert!(
+            !replayed.log[..first_connect]
+                .iter()
+                .any(|l| l.starts_with("on_tick")),
+            "the hook ran during the settle ticks"
+        );
+        let calls: Vec<&str> = replayed.log[first_connect..]
+            .iter()
+            .map(String::as_str)
+            .filter(|l| l.starts_with("on_tick") || l.starts_with("on_payload"))
+            .take(6)
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                "on_payload a 7 a0",
+                "on_tick 10000007",
+                "on_tick 20000007",
+                "on_tick 30000007",
+                "on_payload a 30000007 a1",
+                "on_tick 40000007",
+            ]
+        );
     }
 }
