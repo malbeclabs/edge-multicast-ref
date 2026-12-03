@@ -150,6 +150,30 @@ pub struct Policy {
     pub idle_timeout: Option<Duration>,
 }
 
+/// The connection policy keys one `[[source]]` block states for itself, each
+/// overriding the same key in `[ingress]` for that block's connection.
+///
+/// `None` inherits. There is no way to turn off a guard `[ingress]` sets: TOML
+/// has no null, and a token meaning *off* would be a second spelling of
+/// absent. A block that wants no idle guard states a long one, or the document
+/// moves `idle_timeout` out of `[ingress]` and into the blocks that want it.
+///
+/// No serde here: the runtime's `[[source]]` block owns the spelling of its
+/// keys, and hands this over already parsed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PolicyOverrides {
+    /// Overrides `[ingress] connect_timeout`.
+    pub connect_timeout: Option<Duration>,
+    /// Overrides `[ingress] reconnect_backoff_initial`.
+    pub reconnect_backoff_initial: Option<Duration>,
+    /// Overrides `[ingress] reconnect_backoff_max`.
+    pub reconnect_backoff_max: Option<Duration>,
+    /// Overrides `[ingress] rate_limit_per_second`.
+    pub rate_limit_per_second: Option<u32>,
+    /// Overrides `[ingress] idle_timeout`.
+    pub idle_timeout: Option<Duration>,
+}
+
 impl IngressConfig {
     /// Resolve the transport and validate the policy, together.
     ///
@@ -182,6 +206,42 @@ impl IngressConfig {
     /// [`ConfigError`], naming both the value that was refused and what would
     /// have been accepted.
     pub fn policy(&self) -> Result<Policy, ConfigError> {
+        self.policy_with(&PolicyOverrides::default())
+    }
+
+    /// The policy with one `[[source]]` block's own keys laid over this
+    /// section's, validated as merged.
+    ///
+    /// Validated after the merge and not per side, because a pair can be made
+    /// wrong by one side alone: a block's `reconnect_backoff_initial = "40s"`
+    /// under this section's default 30 s maximum is refused, though both
+    /// values are fine where they were written. The checks are
+    /// [`policy`](Self::policy)'s, which is this with nothing overridden.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError`], naming the key and the value that was refused.
+    pub fn policy_with(&self, overrides: &PolicyOverrides) -> Result<Policy, ConfigError> {
+        let merged = Self {
+            kind: None,
+            connect_timeout: overrides.connect_timeout.unwrap_or(self.connect_timeout),
+            reconnect_backoff_initial: overrides
+                .reconnect_backoff_initial
+                .unwrap_or(self.reconnect_backoff_initial),
+            reconnect_backoff_max: overrides
+                .reconnect_backoff_max
+                .unwrap_or(self.reconnect_backoff_max),
+            rate_limit_per_second: overrides
+                .rate_limit_per_second
+                .unwrap_or(self.rate_limit_per_second),
+            idle_timeout: overrides.idle_timeout.or(self.idle_timeout),
+            decode_threads: None,
+        };
+        merged.checked()
+    }
+
+    /// The checks every policy passes, on this section as it stands.
+    fn checked(&self) -> Result<Policy, ConfigError> {
         // The durations first, and the transport second. Both are reported one
         // at a time, so the order decides which an operator sees: a backoff
         // pair that is the wrong way round is wrong whichever transport runs,

@@ -620,8 +620,9 @@ fn compose_and_run(
     // show it. Legitimate, not a default anybody should get by accident, and
     // therefore stated at startup. The line is composed and asserted in
     // `dz-ingress-core`, where the two keys are spelled; see
-    // `BackoffPolicy::lockstep_line`.
-    if let Some(line) = config.ingress.backoff.lockstep_line() {
+    // `BackoffPolicy::lockstep_line`. One line per `[[source]]` block whose
+    // own pair is equal, since a block may state its own.
+    for line in config.lockstep_lines() {
         eprintln!("dz-publisher-runtime: {line}");
     }
 
@@ -674,12 +675,14 @@ fn compose_and_run(
         // role decides about a live run — `primary_connection` reads it too,
         // but only on the replay path above, and the credential rule reads it
         // at load, where nothing is running yet. See `fatal_ends_the_process`
-        // for why a `comparison` connection answers `false`.
+        // for why a `comparison` connection answers `false`. Each driver runs
+        // its own block's connection policy.
         let inputs: Vec<(Box<dyn Input>, bool, dz_ingress_core::Policy)> = inputs
             .into_iter()
             .map(|input| {
-                let ends = fatal_ends_the_process(&config.sources, input.connection());
-                (input, ends, config.ingress)
+                let connection = input.connection();
+                let ends = fatal_ends_the_process(&config.sources, connection);
+                (input, ends, config.policy_for(connection))
             })
             .collect();
         runtime.block_on(async {

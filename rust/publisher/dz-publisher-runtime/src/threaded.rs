@@ -704,7 +704,8 @@ impl EventSink for Applied<'_> {
 
 /// Start one task per connection on `workers`, and hand back the two halves.
 ///
-/// Each input is paired with whether a fatal error on it ends the process.
+/// Each input is paired with whether a fatal error on it ends the process,
+/// and with the connection policy its driver runs.
 /// Every connection's decoder is built here, once, from the shared adapter,
 /// with one [`ClaimTable`](dz_adapter_core::ClaimTable) shared among them,
 /// and is kept across reconnects. `depth` is [`QUEUE_DEPTH`] in a running
@@ -712,11 +713,10 @@ impl EventSink for Applied<'_> {
 #[allow(clippy::too_many_arguments)]
 pub fn spawn<K, O>(
     workers: &tokio::runtime::Handle,
-    inputs: Vec<(Box<dyn Input>, bool)>,
+    inputs: Vec<(Box<dyn Input>, bool, Policy)>,
     adapter: &SharedThreadedAdapter,
     clock: Arc<K>,
     observer: Arc<O>,
-    policy: Policy,
     metrics: Arc<PublisherMetrics>,
     depth: usize,
 ) -> (Connections, Drain)
@@ -732,7 +732,7 @@ where
     let mut runs = Vec::with_capacity(inputs.len());
     let mut aborts = Vec::with_capacity(inputs.len());
     let mut held = Vec::with_capacity(inputs.len());
-    for (input, ends_the_process) in inputs {
+    for (input, ends_the_process, policy) in inputs {
         let connection = input.connection();
         let outbox = Outbox {
             queue: queue.clone(),
@@ -856,11 +856,12 @@ pub(crate) fn run<S: StateStore, K: Clock + Clone + 'static>(
         "threaded input: {} connection(s) decode on {threads} worker thread(s)",
         inputs.len()
     );
-    let inputs: Vec<(Box<dyn Input>, bool)> = inputs
+    let inputs: Vec<(Box<dyn Input>, bool, Policy)> = inputs
         .into_iter()
         .map(|input| {
-            let ends = fatal_ends_the_process(&config.sources, input.connection());
-            (input, ends)
+            let connection = input.connection();
+            let ends = fatal_ends_the_process(&config.sources, connection);
+            (input, ends, config.policy_for(connection))
         })
         .collect();
 
@@ -871,7 +872,6 @@ pub(crate) fn run<S: StateStore, K: Clock + Clone + 'static>(
             shared,
             Arc::new(clock.clone()),
             Arc::clone(observer),
-            config.ingress,
             Arc::clone(metrics),
             QUEUE_DEPTH,
         );

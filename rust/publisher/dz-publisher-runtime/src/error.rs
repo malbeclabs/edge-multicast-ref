@@ -254,6 +254,24 @@ pub enum StartupError {
     #[error("two `[[source]]` blocks are named `{name}`")]
     DuplicateSourceName { name: String },
 
+    /// One `[[source]]` block's connection policy, its own keys laid over
+    /// `[ingress]`'s, does not validate.
+    ///
+    /// Checked as merged, because a pair can be made wrong by one side alone:
+    /// a block's `reconnect_backoff_initial = "40s"` under `[ingress]`'s
+    /// default 30 s maximum is refused, though both values are fine where they
+    /// were written. The block is named first, because the key in the inner
+    /// message may have been written in either place.
+    #[error(
+        "`[[source]]` block `{name}`: its connection policy, its own keys over `[ingress]`'s, \
+         is refused: {source}"
+    )]
+    SourcePolicy {
+        name: String,
+        #[source]
+        source: dz_ingress_core::ConfigError,
+    },
+
     /// `[[source]] role` is a token the closed set does not carry.
     #[error("`[[source]] role = \"{token}\"` is not a role; the roles are {supported}")]
     UnknownSourceRole {

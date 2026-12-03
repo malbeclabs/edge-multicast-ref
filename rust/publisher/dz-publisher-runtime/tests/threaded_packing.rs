@@ -238,20 +238,23 @@ impl Threaded {
             let _entered = publisher_loop.enter();
             threaded::spawn(
                 workers.handle(),
-                vec![(Box::new(input) as Box<dyn Input>, true)],
+                vec![(
+                    Box::new(input) as Box<dyn Input>,
+                    true,
+                    Policy {
+                        connect_timeout: Duration::from_secs(1),
+                        backoff: BackoffPolicy::new(
+                            Duration::from_millis(10),
+                            Duration::from_millis(100),
+                        )
+                        .expect("a valid policy"),
+                        rate_limit_per_second: 0,
+                        idle_timeout: None,
+                    },
+                )],
                 &adapter,
                 Arc::new(SystemClock::new()),
                 Arc::new(MetricsObserver::new(Arc::clone(&h.metrics))),
-                Policy {
-                    connect_timeout: Duration::from_secs(1),
-                    backoff: BackoffPolicy::new(
-                        Duration::from_millis(10),
-                        Duration::from_millis(100),
-                    )
-                    .expect("a valid policy"),
-                    rate_limit_per_second: 0,
-                    idle_timeout: None,
-                },
                 Arc::clone(&h.metrics),
                 threaded::QUEUE_DEPTH,
             )
