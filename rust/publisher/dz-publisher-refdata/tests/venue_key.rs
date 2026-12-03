@@ -46,8 +46,10 @@ fn config(
     id_allocation: IdAllocation,
 ) -> RegistryConfig {
     RegistryConfig {
-        source_id: SourceId::new(SOURCE_ID).expect("7 is an assigned production id"),
-        shards: vec![ShardConfig::default_shard(3)],
+        shards: vec![ShardConfig::default_shard(
+            3,
+            SourceId::new(SOURCE_ID).expect("7 is an assigned production id"),
+        )],
         selection: SelectionPolicy::from_seed(64).expect("64 is a seed"),
         schedule: CycleSchedule::new(std::time::Duration::from_secs(30), 1232, 8),
         forget_delisted_after: None,
@@ -172,16 +174,17 @@ fn a_keyed_record_round_trips_with_a_shared_symbol() {
     let longer_a = format!("{long}A");
     let longer_b = format!("{long}B");
     let record = StateRecord {
-        source_id: SOURCE_ID,
+        sources: dz_publisher_refdata::RecordSources::One(SOURCE_ID),
         next_id: 5,
         entries: vec![
-            Entry::keyed(1, "SHORT", None),
-            Entry::keyed(2, &longer_a, None),
+            Entry::keyed(1, SOURCE_ID, "SHORT", None),
+            Entry::keyed(2, SOURCE_ID, &longer_a, None),
             // The same Symbol as ID 2: allowed in a keyed record, and the
             // case the whole version exists for.
-            Entry::keyed(3, &longer_b, Some(1_700_000_000)),
+            Entry::keyed(3, SOURCE_ID, &longer_b, Some(1_700_000_000)),
             Entry {
                 instrument_id: 4,
+                source_id: SOURCE_ID,
                 symbol: symbol_of("DISPLAY"),
                 venue_key: Some(b"venue-4".to_vec().into_boxed_slice()),
                 delisted_at: None,
@@ -201,11 +204,11 @@ fn a_keyed_record_round_trips_with_a_shared_symbol() {
 #[test]
 fn a_keyed_record_of_whole_symbols_holds_what_its_version_2_form_holds() {
     let entries = vec![
-        Entry::keyed(1, "AAA", None),
-        Entry::keyed(2, "BBB", Some(1_700_000_000)),
+        Entry::keyed(1, SOURCE_ID, "AAA", None),
+        Entry::keyed(2, SOURCE_ID, "BBB", Some(1_700_000_000)),
     ];
     let unkeyed = StateRecord {
-        source_id: SOURCE_ID,
+        sources: dz_publisher_refdata::RecordSources::One(SOURCE_ID),
         next_id: 3,
         entries: entries.clone(),
         allocation: IdAllocation::Sequential,
@@ -230,7 +233,7 @@ fn a_keyed_record_of_whole_symbols_holds_what_its_version_2_form_holds() {
 fn a_key_of_61_bytes_or_more_is_written_out_even_when_it_is_its_symbol() {
     for len in 61..=64 {
         let key = ticker("K", len);
-        let entry = Entry::keyed(1, &key, None);
+        let entry = Entry::keyed(1, SOURCE_ID, &key, None);
         assert_eq!(
             entry.venue_key.as_deref(),
             Some(key.as_bytes()),
@@ -238,7 +241,7 @@ fn a_key_of_61_bytes_or_more_is_written_out_even_when_it_is_its_symbol() {
         );
         let text = String::from_utf8(
             StateRecord {
-                source_id: SOURCE_ID,
+                sources: dz_publisher_refdata::RecordSources::One(SOURCE_ID),
                 next_id: 2,
                 entries: vec![entry],
                 allocation: IdAllocation::Sequential,
@@ -252,7 +255,10 @@ fn a_key_of_61_bytes_or_more_is_written_out_even_when_it_is_its_symbol() {
             "{text}"
         );
     }
-    assert_eq!(Entry::keyed(1, &ticker("K", 60), None).venue_key, None);
+    assert_eq!(
+        Entry::keyed(1, SOURCE_ID, &ticker("K", 60), None).venue_key,
+        None
+    );
 }
 
 #[test]
@@ -356,6 +362,7 @@ fn a_keyed_line_appends_and_a_torn_one_is_dropped() {
     let long = ticker("L", 70);
     let mut bytes = keyed_record(2, &[line(1, &symbol_of("A"), "-")]);
     bytes.extend(encode_keyed_line(
+        None,
         2,
         &symbol_of(&long),
         Some(long.as_bytes()),
@@ -367,7 +374,7 @@ fn a_keyed_line_appends_and_a_torn_one_is_dropped() {
 
     // Cut inside the venue key: an append that never completed.
     let mut torn = bytes.clone();
-    let cut = encode_keyed_line(3, &symbol_of("C"), Some(b"cee"));
+    let cut = encode_keyed_line(None, 3, &symbol_of("C"), Some(b"cee"));
     torn.extend(&cut[..cut.len() - 3]);
     let read = StateRecord::load(&torn).expect("the torn line is dropped");
     assert!(read.torn);
@@ -375,7 +382,12 @@ fn a_keyed_line_appends_and_a_torn_one_is_dropped() {
 
     // Restating ID 2 under another key is not something a relisting writes.
     let mut restated = bytes;
-    restated.extend(encode_keyed_line(2, &symbol_of(&long), Some(b"another")));
+    restated.extend(encode_keyed_line(
+        None,
+        2,
+        &symbol_of(&long),
+        Some(b"another"),
+    ));
     assert!(matches!(
         StateRecord::load(&restated),
         Err(RecordError::RestatedUnderAnotherVenueKey {

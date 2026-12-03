@@ -57,8 +57,10 @@ fn seeded(
 ) -> (Registry<MemoryStore, ManualClock>, ManualClock) {
     let clock = ManualClock::new();
     let config = RegistryConfig {
-        source_id: SourceId::new(7).expect("7 is an assigned production id"),
-        shards: vec![ShardConfig::default_shard(3)],
+        shards: vec![ShardConfig::default_shard(
+            3,
+            SourceId::new(7).expect("7 is an assigned production id"),
+        )],
         selection: SelectionPolicy::from_seed(published.max(1)).expect("a seed"),
         schedule: CycleSchedule::new(CYCLE, MTU, datagrams_per_tick),
         forget_delisted_after: None,
@@ -96,15 +98,16 @@ fn seeded_on_two_shards(
 ) -> (Registry<MemoryStore, ManualClock>, ManualClock) {
     let clock = ManualClock::new();
     let config = RegistryConfig {
-        source_id: SourceId::new(7).expect("7 is an assigned production id"),
         shards: vec![
             ShardConfig {
                 name: ALPHA.to_string(),
                 channel_id: 3,
+                source_id: SourceId::new(7).expect("7 is an assigned production id"),
             },
             ShardConfig {
                 name: BETA.to_string(),
                 channel_id: 4,
+                source_id: SourceId::new(7).expect("7 is an assigned production id"),
             },
         ],
         selection: SelectionPolicy::from_seed((alpha + beta).max(1)).expect("a seed"),
@@ -392,8 +395,10 @@ fn the_valid_flag_means_the_published_set_is_established() {
     // - a channel whose instruments are all dormant is silent and valid.
     let clock = ManualClock::new();
     let config = RegistryConfig {
-        source_id: SourceId::new(7).expect("7 is an assigned production id"),
-        shards: vec![ShardConfig::default_shard(3)],
+        shards: vec![ShardConfig::default_shard(
+            3,
+            SourceId::new(7).expect("7 is an assigned production id"),
+        )],
         selection: SelectionPolicy::from_seed(4).expect("4 is a seed"),
         schedule: CycleSchedule::new(CYCLE, MTU, 8),
         forget_delisted_after: None,

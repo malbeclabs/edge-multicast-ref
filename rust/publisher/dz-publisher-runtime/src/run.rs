@@ -573,11 +573,11 @@ fn compose_and_run(
                 .find(|feed| feed.shard == shard)
                 .map_or(identity.channel_id, |feed| feed.channel_id),
             name: shard.as_str().to_owned(),
+            source_id: identity.source_id,
         })
         .collect();
     let refdata = Registry::open(
         RegistryConfig {
-            source_id: identity.source_id,
             shards,
             selection: config.refdata.selection,
             schedule,

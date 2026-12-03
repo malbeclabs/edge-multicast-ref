@@ -43,8 +43,10 @@ const SOURCE_ID: u16 = 7;
 
 fn config() -> RegistryConfig {
     RegistryConfig {
-        source_id: SourceId::new(SOURCE_ID).expect("7 is an assigned production id"),
-        shards: vec![ShardConfig::default_shard(3)],
+        shards: vec![ShardConfig::default_shard(
+            3,
+            SourceId::new(SOURCE_ID).expect("7 is an assigned production id"),
+        )],
         selection: SelectionPolicy::from_seed(8).expect("8 is a seed"),
         schedule: CycleSchedule::new(std::time::Duration::from_secs(30), 1232, 8),
         forget_delisted_after: None,
@@ -257,11 +259,11 @@ fn a_damaged_record_stops_the_publisher_starting() {
     // basis: a layout this build does not know may hold a field that changes
     // what the fields it does know mean.
     let newer = MemoryStore::new();
-    newer.set_record(b"dz-refdata-state 5 7 1 0\n".to_vec());
+    newer.set_record(b"dz-refdata-state 99 7 1 0\n".to_vec());
     assert!(matches!(
         open(newer),
         Err(RefdataError::CorruptState(
-            RecordError::UnsupportedVersion { found: 5 }
+            RecordError::UnsupportedVersion { found: 99 }
         ))
     ));
 
@@ -278,10 +280,11 @@ fn a_damaged_record_stops_the_publisher_starting() {
     let colliding = MemoryStore::new();
     colliding.set_record(
         StateRecord {
-            source_id: SOURCE_ID,
+            sources: dz_publisher_refdata::RecordSources::One(SOURCE_ID),
             next_id: 1,
             entries: vec![Entry {
                 instrument_id: 1,
+                source_id: SOURCE_ID,
                 symbol: symbol_field("AAA").0,
                 venue_key: None,
                 delisted_at: None,
@@ -311,10 +314,11 @@ fn a_record_minted_under_another_source_id_stops_the_publisher_starting() {
     let store = MemoryStore::new();
     store.set_record(
         StateRecord {
-            source_id: 9,
+            sources: dz_publisher_refdata::RecordSources::One(9),
             next_id: 2,
             entries: vec![Entry {
                 instrument_id: 1,
+                source_id: 9,
                 symbol: symbol_field("AAA").0,
                 venue_key: None,
                 delisted_at: None,
@@ -379,25 +383,27 @@ fn a_record_round_trips_and_encodes_the_same_bytes_whatever_order_it_was_built_i
     // poll order, and that is not stable.
     let aaa = Entry {
         instrument_id: 1,
+        source_id: SOURCE_ID,
         symbol: symbol_field("AAA").0,
         venue_key: None,
         delisted_at: None,
     };
     let bbb = Entry {
         instrument_id: 2,
+        source_id: SOURCE_ID,
         symbol: symbol_field("BBB").0,
         venue_key: None,
         delisted_at: None,
     };
     let one_way = StateRecord {
-        source_id: SOURCE_ID,
+        sources: dz_publisher_refdata::RecordSources::One(SOURCE_ID),
         next_id: 3,
         entries: vec![aaa.clone(), bbb.clone()],
         allocation: IdAllocation::Sequential,
         keyed: None,
     };
     let other_way = StateRecord {
-        source_id: SOURCE_ID,
+        sources: dz_publisher_refdata::RecordSources::One(SOURCE_ID),
         next_id: 3,
         entries: vec![bbb, aaa],
         allocation: IdAllocation::Sequential,

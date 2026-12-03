@@ -73,8 +73,7 @@ fn nothing_optional() -> InstrumentSpec<'static> {
 
 fn config(selection: SelectionPolicy) -> RegistryConfig {
     RegistryConfig {
-        source_id: source_id(),
-        shards: vec![ShardConfig::default_shard(3)],
+        shards: vec![ShardConfig::default_shard(3, source_id())],
         selection,
         schedule: CycleSchedule::new(std::time::Duration::from_secs(30), 1232, 8),
         forget_delisted_after: None,

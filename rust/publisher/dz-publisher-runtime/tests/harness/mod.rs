@@ -720,7 +720,6 @@ fn harness_inner(configured: &[Feed], break_writes: bool) -> Harness {
     }
     let registry = Registry::open(
         RegistryConfig {
-            source_id: identity.source_id,
             // In the same order the send paths were pushed in, because the
             // index this registry answers with is the index those vectors are
             // read at. Each shard's `Channel ID` is its first block's: the
@@ -735,6 +734,7 @@ fn harness_inner(configured: &[Feed], break_writes: bool) -> Harness {
                         .find(|feed| &feed.shard == shard)
                         .expect("a shard came from a feed")
                         .channel_id,
+                    source_id: identity.source_id,
                 })
                 .collect(),
             selection: SelectionPolicy::new(8, 16, 8).expect("a coherent policy"),

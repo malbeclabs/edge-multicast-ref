@@ -282,10 +282,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let registry = Registry::open(
         RegistryConfig {
-            source_id,
             // The shard a document naming none resolves to, and the only one
             // this example carries.
-            shards: vec![ShardConfig::default_shard(CHANNEL_ID)],
+            shards: vec![ShardConfig::default_shard(CHANNEL_ID, source_id)],
             selection: SelectionPolicy::new(8, 16, 8)?,
             schedule: CycleSchedule::new(feed.definition_cycle, 1232, 1),
             forget_delisted_after: None,

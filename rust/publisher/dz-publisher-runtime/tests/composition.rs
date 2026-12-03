@@ -377,7 +377,6 @@ fn a_send_for_a_shard_with_no_pipeline_is_refused_before_the_lowering() {
     // A registry that knows **both**, which is the disagreement.
     let refdata = Registry::open(
         RegistryConfig {
-            source_id: feeds_list[0].source_id,
             shards: shards
                 .iter()
                 .map(|shard| ShardConfig {
@@ -387,6 +386,7 @@ fn a_send_for_a_shard_with_no_pipeline_is_refused_before_the_lowering() {
                         .find(|feed| &feed.shard == shard)
                         .expect("a shard came from a feed")
                         .channel_id,
+                    source_id: feeds_list[0].source_id,
                 })
                 .collect(),
             selection: SelectionPolicy::new(8, 16, 8).expect("a coherent policy"),

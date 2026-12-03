@@ -39,8 +39,10 @@ fn spec(symbol: &str) -> InstrumentSpec<'_> {
 
 fn config(selection: SelectionPolicy) -> RegistryConfig {
     RegistryConfig {
-        source_id: SourceId::new(7).expect("7 is an assigned production id"),
-        shards: vec![ShardConfig::default_shard(3)],
+        shards: vec![ShardConfig::default_shard(
+            3,
+            SourceId::new(7).expect("7 is an assigned production id"),
+        )],
         selection,
         schedule: CycleSchedule::new(std::time::Duration::from_secs(30), 1232, 8),
         forget_delisted_after: None,

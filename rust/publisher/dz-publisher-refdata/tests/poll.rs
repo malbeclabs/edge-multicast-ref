@@ -46,15 +46,16 @@ fn spec(symbol: &str) -> InstrumentSpec<'_> {
 /// A registry with two shards and room for 64 instruments, still seeding.
 fn registry() -> Registry<MemoryStore, ManualClock> {
     let config = RegistryConfig {
-        source_id: SourceId::new(7).expect("7 is an assigned production id"),
         shards: vec![
             ShardConfig {
                 name: ALPHA.to_string(),
                 channel_id: 3,
+                source_id: SourceId::new(7).expect("7 is an assigned production id"),
             },
             ShardConfig {
                 name: BETA.to_string(),
                 channel_id: 4,
+                source_id: SourceId::new(7).expect("7 is an assigned production id"),
             },
         ],
         selection: SelectionPolicy::from_seed(64).expect("a seed"),

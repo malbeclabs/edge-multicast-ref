@@ -44,8 +44,10 @@ fn spec(symbol: &str) -> InstrumentSpec<'_> {
 
 fn config(id_allocation: IdAllocation) -> RegistryConfig {
     RegistryConfig {
-        source_id: SourceId::new(SOURCE_ID).expect("7 is an assigned production id"),
-        shards: vec![ShardConfig::default_shard(3)],
+        shards: vec![ShardConfig::default_shard(
+            3,
+            SourceId::new(SOURCE_ID).expect("7 is an assigned production id"),
+        )],
         selection: SelectionPolicy::from_seed(32).expect("32 is a seed"),
         schedule: CycleSchedule::new(std::time::Duration::from_secs(30), 1232, 8),
         forget_delisted_after: None,
@@ -162,6 +164,7 @@ fn derived_record(floor: u32, seeded: &[(u32, &str)], derived: &[&str]) -> State
         .iter()
         .map(|&(instrument_id, symbol)| Entry {
             instrument_id,
+            source_id: SOURCE_ID,
             symbol: key(symbol),
             venue_key: None,
             delisted_at: None,
@@ -169,12 +172,13 @@ fn derived_record(floor: u32, seeded: &[(u32, &str)], derived: &[&str]) -> State
         .collect();
     entries.extend(derived.iter().map(|symbol| Entry {
         instrument_id: derive_instrument_id(&key(symbol)),
+        source_id: SOURCE_ID,
         symbol: key(symbol),
         venue_key: None,
         delisted_at: None,
     }));
     StateRecord {
-        source_id: SOURCE_ID,
+        sources: dz_publisher_refdata::RecordSources::One(SOURCE_ID),
         next_id: floor,
         entries,
         allocation: IdAllocation::Derived,
@@ -204,7 +208,7 @@ fn a_derived_record_round_trips_with_seeded_entries_below_its_floor() {
 #[test]
 fn a_derived_line_whose_id_is_not_its_symbols_derivation_is_refused() {
     let mut bytes = derived_record(3, &[(1, "OLD-A"), (2, "OLD-B")], &[]).encode();
-    bytes.extend(encode_line(4_000_000, &key("NEW-A")));
+    bytes.extend(encode_line(None, 4_000_000, &key("NEW-A")));
     assert!(matches!(
         StateRecord::decode(&bytes),
         Err(RecordError::NotDerived {
@@ -217,6 +221,7 @@ fn a_derived_line_whose_id_is_not_its_symbols_derivation_is_refused() {
     let mut forged = derived_record(3, &[(1, "OLD-A")], &[]);
     forged.entries.push(Entry {
         instrument_id: 4_000_000,
+        source_id: SOURCE_ID,
         symbol: key("NEW-A"),
         venue_key: None,
         delisted_at: None,
@@ -235,7 +240,7 @@ fn a_derived_line_below_the_floor_is_refused() {
     // A floor above every derivation but `u32::MAX` itself.
     let mut bytes = derived_record(u32::MAX, &[], &[]).encode();
     let derived = derive_instrument_id(&key("NEW-A"));
-    bytes.extend(encode_line(derived, &key("NEW-A")));
+    bytes.extend(encode_line(None, derived, &key("NEW-A")));
     assert!(matches!(
         StateRecord::decode(&bytes),
         Err(RecordError::MintedBelowFloor {
@@ -250,6 +255,7 @@ fn a_derived_line_claiming_an_id_another_symbol_holds_is_refused() {
     let (held, newcomer) = COLLIDES;
     let mut bytes = derived_record(1, &[], &[held]).encode();
     bytes.extend(encode_line(
+        None,
         derive_instrument_id(&key(newcomer)),
         &key(newcomer),
     ));
@@ -262,7 +268,7 @@ fn a_derived_line_claiming_an_id_another_symbol_holds_is_refused() {
 #[test]
 fn a_torn_final_line_of_a_derived_record_is_dropped() {
     let mut bytes = derived_record(1, &[], &["NEW-A"]).encode();
-    let line = encode_line(derive_instrument_id(&key("NEW-B")), &key("NEW-B"));
+    let line = encode_line(None, derive_instrument_id(&key("NEW-B")), &key("NEW-B"));
     bytes.extend(&line[..line.len() / 2]);
     let loaded = StateRecord::load(&bytes).expect("a torn tail is not damage");
     assert!(loaded.torn);

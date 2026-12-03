@@ -108,6 +108,39 @@ pub enum RefdataError {
     #[error("the persisted state was minted under Source ID {persisted}, not {configured}")]
     StateBelongsToAnotherSource { persisted: u16, configured: u16 },
 
+    /// A shard the record served under one `Source ID`, configured now under
+    /// another.
+    ///
+    /// Every `Instrument ID` minted for that shard's instruments was published
+    /// under the old ID. Opening anyway would restate each of them under the new
+    /// one, and a subscriber holding a book keyed on the ID would see one engine's
+    /// instrument claimed by another.
+    #[error(
+        "the state record served shard `{shard}` under Source ID {persisted}, and the \
+         configuration now states {configured}. Restore `source_id = {persisted}` on that \
+         shard's blocks, or start it from an empty `state_dir`"
+    )]
+    ShardServedUnderAnotherSource {
+        shard: String,
+        persisted: u16,
+        configured: u16,
+    },
+
+    /// A one-ID record opened by a configuration that names several IDs, none of
+    /// them the record's.
+    ///
+    /// The record is another publisher's, as
+    /// [`StateBelongsToAnotherSource`](Self::StateBelongsToAnotherSource) says
+    /// of a configuration with one ID.
+    #[error(
+        "the persisted state was minted under Source ID {persisted}, and no shard states it \
+         (the configuration states {configured:?})"
+    )]
+    StateBelongsToNoConfiguredSource {
+        persisted: u16,
+        configured: Vec<u16>,
+    },
+
     /// Derived allocation was configured together with a horizon for
     /// forgetting delisted instruments.
     ///

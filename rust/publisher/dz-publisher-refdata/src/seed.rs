@@ -8,15 +8,16 @@ use dz_edge_refdata::SYMBOL_LEN;
 use crate::error::NamedEntries;
 use crate::state::{
     is_venue_key, symbol_is_whole, unpadded, venue_key_field, Entry, IdAllocation, RecordError,
-    StateRecord, VenueKeys, FIRST_INSTRUMENT_ID,
+    RecordSources, StateRecord, VenueKeys, FIRST_INSTRUMENT_ID,
 };
 use crate::store::{StateError, StateStore};
 
 /// What [`seed`] writes into a state directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Seed {
-    /// The `Source ID` the IDs were published under. A record already in the
-    /// directory must have been minted under the same one.
+    /// The `Source ID` the IDs were published under. A one-ID record already
+    /// in the directory must have been minted under the same one; a version-5
+    /// record must map some shard to it. Seeded entries are minted under it.
     pub source_id: u16,
     /// The `next_id` the other publisher would have minted next. Every ID in
     /// `entries` is below it, and the record keeps the larger of it and its
@@ -44,6 +45,18 @@ pub enum SeedError {
     /// The record in the directory was minted under another `Source ID`.
     #[error("the persisted state was minted under Source ID {persisted}, not {seeded}")]
     SourceIdMismatch { persisted: u16, seeded: u16 },
+
+    /// The record in the directory serves several `Source ID`s, and no shard
+    /// of it was served under the seed's.
+    ///
+    /// The seeded IDs would be minted under a matching engine no shard
+    /// publishes, so no offer would ever recall them. Seed under the `Source
+    /// ID` of the shard that publishes those instruments.
+    #[error(
+        "the seed's Source ID {seeded} is not one the persisted state serves a shard under \
+         (it serves {persisted:?})"
+    )]
+    SourceIdNotInRecord { seeded: u16, persisted: Vec<u16> },
 
     /// A key the record holds under another ID, or an ID it holds under
     /// another key. Both sides are named: the pair the seed states and what
@@ -164,6 +177,13 @@ pub enum SeedError {
 /// already holds: no new entries, no retiring, and a `next_id` equal to its
 /// floor, which is not moved.
 ///
+/// A version-5 record, one that serves several `Source ID`s, takes a seed for
+/// one of them. Its keys are matched only against the entries minted under
+/// that `Source ID`, and its IDs against every entry, since `Instrument ID`s
+/// are one space for the process. Merging several one-engine publishers is
+/// therefore one seed, for one engine; another engine's instruments whose IDs
+/// collide are minted again.
+///
 /// The store is claimed for the call and released when it returns, so a
 /// registry can open the same directory afterwards. The result is one base,
 /// written through [`StateStore::store`].
@@ -188,11 +208,20 @@ pub fn seed<S: StateStore>(mut store: S, seed: &Seed) -> Result<(), SeedError> {
 
 /// The record `seed` makes of `record`, or why it makes none.
 fn merge(record: StateRecord, seed: &Seed) -> Result<StateRecord, SeedError> {
-    if record.source_id != seed.source_id {
-        return Err(SeedError::SourceIdMismatch {
-            persisted: record.source_id,
-            seeded: seed.source_id,
-        });
+    match &record.sources {
+        RecordSources::One(persisted) if *persisted != seed.source_id => {
+            return Err(SeedError::SourceIdMismatch {
+                persisted: *persisted,
+                seeded: seed.source_id,
+            });
+        }
+        RecordSources::PerShard(_) if !record.sources.holds(seed.source_id) => {
+            return Err(SeedError::SourceIdNotInRecord {
+                seeded: seed.source_id,
+                persisted: record.sources.source_ids(),
+            });
+        }
+        RecordSources::One(_) | RecordSources::PerShard(_) => {}
     }
     if record.allocation == IdAllocation::Derived && seed.venue_keys == VenueKeys::Stated {
         return Err(SeedError::DerivedWithStatedVenueKeys);
@@ -222,9 +251,12 @@ fn merge(record: StateRecord, seed: &Seed) -> Result<StateRecord, SeedError> {
         })
         .collect();
     let mut entries = record.entries;
+    // Keys are recalled per `Source ID`, so only the seed's engine's entries
+    // can match one. IDs are one space, so every entry can hold one.
     let mut by_key: HashMap<Box<[u8]>, usize> = keys
         .iter()
         .enumerate()
+        .filter(|(index, _)| entries[*index].source_id == seed.source_id)
         .filter_map(|(index, key)| Some((key.clone()?, index)))
         .collect();
     let mut by_id: HashMap<u32, usize> = entries
@@ -265,6 +297,10 @@ fn merge(record: StateRecord, seed: &Seed) -> Result<StateRecord, SeedError> {
                 if let Some(held) = &keys[index] {
                     return Err(conflict(entry, held));
                 }
+                // Another engine's entry, whose key this seed cannot state.
+                if entry.source_id != seed.source_id {
+                    return Err(conflict(entry, unpadded(&entry.symbol)));
+                }
                 // An unresolved entry. Under the symbol declaration the key
                 // is the one whose wire field is the entry's Symbol; under
                 // stated keys it need not be, and the ID alone matches.
@@ -289,7 +325,7 @@ fn merge(record: StateRecord, seed: &Seed) -> Result<StateRecord, SeedError> {
                 by_id.insert(instrument_id, entries.len());
                 by_key.insert(key.into(), entries.len());
                 keys.push(Some(key.into()));
-                entries.push(Entry::keyed(instrument_id, venue_key, None));
+                entries.push(Entry::keyed(instrument_id, seed.source_id, venue_key, None));
             }
         }
     }
@@ -318,7 +354,7 @@ fn merge(record: StateRecord, seed: &Seed) -> Result<StateRecord, SeedError> {
         .collect();
 
     Ok(StateRecord {
-        source_id: record.source_id,
+        sources: record.sources,
         // A derived record's floor does not move; the check above made the
         // seed's equal to it.
         next_id: record.next_id.max(seed.next_id).max(FIRST_INSTRUMENT_ID),
