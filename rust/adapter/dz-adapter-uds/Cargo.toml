@@ -18,3 +18,7 @@ dz-edge-core = { path = "../../codec/dz-edge-core" }
 dz-edge-mbp = { path = "../../codec/dz-edge-mbp" }
 dz-edge-tob = { path = "../../codec/dz-edge-tob" }
 dz-publisher-lowering = { path = "../../publisher/dz-publisher-lowering" }
+# The `write_records` example writes an upstream object with `--object`. The
+# layout crate, which links neither compression nor a capture library.
+dz-recorder-core = { path = "../../recorder/dz-recorder-core" }
+dz-recorder-upstream = { path = "../../recorder/dz-recorder-upstream" }

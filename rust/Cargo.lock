@@ -283,6 +283,8 @@ dependencies = [
  "dz-edge-mbp",
  "dz-edge-tob",
  "dz-publisher-lowering",
+ "dz-recorder-core",
+ "dz-recorder-upstream",
  "thiserror 1.0.69",
 ]
 

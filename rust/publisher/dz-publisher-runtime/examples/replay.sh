@@ -21,6 +21,12 @@
 #
 # It runs twice, because an era is only observable across a restart: every
 # channel instance's era must advance by exactly one, independently.
+#
+# A second pass then replays a recording of two connections: one upstream
+# object, written by `write_records --object`, and a document declaring two
+# `[[source]]` blocks, `primary` and `upstream-partition`, each carrying its own
+# symbols. A directory replay drives one connection; this one drives both, so
+# the subscriber must decode market data for every symbol of each.
 set -euo pipefail
 
 PIN="${PIN:-127.0.0.1}"
@@ -377,3 +383,137 @@ print()
 print("  two channel instances of one specification fanned out to two sockets,")
 print("  and the default shard's kept the name it has always had")
 FANOUT
+
+# ---------------------------------------------------------------------------
+# The second pass: a recording of two connections
+# ---------------------------------------------------------------------------
+
+# One channel instance, on its own group and ports, so its output is about this
+# pass alone. Each connection carries its own symbols: a replay that drove one
+# connection would leave the other's symbols with definitions and no market
+# data, which is the assertion.
+TWO_GROUP=233.252.0.24
+TWO_MKTDATA=41078
+TWO_REFDATA=41079
+PRIMARY_SYMBOLS="REPLAY-P1,REPLAY-P2"
+PARTITION_SYMBOLS="REPLAY-U1,REPLAY-U2"
+mkdir -p "$work/state-two"
+
+echo
+echo "writing the recording of two connections"
+(cd "$repo/rust" && cargo run -q -p dz-adapter-uds --example write_records -- \
+    --object "$work/two-connections.dzus" \
+    --connection "primary=$PRIMARY_SYMBOLS" \
+    --connection "upstream-partition=$PARTITION_SYMBOLS")
+
+{
+    cat <<TOML
+venue = "replay"
+
+[egress]
+pin = "$PIN"
+ttl = 1
+
+[[feed]]
+spec = "top-of-book"
+channel_id = 9
+source_id = 1
+multicast_group = "$TWO_GROUP"
+mktdata_port = $TWO_MKTDATA
+refdata_port = $TWO_REFDATA
+heartbeat_interval = "1s"
+definition_cycle = "1s"
+manifest_cadence = "200ms"
+idle_guard = "1h"
+
+[refdata]
+state_dir = "$work/state-two"
+
+[refdata.selection]
+bootstrap_top_n = 8
+max_published = 16
+warn_published_above = 12
+
+[metrics]
+enabled = false
+
+[adapter]
+kind = "uds"
+
+[adapter.replay]
+enabled = true
+path = "$work/two-connections.dzus"
+
+[[source]]
+name = "primary"
+ingress = "uds"
+role = "primary"
+
+[[source]]
+name = "upstream-partition"
+ingress = "uds"
+role = "upstream-partition"
+TOML
+    for symbol in ${PRIMARY_SYMBOLS//,/ } ${PARTITION_SYMBOLS//,/ }; do
+        echo
+        echo '[[adapter.upstream.listing]]'
+        echo "symbol = \"$symbol\""
+        echo 'asset_class = "crypto_spot"'
+        echo 'price_exponent = -4'
+        echo 'qty_exponent = -2'
+        echo 'market_model = "clob"'
+        echo 'tick_size = "0.0001"'
+        echo 'lot_size = "0.01"'
+        echo 'settle_type = "cash"'
+        echo 'price_bound = "non_negative"'
+    done
+} >"$work/two-connections.toml"
+
+"$work/subscriber" \
+    -group "$TWO_GROUP" \
+    -marketdata-port "$TWO_MKTDATA" -refdata-port "$TWO_REFDATA" \
+    -output "$work/two.json" -format json -interface "$IFACE" \
+    >"$work/two.log" 2>&1 &
+sleep 2
+
+echo "running run() [a recording of two connections]"
+# Bounded: a replay whose cursor reaches a step no input owns waits for it, so
+# a composition that dropped a connection's input would hang here rather than
+# reach the assertions below. The binary was built by the first pass.
+(cd "$repo/rust" && timeout 120 cargo run -q -p dz-publisher-runtime --example replay_publisher -- \
+    "$work/two-connections.toml") || echo "  run() exited $?"
+sleep 2
+pkill -f "$work/subscriber" 2>/dev/null || true
+sleep 1
+
+echo
+echo "what the subscriber decoded from the recording:"
+python3 - "$work/two.json" "$PRIMARY_SYMBOLS" "$PARTITION_SYMBOLS" <<'PY'
+import collections, json, sys
+
+rows = [json.loads(line) for line in open(sys.argv[1])]
+connections = {"primary": sys.argv[2].split(","), "upstream-partition": sys.argv[3].split(",")}
+assert rows, "the subscriber decoded nothing at all"
+
+symbol_of = {r["instrument_id"]: r["symbol"] for r in rows if r["type"] == "instrument_definition"}
+kinds = collections.defaultdict(collections.Counter)
+for r in rows:
+    if r["type"] in ("quote", "trade"):
+        assert r["instrument_id"] in symbol_of, f"market data for an undescribed instrument: {r}"
+        kinds[symbol_of[r["instrument_id"]]][r["type"]] += 1
+
+# Market data for every symbol of both connections. A replay that drove only
+# the first recorded connection leaves the second's symbols described and
+# silent.
+for connection, symbols in connections.items():
+    for symbol in symbols:
+        got = kinds[symbol]
+        assert got["quote"] > 0 and got["trade"] > 0, (
+            f"`{connection}` carries {symbol}, and the subscriber decoded {dict(got)} for it"
+        )
+        print(f"  {connection:<19} {symbol:<10} {got['quote']} quotes, {got['trade']} trades")
+
+print()
+print("  run() replayed one upstream object of two connections, each under its")
+print("  own [[source]] name, and the Go subscriber read both connections' symbols")
+PY
