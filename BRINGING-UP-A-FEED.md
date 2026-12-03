@@ -408,6 +408,17 @@ definition_cycle = "30s"
 manifest_cadence = "5s"
 idle_guard = "30s"
 
+# A second matching engine behind the same upstream: its own shard, its own
+# source_id, the same channel_id, and destination ports of its own.
+# [[feed]]
+# spec = "top-of-book"
+# shard = "engine-b"
+# channel_id = 0
+# source_id = 32769
+# multicast_group = "233.252.0.11"
+# mktdata_port = 41010
+# refdata_port = 41011
+
 [refdata]
 state_dir = "/var/lib/a-venue-publisher"
 # forget_delisted_after = "168h"   # absent keeps every Instrument ID for good
@@ -449,13 +460,22 @@ kind = "a-venue-tob"
   than `1` but a datagram the kernel accepts and no interface ever carries.
 - **`source_id` and `channel_id` are identity on the wire.** Two publishers
   sharing a `Source ID` on one group are indistinguishable to a subscriber's gap
-  detection. Two `[[feed]]` blocks in one document may share a `channel_id`
-  only as one shard's two feeds, Top-of-Book and Market-by-Price, on five
-  distinct destination ports: the ID then names one instrument set on both, and
-  the port is what keeps their channel instances apart. Everything else on one
-  ID is refused at load naming both blocks: two blocks of one specification
-  (`DuplicateChannelId`), two shards (`ChannelIdOnTwoShards`), and a port the
-  two blocks have in common (`ChannelInstancePortShared`).
+  detection. **`source_id` is the shard's**: it names the matching engine the
+  shard publishes, every block of one shard states the same one, and a shard
+  whose blocks disagree is refused at load naming it
+  (`ShardSourceIdsDisagree`). Two shards may state two, which is how one
+  process publishes two engines that sit behind one upstream stream. Two
+  `[[feed]]` blocks may share a `channel_id` as one shard's two feeds,
+  Top-of-Book and Market-by-Price, on five distinct destination ports, where the
+  ID names one instrument set on both. Two shards may share one only when their
+  `Source ID`s differ and no destination port is shared: a channel instance is
+  keyed by source address, `Channel ID` and destination port, with no group in
+  it, so the port is what keeps their channel instances apart, and a different
+  group does not. Everything else on one ID is refused at load naming both
+  blocks: two blocks of one specification and one `Source ID`
+  (`DuplicateChannelId`), two shards of one `Source ID`
+  (`ChannelIdOnTwoShards`), and a port two blocks have in common, whatever
+  their shard or `Source ID` (`ChannelInstancePortShared`).
 - **`shard` is optional, and an operator needs it only when one process carries
   several channels of one specification.** Absent means the default shard, which
   is what a publisher with one channel per specification has always been, so a
@@ -469,6 +489,17 @@ kind = "a-venue-tob"
   carries, and a document leaving one out is refused at load naming the shard
   and the specification it has no block for: an instrument admitted to a shard
   with no top-of-book block would have quotes that reach no wire.
+
+  A shard is one matching engine's partition of the instrument set, and it
+  carries that engine's `source_id`: every definition, quote, trade, level and
+  clear for an instrument admitted to it carries the shard's `Source ID`. Two
+  engines may each list one ticker; each shard's offer is recalled among its
+  own engine's instruments, so the two are two instruments with two
+  `Instrument ID`s, from one ID space for the process. The rule that every shard
+  carries every specification holds across engines too. An engine to be
+  published on fewer feeds than another is either published on all of them, or
+  run as a **second process** with its own `[refdata] state_dir`, which reads
+  the upstream source again.
 
   A name is one lowercase path component of at most sixty-four bytes, because it
   becomes one. Spelling the default shard's own token is refused rather than
@@ -568,6 +599,28 @@ kind = "a-venue-tob"
     before a rename and one started from no record after it would publish one
     instrument under two IDs. `"derived_key"` derives from the key, which a
     rename leaves alone.
+- **The state record remembers which shard was served under which
+  `source_id`.** There is still one record and one `Instrument ID` space per
+  process. A process stating one `Source ID` writes the record as before. The
+  first start that states several rewrites it in layout 5, which maps each
+  shard to its `Source ID` and names the `Source ID` on every entry. A build
+  that predates layout 5 then refuses the record at startup, so a rollback past
+  this release needs the record from before that start. A shard restated under
+  another `source_id` is refused (`ShardServedUnderAnotherSource`), because
+  every `Instrument ID` it minted was published under the old one; restore the
+  old value or start that publisher from an empty `state_dir`. A record minted
+  under one `Source ID` that no shard states is another publisher's
+  (`StateBelongsToNoConfiguredSource`). The first several-ID start cannot check
+  shards an older record never named: a shard that served under one ID in a
+  one-ID process and states another in its first several-ID start is not
+  refused, and its instruments are minted new IDs under the new engine. Merging
+  several one-engine publishers into one process keeps one engine's IDs:
+  `seed` takes a seed for one `Source ID` the record serves
+  (`SourceIdNotInRecord` otherwise), and the other engines' instruments whose
+  IDs collide are minted again. Under `id_allocation = "derived"`, two engines
+  listing one ticker derive one ID and the second is declined; a venue whose
+  engines share tickers uses `identity = "venue_key"` with `"derived_key"` and
+  keys that carry the engine.
 - **A depth feed with no `snapshot_cycle` cannot be joined mid-session.** It
   still emits the recovery snapshots a reset obliges, but a subscriber that
   arrives after the deltas started has nothing to build a book from — a level
@@ -1090,7 +1143,7 @@ infrastructure repositories, and each of those owns its own review.
 - [ ] for a venue whose upstream arrives partitioned — each connection carrying instruments no other carries: every connection but the nominated `primary` is `role = "upstream-partition"`, so that a **fatal** error on one ends the process rather than dropping that connection and serving its instruments stale. A partition that reconnects for ever, or that stays connected and stops sending, is not a fatal error and ends nothing — watch `dz_publisher_ingress_connection_state` and `reconnects_total` per `connection`. One venue account across those blocks needs nothing said: the shared-credential refusal is not asked about this pair of roles, so the same `key_path` in each block loads
 - [ ] for a venue with several upstreams: per-connection state in the adapter keyed by `conn`, and `on_payload` emitting from the connection it means to publish — the runtime cannot hold a `comparison` source's events back
 - [ ] an offline replay run publishes, and this repository's Go parser reads the values back
-- [ ] config reviewed for `pin`, `source_id`, `channel_id`, group and ports — and `shard`, for a venue whose instrument set is sharded across channels
+- [ ] config reviewed for `pin`, `source_id`, `channel_id`, group and ports — and `shard`, for a venue whose instrument set is sharded across channels or which runs several matching engines, each shard stating its own engine's `source_id`
 - [ ] for a depth feed: `snapshot_cycle` set, and the adapter's `DepthBound` checked against what its book actually holds
 - [ ] a recorder is configured for the feed before the publisher is pointed at production
 - [ ] the recorder's arrangement is a decision, and the configuration states it: the two `[archive]` directories for a feed being recorded for evidence, `--inline-config` only where nobody was going to keep the bytes. `--check` prints which one on its first line, and refuses if the configuration states both or neither. In inline mode, the alert on the age of the oldest unposted window exists, and nothing on this host expects `event`, `instrument` or `book_top` rows

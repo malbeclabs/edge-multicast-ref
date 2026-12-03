@@ -284,9 +284,11 @@ pub trait ListingSink {
     /// # A shard is the most a venue may say about where an instrument goes
     ///
     /// The name is the venue's own word for a partition it computes. Which
-    /// `Channel ID`, group, port, sequence series and era that shard resolves
-    /// to is the operator's, stated in configuration, and unreachable from
-    /// here — there is no parameter to pass one through. An adapter with no
+    /// `Source ID`, `Channel ID`, group, port, sequence series and era that
+    /// shard resolves to is the operator's, stated in configuration, and
+    /// unreachable from here — there is no parameter to pass one through. A
+    /// venue running several matching engines names each engine's shard, and
+    /// the configuration gives each shard its engine's `Source ID`. An adapter with no
     /// partition to state calls [`list`](Self::list) and never sees a shard at
     /// all.
     ///
