@@ -385,12 +385,103 @@ fn both_feeds_in_one_document_resolve() {
     );
 }
 
+/// Two matching engines, each on `Channel ID` 0 with ports of their own,
+/// resolve; a port in common between them, the two `Channel ID` rules within
+/// one `Source ID`, and a shard stating two `Source ID`s are each refused.
+#[test]
+fn two_engines_on_one_channel_id_resolve_and_a_shared_port_between_them_is_refused() {
+    let resolve = |blocks: String| {
+        Document::parse(&Doc::valid().feed(blocks).render())
+            .expect("parses")
+            .resolve()
+    };
+    let blocks = harness::two_source_id_blocks();
+
+    let config = resolve(blocks.clone()).expect("two engines on Channel ID 0 resolve");
+    assert_eq!(config.feeds.len(), 4);
+    let ids: Vec<u16> = config.source_ids().iter().map(|id| id.get()).collect();
+    assert_eq!(
+        ids,
+        [harness::ENGINE_A_SOURCE_ID, harness::ENGINE_B_SOURCE_ID]
+    );
+
+    // `engine-b`'s Top-of-Book market-data port is `engine-a`'s. The group
+    // differs, and does not help: it is not in a channel instance's key.
+    let shared = blocks.replacen(
+        &format!("mktdata_port = {}", harness::ENGINE_B_MKTDATA_PORT),
+        &format!("mktdata_port = {}", harness::ENGINE_A_MKTDATA_PORT),
+        1,
+    );
+    match resolve(shared) {
+        Err(StartupError::ChannelInstancePortShared {
+            channel_id,
+            port,
+            first_shard,
+            second_shard,
+            ..
+        }) => {
+            assert_eq!(channel_id, harness::ENGINE_CHANNEL_ID);
+            assert_eq!(port, harness::ENGINE_A_MKTDATA_PORT);
+            assert_eq!(&*first_shard, harness::ENGINE_A);
+            assert_eq!(&*second_shard, harness::ENGINE_B);
+        }
+        other => panic!("expected the shared port, got {other:?}"),
+    }
+
+    // Both shards on 32768: one engine's two instrument sets on one ID. As
+    // the blocks are ordered, `engine-b`'s Top-of-Book meets `engine-a`'s
+    // first, one feed written twice; with `engine-b`'s depth block first, it
+    // meets `engine-a`'s Top-of-Book, two shards on one ID. Both carry the
+    // `Source ID` they share.
+    let one_engine = |blocks: String| {
+        blocks.replace(
+            &format!("source_id = {}", harness::ENGINE_B_SOURCE_ID),
+            &format!("source_id = {}", harness::ENGINE_A_SOURCE_ID),
+        )
+    };
+    match resolve(one_engine(blocks.clone())) {
+        Err(StartupError::DuplicateChannelId { source_id, .. }) => {
+            assert_eq!(source_id, harness::ENGINE_A_SOURCE_ID);
+        }
+        other => panic!("expected one feed's channel written twice, got {other:?}"),
+    }
+    let mut reordered = harness::two_source_id_block_list();
+    reordered.swap(2, 3);
+    match resolve(one_engine(reordered.join("\n"))) {
+        Err(StartupError::ChannelIdOnTwoShards { source_id, .. }) => {
+            assert_eq!(source_id, harness::ENGINE_A_SOURCE_ID);
+        }
+        other => panic!("expected two shards on one Channel ID, got {other:?}"),
+    }
+
+    // `engine-b`'s two blocks on 32769 and 32770.
+    let last = blocks
+        .rfind(&format!("source_id = {}", harness::ENGINE_B_SOURCE_ID))
+        .expect("engine-b's depth block");
+    let mut disagreeing = blocks.clone();
+    disagreeing.replace_range(
+        last..last + "source_id = 32769".len(),
+        &format!("source_id = {}", harness::ENGINE_B_SOURCE_ID + 1),
+    );
+    match resolve(disagreeing) {
+        Err(StartupError::ShardSourceIdsDisagree {
+            shard,
+            one,
+            another,
+            ..
+        }) => {
+            assert_eq!(shard, harness::ENGINE_B);
+            assert_eq!((one, another), (32_769, 32_770));
+        }
+        other => panic!("expected a shard stating two Source IDs, got {other:?}"),
+    }
+}
+
 #[test]
 fn two_feeds_naming_different_source_ids_are_refused() {
-    // A `Source ID` is the publisher's registered identity and is the same for
-    // every message a process sends - the lowering takes it once, for that
-    // reason. Obeying either of two would put an identity on one feed's wire
-    // that its own block did not ask for.
+    // Two blocks of the default shard. A shard publishes one matching engine,
+    // so obeying either of two would put one engine's instruments under
+    // another engine's identity on one of its feeds.
     let doc = Doc::valid();
     let other = Doc::depth_feed_block().replace(
         &format!("source_id = {SOURCE_ID}"),
@@ -402,7 +493,10 @@ fn two_feeds_naming_different_source_ids_are_refused() {
         .resolve()
         .unwrap_err();
     assert!(
-        matches!(error, StartupError::SeveralSourceIds { .. }),
+        matches!(
+            &error,
+            StartupError::ShardSourceIdsDisagree { shard, .. } if shard == "default"
+        ),
         "{error}"
     );
 }

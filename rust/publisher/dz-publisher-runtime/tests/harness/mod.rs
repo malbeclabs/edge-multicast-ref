@@ -88,6 +88,103 @@ pub const SHARD_B_DEPTH_MKTDATA_PORT: u16 = 30031;
 pub const SHARD_B_DEPTH_REFDATA_PORT: u16 = 30032;
 pub const SHARD_B_DEPTH_SNAPSHOT_PORT: u16 = 30033;
 
+/// Two shards publishing two matching engines from one process, each keeping
+/// the `Channel ID` 0 it is published on today, as two engines behind one
+/// upstream stream are configured.
+///
+/// Each engine has its own group and five ports of its own: ten distinct
+/// destination ports, because a channel instance is keyed `(source IP
+/// address, Channel ID, destination port)` and one process sends from one
+/// address, so with the ID shared the port is all that keeps two engines'
+/// instances apart. Both IDs are in the private range.
+pub const ENGINE_A: &str = "engine-a";
+pub const ENGINE_B: &str = "engine-b";
+pub const ENGINE_A_SOURCE_ID: u16 = 32_768;
+pub const ENGINE_B_SOURCE_ID: u16 = 32_769;
+pub const ENGINE_CHANNEL_ID: u8 = 0;
+pub const ENGINE_B_GROUP: Ipv4Addr = Ipv4Addr::new(233, 252, 0, 5);
+pub const ENGINE_A_MKTDATA_PORT: u16 = 30101;
+pub const ENGINE_A_REFDATA_PORT: u16 = 30102;
+pub const ENGINE_A_DEPTH_MKTDATA_PORT: u16 = 30111;
+pub const ENGINE_A_DEPTH_REFDATA_PORT: u16 = 30112;
+pub const ENGINE_A_DEPTH_SNAPSHOT_PORT: u16 = 30113;
+pub const ENGINE_B_MKTDATA_PORT: u16 = 30201;
+pub const ENGINE_B_REFDATA_PORT: u16 = 30202;
+pub const ENGINE_B_DEPTH_MKTDATA_PORT: u16 = 30211;
+pub const ENGINE_B_DEPTH_REFDATA_PORT: u16 = 30212;
+pub const ENGINE_B_DEPTH_SNAPSHOT_PORT: u16 = 30213;
+
+/// The four `[[feed]]` blocks of two engines on `Channel ID` 0, as one
+/// document.
+#[must_use]
+pub fn two_source_id_blocks() -> String {
+    two_source_id_block_list().join("\n")
+}
+
+/// The four `[[feed]]` blocks of two engines on `Channel ID` 0, in document
+/// order: Top-of-Book and Market-by-Price for `engine-a` on 32768, then the
+/// same for `engine-b` on 32769.
+#[must_use]
+pub fn two_source_id_block_list() -> Vec<String> {
+    let block = |spec: &str, shard: &str, source_id: u16, group: Ipv4Addr, ports: &[u16]| {
+        let mut text = format!(
+            "[[feed]]\n\
+             spec = \"{spec}\"\n\
+             enabled = true\n\
+             shard = \"{shard}\"\n\
+             channel_id = {ENGINE_CHANNEL_ID}\n\
+             source_id = {source_id}\n\
+             multicast_group = \"{group}\"\n\
+             mktdata_port = {}\n\
+             refdata_port = {}\n",
+            ports[0], ports[1]
+        );
+        if let Some(snapshot) = ports.get(2) {
+            text.push_str(&format!("snapshot_port = {snapshot}\n"));
+        }
+        text
+    };
+    [
+        block(
+            "top-of-book",
+            ENGINE_A,
+            ENGINE_A_SOURCE_ID,
+            GROUP,
+            &[ENGINE_A_MKTDATA_PORT, ENGINE_A_REFDATA_PORT],
+        ),
+        block(
+            "market-by-price",
+            ENGINE_A,
+            ENGINE_A_SOURCE_ID,
+            GROUP,
+            &[
+                ENGINE_A_DEPTH_MKTDATA_PORT,
+                ENGINE_A_DEPTH_REFDATA_PORT,
+                ENGINE_A_DEPTH_SNAPSHOT_PORT,
+            ],
+        ),
+        block(
+            "top-of-book",
+            ENGINE_B,
+            ENGINE_B_SOURCE_ID,
+            ENGINE_B_GROUP,
+            &[ENGINE_B_MKTDATA_PORT, ENGINE_B_REFDATA_PORT],
+        ),
+        block(
+            "market-by-price",
+            ENGINE_B,
+            ENGINE_B_SOURCE_ID,
+            ENGINE_B_GROUP,
+            &[
+                ENGINE_B_DEPTH_MKTDATA_PORT,
+                ENGINE_B_DEPTH_REFDATA_PORT,
+                ENGINE_B_DEPTH_SNAPSHOT_PORT,
+            ],
+        ),
+    ]
+    .into()
+}
+
 /// What a recording sink kept.
 #[derive(Clone)]
 pub struct Recorder {
