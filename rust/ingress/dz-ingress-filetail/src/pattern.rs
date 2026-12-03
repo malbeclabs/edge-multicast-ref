@@ -9,6 +9,8 @@
 //! day, hour, sequence. See the design, Part 2, "The path pattern".
 
 use std::cmp::Ordering;
+use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// One field a component of the pattern may hold.
@@ -359,6 +361,98 @@ impl PathPattern {
         let mask = self.levels.get(depth).map_or(0, |level| level.through);
         partial.cut(mask).cmp(&key.cut(mask))
     }
+}
+
+/// A file of the series, as a walk found it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    /// Where it is.
+    pub path: PathBuf,
+    /// Its place in the series.
+    pub key: FileKey,
+    /// Its size when the walk listed it.
+    pub size: u64,
+    /// `(device, inode)`: what tells a file replaced under the same name from
+    /// the file that was there.
+    pub id: (u64, u64),
+}
+
+impl PathPattern {
+    /// The newest file of the series, found by descending largest key first
+    /// and backing out of a directory that holds no matching file.
+    ///
+    /// `watch` is told every directory listed, which is how the inotify wake
+    /// learns what to watch.
+    ///
+    /// # Errors
+    ///
+    /// The root could not be listed. A directory below it that vanished or
+    /// cannot be read is passed over: a writer removing old directories while
+    /// the walk runs is not a fault.
+    pub fn newest(&self, watch: &mut dyn FnMut(&Path)) -> io::Result<Option<Found>> {
+        let entries = self.list(&self.root, 0, watch)?;
+        Ok(self.newest_among(entries, 0, watch))
+    }
+
+    fn newest_among(
+        &self,
+        mut entries: Vec<(FileKey, PathBuf)>,
+        depth: usize,
+        watch: &mut dyn FnMut(&Path),
+    ) -> Option<Found> {
+        entries.sort_by(|a, b| b.cmp(a));
+        for (key, path) in entries {
+            if depth + 1 == self.levels.len() {
+                if let Some(found) = found_file(path, key) {
+                    return Some(found);
+                }
+            } else if path.is_dir() {
+                let below = self
+                    .list(&path, depth + 1, watch)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(partial, path)| (key.merged(partial), path))
+                    .collect();
+                if let Some(found) = self.newest_among(below, depth + 1, watch) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    /// The entries of `dir` that match the component at `depth`, with their
+    /// partial keys.
+    fn list(
+        &self,
+        dir: &Path,
+        depth: usize,
+        watch: &mut dyn FnMut(&Path),
+    ) -> io::Result<Vec<(FileKey, PathBuf)>> {
+        watch(dir);
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
+            let Ok(entry) = entry else { continue };
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if let Some(partial) = self.match_component(depth, name) {
+                entries.push((partial, entry.path()));
+            }
+        }
+        Ok(entries)
+    }
+}
+
+/// The file at `path`, when it is a regular file. Symbolic links are
+/// followed, as an open would follow them.
+fn found_file(path: PathBuf, key: FileKey) -> Option<Found> {
+    let metadata = std::fs::metadata(&path).ok()?;
+    metadata.is_file().then(|| Found {
+        path,
+        key,
+        size: metadata.len(),
+        id: (metadata.dev(), metadata.ino()),
+    })
 }
 
 /// Splits one component into literals and fields.

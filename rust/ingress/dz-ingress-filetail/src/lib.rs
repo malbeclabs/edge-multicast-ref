@@ -6,11 +6,13 @@
 
 #![forbid(unsafe_code)]
 
-// Read by the transport, which the next change adds.
-#[allow(dead_code)]
 mod buffer;
 pub mod config;
 pub mod pattern;
+pub mod stats;
+pub mod tail;
 
 pub use config::{AtEnd, ConfigError, FileTailConfig, JumpAfter, Start};
-pub use pattern::{FileKey, PartialKey, PathPattern};
+pub use pattern::{FileKey, Found, PartialKey, PathPattern};
+pub use stats::{FileTailCounts, FileTailStats};
+pub use tail::{FileTailInput, LIVENESS_INTERVAL, READ_CHUNK};

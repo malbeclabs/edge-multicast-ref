@@ -157,6 +157,11 @@ impl LineBuffer {
         self.skip = true;
     }
 
+    /// Whether bytes are being passed over until the next line starts.
+    pub(crate) fn skipping(&self) -> bool {
+        self.skip
+    }
+
     /// Drops what is held and keeps the allocation, for a new file or a new
     /// connection.
     pub(crate) fn clear(&mut self) {
