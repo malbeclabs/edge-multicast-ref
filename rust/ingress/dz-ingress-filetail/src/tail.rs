@@ -35,6 +35,20 @@ pub const LIVENESS_INTERVAL: Duration = Duration::from_secs(1);
 /// the cost of up to a second.
 pub const RESCAN_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Payload bytes one connection hands out before it yields once.
+///
+/// Reads run on whichever task polls the driver, and in the inline model that
+/// task also runs every other connection and the tick. A file with a backlog
+/// is always ready, so without a yield one connection would hold the task for
+/// as long as its backlog lasts. A line count alone cannot bound the work,
+/// because one line can be 64 MiB; a byte count alone cannot either, because
+/// 1 MiB of 70-byte lines is 15,000 `on_payload` calls. So both.
+pub const YIELD_AFTER_BYTES: u64 = 1024 * 1024;
+
+/// Payloads one connection hands out before it yields once. See
+/// [`YIELD_AFTER_BYTES`].
+pub const YIELD_AFTER_LINES: u64 = 1024;
+
 /// A read slower than this is counted in `slow_reads`.
 const SLOW_READ_NS: u64 = 1_000_000;
 
@@ -166,6 +180,9 @@ pub struct FileTailInput {
     /// When the connection last returned anything, on
     /// [`Clock::steady_ns`]. Liveness falls due a second after.
     liveness_from_ns: u64,
+    /// Payload bytes and payloads handed out since the last yield.
+    since_yield_bytes: u64,
+    since_yield_lines: u64,
 }
 
 impl FileTailInput {
@@ -210,6 +227,8 @@ impl FileTailInput {
             wake: None,
             next_rescan_ns: 0,
             liveness_from_ns: 0,
+            since_yield_bytes: 0,
+            since_yield_lines: 0,
         })
     }
 
@@ -792,6 +811,17 @@ impl Input for FileTailInput {
             let clock = Arc::clone(&self.clock);
             let deadline_ns = budget.map(|budget| clock.steady_ns().saturating_add(nanos(budget)));
             loop {
+                if self.since_yield_bytes >= YIELD_AFTER_BYTES
+                    || self.since_yield_lines >= YIELD_AFTER_LINES
+                {
+                    // The driver sees a `Pending` first poll and calls
+                    // `drained()`, which sends what is packed: a packed
+                    // datagram should not wait behind the other drivers and
+                    // the tick either.
+                    self.since_yield_bytes = 0;
+                    self.since_yield_lines = 0;
+                    YieldToTask(0).await;
+                }
                 if self.stalled(clock.steady_ns()) {
                     let behind = clock
                         .steady_ns()
@@ -813,6 +843,8 @@ impl Input for FileTailInput {
                             }
                             Which::Current => &self.current_buf,
                         };
+                        self.since_yield_lines += 1;
+                        self.since_yield_bytes += line.len() as u64;
                         return Ok(Received::Payload {
                             bytes: &buf.bytes()[line],
                             ts_ns: buf.stamp(),
@@ -890,7 +922,37 @@ impl Input for FileTailInput {
             self.current_buf.clear();
             self.pending.clear();
             self.wake = None;
+            self.since_yield_bytes = 0;
+            self.since_yield_lines = 0;
         })
+    }
+}
+
+/// `Pending` on its first two polls, each time having woken its own waker,
+/// then ready: the task goes round once and every other future on it is
+/// polled.
+///
+/// **Twice, because once never reaches the task.** `Driver::pump` polls a
+/// receive once to learn whether the input drained, calls `drained()` on a
+/// `Pending`, and then awaits the same future in the same turn. A future that
+/// pends once is ready again by then, so the driver would go straight on and
+/// the yield would be spent on the probe. The second `Pending` is the one the
+/// task sees.
+struct YieldToTask(u8);
+
+impl std::future::Future for YieldToTask {
+    type Output = ();
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        if self.0 >= 2 {
+            return std::task::Poll::Ready(());
+        }
+        self.0 += 1;
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
     }
 }
 

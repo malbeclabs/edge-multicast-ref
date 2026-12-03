@@ -16,4 +16,7 @@ mod wake;
 pub use config::{AtEnd, ConfigError, FileTailConfig, JumpAfter, Start};
 pub use pattern::{FileKey, Found, PartialKey, PathPattern};
 pub use stats::{FileTailCounts, FileTailStats};
-pub use tail::{FileTailInput, LIVENESS_INTERVAL, READ_CHUNK, RESCAN_INTERVAL};
+pub use tail::{
+    FileTailInput, LIVENESS_INTERVAL, READ_CHUNK, RESCAN_INTERVAL, YIELD_AFTER_BYTES,
+    YIELD_AFTER_LINES,
+};
