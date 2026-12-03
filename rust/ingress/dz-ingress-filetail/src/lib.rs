@@ -6,6 +6,9 @@
 
 #![forbid(unsafe_code)]
 
+// Read by the transport, which the next change adds.
+#[allow(dead_code)]
+mod buffer;
 pub mod config;
 pub mod pattern;
 
