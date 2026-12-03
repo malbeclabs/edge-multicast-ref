@@ -230,7 +230,7 @@ fn a_valid_document_resolves_end_to_end() {
             dz_edge_core::PortRole::Refdata
         ]
     );
-    assert_eq!(config.channels(), [("top-of-book", CHANNEL_ID)]);
+    assert_eq!(feed_channels(&config), [("top-of-book", CHANNEL_ID)]);
 }
 
 #[test]
@@ -296,7 +296,7 @@ fn a_depth_feed_resolves_with_the_three_port_roles_it_operates() {
         [PortRole::Mktdata, PortRole::Refdata, PortRole::Snapshot]
     );
     assert_eq!(
-        config.channels(),
+        feed_channels(&config),
         [("market-by-price", harness::DEPTH_CHANNEL_ID)]
     );
 }
@@ -377,7 +377,7 @@ fn both_feeds_in_one_document_resolve() {
         [PortRole::Mktdata, PortRole::Refdata, PortRole::Snapshot]
     );
     assert_eq!(
-        config.channels(),
+        feed_channels(&config),
         [
             ("top-of-book", harness::CHANNEL_ID),
             ("market-by-price", harness::DEPTH_CHANNEL_ID)
@@ -608,7 +608,7 @@ fn channels_are_one_pair_per_block_in_document_order() {
         .resolve()
         .expect("two shards of one specification resolve");
     assert_eq!(
-        config.channels(),
+        feed_channels(&config),
         [("top-of-book", CHANNEL_ID), ("top-of-book", CHANNEL_ID - 1)]
     );
 }
@@ -1858,14 +1858,14 @@ fn a_shards_two_feeds_on_one_channel_id_resolve() {
         .resolve()
         .expect("a shard's two feeds may share a Channel ID");
     assert_eq!(
-        config.channels(),
+        feed_channels(&config),
         [("top-of-book", CHANNEL_ID), ("market-by-price", CHANNEL_ID)]
     );
 
     let metrics = dz_publisher_metrics::PublisherMetrics::new(
         &dz_publisher_metrics::PublisherMetricsConfig {
             venue: "a-venue",
-            source_id: SOURCE_ID,
+            source_ids: &[SOURCE_ID],
             port_roles: &config.port_roles(),
             connections: &[],
             channels: &config.channels(),
@@ -2019,4 +2019,14 @@ fn two_shards_of_one_specification_sharing_a_channel_id_are_refused_naming_both_
     // identifies neither block.
     assert!(message.contains("`default`"), "{message}");
     assert!(message.contains("`beta`"), "{message}");
+}
+
+/// `Config::channels` as `(feed, Channel ID)` pairs, which is what these
+/// documents state and these assertions compare.
+fn feed_channels(config: &dz_publisher_runtime::Config) -> Vec<(&'static str, u8)> {
+    config
+        .channels()
+        .iter()
+        .map(|channel| (channel.feed, channel.channel_id))
+        .collect()
 }

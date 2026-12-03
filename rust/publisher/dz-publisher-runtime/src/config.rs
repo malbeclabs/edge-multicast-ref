@@ -45,6 +45,7 @@ use dz_edge_tob::TopOfBook;
 use dz_ingress_core::{IngressConfig, Kind, Policy};
 use dz_publisher_egress::{EgressPolicy, Ipv4Prefix};
 use dz_publisher_lowering::SourceId;
+use dz_publisher_metrics::ChannelLabels;
 use dz_publisher_refdata::{IdAllocation, Identity, SelectionPolicy, VenueKeys};
 use dz_venue_composition::AdapterSection;
 use serde::Deserialize;
@@ -1189,23 +1190,29 @@ impl Config {
         Document::parse(&text)?.resolve()
     }
 
-    /// Every `(feed, Channel ID)` this publisher sends on, one per enabled
-    /// block in the document's order, so the sequence, heartbeat,
-    /// last-published and manifest gauges exist from startup rather than
-    /// appearing once something has already gone wrong.
+    /// Every channel this publisher sends on, one per enabled block in the
+    /// document's order, so the sequence, heartbeat, last-published and
+    /// manifest gauges exist from startup rather than appearing once something
+    /// has already gone wrong.
     ///
     /// The feed is the specification's token, the codec's `Feed::NAME`, and it
     /// is what tells a shard's two feeds apart when they share a `Channel ID`.
-    /// Not deduplicated: each pair is a channel this process sends on.
+    /// The `Source ID` is the block's shard's, and it is what tells two engines
+    /// apart when they share one. Not deduplicated: each entry is a channel
+    /// this process sends on.
     ///
     /// The one list of them. The composed send paths are grouped by shard, and
     /// a second list read off them would be in a different order; nothing
     /// needs one.
     #[must_use]
-    pub fn channels(&self) -> Vec<(&'static str, u8)> {
+    pub fn channels(&self) -> Vec<ChannelLabels<'static>> {
         self.feeds
             .iter()
-            .map(|feed| (feed.spec.as_str(), feed.channel_id))
+            .map(|feed| ChannelLabels {
+                source_id: feed.source_id.get(),
+                feed: feed.spec.as_str(),
+                channel_id: feed.channel_id,
+            })
             .collect()
     }
 

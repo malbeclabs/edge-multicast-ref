@@ -57,6 +57,7 @@ fn a_datagram_is_finished_at_the_cap_rather_than_grown_past_it() {
         endpoint(PortRole::Mktdata),
         sink.clone(),
         Arc::clone(&metrics),
+        common::SOURCE_ID,
         ResetCount(1),
         u16::MAX,
     );
@@ -99,6 +100,7 @@ fn a_message_no_datagram_can_carry_is_refused_as_mtu_exceeded_not_truncated() {
         endpoint(PortRole::Mktdata),
         sink.clone(),
         Arc::clone(&metrics),
+        common::SOURCE_ID,
         ResetCount(1),
         HEADER as u16,
     );

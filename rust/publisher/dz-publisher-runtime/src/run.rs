@@ -525,7 +525,7 @@ fn compose_and_run(
         version,
         &PublisherMetricsConfig {
             venue: &config.venue,
-            source_id: identity.source_id.get(),
+            source_ids: &[identity.source_id.get()],
             port_roles: &config.port_roles(),
             connections: &connections,
             channels: &config.channels(),
@@ -2340,7 +2340,7 @@ mod tests {
             handed,
             &PublisherMetricsConfig {
                 venue: "test-venue",
-                source_id: 1,
+                source_ids: &[1],
                 port_roles: &[],
                 connections: &[],
                 channels: &[],
@@ -2459,10 +2459,14 @@ mod tests {
     fn metrics() -> PublisherMetrics {
         PublisherMetrics::new(&PublisherMetricsConfig {
             venue: "a-venue",
-            source_id: 1,
+            source_ids: &[1],
             port_roles: &[dz_edge_core::PortRole::Mktdata],
             connections: &["primary"],
-            channels: &[("top-of-book", 0)],
+            channels: &[dz_publisher_metrics::ChannelLabels {
+                source_id: 1,
+                feed: "top-of-book",
+                channel_id: 0,
+            }],
             ingress_message_types: &["A-B"],
         })
     }

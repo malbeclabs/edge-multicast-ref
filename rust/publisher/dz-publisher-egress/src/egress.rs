@@ -46,6 +46,10 @@ pub struct ChannelEgress<F: Feed, S: DatagramSink> {
     endpoint: EgressEndpoint,
     sink: S,
     metrics: Arc<PublisherMetrics>,
+    /// The `Source ID` this channel's shard stamps, which labels its sequence
+    /// and heartbeat series: two engines may each publish on one `Channel
+    /// ID`, and their series differ by it.
+    source_id: u16,
     sequencer: Sequencer,
     mtu: u16,
     open: HashMap<u8, Open<F>>,
@@ -111,6 +115,10 @@ impl<F: Feed, S: DatagramSink> ChannelEgress<F, S> {
     /// returned for this feed. Every channel instance registered here is
     /// numbered in it.
     ///
+    /// `source_id` is the `Source ID` of the shard this channel publishes. It
+    /// labels the sequence and heartbeat series only; nothing here writes it
+    /// on the wire.
+    ///
     /// `mtu` is a path MTU, not a cap: the builder clamps it to the mandated
     /// 1,232 bytes, so a value read from a configuration key that an operator
     /// set too high takes effect as the cap and nothing worse.
@@ -119,6 +127,7 @@ impl<F: Feed, S: DatagramSink> ChannelEgress<F, S> {
         endpoint: EgressEndpoint,
         sink: S,
         metrics: Arc<PublisherMetrics>,
+        source_id: u16,
         era: ResetCount,
         mtu: u16,
     ) -> Self {
@@ -126,6 +135,7 @@ impl<F: Feed, S: DatagramSink> ChannelEgress<F, S> {
             endpoint,
             sink,
             metrics,
+            source_id,
             sequencer: Sequencer::new(era),
             mtu,
             open: HashMap::new(),
@@ -386,6 +396,7 @@ impl<F: Feed, S: DatagramSink> ChannelEgress<F, S> {
             // heartbeat and nothing left.
             if message_type == EgressMessageType::Heartbeat && self.sink.reached_wire() {
                 egress.set_heartbeat_last_sent(
+                    self.source_id,
                     port_role,
                     F::NAME,
                     channel_id,
@@ -394,7 +405,13 @@ impl<F: Feed, S: DatagramSink> ChannelEgress<F, S> {
             }
         }
         if let Some(sequence_number) = sequence_number {
-            egress.set_sequence(port_role, F::NAME, channel_id, sequence_number);
+            egress.set_sequence(
+                self.source_id,
+                port_role,
+                F::NAME,
+                channel_id,
+                sequence_number,
+            );
         }
         Ok(())
     }

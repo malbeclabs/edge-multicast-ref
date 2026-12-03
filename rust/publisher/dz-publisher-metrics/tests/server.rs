@@ -21,7 +21,7 @@ fn http_get(addr: std::net::SocketAddr, path: &str) -> String {
 fn answers_metrics_with_a_known_name_and_404s_elsewhere() {
     let metrics = Arc::new(PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
-        source_id: 1,
+        source_ids: &[1],
         port_roles: &[],
         connections: &[],
         channels: &[],
@@ -48,7 +48,7 @@ fn answers_metrics_with_a_query_string() {
     // "the target is up but returns 404" with nothing to explain it.
     let metrics = Arc::new(PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
-        source_id: 1,
+        source_ids: &[1],
         port_roles: &[],
         connections: &[],
         channels: &[],
@@ -73,7 +73,7 @@ fn a_stalled_scraper_does_not_wedge_the_endpoint() {
     // healthy while its metrics go permanently dark.
     let metrics = Arc::new(PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
-        source_id: 1,
+        source_ids: &[1],
         port_roles: &[],
         connections: &[],
         channels: &[],

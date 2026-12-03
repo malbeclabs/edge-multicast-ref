@@ -16,10 +16,10 @@ const MARKET_BY_PRICE: &str = "market-by-price";
 fn metrics(channels: &[(&str, u8)]) -> PublisherMetrics {
     PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
-        source_id: 1,
+        source_ids: &[1],
         port_roles: &[PortRole::Mktdata, PortRole::Refdata],
         connections: &[],
-        channels,
+        channels: &labelled(channels),
         ingress_message_types: &[],
     })
 }
@@ -98,7 +98,7 @@ fn two_feeds_on_one_channel_id_are_two_sequence_series() {
 
     metrics
         .egress()
-        .set_sequence(PortRole::Mktdata, TOP_OF_BOOK, 1, 41);
+        .set_sequence(1, PortRole::Mktdata, TOP_OF_BOOK, 1, 41);
     let rendered = metrics.render();
     assert_eq!(sequence_on_one(&rendered, TOP_OF_BOOK), 41.0);
     assert_eq!(sequence_on_one(&rendered, MARKET_BY_PRICE), 0.0);
@@ -185,10 +185,10 @@ fn the_readme_rules_match_with_the_feed_label() {
     let metrics = metrics(&channels);
     metrics
         .channel()
-        .set_last_published(TOP_OF_BOOK, 1, 1_700_000_000.0);
+        .set_last_published(1, TOP_OF_BOOK, 1, 1_700_000_000.0);
     metrics
         .channel()
-        .set_last_published(MARKET_BY_PRICE, 1, 1_700_000_100.0);
+        .set_last_published(1, MARKET_BY_PRICE, 1, 1_700_000_100.0);
     let rendered = metrics.render();
     let all = samples(&rendered);
     let last_published = of(
@@ -242,4 +242,103 @@ fn the_readme_rules_match_with_the_feed_label() {
             sample.labels
         );
     }
+}
+
+/// Each README rule, evaluated for its join against an exposition from a
+/// process that stamps two `Source ID`s, returns a series.
+///
+/// There the per-channel families carry `source_id` per series and the uptime
+/// gauge carries none, so a join keyed on `source_id` matches nothing. The
+/// staleness rule keeps `source_id` in its groups, which compares a channel
+/// with the freshest channel of the same engine; the README says why.
+#[test]
+fn the_readme_rules_match_with_several_source_ids() {
+    let channel = |source_id, feed, channel_id| dz_publisher_metrics::ChannelLabels {
+        source_id,
+        feed,
+        channel_id,
+    };
+    let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
+        venue: "test-venue",
+        source_ids: &[32_768, 32_769],
+        port_roles: &[PortRole::Mktdata, PortRole::Refdata],
+        connections: &[],
+        channels: &[
+            channel(32_768, TOP_OF_BOOK, 0),
+            channel(32_768, MARKET_BY_PRICE, 0),
+            channel(32_769, TOP_OF_BOOK, 0),
+            channel(32_769, TOP_OF_BOOK, 1),
+        ],
+        ingress_message_types: &[],
+    });
+    let channel_metrics = metrics.channel();
+    channel_metrics.set_last_published(32_768, TOP_OF_BOOK, 0, 1_700_000_000.0);
+    channel_metrics.set_last_published(32_768, MARKET_BY_PRICE, 0, 1_700_000_100.0);
+    channel_metrics.set_last_published(32_769, TOP_OF_BOOK, 0, 1_700_000_200.0);
+    let rendered = metrics.render();
+    let all = samples(&rendered);
+    let last_published = of(
+        &all,
+        "dz_publisher_channel_last_published_timestamp_seconds",
+    );
+
+    let rules = readme_rules();
+    let staleness = rules
+        .iter()
+        .find(|rule| rule.contains("group_right"))
+        .expect("the relative-staleness rule");
+    let never = rules
+        .iter()
+        .find(|rule| rule.contains("dz_publisher_uptime_seconds"))
+        .expect("the never-published rule");
+
+    // One group per engine, and each live series finds its own.
+    let without = label_list(staleness, "without");
+    let ignoring = label_list(staleness, "ignoring");
+    let live: Vec<&&Sample> = last_published.iter().filter(|s| s.value > 0.0).collect();
+    let groups: BTreeSet<BTreeMap<String, String>> =
+        live.iter().map(|s| key(s, &without)).collect();
+    assert_eq!(groups.len(), 2, "one group per engine: {groups:?}");
+    for sample in &live {
+        assert!(
+            groups.contains(&key(sample, &ignoring)),
+            "{:?} matches no group under ignoring{ignoring:?}",
+            sample.labels
+        );
+    }
+
+    // Never published: the zero series finds the uptime gauge, which carries
+    // neither `feed` nor, here, `source_id`.
+    let ignoring = label_list(never, "ignoring");
+    let uptime: Vec<BTreeMap<String, String>> = of(&all, "dz_publisher_uptime_seconds")
+        .into_iter()
+        .map(|s| key(s, &ignoring))
+        .collect();
+    assert!(!uptime.is_empty(), "the uptime gauge renders:\n{rendered}");
+    let zero: Vec<&&Sample> = last_published.iter().filter(|s| s.value == 0.0).collect();
+    assert_eq!(
+        zero.len(),
+        1,
+        "engine 32769's Channel ID 1 has published nothing"
+    );
+    for sample in zero {
+        assert!(
+            uptime.contains(&key(sample, &ignoring)),
+            "{:?} matches no uptime series under ignoring{ignoring:?}",
+            sample.labels
+        );
+    }
+}
+
+/// The pairs as the per-channel families label them, under the one
+/// `Source ID` these tests configure.
+fn labelled<'a>(channels: &[(&'a str, u8)]) -> Vec<dz_publisher_metrics::ChannelLabels<'a>> {
+    channels
+        .iter()
+        .map(|&(feed, channel_id)| dz_publisher_metrics::ChannelLabels {
+            source_id: 1,
+            feed,
+            channel_id,
+        })
+        .collect()
 }

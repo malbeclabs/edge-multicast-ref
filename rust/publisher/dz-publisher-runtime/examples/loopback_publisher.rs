@@ -182,10 +182,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let clock = SystemClock::default();
     let metrics = Arc::new(PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "loopback",
-        source_id: SOURCE_ID,
+        source_ids: &[SOURCE_ID],
         port_roles: &[PortRole::Mktdata, PortRole::Refdata],
         connections: &["fixture"],
-        channels: &[(<TopOfBook as dz_edge_core::Feed>::NAME, CHANNEL_ID)],
+        channels: &[dz_publisher_metrics::ChannelLabels {
+            source_id: SOURCE_ID,
+            feed: <TopOfBook as dz_edge_core::Feed>::NAME,
+            channel_id: CHANNEL_ID,
+        }],
         ingress_message_types: &["fixture"],
     }));
 

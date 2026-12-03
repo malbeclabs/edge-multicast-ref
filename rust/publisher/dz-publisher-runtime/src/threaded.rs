@@ -1012,7 +1012,7 @@ mod tests {
     fn drain_with(events: usize) -> (Drain, mpsc::Sender<Decoded>) {
         let metrics = Arc::new(PublisherMetrics::new(&PublisherMetricsConfig {
             venue: "test-venue",
-            source_id: 41,
+            source_ids: &[41],
             port_roles: &[PortRole::Mktdata],
             connections: &[],
             channels: &[],

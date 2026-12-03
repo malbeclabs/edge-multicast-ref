@@ -125,13 +125,17 @@ fn metrics_for(feeds: &[Feed]) -> Arc<PublisherMetrics> {
             }
         }
     }
-    let channels: Vec<(&str, u8)> = feeds
+    let channels: Vec<dz_publisher_metrics::ChannelLabels<'_>> = feeds
         .iter()
-        .map(|feed| (feed.spec.as_str(), feed.channel_id))
+        .map(|feed| dz_publisher_metrics::ChannelLabels {
+            source_id: feed.source_id.get(),
+            feed: feed.spec.as_str(),
+            channel_id: feed.channel_id,
+        })
         .collect();
     Arc::new(PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "a-venue",
-        source_id: identity.source_id.get(),
+        source_ids: &[identity.source_id.get()],
         port_roles: &port_roles,
         connections: &["upstream"],
         channels: &channels,

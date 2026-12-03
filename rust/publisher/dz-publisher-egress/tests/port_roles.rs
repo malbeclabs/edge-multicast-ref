@@ -35,6 +35,7 @@ fn egress(
         EgressEndpoint::new(port_role, doc_source(), 13_000),
         sink.clone(),
         Arc::clone(&metrics),
+        common::SOURCE_ID,
         ResetCount(1),
         MTU,
     );

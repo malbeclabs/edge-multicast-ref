@@ -19,10 +19,14 @@ use dz_publisher_runtime::MetricsObserver;
 fn metrics() -> Arc<PublisherMetrics> {
     Arc::new(PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "a-venue",
-        source_id: harness::SOURCE_ID,
+        source_ids: &[harness::SOURCE_ID],
         port_roles: &[dz_edge_core::PortRole::Mktdata],
         connections: &["upstream"],
-        channels: &[("top-of-book", harness::CHANNEL_ID)],
+        channels: &[dz_publisher_metrics::ChannelLabels {
+            source_id: harness::SOURCE_ID,
+            feed: "top-of-book",
+            channel_id: harness::CHANNEL_ID,
+        }],
         ingress_message_types: &["quote"],
     }))
 }

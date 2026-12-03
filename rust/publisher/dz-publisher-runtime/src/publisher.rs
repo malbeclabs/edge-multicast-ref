@@ -216,6 +216,19 @@ impl ShardFeeds {
         self.market_by_price.as_mut()
     }
 
+    /// The `Source ID` this shard stamps, read off a send path as
+    /// [`name`](Self::name) is.
+    ///
+    /// Both send paths carry the same one: every block of one shard states the
+    /// same `source_id`, which the document check refuses otherwise.
+    #[must_use]
+    pub fn source_id(&self) -> SourceId {
+        self.top_of_book()
+            .map(FeedPipeline::source_id)
+            .or_else(|| self.market_by_price().map(FeedPipeline::source_id))
+            .expect("a shard has a send path; see `new`")
+    }
+
     /// The `Channel ID`s this shard publishes on: one per block it carries.
     ///
     /// A shard carrying both specifications is two channel instances over one
@@ -383,6 +396,12 @@ impl Feeds {
     #[must_use]
     pub fn shard_name(&self, shard: usize) -> Option<&str> {
         self.shard(shard).map(ShardFeeds::name)
+    }
+
+    /// The `Source ID` of the shard at an index. `None` past the last shard.
+    #[must_use]
+    pub fn source_id_on(&self, shard: usize) -> Option<SourceId> {
+        self.shard(shard).map(ShardFeeds::source_id)
     }
 
     /// One shard's top-of-book send path, or `None` if this publisher carries
@@ -1715,10 +1734,16 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             // to every channel it would report N times what any subscriber will
             // ever receive a message for.
             let on_shard = self.refdata.published_on(name).unwrap_or(0);
+            // The shard's own `Source ID`: two engines may each publish on one
+            // `Channel ID`, and each writes its own series.
+            let Some(source_id) = self.feeds.source_id_on(shard) else {
+                continue;
+            };
+            let source_id = source_id.get();
             for channel_id in self.feeds.channel_ids_on(shard) {
-                refdata.set_manifest_seq(channel_id, u64::from(manifest_seq));
-                refdata.set_manifest_valid(channel_id, valid);
-                refdata.set_instruments_current(channel_id, on_shard);
+                refdata.set_manifest_seq(source_id, channel_id, u64::from(manifest_seq));
+                refdata.set_manifest_valid(source_id, channel_id, valid);
+                refdata.set_instruments_current(source_id, channel_id, on_shard);
             }
         }
         self.metrics.book().set_instruments_published(published);
@@ -1762,6 +1787,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// the crate documentation.
     fn published(
         &mut self,
+        source_id: SourceId,
         feed: &'static str,
         channel_id: u8,
         reached_wire: bool,
@@ -1779,9 +1805,12 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         // the outage is bounded by `MAX_ROUTE_DOWN` and not by an `idle_guard`
         // set shorter than it; the channel's freshness is not.
         if reached_wire {
-            self.metrics
-                .channel()
-                .set_last_published(feed, channel_id, unix_seconds);
+            self.metrics.channel().set_last_published(
+                source_id.get(),
+                feed,
+                channel_id,
+                unix_seconds,
+            );
         }
     }
 
@@ -1891,10 +1920,17 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
                 }
                 false
             });
-        for (feed, channel_id, reached_wire, sent_mono_ns, sent_unix_ns) in
+        for (source_id, feed, channel_id, reached_wire, sent_mono_ns, sent_unix_ns) in
             [depth, top].into_iter().flatten()
         {
-            self.published(feed, channel_id, reached_wire, sent_mono_ns, sent_unix_ns);
+            self.published(
+                source_id,
+                feed,
+                channel_id,
+                reached_wire,
+                sent_mono_ns,
+                sent_unix_ns,
+            );
         }
     }
 }
@@ -1907,7 +1943,8 @@ fn settle<F: EmittedFeed>(
     pipeline: &mut FeedPipeline<F>,
     metrics: &PublisherMetrics,
     timestamp_kind: Option<TimestampKind>,
-) -> Option<(&'static str, u8, bool, u64, u64)> {
+) -> Option<(SourceId, &'static str, u8, bool, u64, u64)> {
+    let source_id = pipeline.source_id();
     let feed = pipeline.feed();
     let channel_id = pipeline.channel_id();
     let reached_wire = !pipeline.mktdata_route_down();
@@ -1920,7 +1957,14 @@ fn settle<F: EmittedFeed>(
     pipeline
         .take_live_sent()
         .map(|(sent_mono_ns, sent_unix_ns)| {
-            (feed, channel_id, reached_wire, sent_mono_ns, sent_unix_ns)
+            (
+                source_id,
+                feed,
+                channel_id,
+                reached_wire,
+                sent_mono_ns,
+                sent_unix_ns,
+            )
         })
 }
 
@@ -2158,7 +2202,7 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
                     self.unroutable += 1;
                     return;
                 };
-                let feed = pipeline.feed();
+                let (source_id, feed) = (pipeline.source_id(), pipeline.feed());
                 let channel_id = pipeline.channel_id();
                 let sent = timed(&self.metrics, EgressMessageType::InstrumentReset, || {
                     pipeline.send_instrument_reset(&reset, now_mono, now_unix)
@@ -2169,7 +2213,14 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
                     // snapshot owed for a reset no subscriber saw would arrive
                     // with an anchor nobody is waiting for.
                     self.owed.push((instrument, reset.new_anchor_seq));
-                    self.published(feed, channel_id, reached_wire, now_mono, now_unix);
+                    self.published(
+                        source_id,
+                        feed,
+                        channel_id,
+                        reached_wire,
+                        now_mono,
+                        now_unix,
+                    );
                 }
             }
             Err(error) => self.refusals.record(error, &self.metrics),
@@ -2255,7 +2306,7 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
                             self.unroutable += 1;
                             return;
                         };
-                        let feed = pipeline.feed();
+                        let (source_id, feed) = (pipeline.source_id(), pipeline.feed());
                         let channel_id = pipeline.channel_id();
                         let sent = timed(&self.metrics, EgressMessageType::Quote, || {
                             pipeline.send_quote(&quote, now_mono, now_unix)
@@ -2271,7 +2322,14 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
                         }
                         let reached_wire = !pipeline.mktdata_route_down();
                         if sent.is_ok() {
-                            self.published(feed, channel_id, reached_wire, now_mono, now_unix);
+                            self.published(
+                                source_id,
+                                feed,
+                                channel_id,
+                                reached_wire,
+                                now_mono,
+                                now_unix,
+                            );
                             let arrival = self.arrival(source_ts_ns, kind).filter(|_| reached_wire);
                             if let Some(arrival) = arrival {
                                 observe_arrival_latency(
@@ -2339,7 +2397,7 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
                             if let Some(pipeline) =
                                 shard.and_then(|shard| self.feeds.top_of_book_on_mut(shard))
                             {
-                                let feed = pipeline.feed();
+                                let (source_id, feed) = (pipeline.source_id(), pipeline.feed());
                                 let channel_id = pipeline.channel_id();
                                 let sent = pipeline.send_trade(&trade, now_mono, now_unix);
                                 if pipeline.packs_live() {
@@ -2358,8 +2416,12 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
                                         pipeline.packed_arrival(arrival);
                                     }
                                 } else if sent.is_ok() {
-                                    reached =
-                                        Some((feed, channel_id, !pipeline.mktdata_route_down()));
+                                    reached = Some((
+                                        source_id,
+                                        feed,
+                                        channel_id,
+                                        !pipeline.mktdata_route_down(),
+                                    ));
                                 }
                             }
                             if let Some(pipeline) =
@@ -2379,8 +2441,15 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
                             // Never packed on top-of-book: decided at once.
                             self.trade_outcomes.insert(token, false);
                         }
-                        if let Some((feed, channel_id, reached_wire)) = reached {
-                            self.published(feed, channel_id, reached_wire, now_mono, now_unix);
+                        if let Some((source_id, feed, channel_id, reached_wire)) = reached {
+                            self.published(
+                                source_id,
+                                feed,
+                                channel_id,
+                                reached_wire,
+                                now_mono,
+                                now_unix,
+                            );
                         }
                         self.settle_live(shard);
                     }

@@ -54,6 +54,17 @@
 //! - `not_carried_by_feed` and `malformed_message` on the normative
 //!   `dz_publisher_egress_errors_total{port_role,reason}` - see
 //!   [`EgressErrorReason`].
+//! - `source_id` per series on the six per-channel families, and on no other,
+//!   in a process that stamps more than one `Source ID`. The playbook states
+//!   `source_id` constant on every series, which a process publishing two
+//!   matching engines cannot honor; see [`PublisherMetricsConfig::source_ids`].
+//!
+//! # `source_id` on a new family
+//!
+//! A new `dz_publisher_*` family that is per channel declares `source_id` as a
+//! variable label and is set with its channel's `Source ID`. Every other new
+//! family takes the process's constant labels, which carry `source_id` only
+//! when the process stamps one.
 //!
 //! # Venue-specific metrics
 //!
@@ -98,6 +109,16 @@ pub use metrics::{
 pub use server::{serve, MetricsServer};
 pub use venue_registry::VenueRegistry;
 
+/// One `[[feed]]` block's channel, as the per-channel families label it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChannelLabels<'a> {
+    /// The `Source ID` the block's shard stamps.
+    pub source_id: u16,
+    /// The codec's `Feed::NAME`.
+    pub feed: &'a str,
+    pub channel_id: u8,
+}
+
 /// What one publisher process operates: the identity that labels every
 /// series, and the sets that make its label values knowable at startup.
 ///
@@ -108,9 +129,18 @@ pub struct PublisherMetricsConfig<'a> {
     /// The venue this publisher sources from. Applied as a constant label
     /// to every series, normative and venue-specific alike.
     pub venue: &'a str,
-    /// This publisher's source identifier, applied as a constant label
-    /// alongside `venue`.
-    pub source_id: u16,
+    /// Every distinct `Source ID` this process stamps. One entry: `source_id`
+    /// is a constant label on every series, as before. More than one: it
+    /// labels the per-channel families per series and nothing else.
+    ///
+    /// The six per-channel families are the sequence, heartbeat and
+    /// last-published gauges and the three reference-data gauges keyed by
+    /// `Channel ID`. Every other family counts one upstream stream and one set
+    /// of sockets for every engine at once, so in a process with several IDs
+    /// no single `Source ID` describes it, and it carries none. A dashboard
+    /// selecting `{source_id="7"}` there matches nothing for this process;
+    /// select by `venue` and the scrape target.
+    pub source_ids: &'a [u16],
     /// Exactly the port roles this publisher operates. Passing a role it
     /// does not operate asserts a channel that does not exist.
     pub port_roles: &'a [PortRole],
@@ -122,14 +152,16 @@ pub struct PublisherMetricsConfig<'a> {
     /// metric most exists for. Leaving this empty leaves that alert unable
     /// to fire until the first successful connection.
     pub connections: &'a [&'a str],
-    /// Every `(feed, Channel ID)` this publisher sends on, so the sequence,
-    /// heartbeat, manifest and last-published gauges exist from startup.
+    /// One entry per `[[feed]]` block. Pre-creates the sequence, heartbeat and
+    /// last-published series per entry, and the reference-data gauges once per
+    /// distinct `(source_id, channel_id)`.
     ///
     /// The feed is the specification's name, the codec's `Feed::NAME`
     /// (`top-of-book`, `market-by-price`). A shard's two feeds may share a
-    /// Channel ID, and each is a channel instance of its own, so one pair per
-    /// feed the publisher sends.
-    pub channels: &'a [(&'a str, u8)],
+    /// Channel ID, and each is a channel instance of its own, so one entry per
+    /// feed the publisher sends. Two engines may each publish on one Channel
+    /// ID, and their entries differ by `source_id`.
+    pub channels: &'a [ChannelLabels<'a>],
     /// The upstream source's own message-type names that this publisher
     /// counts individually on `dz_publisher_ingress_messages_total`.
     ///
@@ -144,9 +176,11 @@ pub struct PublisherMetricsConfig<'a> {
 
 /// The complete normative metric set for one publisher process.
 ///
-/// Every series this type exposes carries `venue` and `source_id` as
-/// constant labels, applied once here rather than threaded through every
-/// call site - there is no path to a metric that omits them.
+/// Every series this type exposes carries `venue` as a constant label, and
+/// `source_id` either as a constant label (one `Source ID` in the process) or
+/// per series on the six per-channel families (several), applied once here
+/// rather than threaded through every call site - there is no path to a
+/// metric that omits them.
 pub struct PublisherMetrics {
     registry: Registry,
     ingress: IngressMetrics,
@@ -163,9 +197,10 @@ pub struct PublisherMetrics {
 impl PublisherMetrics {
     /// Builds the full normative metric set for one publisher process.
     ///
-    /// `venue` and `source_id` are applied as constant labels to every
-    /// series this crate exposes, both the normative set and anything
-    /// registered through [`Self::venue_registry`].
+    /// `venue` is applied as a constant label to every series this crate
+    /// exposes, both the normative set and anything registered through
+    /// [`Self::venue_registry`]. `source_id` is applied as
+    /// [`PublisherMetricsConfig::source_ids`] says.
     ///
     /// Every family whose label values the config makes knowable is
     /// pre-created here, so it renders at 0 from startup rather than
@@ -181,7 +216,15 @@ impl PublisherMetrics {
     #[must_use]
     pub fn new(config: &PublisherMetricsConfig<'_>) -> Self {
         let registry = Registry::new();
-        let labels = opts::const_labels(config.venue, config.source_id);
+        let labels = opts::process_labels(config.venue, config.source_ids);
+        let channel_labels = opts::channel_labels(config.venue);
+        let source_ids = labels::SourceIdLabels::new(
+            config
+                .source_ids
+                .iter()
+                .copied()
+                .chain(config.channels.iter().map(|channel| channel.source_id)),
+        );
 
         let ingress = IngressMetrics::new(
             &registry,
@@ -191,16 +234,35 @@ impl PublisherMetrics {
         );
         let lowering = LoweringMetrics::new(&registry, &labels);
         let book = BookMetrics::new(&registry, &labels);
-        // The reference-data gauges are keyed on Channel ID alone: the
+        // The reference-data gauges are keyed on `(Source ID, Channel ID)`: the
         // published set behind one ID is one shard's, whichever feed carries it,
-        // so they are pre-created once per distinct ID. The sequence, heartbeat
-        // and last-published gauges carry `feed` and are pre-created per pair.
-        let mut channel_ids: Vec<u8> = config.channels.iter().map(|&(_, id)| id).collect();
-        channel_ids.sort_unstable();
-        channel_ids.dedup();
-        let refdata = RefdataMetrics::new(&registry, &labels, &channel_ids, config.port_roles);
-        let egress = EgressMetrics::new(&registry, &labels, config.port_roles, config.channels);
-        let channel = ChannelMetrics::new(&registry, &labels, config.channels);
+        // so they are pre-created once per distinct pair. The sequence,
+        // heartbeat and last-published gauges carry `feed` and are pre-created
+        // per block.
+        let mut refdata_channels: Vec<(u16, u8)> = config
+            .channels
+            .iter()
+            .map(|channel| (channel.source_id, channel.channel_id))
+            .collect();
+        refdata_channels.sort_unstable();
+        refdata_channels.dedup();
+        let refdata = RefdataMetrics::new(
+            &registry,
+            &labels,
+            &channel_labels,
+            &refdata_channels,
+            config.port_roles,
+            source_ids.clone(),
+        );
+        let egress = EgressMetrics::new(
+            &registry,
+            &labels,
+            &channel_labels,
+            config.port_roles,
+            config.channels,
+            source_ids.clone(),
+        );
+        let channel = ChannelMetrics::new(&registry, &channel_labels, config.channels, source_ids);
         let latency = LatencyMetrics::new(&registry, &labels);
         let process = ProcessMetrics::new(&registry, &labels);
 

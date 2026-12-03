@@ -4,14 +4,20 @@ use dz_edge_core::PortRole;
 use prometheus::{GaugeVec, HistogramVec, IntCounterVec, IntGaugeVec, Registry};
 
 use crate::buckets::{messages_per_datagram_buckets, QUOTES_PER_DATAGRAM, TRADES_PER_DATAGRAM};
-use crate::labels::{channel_id_label, EgressErrorReason, EgressMessageType};
+use crate::labels::{channel_id_label, EgressErrorReason, EgressMessageType, SourceIdLabels};
 use crate::opts::{histogram_opts, opts};
+use crate::ChannelLabels;
 
 /// Metrics for the path from the publisher onto the wire.
 ///
 /// Every series here carries `port_role`. The two roles a channel may use
 /// (`mktdata`/`refdata` and `snapshot`) are separate channel instances with
 /// independent sequence series; do not aggregate across them.
+///
+/// The sequence and heartbeat gauges are per channel and carry `source_id`
+/// per series; the five port-role families sum every channel's traffic and
+/// carry it only as the process's constant label, when there is one. See
+/// [`PublisherMetricsConfig::source_ids`](crate::PublisherMetricsConfig::source_ids).
 pub struct EgressMetrics {
     datagrams_total: IntCounterVec,
     messages_total: IntCounterVec,
@@ -20,6 +26,7 @@ pub struct EgressMetrics {
     sequence_current: IntGaugeVec,
     heartbeat_last_sent_timestamp_seconds: GaugeVec,
     messages_per_datagram: HistogramVec,
+    source_ids: SourceIdLabels,
 }
 
 impl EgressMetrics {
@@ -31,8 +38,10 @@ impl EgressMetrics {
     pub(crate) fn new(
         registry: &Registry,
         labels: &HashMap<String, String>,
+        channel_labels: &HashMap<String, String>,
         port_roles: &[PortRole],
-        channels: &[(&str, u8)],
+        channels: &[ChannelLabels<'_>],
+        source_ids: SourceIdLabels,
     ) -> Self {
         let datagrams_total = IntCounterVec::new(
             opts(
@@ -118,20 +127,21 @@ impl EgressMetrics {
                  mktdata/refdata role and the snapshot role are separate channel instances with \
                  independent sequence series, and so are a shard's two feeds when they share a \
                  Channel ID; do not aggregate across them.",
-                labels,
+                channel_labels,
             ),
-            &["port_role", "feed", "channel_id"],
+            &["source_id", "port_role", "feed", "channel_id"],
         )
         .expect("static metric definition");
         registry
             .register(Box::new(sequence_current.clone()))
             .expect("static metric registration");
         for port_role in port_roles {
-            for &(feed, channel_id) in channels {
+            for channel in channels {
                 sequence_current.with_label_values(&[
+                    &*source_ids.get(channel.source_id),
                     port_role.as_str(),
-                    feed,
-                    channel_id_label(channel_id),
+                    channel.feed,
+                    channel_id_label(channel.channel_id),
                 ]);
             }
         }
@@ -144,9 +154,9 @@ impl EgressMetrics {
                  enough to have sent one, for example `and on() dz_publisher_uptime_seconds > 60`; \
                  without that, `time() - this` is an age of decades from startup until the first \
                  heartbeat.",
-                labels,
+                channel_labels,
             ),
-            &["port_role", "feed", "channel_id"],
+            &["source_id", "port_role", "feed", "channel_id"],
         )
         .expect("static metric definition");
         registry
@@ -161,11 +171,12 @@ impl EgressMetrics {
             if !EgressMessageType::Heartbeat.is_valid_on(*port_role) {
                 continue;
             }
-            for &(feed, channel_id) in channels {
+            for channel in channels {
                 heartbeat_last_sent_timestamp_seconds.with_label_values(&[
+                    &*source_ids.get(channel.source_id),
                     port_role.as_str(),
-                    feed,
-                    channel_id_label(channel_id),
+                    channel.feed,
+                    channel_id_label(channel.channel_id),
                 ]);
             }
         }
@@ -207,6 +218,7 @@ impl EgressMetrics {
             sequence_current,
             heartbeat_last_sent_timestamp_seconds,
             messages_per_datagram,
+            source_ids,
         }
     }
 
@@ -239,7 +251,11 @@ impl EgressMetrics {
     }
 
     /// Sets the current outbound sequence number for `port_role`, `feed` and
-    /// Channel ID.
+    /// Channel ID, under the `Source ID` that channel stamps.
+    ///
+    /// `source_id` is the channel's, first because it is the outermost key: two
+    /// matching engines may each publish on one `Channel ID`, and each is a
+    /// channel instance with a sequence series of its own.
     ///
     /// `feed` is the codec's `Feed::NAME`. It is a label because a shard's two
     /// feeds may share a Channel ID, and each is a channel instance with a
@@ -250,14 +266,26 @@ impl EgressMetrics {
     /// done once, by the crate that owns the contract, rather than as an
     /// `as i64` at every call site. A publisher would have to send 9.2
     /// quintillion datagrams on one channel instance to reach the clamp.
-    pub fn set_sequence(&self, port_role: PortRole, feed: &str, channel_id: u8, seq: u64) {
+    pub fn set_sequence(
+        &self,
+        source_id: u16,
+        port_role: PortRole,
+        feed: &str,
+        channel_id: u8,
+        seq: u64,
+    ) {
         self.sequence_current
-            .with_label_values(&[port_role.as_str(), feed, channel_id_label(channel_id)])
+            .with_label_values(&[
+                &*self.source_ids.get(source_id),
+                port_role.as_str(),
+                feed,
+                channel_id_label(channel_id),
+            ])
             .set(i64::try_from(seq).unwrap_or(i64::MAX));
     }
 
     /// Sets the Unix timestamp the last heartbeat was sent, for `port_role`,
-    /// `feed` and Channel ID.
+    /// `feed` and Channel ID, under the `Source ID` that channel stamps.
     ///
     /// Carries `port_role` like every other series here: a channel instance
     /// is keyed on the destination port, so once a Channel ID heartbeats on
@@ -265,13 +293,19 @@ impl EgressMetrics {
     /// the staler port's age behind the fresher one.
     pub fn set_heartbeat_last_sent(
         &self,
+        source_id: u16,
         port_role: PortRole,
         feed: &str,
         channel_id: u8,
         unix_seconds: f64,
     ) {
         self.heartbeat_last_sent_timestamp_seconds
-            .with_label_values(&[port_role.as_str(), feed, channel_id_label(channel_id)])
+            .with_label_values(&[
+                &*self.source_ids.get(source_id),
+                port_role.as_str(),
+                feed,
+                channel_id_label(channel_id),
+            ])
             .set(unix_seconds);
     }
 

@@ -280,7 +280,7 @@ impl EventSink for Applied {
 fn metrics() -> Arc<PublisherMetrics> {
     Arc::new(PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
-        source_id: 41,
+        source_ids: &[41],
         port_roles: &[PortRole::Mktdata],
         connections: &["a", "b"],
         channels: &[],

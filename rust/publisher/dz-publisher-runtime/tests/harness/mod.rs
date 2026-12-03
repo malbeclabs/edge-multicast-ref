@@ -33,7 +33,7 @@ use dz_edge_mbp::{MarketByPrice, MAGIC_MBP};
 use dz_edge_tob::{TopOfBook, MAGIC_TOB};
 use dz_publisher_egress::{DatagramSink, EgressEndpoint, FailureScope, SinkError, Tee};
 use dz_publisher_lowering::SourceId;
-use dz_publisher_metrics::{PublisherMetrics, PublisherMetricsConfig};
+use dz_publisher_metrics::{ChannelLabels, PublisherMetrics, PublisherMetricsConfig};
 use dz_publisher_refdata::{
     CycleSchedule, MemoryStore, Registry, RegistryConfig, SelectionPolicy, ShardConfig,
 };
@@ -663,14 +663,18 @@ fn harness_inner(configured: &[Feed], break_writes: bool) -> Harness {
             }
         }
     }
-    let channels: Vec<(&str, u8)> = configured
+    let channels: Vec<ChannelLabels<'_>> = configured
         .iter()
-        .map(|feed| (feed.spec.as_str(), feed.channel_id))
+        .map(|feed| ChannelLabels {
+            source_id: feed.source_id.get(),
+            feed: feed.spec.as_str(),
+            channel_id: feed.channel_id,
+        })
         .collect();
 
     let metrics = Arc::new(PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "a-venue",
-        source_id: identity.source_id.get(),
+        source_ids: &[identity.source_id.get()],
         port_roles: &port_roles,
         connections: &["upstream"],
         channels: &channels,
