@@ -631,6 +631,61 @@ pub fn harness_two_shards_with_rotation(cycle: Duration) -> Harness {
     harness_inner(&configured, false)
 }
 
+/// The four blocks of [`two_source_id_blocks`], as structs: two engines, each
+/// with Top-of-Book and Market-by-Price on `Channel ID` 0, `engine-a` on 32768
+/// and `engine-b` on 32769, on two groups and ten distinct ports.
+#[must_use]
+pub fn two_source_id_feeds() -> Vec<Feed> {
+    let engine_a = ShardName::new(ENGINE_A).expect("one lowercase path component");
+    let engine_b = ShardName::new(ENGINE_B).expect("one lowercase path component");
+    let a = SourceId::new(ENGINE_A_SOURCE_ID).expect("in the private range");
+    let b = SourceId::new(ENGINE_B_SOURCE_ID).expect("in the private range");
+    vec![
+        Feed {
+            shard: engine_a.clone(),
+            channel_id: ENGINE_CHANNEL_ID,
+            source_id: a,
+            mktdata_port: ENGINE_A_MKTDATA_PORT,
+            refdata_port: ENGINE_A_REFDATA_PORT,
+            ..feed()
+        },
+        Feed {
+            shard: engine_a,
+            channel_id: ENGINE_CHANNEL_ID,
+            source_id: a,
+            mktdata_port: ENGINE_A_DEPTH_MKTDATA_PORT,
+            refdata_port: ENGINE_A_DEPTH_REFDATA_PORT,
+            snapshot_port: Some(ENGINE_A_DEPTH_SNAPSHOT_PORT),
+            ..depth_feed()
+        },
+        Feed {
+            shard: engine_b.clone(),
+            channel_id: ENGINE_CHANNEL_ID,
+            source_id: b,
+            group: ENGINE_B_GROUP,
+            mktdata_port: ENGINE_B_MKTDATA_PORT,
+            refdata_port: ENGINE_B_REFDATA_PORT,
+            ..feed()
+        },
+        Feed {
+            shard: engine_b,
+            channel_id: ENGINE_CHANNEL_ID,
+            source_id: b,
+            group: ENGINE_B_GROUP,
+            mktdata_port: ENGINE_B_DEPTH_MKTDATA_PORT,
+            refdata_port: ENGINE_B_DEPTH_REFDATA_PORT,
+            snapshot_port: Some(ENGINE_B_DEPTH_SNAPSHOT_PORT),
+            ..depth_feed()
+        },
+    ]
+}
+
+/// A publisher carrying two matching engines on `Channel ID` 0.
+#[must_use]
+pub fn harness_two_source_ids() -> Harness {
+    harness_inner(&two_source_id_feeds(), false)
+}
+
 /// The same as [`harness`], over a state directory whose writes fail.
 ///
 /// Stated rather than arranged: a full or read-only directory is a behaviour a
