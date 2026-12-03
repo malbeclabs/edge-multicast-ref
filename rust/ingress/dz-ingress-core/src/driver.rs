@@ -97,6 +97,72 @@ pub struct UpstreamQueue {
 /// obligation is written down where an implementor reads it.
 pub const UPSTREAM_POLL: Duration = Duration::from_secs(5);
 
+/// The longest one driver handles payloads that were ready without waiting
+/// before it lets the rest of its task run.
+///
+/// # Why a driver yields at all
+///
+/// A driver whose receive is ready on its first poll handles the payload and
+/// receives again, and never returns `Pending`. A socket rarely stays ready
+/// for long; a file the publisher is behind on stays ready until it catches
+/// up. In the inline model every driver and the tick are polled from one task,
+/// so while one driver drains a backlog nothing else in that task runs: no
+/// heartbeat, no manifest, no snapshot, and no payload from another input. So
+/// a driver ends its turn after this much steady time, or after
+/// [`TURN_PAYLOADS`] payloads, whichever comes first, wakes itself and returns
+/// `Pending` once.
+///
+/// # The bound it gives, and why this value
+///
+/// A runtime that checks its tick before every driver's turn starts the tick
+/// body within this budget plus one `on_payload` call of the moment it is due,
+/// however many inputs are ready. One millisecond is a tenth of the runtime's
+/// 10 ms tick, so a backlog moves the tick's start by at most a tenth of its
+/// period, and it costs the backlog about that much of its drain rate. The
+/// yield itself is a task wake and one pass of the runtime's loop, a few
+/// microseconds.
+///
+/// The check reads the steady clock the driver already reads after every
+/// payload, and runs only between payloads: one payload is never cut short,
+/// so a payload that costs more than this costs what it costs.
+pub const TURN_BUDGET: Duration = Duration::from_millis(1);
+
+/// The most payloads one driver handles in a turn, whatever the clock says.
+///
+/// It binds only when payloads are cheap: at about a microsecond each, 256
+/// take a quarter of [`TURN_BUDGET`]. Its job is a turn that ends where the
+/// clock does not move between payloads, which is every test clock in this
+/// workspace. A count alone would bound nothing in time, because the cost of
+/// one payload is the adapter's: one line of a file can carry thousands of
+/// rows.
+pub const TURN_PAYLOADS: usize = 256;
+
+/// `Pending` once, having woken its own waker, then `Ready`.
+///
+/// How a driver ends its turn. Hand-rolled rather than `tokio::task::yield_now`
+/// because this crate names no runtime in its default build (see
+/// [`crate::clock`]), and a self-wake behaves the same under any executor.
+#[derive(Default)]
+struct YieldOnce {
+    yielded: bool,
+}
+
+impl std::future::Future for YieldOnce {
+    type Output = ();
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<Self::Output> {
+        if std::mem::replace(&mut self.yielded, true) {
+            Poll::Ready(())
+        } else {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+}
+
 /// One queued message, owned, because the adapter's borrow of it ended when
 /// `on_connected` returned.
 #[derive(Debug)]
@@ -337,6 +403,14 @@ enum Stop {
 ///   [`EventSink::payload_scope`](dz_adapter_core::EventSink::payload_scope)
 ///   around the `on_payload` call and withdraws it afterwards, because it holds
 ///   the stamp and the adapter is not asked to carry one. See [`PayloadSink`].
+/// - **A turn ends after [`TURN_BUDGET`] or [`TURN_PAYLOADS`], and the driver
+///   yields.** While its input stays ready, [`run`](Self::run)'s future
+///   returns `Pending` having woken itself, then carries on when polled
+///   again. Without it, an input that stays ready holds the whole task, and in
+///   the inline model the tick that sends heartbeats and snapshots runs in
+///   that task. The turn starts again whenever the driver waits on its input,
+///   because waiting already let the task run. An executor driving this must
+///   poll again after a self-wake, as any executor does.
 pub struct Driver<'a> {
     input: &'a mut dyn Input,
     adapter: &'a mut dyn Adapter,
@@ -566,6 +640,10 @@ impl<'a> Driver<'a> {
         // adapter held at logon, and asking again immediately would invite a
         // second copy of it.
         let mut last_upstream_ns = last_payload_ns;
+        // This turn: when it started, and how many payloads it has handled.
+        // See `TURN_BUDGET`.
+        let mut turn_started_ns = last_payload_ns;
+        let mut turn_payloads: usize = 0;
         loop {
             // Recomputed every time round, because the budget is what is left
             // of the guard and not the whole of it: a connection answering a
@@ -583,7 +661,12 @@ impl<'a> Driver<'a> {
                     Poll::Ready(received) => received,
                     Poll::Pending => {
                         events.drained();
-                        recv.await
+                        let received = recv.await;
+                        // The wait let the task run, so a new turn starts
+                        // with this receive.
+                        turn_started_ns = self.clock.steady_ns();
+                        turn_payloads = 0;
+                        received
                     }
                 }
             };
@@ -617,6 +700,7 @@ impl<'a> Driver<'a> {
                         }
                     }
                     delivered = true;
+                    turn_payloads += 1;
                     last_payload_ns = self.clock.steady_ns();
                 }
                 // The socket is alive and the subscription may not be. Nothing
@@ -682,6 +766,19 @@ impl<'a> Driver<'a> {
                             .saturating_add(self.clock.steady_ns().saturating_sub(now_ns));
                     }
                 }
+            }
+
+            // The end of a turn. Here, after the payload's borrow has ended,
+            // and on the reading already taken above. Not `drained`: the
+            // input is not empty, it is only taking its turn.
+            if Duration::from_nanos(now_ns.saturating_sub(turn_started_ns)) >= TURN_BUDGET
+                || turn_payloads >= TURN_PAYLOADS
+            {
+                YieldOnce::default().await;
+                // From when the driver runs again, so the time the rest of
+                // the task took is not charged to the next turn.
+                turn_started_ns = self.clock.steady_ns();
+                turn_payloads = 0;
             }
         }
     }

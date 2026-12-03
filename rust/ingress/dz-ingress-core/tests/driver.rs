@@ -11,15 +11,18 @@
 //! - The clock is a [`TestClock`], which records what it was asked to wait for
 //!   and advances itself instead of waiting. So a backoff sequence is a `Vec`
 //!   to compare against, and a 30-second ceiling costs the suite nothing.
-//! - [`block_on`] **panics on `Poll::Pending`**. Every future in this suite is
-//!   therefore proven, by running, to be one that never waits on anything
-//!   outside the process: no timer, no socket, no other task. Add an await on
-//!   something real and this suite fails rather than hanging in CI.
+//! - [`block_on`] **panics on a `Poll::Pending` nothing woke**. Every future
+//!   in this suite is therefore proven, by running, to be one that never waits
+//!   on anything outside the process: no timer, no socket, no other task. Add
+//!   an await on something real and this suite fails rather than hanging in
+//!   CI. A `Pending` the future woke itself for is the driver ending its turn,
+//!   and is polled again.
 
 use std::collections::VecDeque;
 use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use dz_adapter_core::{
@@ -28,7 +31,7 @@ use dz_adapter_core::{
 };
 use dz_ingress_core::{
     BackoffPolicy, BoxFuture, Clock, ConnectFailureReason, Driver, IngressError, IngressObserver,
-    Input, Policy, Received, UpstreamMessage, UPSTREAM_POLL,
+    Input, Policy, Received, UpstreamMessage, TURN_BUDGET, TURN_PAYLOADS, UPSTREAM_POLL,
 };
 
 const CONNECTION: ConnectionId = ConnectionId::new("mktdata");
@@ -52,24 +55,55 @@ const VENUE_TS_NS: u64 = RECV_A - 250_000;
 // Running a future without a runtime
 // ---------------------------------------------------------------------------
 
+/// Counts the wakes of the future it is handed to.
+///
+/// There is no reactor and no second task, so the only thing that can wake a
+/// future here is the future itself: a driver ending its turn.
+#[derive(Default)]
+struct Wakes(AtomicUsize);
+
+impl Wake for Wakes {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Wakes {
+    /// How many wakes there have been so far.
+    fn count(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
 /// Polls a future to completion, refusing to wait.
 ///
 /// The refusal is the point. This crate is meant to name no runtime, and the
 /// driver is meant to await nothing but the clock and the transport it was
-/// handed. A `Pending` here means one of those two claims has stopped being
-/// true, and it is better to be told that by a panic than by a suite that hangs
-/// on a machine with no network.
+/// handed. A `Pending` that nothing woke means one of those two claims has
+/// stopped being true, and it is better to be told that by a panic than by a
+/// suite that hangs on a machine with no network.
+///
+/// A `Pending` the future woke itself for is polled again: that is the driver
+/// ending a turn (see `TURN_BUDGET`), and an executor answers it by polling.
 fn block_on<F: Future>(future: F) -> F::Output {
-    // A waker that does nothing, because nothing here has anything to wake:
-    // there is no reactor and no second task.
-    let mut context = Context::from_waker(Waker::noop());
+    let wakes = Arc::new(Wakes::default());
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut context = Context::from_waker(&waker);
     let mut future = Box::pin(future);
-    match future.as_mut().poll(&mut context) {
-        Poll::Ready(output) => output,
-        Poll::Pending => panic!(
-            "a future in this suite waited on something outside the process; \
-             the driver may only await the clock and the transport it was given"
-        ),
+    loop {
+        let before = wakes.count();
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(output) => return output,
+            Poll::Pending if wakes.count() > before => {}
+            Poll::Pending => panic!(
+                "a future in this suite waited on something outside the process; \
+                 the driver may only await the clock and the transport it was given"
+            ),
+        }
     }
 }
 
@@ -2175,4 +2209,115 @@ fn a_driver_handed_a_sink_that_is_send_is_a_future_that_is_send() {
     );
     let sink: &mut dyn EventSink = &mut events;
     let _ = block_on(driver.run(sink));
+}
+
+// ---------------------------------------------------------------------------
+// The turn
+// ---------------------------------------------------------------------------
+
+/// An adapter each of whose payloads costs a stated amount of the test
+/// clock's time, and which counts what it was handed where the test can read
+/// it while the driver still holds the adapter.
+struct Costly {
+    clock: Arc<TestClock>,
+    cost: Duration,
+    handled: Arc<AtomicUsize>,
+}
+
+impl Adapter for Costly {
+    fn message_types(&self) -> &[&'static str] {
+        &["quote"]
+    }
+
+    fn poll_listings(&mut self, _out: &mut dyn ListingSink) {}
+
+    fn on_payload(
+        &mut self,
+        _payload: &Payload<'_>,
+        _out: &mut dyn EventSink,
+    ) -> Result<(), ParseError> {
+        self.handled.fetch_add(1, Ordering::SeqCst);
+        self.clock.advance(self.cost);
+        Ok(())
+    }
+}
+
+/// How many payloads each poll of `run` handled, over a connection of
+/// `payloads` payloads that are all ready, each costing `cost`. The last entry
+/// is the poll that returned `Ready`.
+///
+/// Polled by hand rather than through [`block_on`], so each `Pending` is seen
+/// and checked to be one the driver woke itself for.
+fn turns(cost: Duration, payloads: usize) -> Vec<usize> {
+    let clock = TestClock::new();
+    let observer = TestObserver::default();
+    let mut reads: Vec<Read> = (0..payloads).map(|_| Read::Payload(b"one")).collect();
+    reads.push(Read::Fatal);
+    let mut input = ScriptedInput::new(
+        CONNECTION,
+        Arc::clone(&clock),
+        vec![Connection::live(reads)],
+    );
+    let handled = Arc::new(AtomicUsize::new(0));
+    let mut adapter = Costly {
+        clock: Arc::clone(&clock),
+        cost,
+        handled: Arc::clone(&handled),
+    };
+    let mut events = RecordingEvents::default();
+    let mut driver = Driver::new(
+        &mut input,
+        &mut adapter,
+        clock.as_ref(),
+        &observer,
+        policy(),
+    );
+    let wakes = Arc::new(Wakes::default());
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut context = Context::from_waker(&waker);
+    let mut run = Box::pin(driver.run(&mut events));
+    let mut turns = Vec::new();
+    let mut seen = 0;
+    loop {
+        let before = wakes.count();
+        let polled = run.as_mut().poll(&mut context);
+        let now = handled.load(Ordering::SeqCst);
+        turns.push(now - seen);
+        seen = now;
+        match polled {
+            Poll::Ready(_) => return turns,
+            Poll::Pending => assert_eq!(
+                wakes.count(),
+                before + 1,
+                "a turn ended without the driver waking itself, which no executor would poll again"
+            ),
+        }
+    }
+}
+
+#[test]
+fn an_input_that_stays_ready_ends_its_turn_on_the_clock_and_on_the_count() {
+    // (a) Each payload costs 200 µs of the driver's clock, so the turn ends on
+    // the clock: after five payloads, one millisecond, every time.
+    let cost = Duration::from_micros(200);
+    let on_the_clock = turns(cost, 1_000);
+    let per_turn = usize::try_from(TURN_BUDGET.as_nanos() / cost.as_nanos()).expect("small");
+    assert_eq!(per_turn, 5);
+    let (last, ended) = on_the_clock.split_last().expect("at least one poll");
+    assert!(
+        ended.iter().all(|&handled| handled == per_turn),
+        "every turn should end after {per_turn} payloads: {on_the_clock:?}"
+    );
+    assert_eq!(ended.len() * per_turn + last, 1_000);
+
+    // (b) A clock that never moves, as every test clock here: the turn ends on
+    // the count instead.
+    let on_the_count = turns(Duration::ZERO, 1_000);
+    let (last, ended) = on_the_count.split_last().expect("at least one poll");
+    assert_eq!(
+        ended,
+        vec![TURN_PAYLOADS; 1_000 / TURN_PAYLOADS],
+        "every turn should end after {TURN_PAYLOADS} payloads"
+    );
+    assert_eq!(*last, 1_000 % TURN_PAYLOADS);
 }
