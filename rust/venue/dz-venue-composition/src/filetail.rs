@@ -76,13 +76,13 @@ pub fn open(cx: &AdapterContext<'_>) -> Result<FileTailInputs, AdapterInitError>
     let mut inputs: Vec<Box<dyn Input>> = Vec::new();
     let mut stats = Vec::new();
     let mut paths: Vec<(ConnectionId, String)> = Vec::new();
-    for source in cx
+    for block in cx
         .sources()
         .iter()
-        .filter(|source| source.kind == Kind::FileTail)
+        .filter(|block| block.kind == Kind::FileTail)
     {
-        let name = source.connection;
-        let config: FileTailConfig = source
+        let name = block.connection;
+        let config: FileTailConfig = block
             .upstream
             .clone()
             .try_into()

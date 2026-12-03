@@ -74,6 +74,12 @@
 //!   manifest resolved a different major would otherwise hit the opaque
 //!   `expected Box<dyn Collector>, found Box<dyn Collector>`.
 //!
+//! - **The file-tail inputs, behind the `filetail` feature.** `filetail`
+//!   builds every `ingress = "filetail"` block's input from the document,
+//!   because such a block has no keys of the venue's. Behind a feature, off by
+//!   default, because a transport is linked exactly when its crate is, and a
+//!   publisher that tails no files must not link this one.
+//!
 //! # What is deliberately not here
 //!
 //! The egress and the transmitters, the era store, and the reference-data
