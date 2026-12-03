@@ -2605,26 +2605,41 @@ mod replay_tests {
         assert_eq!(super::lock(&replayed.clock.cursor).passed_over_total, 3);
     }
 
-    /// **Every close is delivered before the process ends.** The run returns
-    /// the consistency guard only after both closing `on_disconnected` calls.
+    /// **Every close is delivered before the process ends.** `b` ends for good
+    /// mid-window, so its driver asks to reconnect long before the recording
+    /// is spent. Its connect waits for every step to be taken, so `a`'s later
+    /// payload and its closing `on_disconnected` reach the adapter before the
+    /// run returns the consistency guard.
     #[tokio::test(start_paused = true)]
     async fn every_close_is_delivered_before_the_process_ends() {
-        let replayed = replay(interleaved(), Logs::default()).await;
+        let recording = recording(
+            &[A, B],
+            vec![
+                message("a", 0, b"a0"),
+                message("b", 1, b"b1"),
+                disconnected("b", 2, DisconnectReason::Timeout),
+                message("a", TICK + 5, b"a2"),
+            ],
+        );
+        let replayed = replay(recording, Logs::default()).await;
         assert!(
             matches!(replayed.exit, Exit::ConsistencyGuard(_)),
             "{:?}",
             replayed.exit
         );
-        let closes: Vec<&String> = replayed
+        let calls: Vec<&String> = replayed
             .log
             .iter()
-            .filter(|l| l.starts_with("on_disconnected"))
+            .filter(|l| l.starts_with("on_disconnected") || l.starts_with("on_payload"))
             .collect();
         assert_eq!(
-            closes,
+            calls,
             [
+                "on_payload a 0 a0",
+                "on_payload b 1 b1",
+                "on_disconnected b timeout",
+                "on_payload a 10000005 a2",
                 "on_disconnected a remote_close",
-                "on_disconnected b remote_close"
             ]
         );
     }
