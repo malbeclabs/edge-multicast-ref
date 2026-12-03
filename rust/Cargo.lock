@@ -455,6 +455,7 @@ dependencies = [
  "dz-publisher-lowering",
  "dz-publisher-metrics",
  "dz-publisher-refdata",
+ "dz-recorder-upstream",
  "dz-venue-composition",
  "serde",
  "tempfile",

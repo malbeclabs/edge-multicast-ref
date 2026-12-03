@@ -50,12 +50,27 @@
 //! on; this reads files in name order and calls that the order. It is a
 //! development and validation vehicle, and the doc on
 //! [`ReplayInput::open`] says what it assumes.
+//!
+//! # A recording of several connections
+//!
+//! [`Recording`] is the other shape: one upstream object, the format the
+//! recorder writes, holding every connection's payloads with their receive
+//! stamps and the connects and disconnects between them. [`Recording::steps`]
+//! is the single statement of the order a recording replays in.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use dz_adapter_core::{ConnectionId, DisconnectReason};
-use dz_ingress_core::{BoxFuture, IngressError, Input, Received, UpstreamMessage};
+use dz_adapter_core::{
+    ConnectionId, DisconnectReason, RecordedTicks, RECORDED_TICK_TAIL, TICK_INTERVAL,
+};
+use dz_ingress_core::{BoxFuture, IngressError, Input, Received, StampSource, UpstreamMessage};
+use dz_recorder_upstream::{
+    RecvTsKindLabel, UpstreamConnection, UpstreamFormatError, UpstreamObjectReader, UpstreamRecord,
+};
+use thiserror::Error;
 
 /// One recorded upstream payload.
 struct Recorded {
@@ -260,6 +275,555 @@ impl Input for ReplayInput {
     }
 }
 
+/// The four bytes at the front of a zstd frame.
+///
+/// The recorder publishes objects compressed by default, and this crate does
+/// not link `zstd`, so a compressed object is refused by its magic with an
+/// error that says how to decompress it, rather than as "not an upstream
+/// object", which would send an operator looking for the wrong file.
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+
+/// Why a recording cannot be replayed.
+///
+/// Each message reads after "the replay recording `<path>` cannot be used: ",
+/// and says what to change.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum ReplayError {
+    /// The file could not be read: missing, unreadable, or not a regular
+    /// file.
+    #[error("it cannot be read: {source}")]
+    Read {
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// The file is a zstd frame, as the recorder publishes objects by default.
+    #[error("it is zstd-compressed; decompress it with `zstd -d` first")]
+    Compressed,
+
+    /// The file is not an upstream object this build can read.
+    #[error("it is not an upstream object this build can read: {source}")]
+    Format {
+        #[source]
+        source: UpstreamFormatError,
+    },
+
+    /// The object's connections and the document's are different sets.
+    ///
+    /// A recorded connection the document does not declare has no
+    /// `ConnectionId` to replay under, and a declared one the object lacks
+    /// would replay as a connection that never came up, which reads exactly
+    /// like an upstream that is down. Both sides are named, sorted, as
+    /// `StartupError::SourcesDisagree` names them.
+    #[error(
+        "the object's connections and the document's are different sets: recorded \
+         {recorded}; declared {declared}; declare one `[[source]]` block per recorded \
+         connection, under the name the recording uses"
+    )]
+    ConnectionsDisagree { recorded: String, declared: String },
+
+    /// A `connected` record on a connection that is already up.
+    #[error(
+        "record {record} says `{connection}` connected while it was already up; \
+         the object was written by a recorder that lost track of the connection, \
+         so cut the window before this record"
+    )]
+    ConnectedTwice { connection: String, record: u64 },
+
+    /// A message or a `disconnected` record on a connection that is down.
+    #[error(
+        "record {record} is on `{connection}` while it is disconnected; \
+         the object was written by a recorder that lost track of the connection, \
+         so cut the window before this record"
+    )]
+    RecordWhileDisconnected { connection: String, record: u64 },
+
+    /// The object holds no message, as an empty fixture directory is refused.
+    #[error("it holds no message to replay; record a window with traffic in it")]
+    NoPayload,
+}
+
+/// One step of a recording's replay, in [`Recording::steps`] order.
+///
+/// Every stamp is the recorded receive stamp, in nanoseconds since the Unix
+/// epoch, so a replay's time is the recording's and not this host's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// `connection` comes up.
+    Connected {
+        connection: ConnectionId,
+        at_ns: u64,
+    },
+    /// `connection` delivers the payload [`Recording::payload`] holds at
+    /// index `payload`.
+    Payload {
+        connection: ConnectionId,
+        at_ns: u64,
+        payload: usize,
+    },
+    /// `connection` ends, for `reason`.
+    Disconnected {
+        connection: ConnectionId,
+        at_ns: u64,
+        reason: DisconnectReason,
+    },
+    /// The runtime's tick, at a recorded time from
+    /// [`RecordedTicks`](dz_adapter_core::RecordedTicks).
+    Tick { at_ns: u64 },
+}
+
+impl Step {
+    /// The step's stamp.
+    #[must_use]
+    pub const fn at_ns(&self) -> u64 {
+        match *self {
+            Self::Connected { at_ns, .. }
+            | Self::Payload { at_ns, .. }
+            | Self::Disconnected { at_ns, .. }
+            | Self::Tick { at_ns } => at_ns,
+        }
+    }
+}
+
+/// An upstream object read and checked against the declared connections,
+/// ready to replay.
+///
+/// **The order is a pure function of the object and the declared names**, so
+/// one recording gives the adapter one sequence of calls on every run. The
+/// steps, in order:
+///
+/// 1. **Opening connects.** A `Connected` at the object's smallest stamp for
+///    every connection that starts the window up, in declared order. A
+///    connection starts up unless its first record is `connected`.
+/// 2. **Recorded steps, merged.** Each connection's records keep their
+///    recorded order. At each step, the head with the smallest stamp goes
+///    next; between equal stamps, the record earlier in the object goes next.
+///    A global sort on stamp is not used: when a connection's stamps go
+///    backwards (a wall-clock step, or a kernel stamp on a socket read late),
+///    a sort reorders that connection's payloads, which its transport never
+///    did, and a book built from them is corrupt. For an object written in
+///    yield order with stamps that never decrease, the merge is record order.
+/// 3. **Ticks.** The `Tick` steps come from one
+///    [`RecordedTicks`](dz_adapter_core::RecordedTicks), the one definition
+///    of when an offline run ticks, started at the smallest stamp and fed
+///    each recorded step's stamp in merged order. So ticks fall at
+///    `t_first + k * TICK_INTERVAL`, a tick at exactly a step's stamp comes
+///    before that step, and ticks never go backwards. After the last recorded
+///    step, the ticks through the largest stamp plus
+///    [`RECORDED_TICK_TAIL`](dz_adapter_core::RECORDED_TICK_TAIL) follow, so a
+///    unit an adapter held at the end of the recording is released. Ticks are
+///    produced as they are asked for, not stored: an hour of silence is
+///    360,000 of them.
+/// 4. **Closing ends.** A `Disconnected` with reason `remote_close` at the
+///    largest stamp for every connection still up after its last record, in
+///    declared order, after the tail.
+pub struct Recording {
+    /// The declared connections, in declared order.
+    connections: Vec<ConnectionId>,
+    /// Each declared connection's stamp source, as the object's header states
+    /// it.
+    stamp_sources: Vec<StampSource>,
+    /// Each declared connection's payload count.
+    payload_counts: Vec<usize>,
+    /// Every message's bytes, in object order. [`Step::Payload`] indexes this.
+    payloads: Vec<Vec<u8>>,
+    /// Declared indices of the connections up at the window's start.
+    opening: Vec<usize>,
+    /// The recorded steps, merged, without ticks.
+    recorded: Vec<Step>,
+    /// Declared indices of the connections still up after their last record.
+    closing: Vec<usize>,
+    first_ns: u64,
+    last_ns: u64,
+}
+
+impl Recording {
+    /// Read and check an upstream object against the declared connections.
+    ///
+    /// The whole file is read at once. A replay needs every connection's head
+    /// to merge, and a window is what one segment holds.
+    ///
+    /// # Errors
+    ///
+    /// [`ReplayError`]: the file cannot be read or is compressed, it is not an
+    /// upstream object, or it fails a check [`from_records`](Self::from_records)
+    /// makes.
+    pub fn open(path: &Path, declared: &[ConnectionId]) -> Result<Self, ReplayError> {
+        let bytes = std::fs::read(path).map_err(|source| ReplayError::Read { source })?;
+        if bytes.starts_with(&ZSTD_MAGIC) {
+            return Err(ReplayError::Compressed);
+        }
+        let format = |source| ReplayError::Format { source };
+        let mut reader =
+            UpstreamObjectReader::open(path.display().to_string(), &bytes[..]).map_err(format)?;
+        let mut builder = Builder::new(reader.connections(), declared)?;
+        while let Some(record) = reader.next_record().map_err(format)? {
+            builder.push(record)?;
+        }
+        builder.finish()
+    }
+
+    /// The same from records already in memory, for tests.
+    ///
+    /// # Errors
+    ///
+    /// [`ReplayError::ConnectionsDisagree`] when the header's names and the
+    /// declared names are different sets; [`ReplayError::ConnectedTwice`] and
+    /// [`ReplayError::RecordWhileDisconnected`] when a record contradicts its
+    /// connection's state, naming its 0-based position;
+    /// [`ReplayError::NoPayload`] when there is no message.
+    pub fn from_records<'a>(
+        header: &[UpstreamConnection],
+        records: impl IntoIterator<Item = UpstreamRecord<'a>>,
+        declared: &[ConnectionId],
+    ) -> Result<Self, ReplayError> {
+        let mut builder = Builder::new(header, declared)?;
+        for record in records {
+            builder.push(record)?;
+        }
+        builder.finish()
+    }
+
+    /// The steps, ticks included, in replay order.
+    #[must_use]
+    pub fn steps(&self) -> Steps<'_> {
+        let mut ticks = RecordedTicks::new(TICK_INTERVAL);
+        // Started at the smallest stamp, so ticks fall at `t_first + k *
+        // TICK_INTERVAL` even when the first merged step is later than it:
+        // a connection whose stamps go backwards holds its smallest stamp
+        // behind a larger head. The first call yields nothing.
+        let _ = ticks.up_to(self.first_ns).count();
+        Steps {
+            recording: self,
+            phase: Phase::Opening(0),
+            ticks,
+        }
+    }
+
+    /// The declared connections, in declared order.
+    #[must_use]
+    pub fn connections(&self) -> &[ConnectionId] {
+        &self.connections
+    }
+
+    /// The bytes of the payload a [`Step::Payload`] names.
+    ///
+    /// # Panics
+    ///
+    /// When `index` is not one a step of this recording named.
+    #[must_use]
+    pub fn payload(&self, index: usize) -> &[u8] {
+        &self.payloads[index]
+    }
+
+    /// How many payloads `connection` delivers, or `None` for a connection
+    /// this recording does not declare.
+    #[must_use]
+    pub fn payload_count(&self, connection: ConnectionId) -> Option<usize> {
+        let index = self.connections.iter().position(|c| *c == connection)?;
+        Some(self.payload_counts[index])
+    }
+
+    /// How `connection`'s payloads were stamped, as the object's header
+    /// states it, or `None` for a connection this recording does not declare.
+    #[must_use]
+    pub fn stamp_source(&self, connection: ConnectionId) -> Option<StampSource> {
+        let index = self.connections.iter().position(|c| *c == connection)?;
+        Some(self.stamp_sources[index])
+    }
+
+    /// The smallest and the largest stamp in the object.
+    #[must_use]
+    pub const fn window(&self) -> (u64, u64) {
+        (self.first_ns, self.last_ns)
+    }
+}
+
+/// The steps of a [`Recording`], in replay order. See [`Recording`] for the
+/// order.
+pub struct Steps<'a> {
+    recording: &'a Recording,
+    phase: Phase,
+    ticks: RecordedTicks,
+}
+
+/// Where a [`Steps`] stands.
+#[derive(Debug, Clone, Copy)]
+enum Phase {
+    /// The next opening connect to hand out.
+    Opening(usize),
+    /// The next recorded step, with the ticks due before it handed out first.
+    Recorded(usize),
+    /// The ticks after the last recorded step.
+    Tail,
+    /// The next closing disconnect to hand out.
+    Closing(usize),
+}
+
+impl Iterator for Steps<'_> {
+    type Item = Step;
+
+    fn next(&mut self) -> Option<Step> {
+        let recording = self.recording;
+        loop {
+            match self.phase {
+                Phase::Opening(i) => match recording.opening.get(i) {
+                    Some(&index) => {
+                        self.phase = Phase::Opening(i + 1);
+                        return Some(Step::Connected {
+                            connection: recording.connections[index],
+                            at_ns: recording.first_ns,
+                        });
+                    }
+                    None => self.phase = Phase::Recorded(0),
+                },
+                Phase::Recorded(i) => match recording.recorded.get(i) {
+                    Some(step) => {
+                        // One tick at a time: a tick `up_to` has not yet
+                        // yielded is still owed, so asking again for the same
+                        // stamp yields the next one, and the step goes when
+                        // none is left.
+                        if let Some(at_ns) = self.ticks.up_to(step.at_ns()).next() {
+                            return Some(Step::Tick { at_ns });
+                        }
+                        self.phase = Phase::Recorded(i + 1);
+                        return Some(*step);
+                    }
+                    None => self.phase = Phase::Tail,
+                },
+                Phase::Tail => match self.ticks.tail(RECORDED_TICK_TAIL).next() {
+                    Some(at_ns) => return Some(Step::Tick { at_ns }),
+                    None => self.phase = Phase::Closing(0),
+                },
+                Phase::Closing(i) => {
+                    let &index = recording.closing.get(i)?;
+                    self.phase = Phase::Closing(i + 1);
+                    return Some(Step::Disconnected {
+                        connection: recording.connections[index],
+                        at_ns: recording.last_ns,
+                        reason: DisconnectReason::RemoteClose,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Whether a connection is up, as the records read so far say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    /// No record yet. The first one decides how the window starts.
+    Unseen,
+    Up,
+    Down,
+}
+
+/// A [`Recording`] being read, one record at a time.
+///
+/// One record at a time because the object reader lends each record from its
+/// own buffer, so the records of an object on disk are never all alive at
+/// once.
+struct Builder<'d> {
+    declared: &'d [ConnectionId],
+    /// The header's names, for a record naming a connection the header does
+    /// not hold.
+    recorded_names: Vec<String>,
+    stamp_sources: Vec<StampSource>,
+    state: Vec<State>,
+    starts_up: Vec<bool>,
+    payload_counts: Vec<usize>,
+    /// Each declared connection's records, as positions in `records`.
+    per_connection: Vec<Vec<usize>>,
+    /// Every record, as the step it becomes, in object order.
+    records: Vec<Step>,
+    payloads: Vec<Vec<u8>>,
+    first_ns: u64,
+    last_ns: u64,
+}
+
+impl<'d> Builder<'d> {
+    /// Resolve the header's names against the declared set, which must be the
+    /// same set.
+    fn new(
+        header: &[UpstreamConnection],
+        declared: &'d [ConnectionId],
+    ) -> Result<Self, ReplayError> {
+        let recorded_names: Vec<String> = header.iter().map(|c| c.name.clone()).collect();
+        let mut recorded: Vec<&str> = recorded_names.iter().map(String::as_str).collect();
+        let mut wanted: Vec<&str> = declared.iter().map(|c| c.as_str()).collect();
+        recorded.sort_unstable();
+        wanted.sort_unstable();
+        if recorded != wanted {
+            return Err(ReplayError::ConnectionsDisagree {
+                recorded: recorded.join(", "),
+                declared: wanted.join(", "),
+            });
+        }
+        let stamp_sources = declared
+            .iter()
+            .map(|id| {
+                let entry = header
+                    .iter()
+                    .find(|c| c.name == id.as_str())
+                    .expect("the two sets are equal");
+                match entry.recv_ts_kind {
+                    RecvTsKindLabel::KernelSoftware => StampSource::Kernel,
+                    RecvTsKindLabel::ApplicationFallback => StampSource::Read,
+                }
+            })
+            .collect();
+        let n = declared.len();
+        Ok(Self {
+            declared,
+            recorded_names,
+            stamp_sources,
+            state: vec![State::Unseen; n],
+            starts_up: vec![true; n],
+            payload_counts: vec![0; n],
+            per_connection: vec![Vec::new(); n],
+            records: Vec::new(),
+            payloads: Vec::new(),
+            first_ns: u64::MAX,
+            last_ns: 0,
+        })
+    }
+
+    /// The declared index of the connection a record names.
+    fn resolve(&self, name: &str) -> Result<usize, ReplayError> {
+        if let Some(index) = self.declared.iter().position(|c| c.as_str() == name) {
+            return Ok(index);
+        }
+        // Only through `from_records`: a reader resolves every record against
+        // its own header, which already equals the declared set.
+        let mut recorded: Vec<&str> = self.recorded_names.iter().map(String::as_str).collect();
+        recorded.push(name);
+        recorded.sort_unstable();
+        recorded.dedup();
+        let mut declared: Vec<&str> = self.declared.iter().map(|c| c.as_str()).collect();
+        declared.sort_unstable();
+        Err(ReplayError::ConnectionsDisagree {
+            recorded: recorded.join(", "),
+            declared: declared.join(", "),
+        })
+    }
+
+    fn push(&mut self, record: UpstreamRecord<'_>) -> Result<(), ReplayError> {
+        let position = self.records.len();
+        let name = match record {
+            UpstreamRecord::Message(message) => message.connection,
+            UpstreamRecord::Connected { connection, .. }
+            | UpstreamRecord::Disconnected { connection, .. } => connection,
+        };
+        let index = self.resolve(name)?;
+        let connection = self.declared[index];
+        let step = match record {
+            UpstreamRecord::Message(message) => {
+                self.payloads.push(message.bytes.to_vec());
+                self.payload_counts[index] += 1;
+                Step::Payload {
+                    connection,
+                    at_ns: message.recv_ts_ns,
+                    payload: self.payloads.len() - 1,
+                }
+            }
+            UpstreamRecord::Connected { recv_ts_ns, .. } => Step::Connected {
+                connection,
+                at_ns: recv_ts_ns,
+            },
+            UpstreamRecord::Disconnected {
+                recv_ts_ns, reason, ..
+            } => Step::Disconnected {
+                connection,
+                at_ns: recv_ts_ns,
+                reason,
+            },
+        };
+        let record = position as u64;
+
+        if self.state[index] == State::Unseen {
+            let starts_up = !matches!(step, Step::Connected { .. });
+            self.starts_up[index] = starts_up;
+            self.state[index] = if starts_up { State::Up } else { State::Down };
+        }
+        self.state[index] = match (self.state[index], step) {
+            (State::Up, Step::Connected { .. }) => {
+                return Err(ReplayError::ConnectedTwice {
+                    connection: name.to_owned(),
+                    record,
+                })
+            }
+            (State::Down, Step::Payload { .. } | Step::Disconnected { .. }) => {
+                return Err(ReplayError::RecordWhileDisconnected {
+                    connection: name.to_owned(),
+                    record,
+                })
+            }
+            (_, Step::Connected { .. }) => State::Up,
+            (_, Step::Disconnected { .. }) => State::Down,
+            (state, _) => state,
+        };
+
+        self.first_ns = self.first_ns.min(step.at_ns());
+        self.last_ns = self.last_ns.max(step.at_ns());
+        self.per_connection[index].push(position);
+        self.records.push(step);
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Recording, ReplayError> {
+        if self.payloads.is_empty() {
+            return Err(ReplayError::NoPayload);
+        }
+        let recorded = merge(&self.records, &self.per_connection);
+        let opening = (0..self.declared.len())
+            .filter(|&i| self.starts_up[i])
+            .collect();
+        // A connection with no records never left `Unseen`: it is up for the
+        // whole window and delivers nothing, so it closes like any other.
+        let closing = (0..self.declared.len())
+            .filter(|&i| self.state[i] != State::Down)
+            .collect();
+        Ok(Recording {
+            connections: self.declared.to_vec(),
+            stamp_sources: self.stamp_sources,
+            payload_counts: self.payload_counts,
+            payloads: self.payloads,
+            opening,
+            recorded,
+            closing,
+            first_ns: self.first_ns,
+            last_ns: self.last_ns,
+        })
+    }
+}
+
+/// The recorded steps, merged: each connection in its own record order, the
+/// head with the smallest stamp next, and between equal stamps the record
+/// earlier in the object.
+///
+/// A heap of each connection's head, keyed on `(stamp, position)`. The
+/// position makes the key unique, so the order is total and the same on every
+/// run.
+fn merge(records: &[Step], per_connection: &[Vec<usize>]) -> Vec<Step> {
+    let head = |connection: usize, at: usize| {
+        per_connection[connection]
+            .get(at)
+            .map(|&position| Reverse((records[position].at_ns(), position, connection, at)))
+    };
+    let mut heads: BinaryHeap<_> = (0..per_connection.len())
+        .filter_map(|connection| head(connection, 0))
+        .collect();
+    let mut merged = Vec::with_capacity(records.len());
+    while let Some(Reverse((_, position, connection, at))) = heads.pop() {
+        merged.push(records[position]);
+        if let Some(next) = head(connection, at + 1) {
+            heads.push(next);
+        }
+    }
+    merged
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ReplayInput, SETTLE};
@@ -356,5 +920,565 @@ mod tests {
         let (mut input, _recording) = open(2);
         input.connect(SETTLE).await.expect("the first connect");
         assert_eq!(input.remaining(), 2);
+    }
+}
+
+#[cfg(test)]
+mod recording_tests {
+    use super::{Recording, ReplayError, Step};
+    use dz_adapter_core::{ConnectionId, DisconnectReason, RECORDED_TICK_TAIL, TICK_INTERVAL};
+    use dz_recorder_upstream::{
+        RecvTsKindLabel, UpstreamConnection, UpstreamRecord, UpstreamSegmentWriter,
+    };
+
+    const A: ConnectionId = ConnectionId::new("a");
+    const B: ConnectionId = ConnectionId::new("b");
+    const C: ConnectionId = ConnectionId::new("c");
+
+    /// A receive stamp in the range a recorder writes.
+    const T0: u64 = 1_700_000_000_000_000_000;
+    const TICK: u64 = TICK_INTERVAL.as_nanos() as u64;
+    const TAIL: u64 = RECORDED_TICK_TAIL.as_nanos() as u64;
+
+    fn header(names: &[&str]) -> Vec<UpstreamConnection> {
+        names
+            .iter()
+            .map(|name| UpstreamConnection {
+                name: (*name).to_owned(),
+                recv_ts_kind: RecvTsKindLabel::KernelSoftware,
+            })
+            .collect()
+    }
+
+    fn message(
+        connection: &'static str,
+        recv_ts_ns: u64,
+        bytes: &'static [u8],
+    ) -> UpstreamRecord<'static> {
+        UpstreamRecord::Message(dz_recorder_upstream::UpstreamMessage {
+            connection,
+            recv_ts_kind: RecvTsKindLabel::KernelSoftware.kind(),
+            recv_ts_ns,
+            bytes,
+        })
+    }
+
+    fn connected(connection: &'static str, recv_ts_ns: u64) -> UpstreamRecord<'static> {
+        UpstreamRecord::Connected {
+            connection,
+            recv_ts_ns,
+        }
+    }
+
+    fn disconnected(
+        connection: &'static str,
+        recv_ts_ns: u64,
+        reason: DisconnectReason,
+    ) -> UpstreamRecord<'static> {
+        UpstreamRecord::Disconnected {
+            connection,
+            recv_ts_ns,
+            reason,
+        }
+    }
+
+    fn recording(
+        names: &[&str],
+        records: Vec<UpstreamRecord<'static>>,
+        declared: &[ConnectionId],
+    ) -> Recording {
+        Recording::from_records(&header(names), records, declared).expect("a valid recording")
+    }
+
+    fn refusal(
+        names: &[&str],
+        records: Vec<UpstreamRecord<'static>>,
+        declared: &[ConnectionId],
+    ) -> ReplayError {
+        match Recording::from_records(&header(names), records, declared) {
+            Ok(_) => panic!("the recording was accepted"),
+            Err(error) => error,
+        }
+    }
+
+    /// Every step that is not a tick.
+    fn without_ticks(recording: &Recording) -> Vec<Step> {
+        recording
+            .steps()
+            .filter(|step| !matches!(step, Step::Tick { .. }))
+            .collect()
+    }
+
+    /// A payload step, and the bytes it names, so a test can say which record
+    /// it is.
+    fn payloads(recording: &Recording) -> Vec<(ConnectionId, u64, &[u8])> {
+        recording
+            .steps()
+            .filter_map(|step| match step {
+                Step::Payload {
+                    connection,
+                    at_ns,
+                    payload,
+                } => Some((connection, at_ns, recording.payload(payload))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// **Records written connection by connection come out in stamp order.**
+    ///
+    /// A tool that writes an object from several captures may write all of one
+    /// connection, then the next. The replay interleaves them by stamp. The
+    /// header lists the connections in another order than the document, and
+    /// the opening and closing steps follow the document's.
+    #[test]
+    fn three_connections_interleave_by_stamp() {
+        let recording = recording(
+            &["c", "b", "a"],
+            vec![
+                message("a", T0 + 1, b"a1"),
+                message("a", T0 + 4, b"a4"),
+                message("a", T0 + 7, b"a7"),
+                message("b", T0 + 2, b"b2"),
+                message("b", T0 + 5, b"b5"),
+                message("b", T0 + 8, b"b8"),
+                message("c", T0 + 3, b"c3"),
+                message("c", T0 + 6, b"c6"),
+                message("c", T0 + 9, b"c9"),
+            ],
+            &[A, B, C],
+        );
+
+        assert_eq!(
+            payloads(&recording),
+            vec![
+                (A, T0 + 1, &b"a1"[..]),
+                (B, T0 + 2, b"b2"),
+                (C, T0 + 3, b"c3"),
+                (A, T0 + 4, b"a4"),
+                (B, T0 + 5, b"b5"),
+                (C, T0 + 6, b"c6"),
+                (A, T0 + 7, b"a7"),
+                (B, T0 + 8, b"b8"),
+                (C, T0 + 9, b"c9"),
+            ]
+        );
+        let steps = without_ticks(&recording);
+        assert_eq!(
+            steps[..3],
+            [
+                Step::Connected {
+                    connection: A,
+                    at_ns: T0 + 1
+                },
+                Step::Connected {
+                    connection: B,
+                    at_ns: T0 + 1
+                },
+                Step::Connected {
+                    connection: C,
+                    at_ns: T0 + 1
+                },
+            ],
+            "the opening connects are at the smallest stamp, in the document's order"
+        );
+        assert_eq!(
+            steps[steps.len() - 3..],
+            [A, B, C].map(|connection| Step::Disconnected {
+                connection,
+                at_ns: T0 + 9,
+                reason: DisconnectReason::RemoteClose,
+            }),
+            "the closing ends are at the largest stamp, in the document's order"
+        );
+        assert_eq!(recording.payload_count(B), Some(3));
+        assert_eq!(recording.window(), (T0 + 1, T0 + 9));
+    }
+
+    /// **Between equal stamps, the record earlier in the object goes first**,
+    /// whatever order the document declares the connections in.
+    #[test]
+    fn a_tie_goes_to_the_earlier_record() {
+        let recording = recording(
+            &["a", "b"],
+            vec![message("b", T0, b"b"), message("a", T0, b"a")],
+            &[A, B],
+        );
+        assert_eq!(
+            payloads(&recording),
+            vec![(B, T0, &b"b"[..]), (A, T0, b"a")]
+        );
+    }
+
+    /// **A connection whose stamps go backwards keeps its own order.**
+    ///
+    /// `a`'s head is 100 until it is taken, so `b`@95 goes first, then `a`'s
+    /// two in their recorded order. A sort on stamp would put `a`@90 ahead of
+    /// `a`@100, which `a`'s transport never did.
+    #[test]
+    fn a_stamp_that_goes_back_keeps_its_connection_order() {
+        let recording = recording(
+            &["a", "b"],
+            vec![
+                message("a", T0 + 100, b"a100"),
+                message("a", T0 + 90, b"a90"),
+                message("b", T0 + 95, b"b95"),
+            ],
+            &[A, B],
+        );
+        assert_eq!(
+            payloads(&recording),
+            vec![
+                (B, T0 + 95, &b"b95"[..]),
+                (A, T0 + 100, b"a100"),
+                (A, T0 + 90, b"a90"),
+            ]
+        );
+        assert_eq!(recording.window(), (T0 + 90, T0 + 100));
+    }
+
+    /// **The ticks are `RecordedTicks`'s**: a tick at exactly a payload's
+    /// stamp comes before it, every tick between two payloads is a step, and
+    /// after the last one the tail runs through the largest stamp plus
+    /// `RECORDED_TICK_TAIL`, before the closing disconnect.
+    #[test]
+    fn a_tick_at_a_payloads_stamp_comes_before_it() {
+        let recording = recording(
+            &["a"],
+            vec![
+                message("a", T0, b"0"),
+                message("a", T0 + TICK, b"1"),
+                message("a", T0 + 3 * TICK, b"3"),
+            ],
+            &[A],
+        );
+        let payload = |at_ns, payload| Step::Payload {
+            connection: A,
+            at_ns,
+            payload,
+        };
+        let tick = |at_ns| Step::Tick { at_ns };
+
+        let mut expected = vec![
+            Step::Connected {
+                connection: A,
+                at_ns: T0,
+            },
+            payload(T0, 0),
+            tick(T0 + TICK),
+            payload(T0 + TICK, 1),
+            tick(T0 + 2 * TICK),
+            tick(T0 + 3 * TICK),
+            payload(T0 + 3 * TICK, 2),
+        ];
+        let last = T0 + 3 * TICK;
+        let mut at = last + TICK;
+        while at <= last + TAIL {
+            expected.push(tick(at));
+            at += TICK;
+        }
+        expected.push(Step::Disconnected {
+            connection: A,
+            at_ns: last,
+            reason: DisconnectReason::RemoteClose,
+        });
+
+        assert_eq!(recording.steps().collect::<Vec<_>>(), expected);
+    }
+
+    /// **An object written in yield order with stamps that never decrease
+    /// replays in record order.** The merge is a statement about objects that
+    /// were not written that way, and changes nothing for those that were.
+    #[test]
+    fn a_yield_order_object_replays_in_record_order() {
+        let records = vec![
+            message("b", T0, b"0"),
+            message("a", T0, b"1"),
+            message("a", T0 + 2, b"2"),
+            disconnected("b", T0 + 2, DisconnectReason::Timeout),
+            message("a", T0 + 2, b"3"),
+            connected("b", T0 + 5),
+            message("b", T0 + 5, b"4"),
+            message("a", T0 + 6, b"5"),
+        ];
+        let recording = recording(&["a", "b"], records, &[A, B]);
+        let steps = without_ticks(&recording);
+        // The two opening connects, then the records, then the two closes.
+        assert_eq!(
+            steps[2..steps.len() - 2],
+            [
+                Step::Payload {
+                    connection: B,
+                    at_ns: T0,
+                    payload: 0
+                },
+                Step::Payload {
+                    connection: A,
+                    at_ns: T0,
+                    payload: 1
+                },
+                Step::Payload {
+                    connection: A,
+                    at_ns: T0 + 2,
+                    payload: 2
+                },
+                Step::Disconnected {
+                    connection: B,
+                    at_ns: T0 + 2,
+                    reason: DisconnectReason::Timeout
+                },
+                Step::Payload {
+                    connection: A,
+                    at_ns: T0 + 2,
+                    payload: 3
+                },
+                Step::Connected {
+                    connection: B,
+                    at_ns: T0 + 5
+                },
+                Step::Payload {
+                    connection: B,
+                    at_ns: T0 + 5,
+                    payload: 4
+                },
+                Step::Payload {
+                    connection: A,
+                    at_ns: T0 + 6,
+                    payload: 5
+                },
+            ]
+        );
+    }
+
+    /// **A recorded disconnect and reconnect are steps, at their places**, and
+    /// a connection whose first record is `connected` starts the window down:
+    /// no opening connect for it.
+    #[test]
+    fn a_disconnect_and_reconnect_are_steps() {
+        let recording = recording(
+            &["a", "b"],
+            vec![
+                message("a", T0 + 1, b"a1"),
+                disconnected("a", T0 + 2, DisconnectReason::Timeout),
+                connected("b", T0 + 3),
+                connected("a", T0 + 4),
+                message("b", T0 + 5, b"b5"),
+                message("a", T0 + 6, b"a6"),
+            ],
+            &[A, B],
+        );
+        assert_eq!(
+            without_ticks(&recording),
+            vec![
+                Step::Connected {
+                    connection: A,
+                    at_ns: T0 + 1
+                },
+                Step::Payload {
+                    connection: A,
+                    at_ns: T0 + 1,
+                    payload: 0
+                },
+                Step::Disconnected {
+                    connection: A,
+                    at_ns: T0 + 2,
+                    reason: DisconnectReason::Timeout
+                },
+                Step::Connected {
+                    connection: B,
+                    at_ns: T0 + 3
+                },
+                Step::Connected {
+                    connection: A,
+                    at_ns: T0 + 4
+                },
+                Step::Payload {
+                    connection: B,
+                    at_ns: T0 + 5,
+                    payload: 1
+                },
+                Step::Payload {
+                    connection: A,
+                    at_ns: T0 + 6,
+                    payload: 2
+                },
+                Step::Disconnected {
+                    connection: A,
+                    at_ns: T0 + 6,
+                    reason: DisconnectReason::RemoteClose
+                },
+                Step::Disconnected {
+                    connection: B,
+                    at_ns: T0 + 6,
+                    reason: DisconnectReason::RemoteClose
+                },
+            ]
+        );
+    }
+
+    /// A `connected` record on a connection that is up is refused, naming the
+    /// record's position.
+    #[test]
+    fn connected_twice_is_refused() {
+        let error = refusal(
+            &["a"],
+            vec![message("a", T0, b"x"), connected("a", T0 + 1)],
+            &[A],
+        );
+        assert!(
+            matches!(
+                &error,
+                ReplayError::ConnectedTwice { connection, record: 1 } if connection == "a"
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// A message, or a second `disconnected`, on a closed connection is
+    /// refused, naming the record's position.
+    #[test]
+    fn a_message_on_a_closed_connection_is_refused() {
+        let error = refusal(
+            &["a"],
+            vec![
+                message("a", T0, b"x"),
+                disconnected("a", T0 + 1, DisconnectReason::RemoteClose),
+                message("a", T0 + 2, b"y"),
+            ],
+            &[A],
+        );
+        assert!(
+            matches!(
+                &error,
+                ReplayError::RecordWhileDisconnected { connection, record: 2 } if connection == "a"
+            ),
+            "{error:?}"
+        );
+
+        let error = refusal(
+            &["a", "b"],
+            vec![
+                message("a", T0, b"x"),
+                disconnected("b", T0 + 1, DisconnectReason::RemoteClose),
+                disconnected("b", T0 + 2, DisconnectReason::Timeout),
+            ],
+            &[A, B],
+        );
+        assert!(
+            matches!(
+                &error,
+                ReplayError::RecordWhileDisconnected { connection, record: 2 } if connection == "b"
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// **The object's connections and the document's are one set.** A name on
+    /// either side alone is refused, naming both sides sorted. A declared
+    /// connection with no records is not missing: it is up for the window and
+    /// delivers nothing.
+    #[test]
+    fn undeclared_and_missing_names_are_refused() {
+        let error = refusal(&["x", "a"], vec![message("a", T0, b"x")], &[B, A]);
+        match error {
+            ReplayError::ConnectionsDisagree { recorded, declared } => {
+                assert_eq!((recorded.as_str(), declared.as_str()), ("a, x", "a, b"));
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let error = refusal(&["a"], vec![message("a", T0, b"x")], &[A, B]);
+        match error {
+            ReplayError::ConnectionsDisagree { recorded, declared } => {
+                assert_eq!((recorded.as_str(), declared.as_str()), ("a", "a, b"));
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let silent = recording(&["a", "b"], vec![message("a", T0, b"x")], &[A, B]);
+        assert_eq!(silent.payload_count(B), Some(0));
+        let steps = without_ticks(&silent);
+        assert!(steps.contains(&Step::Connected {
+            connection: B,
+            at_ns: T0
+        }));
+        assert!(steps.contains(&Step::Disconnected {
+            connection: B,
+            at_ns: T0,
+            reason: DisconnectReason::RemoteClose
+        }));
+    }
+
+    /// An object with no message is refused, as an empty fixture directory is.
+    #[test]
+    fn an_empty_window_is_refused() {
+        let error = refusal(&["a"], vec![], &[A]);
+        assert!(matches!(error, ReplayError::NoPayload), "{error:?}");
+
+        let error = refusal(
+            &["a"],
+            vec![
+                connected("a", T0),
+                disconnected("a", T0 + 1, DisconnectReason::Timeout),
+            ],
+            &[A],
+        );
+        assert!(matches!(error, ReplayError::NoPayload), "{error:?}");
+    }
+
+    /// **A compressed object is refused as compressed**, with the command that
+    /// decompresses it, rather than as "not an upstream object".
+    #[test]
+    fn a_compressed_object_is_refused_by_name() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("window.dzus.zst");
+        // A zstd frame's magic, then bytes that are not one.
+        std::fs::write(&path, [0x28, 0xB5, 0x2F, 0xFD, 0x04, 0x00]).expect("written");
+        let error = match Recording::open(&path, &[A]) {
+            Ok(_) => panic!("a compressed object was accepted"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, ReplayError::Compressed), "{error:?}");
+        assert!(error.to_string().contains("`zstd -d`"), "{error}");
+    }
+
+    /// An object on disk gives the steps its records give in memory, and a
+    /// file that is not an upstream object is refused as one.
+    #[test]
+    fn an_object_on_disk_replays_as_its_records() {
+        let mut writer = UpstreamSegmentWriter::open(Vec::new(), &header(&["a", "b"]))
+            .expect("the header is writable");
+        writer.write_message(1, T0 + 2, b"b2").expect("a message");
+        writer.write_message(0, T0 + 1, b"a1").expect("a message");
+        writer
+            .write_disconnected(1, T0 + 3, DisconnectReason::RateLimit)
+            .expect("disconnected");
+        let object = writer.finish().expect("the segment flushes");
+
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("window.dzus");
+        std::fs::write(&path, &object).expect("written");
+        let on_disk = Recording::open(&path, &[A, B]).expect("the object replays");
+        let in_memory = recording(
+            &["a", "b"],
+            vec![
+                message("b", T0 + 2, b"b2"),
+                message("a", T0 + 1, b"a1"),
+                disconnected("b", T0 + 3, DisconnectReason::RateLimit),
+            ],
+            &[A, B],
+        );
+        assert_eq!(
+            on_disk.steps().collect::<Vec<_>>(),
+            in_memory.steps().collect::<Vec<_>>()
+        );
+        assert_eq!(payloads(&on_disk), payloads(&in_memory));
+
+        std::fs::write(&path, b"not an object").expect("written");
+        let error = match Recording::open(&path, &[A, B]) {
+            Ok(_) => panic!("a file that is not an object was accepted"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, ReplayError::Format { .. }), "{error:?}");
     }
 }
