@@ -95,6 +95,7 @@ keeping, so a datagram whose bytes we cannot explain is archived anyway. See
 | [`dz-recorder-core`](rust/recorder/dz-recorder-core/) | The types every other crate speaks, the `Source`/`Sink`/`Observer` traits, and the configuration |
 | [`dz-recorder-capture`](rust/recorder/dz-recorder-capture/) | Live capture: membership, kernel receive timestamps, drop accounting, rejoin |
 | [`dz-recorder-archive`](rust/recorder/dz-recorder-archive/) | The pcapng writer: rotation, compression, hashing, manifest, staging watermark |
+| [`dz-recorder-upstream`](rust/recorder/dz-recorder-upstream/) | The upstream object format: a venue's own messages and connection records, written and read with no compression library, so a publisher can replay one |
 | [`dz-recorder-replay`](rust/recorder/dz-recorder-replay/) | An archive read back as a `Source`, plus the synthetic publisher the tests use |
 | [`dz-recorder-health`](rust/recorder/dz-recorder-health/) | The header-only observer and the normative `dz_recorder_*` Prometheus set |
 | [`dz-recorder-loss`](rust/recorder/dz-recorder-loss/) | Sequence loss over any `Source`, live or replayed, under one rule set |
