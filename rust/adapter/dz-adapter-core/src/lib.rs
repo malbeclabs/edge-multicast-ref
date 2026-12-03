@@ -119,6 +119,7 @@ pub mod scalar;
 pub mod sink;
 pub mod strike;
 pub mod threaded;
+pub mod tick;
 pub mod timestamp;
 
 pub use adapter::Adapter;
@@ -136,4 +137,5 @@ pub use threaded::{
     Admission, Claim, ClaimTable, CounterGenerations, Decoded, DecodedSink, Decoder, Order,
     ThreadedAdapter,
 };
+pub use tick::{RecordedTicks, RECORDED_TICK_TAIL, TICK_INTERVAL};
 pub use timestamp::VenueTimestampKind;

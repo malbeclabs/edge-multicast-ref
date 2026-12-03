@@ -505,6 +505,34 @@ fn a_sink_is_told_no_payload_scope_by_the_adapter_itself() {
 }
 
 #[test]
+fn an_adapter_that_does_not_act_on_time_compiles_and_a_tick_emits_nothing() {
+    // `LineAdapter` was written before the hook existed and does not implement
+    // it. It still compiles, and a tick with an admitted instrument and a book
+    // reaches the sink with nothing: no event, no message type, no scope.
+    let mut adapter: Box<dyn Adapter> = Box::new(LineAdapter::default());
+    let conn = ConnectionId::new("mktdata");
+    let mut listings = Listings {
+        cap: 4,
+        ..Listings::default()
+    };
+    adapter.poll_listings(&mut listings);
+    let mut events = Events::default();
+    adapter
+        .on_payload(&payload("level 0.41 5", conn), &mut events)
+        .expect("level");
+    let mut ticked = Events::default();
+
+    adapter.on_tick(1_760_000_000_000_000_000, &mut ticked);
+
+    assert_eq!(
+        (ticked.quotes, ticked.levels, ticked.trades, ticked.clears),
+        (0, 0, 0, 0)
+    );
+    assert!(ticked.message_types.is_empty());
+    assert!(ticked.scopes.is_empty());
+}
+
+#[test]
 fn a_venue_that_publishes_no_clock_of_its_own_declares_nothing() {
     // The default, and it is a real answer rather than a placeholder: a venue
     // with no timestamp in its payloads has none to name. What it costs is that

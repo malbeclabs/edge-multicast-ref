@@ -27,6 +27,12 @@ use crate::timestamp::VenueTimestampKind;
 /// what makes it re-runnable offline over an archive of what the upstream
 /// actually sent, which is the mechanism by which *did the publisher publish
 /// what the venue said?* becomes a diff rather than an argument.
+///
+/// [`on_tick`](Self::on_tick) is held to the same rule: a pure function of
+/// `now_ns` and the adapter's own state. So the two pure functions are
+/// `on_payload`, of the payload and the state, and `on_tick`, of the time and
+/// the state. An offline run supplies `now_ns` from the recorded receive
+/// stamps, which is what keeps an adapter that acts on time re-runnable.
 pub trait Adapter: Send {
     /// The upstream message types this adapter counts individually.
     ///
@@ -246,6 +252,218 @@ pub trait Adapter: Send {
     /// to have read *before* that day rather than after it.
     fn on_disconnected(&mut self, conn: ConnectionId, reason: DisconnectReason) {
         let _ = (conn, reason);
+    }
+
+    /// Time has passed. Called on the runtime's tick, every
+    /// [`TICK_INTERVAL`](crate::TICK_INTERVAL), whether or not a payload
+    /// arrived since the last call.
+    ///
+    /// For a venue whose unit of work ends by time as well as by a payload: a
+    /// block written across several files is complete when a later block
+    /// appears, or when a grace period ends with nothing more written. Without
+    /// this, the second case waits for the next payload, and on a quiet market
+    /// the last block's events are held until trading resumes.
+    ///
+    /// # When it is called
+    ///
+    /// **On every tick, in both input models**, 100 times a second. There is no
+    /// cadence to declare and no deadline to register: the adapter compares
+    /// `now_ns` with deadlines it keeps itself. So it should cost in proportion
+    /// to the units that are due, and next to nothing when none is.
+    ///
+    /// Within the tick, after the listings poll and before the recovery
+    /// snapshots. After the poll, so an instrument admitted on this tick can be
+    /// released into. Before the snapshots, so a
+    /// [`desynchronised`](crate::EventSink::desynchronised) said here gets its
+    /// snapshot on the same tick, captured after the reset that announced it.
+    /// What this emits is sent on the same tick.
+    ///
+    /// Not during shutdown. A unit still held when the process exits is not
+    /// published.
+    ///
+    /// A unit whose deadline is `d` is released by the first tick at or after
+    /// `d`: at most one interval, plus however late the tick runs, after `d`.
+    ///
+    /// # The clock
+    ///
+    /// `now_ns` is the wall clock in nanoseconds since the Unix epoch: the
+    /// timeline [`Payload::recv_ts_ns`](crate::Payload::recv_ts_ns) is on, so a
+    /// deadline computed as `recv_ts_ns + grace` compares with it directly. A
+    /// monotonic reading could not be compared with a receive stamp, and an
+    /// offline run has only receive stamps to derive time from.
+    ///
+    /// **It never goes backwards.** The runtime passes the larger of this
+    /// reading and the last one it passed. What the wall clock still costs:
+    ///
+    /// - A forward step of the host clock releases every held unit early, as if
+    ///   its grace had ended. A backward step holds them until the clock passes
+    ///   the last value passed. Neither invents nor drops an event.
+    /// - `now_ns` does not promise that every payload received before it has
+    ///   been handed over. One may still sit in a transport buffer with an
+    ///   earlier stamp, or, under the threaded model, on the queue. A unit
+    ///   closed by its grace while the loop is that far behind its transport
+    ///   can be closed short.
+    ///
+    /// # What the sink does with each call
+    ///
+    /// | `EventSink` call | What happens |
+    /// | --- | --- |
+    /// | [`event`](crate::EventSink::event) | Lowered and sent like any event. |
+    /// | [`desynchronised`](crate::EventSink::desynchronised) | Taken. The recovery snapshot follows on the same tick. |
+    /// | [`payload_scope`](crate::EventSink::payload_scope) | Taken, so an event held from an earlier payload is measured from that payload's receipt. The runtime closes a scope left open when this returns. |
+    /// | [`upstream_message`](crate::EventSink::upstream_message), [`upstream_identity`](crate::EventSink::upstream_identity) | Dropped. A tick is not an upstream message. Counted as one, a hook that named a message on every tick would feed the idle guard's upstream half, and on a quiet market the guard would read *upstream in, nothing out* and end a healthy process. |
+    /// | [`drained`](crate::EventSink::drained) | Dropped. The tick sends what is packed anyway. |
+    ///
+    /// # What it may not do
+    ///
+    /// It may not list: no [`ListingSink`] is passed. It may not block, sleep
+    /// or do I/O, as no method may, and it allocates no more than
+    /// [`on_payload`](Self::on_payload) may. It returns no error: an adapter
+    /// that finds its book wrong here says
+    /// [`desynchronised`](crate::EventSink::desynchronised).
+    ///
+    /// # The threaded model
+    ///
+    /// A [`ThreadedAdapter`](crate::ThreadedAdapter) implements this here, on
+    /// [`Adapter`]. It runs on the publisher loop between batches, under the
+    /// lock that already serialises the adapter, and never inside a batch:
+    /// every event taken off the queue before the tick has already reached
+    /// [`on_decoded`](crate::ThreadedAdapter::on_decoded). A
+    /// [`Decoder`](crate::Decoder) is never ticked, so a unit of work that ends
+    /// by time is held in the loop half, fed by `on_decoded`, and closed here.
+    ///
+    /// # Offline runs
+    ///
+    /// The recorder's re-lowering ticks from the recorded receive stamps, by
+    /// [`RecordedTicks`](crate::RecordedTicks), so one recording gives one
+    /// output. A tick at exactly a payload's stamp comes before that payload,
+    /// and ticks continue for [`RECORDED_TICK_TAIL`](crate::RECORDED_TICK_TAIL)
+    /// past the last payload, so a unit held at the end is released. An
+    /// `[adapter.replay]` run does not do this yet: it ticks from the host
+    /// clock, as a live run does.
+    ///
+    /// An offline run does not reproduce the live one tick for tick: live, a
+    /// tick can fall between a payload's receipt and its read. **An adapter
+    /// whose output must match between the two closes a unit on payload stamps
+    /// as well as on ticks**, by checking its deadlines against
+    /// `payload.recv_ts_ns` at the top of `on_payload`. A busy market then
+    /// closes every unit from stamps alone, identically in both runs, and the
+    /// tick matters only when nothing arrives.
+    ///
+    /// # Defaulted, and what a wrapper owes
+    ///
+    /// The default does nothing, which is right for an adapter that holds
+    /// nothing across payloads. A wrapper that forwards `Adapter` methods must
+    /// forward this one: a wrapper that inherits the default compiles, runs,
+    /// and silently stops the venue's ticks.
+    ///
+    /// # Example
+    ///
+    /// An adapter that holds a block's quote until its grace ends, and closes
+    /// it on a payload's stamp as well as on a tick.
+    ///
+    /// ```
+    /// use dz_adapter_core::{
+    ///     Adapter, Event, EventSink, InstrumentRef, ListingSink, ParseError, Payload, Scalar,
+    ///     SideUpdate,
+    /// };
+    ///
+    /// const GRACE_NS: u64 = 500_000_000;
+    ///
+    /// struct Blocks {
+    ///     instrument: InstrumentRef,
+    ///     /// The held bid, the receive stamp of the payload that opened the
+    ///     /// block, and the block's deadline.
+    ///     held: Option<(i64, u64, u64)>,
+    /// }
+    ///
+    /// impl Blocks {
+    ///     /// The held block, taken if its deadline has passed by `now_ns`.
+    ///     fn due(&mut self, now_ns: u64) -> Option<(i64, u64)> {
+    ///         let (bid, recv_ts_ns, deadline_ns) = self.held?;
+    ///         if now_ns < deadline_ns {
+    ///             return None;
+    ///         }
+    ///         self.held = None;
+    ///         Some((bid, recv_ts_ns))
+    ///     }
+    ///
+    ///     fn emit(&self, bid: i64, out: &mut dyn EventSink) {
+    ///         out.event(Event::Quote {
+    ///             instrument: self.instrument,
+    ///             source_ts_ns: 0,
+    ///             bid: SideUpdate::Present {
+    ///                 px: Scalar::fixed(bid, -2),
+    ///                 qty: Scalar::fixed(1, 0),
+    ///                 source_count: None,
+    ///             },
+    ///             ask: SideUpdate::Gone,
+    ///             venue_update_id: None,
+    ///         });
+    ///     }
+    /// }
+    ///
+    /// impl Adapter for Blocks {
+    ///     fn message_types(&self) -> &[&'static str] {
+    ///         &["block"]
+    ///     }
+    ///
+    ///     fn poll_listings(&mut self, _out: &mut dyn ListingSink) {}
+    ///
+    ///     fn on_payload(
+    ///         &mut self,
+    ///         payload: &Payload<'_>,
+    ///         out: &mut dyn EventSink,
+    ///     ) -> Result<(), ParseError> {
+    ///         // Close on the stamp first, so a busy market closes blocks the
+    ///         // same way live and offline.
+    ///         if let Some((bid, _)) = self.due(payload.recv_ts_ns) {
+    ///             self.emit(bid, out);
+    ///         }
+    ///         let text = core::str::from_utf8(payload.bytes)
+    ///             .map_err(|_| ParseError::malformed("not text"))?;
+    ///         let bid = text.parse().map_err(|_| ParseError::malformed("not a price"))?;
+    ///         out.upstream_message("block");
+    ///         let deadline_ns = payload.recv_ts_ns.saturating_add(GRACE_NS);
+    ///         self.held = Some((bid, payload.recv_ts_ns, deadline_ns));
+    ///         Ok(())
+    ///     }
+    ///
+    ///     fn on_tick(&mut self, now_ns: u64, out: &mut dyn EventSink) {
+    ///         if let Some((bid, recv_ts_ns)) = self.due(now_ns) {
+    ///             // Measured from the payload that opened the block, not from
+    ///             // this tick. The runtime closes the scope afterwards.
+    ///             out.payload_scope(Some(recv_ts_ns));
+    ///             self.emit(bid, out);
+    ///         }
+    ///     }
+    /// }
+    ///
+    /// # struct Quotes(usize);
+    /// # impl EventSink for Quotes {
+    /// #     fn upstream_message(&mut self, _message_type: &'static str) {}
+    /// #     fn event(&mut self, _event: Event<'_>) {
+    /// #         self.0 += 1;
+    /// #     }
+    /// # }
+    /// let mut adapter = Blocks { instrument: InstrumentRef::from_admission(0), held: None };
+    /// let mut quotes = Quotes(0);
+    /// let payload = Payload {
+    ///     bytes: b"10025",
+    ///     recv_ts_ns: 1_000_000_000,
+    ///     connection: dz_adapter_core::ConnectionId::new("primary"),
+    /// };
+    /// adapter.on_payload(&payload, &mut quotes)?;
+    ///
+    /// // Nothing more is written, and the tick releases the block at its deadline.
+    /// adapter.on_tick(1_400_000_000, &mut quotes);
+    /// assert_eq!(quotes.0, 0);
+    /// adapter.on_tick(1_500_000_000, &mut quotes);
+    /// assert_eq!(quotes.0, 1);
+    /// # Ok::<(), ParseError>(())
+    /// ```
+    fn on_tick(&mut self, now_ns: u64, out: &mut dyn EventSink) {
+        let _ = (now_ns, out);
     }
 
     /// One upstream payload in; zero or more market events out.
