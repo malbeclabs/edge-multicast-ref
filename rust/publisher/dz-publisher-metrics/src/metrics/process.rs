@@ -1,17 +1,20 @@
 use std::collections::HashMap;
 
-use prometheus::{Gauge, IntCounterVec, IntGaugeVec, Registry};
+use prometheus::{Gauge, Histogram, IntCounterVec, IntGaugeVec, Registry};
 
+use crate::buckets::TICK_LATENESS_BUCKETS;
 use crate::labels::ExitReason;
-use crate::opts::opts;
+use crate::opts::{histogram_opts, opts};
 
-/// Process-level metrics: build identity, liveness, and shutdown reason.
+/// Process-level metrics: build identity, liveness, shutdown reason, and how
+/// late the tick runs.
 pub struct ProcessMetrics {
     started: std::time::Instant,
     build_info: IntGaugeVec,
     uptime_seconds: Gauge,
     idle_guard_last_update_timestamp_seconds: Gauge,
     exit_reason_total: IntCounterVec,
+    tick_lateness_seconds: Histogram,
 }
 
 impl ProcessMetrics {
@@ -72,12 +75,31 @@ impl ProcessMetrics {
             exit_reason_total.with_label_values(&[reason.as_str()]);
         }
 
+        // A process family: one tick per process, so it takes the constant
+        // labels every process series takes and declares none of its own.
+        let tick_lateness_seconds = Histogram::with_opts(histogram_opts(
+            "dz_publisher_tick_lateness_seconds",
+            "Seconds from the moment the publisher's tick was due to the moment its body \
+             started, observed once per tick. A proposed addition to the normative set, not yet \
+             in the governing playbook: the tick sends heartbeats, manifests, definitions and \
+             snapshots, and an input that stays ready can delay it. Under the inline model it \
+             stays within about a millisecond; a tail beyond that is an input or a tick body \
+             holding the loop.",
+            labels,
+            TICK_LATENESS_BUCKETS,
+        ))
+        .expect("static metric definition");
+        registry
+            .register(Box::new(tick_lateness_seconds.clone()))
+            .expect("static metric registration");
+
         Self {
             started: std::time::Instant::now(),
             build_info,
             uptime_seconds,
             idle_guard_last_update_timestamp_seconds,
             exit_reason_total,
+            tick_lateness_seconds,
         }
     }
 
@@ -100,6 +122,15 @@ impl ProcessMetrics {
     pub fn set_idle_guard_last_update(&self, unix_seconds: f64) {
         self.idle_guard_last_update_timestamp_seconds
             .set(unix_seconds);
+    }
+
+    /// Records how late one tick body started: seconds from the moment it was
+    /// due to the moment it began.
+    ///
+    /// Observed once per tick, in both input models. Counts the family this
+    /// crate proposes rather than one the playbook carries.
+    pub fn observe_tick_lateness(&self, seconds: f64) {
+        self.tick_lateness_seconds.observe(seconds);
     }
 
     /// Records one process exit.
