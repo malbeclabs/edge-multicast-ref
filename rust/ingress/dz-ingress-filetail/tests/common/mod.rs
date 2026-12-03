@@ -115,6 +115,7 @@ impl Harness {
         Self {
             runtime: tokio::runtime::Builder::new_current_thread()
                 .enable_io()
+                .enable_time()
                 .build()
                 .expect("a runtime"),
             waker: Arc::new(CountingWaker::default()),

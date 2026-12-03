@@ -1,7 +1,9 @@
 //! The transport: one file series, read a line at a time.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
+use std::ops::Range;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,6 +18,7 @@ use crate::buffer::{LineBuffer, Oversize};
 use crate::config::{AtEnd, ConfigError, FileTailConfig, Start};
 use crate::pattern::{FileKey, Found, PathPattern};
 use crate::stats::FileTailStats;
+use crate::wake::Wake;
 
 /// The most one read takes: 256 KiB. The writer's newest data sits in the
 /// page cache, so a read this size is a memory copy of tens of microseconds,
@@ -27,9 +30,10 @@ pub const READ_CHUNK: usize = 256 * 1024;
 /// all a file-tail connection can prove.
 pub const LIVENESS_INTERVAL: Duration = Duration::from_secs(1);
 
-/// The wait at the end of a file where nothing reports a write: every Unix
-/// for now.
-const POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// How often the series is walked for a newer file when nothing reported
+/// one. inotify reports a new file at once; this catches what it misses, at
+/// the cost of up to a second.
+pub const RESCAN_INTERVAL: Duration = Duration::from_secs(1);
 
 /// A read slower than this is counted in `slow_reads`.
 const SLOW_READ_NS: u64 = 1_000_000;
@@ -71,13 +75,43 @@ struct OpenFile {
     at_end: bool,
 }
 
+impl OpenFile {
+    /// The first byte not yet delivered, given what its buffer holds.
+    fn cursor(&self, buf: &LineBuffer) -> u64 {
+        self.read_pos.saturating_sub(buf.partial_len() as u64)
+    }
+
+    /// The bytes after the cursor, by `fstat`.
+    fn unread(&self, buf: &LineBuffer) -> u64 {
+        self.file.metadata().map_or(0, |metadata| {
+            metadata.len().saturating_sub(self.cursor(buf))
+        })
+    }
+}
+
+/// The file the writer rotated away from, still read during its grace.
+#[derive(Debug)]
+struct Previous {
+    file: OpenFile,
+    /// When it closes, on [`Clock::steady_ns`]. Every read that yields bytes
+    /// moves it out by `rotation_grace`.
+    deadline_ns: u64,
+}
+
+/// Which file a line came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Which {
+    Previous,
+    Current,
+}
+
 /// What one pass over the files found.
 enum Step {
-    /// A whole line is held in the current file's buffer.
-    Line(std::ops::Range<usize>),
+    /// A whole line is held in that file's buffer.
+    Line(Which, Range<usize>),
     /// A read brought bytes in, and they may complete a line.
     Read,
-    /// Every file is at its end.
+    /// Every open file is at its end.
     AtEnd,
 }
 
@@ -91,9 +125,9 @@ enum Step {
 /// # What a reconnect keeps
 ///
 /// The cursor and its file's identity, and the restart flag a previous
-/// ending left. Those are the series' position. The open file and what its
-/// buffer holds are the connection's, and go in
-/// [`shutdown`](Input::shutdown); the buffer keeps its allocation.
+/// ending left. Those are the series' position. The open files, what their
+/// buffers hold, the previous file and the watches are the connection's, and
+/// go in [`shutdown`](Input::shutdown); the buffers keep their allocation.
 pub struct FileTailInput {
     connection: ConnectionId,
     pattern: PathPattern,
@@ -101,6 +135,7 @@ pub struct FileTailInput {
     start_file: Option<PathBuf>,
     start_byte: Option<u64>,
     at_end: AtEnd,
+    rotation_grace_ns: u64,
     clock: Arc<dyn Clock>,
     stats: FileTailStats,
 
@@ -111,6 +146,14 @@ pub struct FileTailInput {
 
     current: Option<OpenFile>,
     current_buf: LineBuffer,
+    previous: Option<Previous>,
+    previous_buf: LineBuffer,
+    /// The newer files the last rescan found, in key order: the next one
+    /// becomes current when the current file is read to its end.
+    pending: VecDeque<Found>,
+    wake: Option<Wake>,
+    /// When the next rescan falls due if nothing makes one due sooner.
+    next_rescan_ns: u64,
     /// When the connection last returned anything, on
     /// [`Clock::steady_ns`]. Liveness falls due a second after.
     liveness_from_ns: u64,
@@ -141,6 +184,7 @@ impl FileTailInput {
             start_file: config.start_file.as_ref().map(PathBuf::from),
             start_byte: config.start_byte,
             at_end: config.at_end,
+            rotation_grace_ns: nanos(config.rotation_grace),
             clock,
             stats: FileTailStats::default(),
             position: None,
@@ -148,6 +192,11 @@ impl FileTailInput {
             spent: false,
             current: None,
             current_buf: LineBuffer::new(max_line),
+            previous: None,
+            previous_buf: LineBuffer::new(max_line),
+            pending: VecDeque::new(),
+            wake: None,
+            next_rescan_ns: 0,
             liveness_from_ns: 0,
         })
     }
@@ -235,7 +284,8 @@ impl FileTailInput {
 
     /// The cursor, in the file it belongs to. A file that is no longer the
     /// one the cursor was in, or that is now shorter than the cursor, is read
-    /// from byte 0.
+    /// from byte 0. A file that has gone is followed by byte 0 of the next
+    /// one, when there is a next one.
     fn resume(&self, position: &Position) -> Result<((Found, File), u64, bool), IngressError> {
         match open_path(&position.path, position.key) {
             Ok((found, file)) => {
@@ -245,14 +295,29 @@ impl FileTailInput {
                     Ok(((found, file), 0, false))
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Err(IngressError::connect(
-                ConnectFailureReason::Unresolved,
-                format!(
-                    "{} is gone and no newer file matches {} yet",
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let newer = self
+                    .pattern
+                    .newer_than(&position.key, &mut |_| {})
+                    .unwrap_or_default();
+                let Some(next) = newer.into_iter().next() else {
+                    return Err(IngressError::connect(
+                        ConnectFailureReason::Unresolved,
+                        format!(
+                            "{} is gone and no newer file matches {} yet",
+                            position.path.display(),
+                            self.pattern.as_str()
+                        ),
+                    ));
+                };
+                eprintln!(
+                    "dz-ingress-filetail: `{}`: {} is gone; continuing at byte 0 of {}",
+                    self.connection,
                     position.path.display(),
-                    self.pattern.as_str()
-                ),
-            )),
+                    next.path.display()
+                );
+                Ok((open(next)?, 0, false))
+            }
             Err(error) => Err(connect_error(&position.path, &error)),
         }
     }
@@ -277,12 +342,11 @@ impl FileTailInput {
     /// Records where the current file's cursor stands.
     fn save_position(&mut self) {
         if let Some(current) = &self.current {
-            let held = self.current_buf.partial_len() as u64;
             self.position = Some(Position {
                 path: current.path.clone(),
                 key: current.key,
                 id: current.id,
-                cursor: current.read_pos.saturating_sub(held),
+                cursor: current.cursor(&self.current_buf),
                 skip: self.current_buf.skipping(),
             });
         }
@@ -295,12 +359,58 @@ impl FileTailInput {
         IngressError::ended(DisconnectReason::RemoteClose, detail)
     }
 
-    /// One pass over the current file: its next whole line, or one read.
+    /// One pass: the previous file's next whole line, then the current
+    /// file's, then one read from whichever is not at its end, previous
+    /// first.
+    ///
+    /// Previous first, so a line the writer finished late in the old file
+    /// arrives as soon as it is read and not behind every line of the new
+    /// one.
     fn step(&mut self) -> Result<Step, IngressError> {
+        if self.previous.is_some() {
+            match self.previous_buf.next_line() {
+                Ok(Some(line)) => return Ok(Step::Line(Which::Previous, line)),
+                Ok(None) => {}
+                Err(Oversize) => return Err(self.end("oversize".to_string())),
+            }
+        }
         match self.current_buf.next_line() {
-            Ok(Some(line)) => return Ok(Step::Line(line)),
+            Ok(Some(line)) => return Ok(Step::Line(Which::Current, line)),
             Ok(None) => {}
             Err(Oversize) => return Err(self.end("oversize".to_string())),
+        }
+        if self.previous.as_ref().is_some_and(|previous| {
+            previous.file.at_end && self.clock.steady_ns() >= previous.deadline_ns
+        }) {
+            // Its last read found nothing, and it has been quiet for its whole
+            // grace: whatever the writer adds to it now is never read. A file
+            // not yet read since the last wake is read first, because the
+            // bytes a wake reported may be the ones that keep it open.
+            self.close_previous();
+        }
+        if let Some(previous) = self.previous.as_mut() {
+            if !previous.file.at_end {
+                match read_into(
+                    &self.clock,
+                    &self.stats,
+                    &mut previous.file,
+                    &mut self.previous_buf,
+                ) {
+                    Ok(0) => previous.file.at_end = true,
+                    Ok(_) => {
+                        previous.deadline_ns = self
+                            .clock
+                            .steady_ns()
+                            .saturating_add(self.rotation_grace_ns);
+                        return Ok(Step::Read);
+                    }
+                    Err(ReadFailed::Oversize) => return Err(self.end("oversize".to_string())),
+                    Err(ReadFailed::Io(error)) => {
+                        let detail = format!("{}: {error}", previous.file.path.display());
+                        return Err(self.end(detail));
+                    }
+                }
+            }
         }
         let Some(current) = self.current.as_mut() else {
             return Err(IngressError::fatal(
@@ -324,12 +434,98 @@ impl FileTailInput {
         }
     }
 
-    /// The checks at the end of the current file, by `fstat`: a file shorter
-    /// than what was read was truncated, and a file with no links left was
-    /// removed.
-    fn check_current(&mut self) -> Result<(), IngressError> {
+    /// Walks the series for files newer than the current one, refreshes the
+    /// lag gauges, and checks the current file is still the one under its
+    /// name.
+    fn rescan(&mut self, now: u64) -> Result<(), IngressError> {
+        self.next_rescan_ns = now.saturating_add(nanos(RESCAN_INTERVAL));
         let Some(current) = self.current.as_ref() else {
             return Ok(());
+        };
+        if let Ok(metadata) = std::fs::metadata(&current.path) {
+            if (metadata.dev(), metadata.ino()) != current.id {
+                let detail = format!(
+                    "{} was replaced by another file under the same name; the next connect reads \
+                     it from byte 0",
+                    current.path.display()
+                );
+                let error = self.end(detail);
+                self.restart = Some(Restart::FromZero);
+                return Err(error);
+            }
+        }
+        let key = current.key;
+        let wake = &mut self.wake;
+        let found = self
+            .pattern
+            .newer_than(&key, &mut |dir| {
+                if let Some(wake) = wake.as_mut() {
+                    wake.watch(dir);
+                }
+            })
+            .unwrap_or_default();
+        let mut lag = found.iter().map(|file| file.size).sum::<u64>();
+        if let Some(current) = self.current.as_ref() {
+            lag = lag.saturating_add(current.unread(&self.current_buf));
+        }
+        if let Some(previous) = self.previous.as_ref() {
+            lag = lag.saturating_add(previous.file.unread(&self.previous_buf));
+        }
+        self.stats.lag(lag, found.len() as u64);
+        self.pending = found.into();
+        Ok(())
+    }
+
+    /// Moves to the next file found newer, when there is one: it becomes
+    /// current at byte 0 and the old one becomes the previous file, in its
+    /// grace. A previous file still in its grace is closed first.
+    fn rotate(&mut self, now: u64) -> bool {
+        while let Some(next) = self.pending.pop_front() {
+            // Gone since the walk listed it: the next rescan says what is
+            // there now.
+            let Ok((found, file)) = open_path(&next.path, next.key) else {
+                continue;
+            };
+            self.close_previous();
+            let old = self.current.replace(OpenFile {
+                file,
+                path: found.path,
+                key: found.key,
+                id: found.id,
+                read_pos: 0,
+                at_end: false,
+            });
+            // Each file keeps its own buffer, so the old file's partial line
+            // survives the switch and arrives whole if the writer finishes it.
+            std::mem::swap(&mut self.current_buf, &mut self.previous_buf);
+            self.current_buf.clear();
+            self.previous = old.map(|file| Previous {
+                file,
+                deadline_ns: now.saturating_add(self.rotation_grace_ns),
+            });
+            self.stats.rotation();
+            self.save_position();
+            return true;
+        }
+        false
+    }
+
+    /// Closes the previous file: what it held unread is abandoned.
+    fn close_previous(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            self.stats
+                .abandoned(previous.file.unread(&self.previous_buf));
+        }
+        self.previous_buf.clear();
+    }
+
+    /// The checks at the end of the current file, by `fstat`: a file shorter
+    /// than what was read was truncated, and a file with no links left was
+    /// removed. A removed file with a newer one beside it was rotated away
+    /// from, which is not an ending: `Ok(true)` says to rotate.
+    fn check_current(&mut self, now: u64) -> Result<bool, IngressError> {
+        let Some(current) = self.current.as_ref() else {
+            return Ok(false);
         };
         let metadata = match current.file.metadata() {
             Ok(metadata) => metadata,
@@ -351,20 +547,32 @@ impl FileTailInput {
             return Err(error);
         }
         if metadata.nlink() == 0 {
+            // Read through the open descriptor to its end already; whether
+            // that is a rotation depends on whether a newer file exists.
+            if self.pending.is_empty() {
+                self.rescan(now)?;
+            }
+            if !self.pending.is_empty() {
+                return Ok(true);
+            }
             let detail = format!(
                 "{} was removed and no newer file matches {}",
-                current.path.display(),
+                self.current
+                    .as_ref()
+                    .map(|current| current.path.display().to_string())
+                    .unwrap_or_default(),
                 self.pattern.as_str()
             );
             return Err(self.end(detail));
         }
-        Ok(())
+        Ok(false)
     }
 
     /// The live edge with `at_end = "stop"`: the series is spent.
     fn stop(&mut self) -> IngressError {
         self.spent = true;
         self.stats.abandoned(self.current_buf.partial_len() as u64);
+        self.close_previous();
         let file = self
             .current
             .as_ref()
@@ -379,6 +587,17 @@ impl FileTailInput {
         if let Some(current) = self.current.as_mut() {
             current.at_end = false;
         }
+        if let Some(previous) = self.previous.as_mut() {
+            previous.file.at_end = false;
+        }
+    }
+
+    /// Whether a rescan is due: a directory event, the interval, every wake
+    /// where nothing reports a write, and every end of a stopped series,
+    /// which must not stop at the end of a file that has a newer one.
+    fn rescan_due(&mut self, now: u64) -> bool {
+        let reported = self.wake.as_mut().is_some_and(Wake::take_rescan_due);
+        reported || now >= self.next_rescan_ns || Wake::polled() || self.at_end == AtEnd::Stop
     }
 }
 
@@ -406,9 +625,16 @@ impl Input for FileTailInput {
         self.connection
     }
 
-    /// Opens the root, finds the file to start in and the byte to start at.
+    /// Opens the root, finds the file to start in and the byte to start at,
+    /// and on Linux creates the inotify instance and its watches.
     ///
     /// Every step is a local system call, so `timeout` is not consulted.
+    ///
+    /// # Panics
+    ///
+    /// On Linux, outside a tokio runtime with I/O enabled: the inotify
+    /// descriptor registers with its reactor. Both of the publisher's input
+    /// models run one.
     fn connect(&mut self, _timeout: Duration) -> BoxFuture<'_, Result<(), IngressError>> {
         Box::pin(async move {
             if self.spent {
@@ -420,8 +646,21 @@ impl Input for FileTailInput {
             if let Err(error) = std::fs::read_dir(&root) {
                 return Err(connect_error(&root, &error));
             }
+            let wake = Wake::new().map_err(|error| {
+                IngressError::connect(
+                    ConnectFailureReason::Refused,
+                    format!(
+                        "no inotify instance for {} ({error}); check fs.inotify.max_user_instances \
+                         and fs.inotify.max_user_watches",
+                        self.pattern.as_str()
+                    ),
+                )
+            })?;
+            self.wake = Some(wake);
             self.attach()?;
-            self.liveness_from_ns = self.clock.steady_ns();
+            let now = self.clock.steady_ns();
+            self.rescan(now)?;
+            self.liveness_from_ns = now;
             Ok(())
         })
     }
@@ -451,24 +690,49 @@ impl Input for FileTailInput {
             let deadline_ns = budget.map(|budget| clock.steady_ns().saturating_add(nanos(budget)));
             loop {
                 match self.step()? {
-                    Step::Line(line) => {
+                    Step::Line(which, line) => {
                         self.stats.line();
                         self.liveness_from_ns = clock.steady_ns();
-                        let ts_ns = self.current_buf.stamp();
+                        let buf = match which {
+                            Which::Previous => {
+                                self.stats.late_line();
+                                &self.previous_buf
+                            }
+                            Which::Current => &self.current_buf,
+                        };
                         return Ok(Received::Payload {
-                            bytes: &self.current_buf.bytes()[line],
-                            ts_ns,
+                            bytes: &buf.bytes()[line],
+                            ts_ns: buf.stamp(),
                         });
                     }
                     Step::Read => continue,
                     Step::AtEnd => {}
                 }
-                self.check_current()?;
+
+                let now = clock.steady_ns();
+                if self.pending.is_empty() && self.rescan_due(now) {
+                    self.rescan(now)?;
+                }
+                if self.rotate(now) {
+                    continue;
+                }
+                if self.check_current(now)? {
+                    self.rotate(now);
+                    continue;
+                }
+                // The live edge: no newer file known, and every open file read
+                // to its end.
                 if self.at_end == AtEnd::Stop {
                     return Err(self.stop());
                 }
+                if self
+                    .previous
+                    .as_ref()
+                    .is_some_and(|previous| now >= previous.deadline_ns)
+                {
+                    self.close_previous();
+                }
 
-                let now = clock.steady_ns();
                 if deadline_ns.is_some_and(|deadline| now >= deadline) {
                     return Ok(Received::Idle);
                 }
@@ -482,24 +746,33 @@ impl Input for FileTailInput {
                 let wake_ns = [
                     Some(liveness_ns),
                     deadline_ns,
-                    Some(now + nanos(POLL_INTERVAL)),
+                    Some(self.next_rescan_ns),
+                    self.previous.as_ref().map(|previous| previous.deadline_ns),
                 ]
                 .into_iter()
                 .flatten()
                 .min()
                 .unwrap_or(now);
-                clock.sleep(Duration::from_nanos(wake_ns - now)).await;
+                let wait = Duration::from_nanos(wake_ns.saturating_sub(now));
+                match self.wake.as_mut() {
+                    Some(wake) => wake.wait(clock.as_ref(), wait).await,
+                    None => clock.sleep(wait).await,
+                }
                 self.woke();
             }
         })
     }
 
-    /// Closes the file. The position stays, for the next connect.
+    /// Closes the files and the watches. The position stays, for the next
+    /// connect; what the previous file held unread is abandoned.
     fn shutdown(&mut self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             self.save_position();
+            self.close_previous();
             self.current = None;
             self.current_buf.clear();
+            self.pending.clear();
+            self.wake = None;
         })
     }
 }

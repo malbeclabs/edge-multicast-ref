@@ -91,11 +91,24 @@ impl FileTailStats {
         self.0.lines.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(crate) fn rotation(&self) {
+        self.0.rotations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn late_line(&self) {
+        self.0.late_lines.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn abandoned(&self, n: u64) {
         self.0.abandoned_bytes.fetch_add(n, Ordering::Relaxed);
     }
 
     pub(crate) fn slow_read(&self) {
         self.0.slow_reads.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn lag(&self, bytes: u64, files: u64) {
+        self.0.lag_bytes.store(bytes, Ordering::Relaxed);
+        self.0.lag_files.store(files, Ordering::Relaxed);
     }
 }

@@ -11,8 +11,9 @@ pub mod config;
 pub mod pattern;
 pub mod stats;
 pub mod tail;
+mod wake;
 
 pub use config::{AtEnd, ConfigError, FileTailConfig, JumpAfter, Start};
 pub use pattern::{FileKey, Found, PartialKey, PathPattern};
 pub use stats::{FileTailCounts, FileTailStats};
-pub use tail::{FileTailInput, LIVENESS_INTERVAL, READ_CHUNK};
+pub use tail::{FileTailInput, LIVENESS_INTERVAL, READ_CHUNK, RESCAN_INTERVAL};

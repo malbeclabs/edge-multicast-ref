@@ -394,6 +394,56 @@ impl PathPattern {
         Ok(self.newest_among(entries, 0, watch))
     }
 
+    /// Every file of the series newer than `key`, in key order.
+    ///
+    /// At each level it lists only the entries whose partial key is at least
+    /// `key` cut to that level, so a directory of older files is never
+    /// listed and the cost does not grow with what the writer retains.
+    ///
+    /// # Errors
+    ///
+    /// The root could not be listed. A directory below it that vanished or
+    /// cannot be read is passed over.
+    pub fn newer_than(
+        &self,
+        key: &FileKey,
+        watch: &mut dyn FnMut(&Path),
+    ) -> io::Result<Vec<Found>> {
+        let mut out = Vec::new();
+        let entries = self.list(&self.root, 0, watch)?;
+        self.newer_among(entries, 0, key, watch, &mut out);
+        out.sort_by(|a, b| (a.key, &a.path).cmp(&(b.key, &b.path)));
+        Ok(out)
+    }
+
+    fn newer_among(
+        &self,
+        entries: Vec<(FileKey, PathBuf)>,
+        depth: usize,
+        key: &FileKey,
+        watch: &mut dyn FnMut(&Path),
+        out: &mut Vec<Found>,
+    ) {
+        for (partial, path) in entries {
+            if self.compare_at(depth, &partial, key) == Ordering::Less {
+                continue;
+            }
+            if depth + 1 == self.levels.len() {
+                if partial > *key {
+                    out.extend(found_file(path, partial));
+                }
+            } else if path.is_dir() {
+                let below = self
+                    .list(&path, depth + 1, watch)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(more, path)| (partial.merged(more), path))
+                    .collect();
+                self.newer_among(below, depth + 1, key, watch, out);
+            }
+        }
+    }
+
     fn newest_among(
         &self,
         mut entries: Vec<(FileKey, PathBuf)>,

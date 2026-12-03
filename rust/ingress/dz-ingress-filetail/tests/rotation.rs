@@ -1,0 +1,291 @@
+//! Following the writer to the next file, reading the old one through its
+//! grace, and the wake.
+
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use dz_ingress_core::{BoxFuture, Clock, Input, Received};
+
+use common::{connect, next_line, shutdown, Got, Harness, Series, TestClock};
+
+/// `start = "offset"` at byte 0 of a file, so a test can stand the reader in
+/// an older file while newer ones exist.
+fn from_start_of(series: &Series, below_root: &str, extra: &str) -> String {
+    format!(
+        "start = \"offset\"\nstart_file = \"{}\"\nstart_byte = 0\n{extra}",
+        series.file(below_root).display()
+    )
+}
+
+#[test]
+fn late_lines_in_the_previous_file_are_delivered_during_the_grace() {
+    // A writer can finish a line in the old file after it opens the next one.
+    // Closing the old file at the switch would lose that line with nothing but
+    // a counter to say so.
+    let series = Series::new();
+    series.append("20261203/14", b"a\n");
+    let clock = TestClock::new();
+    let mut harness = Harness::new();
+    let mut input = series.input(&clock, "start = \"beginning\"\nrotation_grace = \"5s\"");
+    connect(&mut harness, &mut input).expect("connects");
+    assert_eq!(next_line(&mut harness, &mut input), "a");
+
+    series.append("20261203/15", b"b\n");
+    assert_eq!(next_line(&mut harness, &mut input), "b");
+
+    let rotated_at = clock.steady_ns_now();
+    series.append("20261203/14", b"c\n");
+    assert_eq!(next_line(&mut harness, &mut input), "c");
+    assert!(
+        clock.steady_ns_now() - rotated_at < 5_000_000_000,
+        "read within the grace"
+    );
+    let counts = input.stats().read();
+    assert_eq!(counts.late_lines, 1);
+    assert_eq!(counts.rotations, 1);
+    assert_eq!(counts.lines, 3);
+}
+
+#[test]
+fn a_day_boundary_is_followed_into_a_directory_created_after_the_old_file_ended() {
+    let series = Series::new();
+    series.append("20261203/23", b"last of the day\n");
+    let clock = TestClock::new();
+    let mut harness = Harness::new();
+    let mut input = series.input(&clock, "start = \"beginning\"");
+    connect(&mut harness, &mut input).expect("connects");
+    assert_eq!(next_line(&mut harness, &mut input), "last of the day");
+    // At the live edge: nothing newer exists yet.
+    assert_eq!(
+        common::recv(&mut harness, &mut input, None).ok(),
+        Some(Got::Liveness)
+    );
+
+    series.append("20261204/0", b"first of the next\n");
+    assert_eq!(next_line(&mut harness, &mut input), "first of the next");
+    assert_eq!(input.stats().read().rotations, 1);
+}
+
+#[test]
+fn files_are_followed_in_key_order_and_never_in_name_order() {
+    // In name order `10` and `11` come before `9`. A reader that followed it
+    // would read the tenth hour before the ninth.
+    let series = Series::new();
+    for hour in 8..=11 {
+        series.append(
+            &format!("20261203/{hour}"),
+            format!("hour {hour}\n").as_bytes(),
+        );
+    }
+    let clock = TestClock::new();
+    let mut harness = Harness::new();
+    let mut input = series.input(&clock, &from_start_of(&series, "20261203/8", ""));
+    connect(&mut harness, &mut input).expect("connects");
+    let lines: Vec<String> = (0..4)
+        .map(|_| next_line(&mut harness, &mut input))
+        .collect();
+    assert_eq!(lines, ["hour 8", "hour 9", "hour 10", "hour 11"]);
+}
+
+#[test]
+fn a_line_added_to_the_old_file_after_its_grace_is_abandoned() {
+    let series = Series::new();
+    series.append("20261203/14", b"a\n");
+    let clock = TestClock::new();
+    let mut harness = Harness::new();
+    let mut input = series.input(&clock, "start = \"beginning\"\nrotation_grace = \"2s\"");
+    connect(&mut harness, &mut input).expect("connects");
+    assert_eq!(next_line(&mut harness, &mut input), "a");
+    series.append("20261203/15", b"b\n");
+    assert_eq!(next_line(&mut harness, &mut input), "b");
+
+    // Quiet past the grace: the receive waits through it, and the old file
+    // closes.
+    clock.advance(Duration::from_secs(3));
+    assert_eq!(
+        common::recv(&mut harness, &mut input, None).ok(),
+        Some(Got::Liveness)
+    );
+    series.append("20261203/14", b"too late\n");
+    series.append("20261203/15", b"next\n");
+    assert_eq!(next_line(&mut harness, &mut input), "next");
+    let counts = input.stats().read();
+    assert_eq!(counts.late_lines, 0);
+    assert_eq!(counts.abandoned_bytes, 0, "closed with nothing unread");
+
+    // Abandoned bytes are counted when the file closes holding them.
+    let series = Series::new();
+    series.append("20261203/14", b"a\n");
+    let mut input = series.input(&clock, "start = \"beginning\"\nrotation_grace = \"2s\"");
+    connect(&mut harness, &mut input).expect("connects");
+    assert_eq!(next_line(&mut harness, &mut input), "a");
+    series.append("20261203/15", b"b\n");
+    assert_eq!(next_line(&mut harness, &mut input), "b");
+    series.append("20261203/14", b"unfinished");
+    clock.advance(Duration::from_secs(3));
+    assert_eq!(
+        common::recv(&mut harness, &mut input, None).ok(),
+        Some(Got::Liveness)
+    );
+    assert_eq!(input.stats().read().abandoned_bytes, 10);
+}
+
+#[test]
+fn a_writer_that_keeps_writing_the_old_file_past_the_grace_is_followed_while_it_writes() {
+    // Some writers create the next file ahead of time and keep writing the
+    // old one. Each byte the old file yields moves its deadline, so it is read
+    // for as long as it is written.
+    let series = Series::new();
+    series.append("20261203/14", b"a\n");
+    let clock = TestClock::new();
+    let mut harness = Harness::new();
+    let mut input = series.input(&clock, "start = \"beginning\"\nrotation_grace = \"2s\"");
+    connect(&mut harness, &mut input).expect("connects");
+    assert_eq!(next_line(&mut harness, &mut input), "a");
+    series.append("20261203/15", b"new-0\n");
+    assert_eq!(next_line(&mut harness, &mut input), "new-0");
+
+    for round in 1..=6 {
+        clock.advance(Duration::from_millis(1500));
+        series.append("20261203/14", format!("old-{round}\n").as_bytes());
+        series.append("20261203/15", format!("new-{round}\n").as_bytes());
+        let mut got = [
+            next_line(&mut harness, &mut input),
+            next_line(&mut harness, &mut input),
+        ];
+        got.sort();
+        assert_eq!(got, [format!("new-{round}"), format!("old-{round}")]);
+    }
+    assert_eq!(input.stats().read().late_lines, 6);
+}
+
+#[test]
+fn a_partial_line_at_the_old_files_end_completed_during_the_grace_arrives_whole() {
+    let series = Series::new();
+    series.append("20261203/14", b"a\npar");
+    let clock = TestClock::new();
+    let mut harness = Harness::new();
+    let mut input = series.input(&clock, "start = \"beginning\"");
+    connect(&mut harness, &mut input).expect("connects");
+    assert_eq!(next_line(&mut harness, &mut input), "a");
+    series.append("20261203/15", b"b\n");
+    assert_eq!(next_line(&mut harness, &mut input), "b");
+
+    series.append("20261203/14", b"tial\n");
+    assert_eq!(next_line(&mut harness, &mut input), "partial");
+}
+
+#[test]
+fn the_current_file_removed_while_a_newer_one_exists_is_drained_then_followed() {
+    let series = Series::new();
+    series.append("20261203/14", b"a\n");
+    let clock = TestClock::new();
+    let mut harness = Harness::new();
+    let mut input = series.input(&clock, "start = \"beginning\"");
+    connect(&mut harness, &mut input).expect("connects");
+    assert_eq!(next_line(&mut harness, &mut input), "a");
+
+    series.append("20261203/14", b"b\n");
+    std::fs::remove_file(series.file("20261203/14")).expect("removed");
+    series.append("20261203/15", b"c\n");
+    // No ending in between: the rest of the removed file is read through the
+    // open descriptor, then the newer one.
+    assert_eq!(next_line(&mut harness, &mut input), "b");
+    assert_eq!(next_line(&mut harness, &mut input), "c");
+}
+
+#[test]
+fn a_file_replaced_under_the_same_name_ends_the_connection_and_restarts_at_byte_zero() {
+    let series = Series::new();
+    series.append("20261203/14", b"a\nb\n");
+    let clock = TestClock::new();
+    let mut harness = Harness::new();
+    let mut input = series.input(&clock, "start = \"beginning\"");
+    connect(&mut harness, &mut input).expect("connects");
+    assert_eq!(next_line(&mut harness, &mut input), "a");
+    assert_eq!(next_line(&mut harness, &mut input), "b");
+
+    let replacement = series.dir.path().join("replacement");
+    std::fs::write(&replacement, b"x\ny\nz\n").expect("written");
+    std::fs::rename(&replacement, series.file("20261203/14")).expect("renamed over");
+    let ended = loop {
+        match common::recv(&mut harness, &mut input, None) {
+            Ok(Got::Liveness) => continue,
+            other => break other,
+        }
+    };
+    match ended {
+        Err(dz_ingress_core::IngressError::Ended { detail, .. }) => {
+            assert!(detail.contains("replaced"), "{detail}");
+        }
+        other => panic!("expected the connection to end, got {other:?}"),
+    }
+    shutdown(&mut harness, &mut input);
+    connect(&mut harness, &mut input).expect("reconnects");
+    assert_eq!(next_line(&mut harness, &mut input), "x");
+}
+
+/// A clock that never lets a wait end, and appends a line the first time it
+/// is asked to wait: the only thing that can then end the wait is inotify.
+struct WritesThenNeverWakes {
+    path: std::path::PathBuf,
+}
+
+impl Clock for WritesThenNeverWakes {
+    fn wall_ns(&self) -> u64 {
+        common::WALL_NS
+    }
+
+    fn steady_ns(&self) -> u64 {
+        0
+    }
+
+    fn sleep(&self, _duration: Duration) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&self.path)
+                .expect("opens");
+            file.write_all(b"woken\n").expect("writes");
+            std::future::pending::<()>().await;
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_line_written_to_a_caught_up_file_is_delivered_without_the_clock_advancing() {
+    // A timer cannot wake below the tokio timer's millisecond, and on a quiet
+    // market that is a millisecond on every line. inotify reports the write
+    // itself. This clock never ends a wait, so the line can only arrive
+    // through the directory watch.
+    let series = Series::new();
+    series.append("20261203/14", b"a\n");
+    let clock: Arc<dyn Clock> = Arc::new(WritesThenNeverWakes {
+        path: series.file("20261203/14"),
+    });
+    let mut input =
+        dz_ingress_filetail::FileTailInput::new(common::CONNECTION, &series.config(""), clock)
+            .expect("valid");
+    let harness = Harness::new();
+    let line = harness.runtime().block_on(async {
+        input
+            .connect(Duration::from_secs(5))
+            .await
+            .expect("connects");
+        // A real deadline, so a wake that never comes fails the test instead
+        // of hanging it.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            match input.recv(None).await.expect("receives") {
+                Received::Payload { bytes, .. } => bytes.to_vec(),
+                other => panic!("expected a line, got {other:?}"),
+            }
+        })
+        .await
+        .expect("inotify woke the receive")
+    });
+    assert_eq!(line, b"woken");
+}
