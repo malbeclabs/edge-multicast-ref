@@ -406,9 +406,12 @@ impl Step {
 ///    yield order with stamps that never decrease, the merge is record order.
 /// 3. **Ticks.** The `Tick` steps come from one
 ///    [`RecordedTicks`](dz_adapter_core::RecordedTicks), the one definition
-///    of when an offline run ticks, started at the smallest stamp and fed
-///    each recorded step's stamp in merged order. So ticks fall at
-///    `t_first + k * TICK_INTERVAL`, a tick at exactly a step's stamp comes
+///    of when an offline run ticks. **The grid starts at the first payload's
+///    stamp**, in replay order, as the re-lowering's does, so one object
+///    ticks on one grid in both places. Connection steps before the first
+///    payload get no ticks. From the first payload on, every recorded step's
+///    stamp is fed to it in merged order. So ticks fall at
+///    `t_payload + k * TICK_INTERVAL`, a tick at exactly a step's stamp comes
 ///    before that step, and ticks never go backwards. After the last recorded
 ///    step, the ticks through the largest stamp plus
 ///    [`RECORDED_TICK_TAIL`](dz_adapter_core::RECORDED_TICK_TAIL) follow, so a
@@ -488,16 +491,9 @@ impl Recording {
     /// The steps, ticks included, in replay order.
     #[must_use]
     pub fn steps(&self) -> Steps<'_> {
-        let mut ticks = RecordedTicks::new(TICK_INTERVAL);
-        // Started at the smallest stamp, so ticks fall at `t_first + k *
-        // TICK_INTERVAL` even when the first merged step is later than it:
-        // a connection whose stamps go backwards holds its smallest stamp
-        // behind a larger head. The first call yields nothing.
-        let _ = ticks.up_to(self.first_ns).count();
         Steps {
             recording: self,
-            phase: Phase::Opening(0),
-            ticks,
+            order: Order::new(),
         }
     }
 
@@ -544,11 +540,30 @@ impl Recording {
 /// order.
 pub struct Steps<'a> {
     recording: &'a Recording,
-    phase: Phase,
-    ticks: RecordedTicks,
+    order: Order,
 }
 
-/// Where a [`Steps`] stands.
+impl Iterator for Steps<'_> {
+    type Item = Step;
+
+    fn next(&mut self) -> Option<Step> {
+        self.order.next(self.recording)
+    }
+}
+
+/// Where a walk over a [`Recording`]'s steps stands: the state of [`Steps`],
+/// held apart from the borrow so that the replay's cursor, which owns its
+/// recording, walks the same order with the same code.
+#[derive(Debug, Clone)]
+struct Order {
+    phase: Phase,
+    ticks: RecordedTicks,
+    /// Whether a payload has been handed out yet. The grid starts at the
+    /// first one, so the steps before it are fed to no schedule.
+    started: bool,
+}
+
+/// Where an [`Order`] stands.
 #[derive(Debug, Clone, Copy)]
 enum Phase {
     /// The next opening connect to hand out.
@@ -561,11 +576,16 @@ enum Phase {
     Closing(usize),
 }
 
-impl Iterator for Steps<'_> {
-    type Item = Step;
+impl Order {
+    fn new() -> Self {
+        Self {
+            phase: Phase::Opening(0),
+            ticks: RecordedTicks::new(TICK_INTERVAL),
+            started: false,
+        }
+    }
 
-    fn next(&mut self) -> Option<Step> {
-        let recording = self.recording;
+    fn next(&mut self, recording: &Recording) -> Option<Step> {
         loop {
             match self.phase {
                 Phase::Opening(i) => match recording.opening.get(i) {
@@ -580,12 +600,20 @@ impl Iterator for Steps<'_> {
                 },
                 Phase::Recorded(i) => match recording.recorded.get(i) {
                     Some(step) => {
+                        // The first payload starts the grid: its `up_to` call
+                        // is the schedule's first, which yields nothing. A
+                        // connection step before it is fed to no schedule, as
+                        // the re-lowering, which reads messages only, feeds
+                        // it none.
+                        self.started |= matches!(step, Step::Payload { .. });
                         // One tick at a time: a tick `up_to` has not yet
                         // yielded is still owed, so asking again for the same
                         // stamp yields the next one, and the step goes when
                         // none is left.
-                        if let Some(at_ns) = self.ticks.up_to(step.at_ns()).next() {
-                            return Some(Step::Tick { at_ns });
+                        if self.started {
+                            if let Some(at_ns) = self.ticks.up_to(step.at_ns()).next() {
+                                return Some(Step::Tick { at_ns });
+                            }
                         }
                         self.phase = Phase::Recorded(i + 1);
                         return Some(*step);
@@ -1184,6 +1212,55 @@ mod recording_tests {
         });
 
         assert_eq!(recording.steps().collect::<Vec<_>>(), expected);
+    }
+
+    /// **The grid starts at the first payload's stamp**, as the
+    /// re-lowering's does: a `connected` record before it gets no ticks, however
+    /// long before the first payload it was written.
+    #[test]
+    fn connection_steps_before_the_first_payload_get_no_ticks() {
+        let first = T0 + 25 * TICK + 3;
+        let recording = recording(
+            &["a", "b"],
+            vec![
+                connected("b", T0),
+                message("a", first, b"a"),
+                message("b", first + TICK + 1, b"b"),
+            ],
+            &[A, B],
+        );
+        let steps: Vec<Step> = recording.steps().take(6).collect();
+        assert_eq!(
+            steps,
+            vec![
+                // `a` starts the window up, at the smallest stamp; `b`'s first
+                // record is its `connected`.
+                Step::Connected {
+                    connection: A,
+                    at_ns: T0
+                },
+                Step::Connected {
+                    connection: B,
+                    at_ns: T0
+                },
+                Step::Payload {
+                    connection: A,
+                    at_ns: first,
+                    payload: 0
+                },
+                Step::Tick {
+                    at_ns: first + TICK
+                },
+                Step::Payload {
+                    connection: B,
+                    at_ns: first + TICK + 1,
+                    payload: 1
+                },
+                Step::Tick {
+                    at_ns: first + 2 * TICK
+                },
+            ]
+        );
     }
 
     /// **An object written in yield order with stamps that never decrease
