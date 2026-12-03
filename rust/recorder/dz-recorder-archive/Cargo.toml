@@ -9,6 +9,8 @@ description = "pcapng segment writer, rotation, manifest and staging for the Dou
 
 [dependencies]
 dz-recorder-core = { path = "../dz-recorder-core" }
+# The upstream object layout, re-exported from `upstream`.
+dz-recorder-upstream = { path = "../dz-recorder-upstream" }
 dz-edge-core = { path = "../../codec/dz-edge-core" }
 thiserror = { workspace = true }
 pcap-file = { workspace = true }

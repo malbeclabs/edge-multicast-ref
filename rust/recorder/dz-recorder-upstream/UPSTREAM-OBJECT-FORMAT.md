@@ -1,10 +1,14 @@
 # The upstream-message object format
 
-The second archive shape this crate writes: a venue's own upstream messages,
+The second archive shape the recorder writes: a venue's own upstream messages,
 length-delimited, as the evidence a venue-side observation is derived from.
 
-This document states the layout. `src/upstream.rs` is the implementation and
-`tests/upstream_format.rs` holds it to what is written here.
+This document states the layout. `src/lib.rs` in this crate is the
+implementation and `tests/upstream_format.rs` holds it to what is written here.
+The layout is in its own crate so that a publisher replaying a recording can
+read one without linking `dz-recorder-archive`'s `zstd` and `pcap-file`.
+Publication, compression and the object's name stay in `dz-recorder-archive`,
+which re-exports everything here under `dz_recorder_archive::upstream`.
 
 ## Why there are two archive shapes
 
@@ -58,8 +62,8 @@ There is no path in the other direction, and that asymmetry is the point.
 
 ## What is not written twice
 
-Four questions have one answer each in this crate, and this format asks none of
-them again:
+Four questions have one answer each in `dz-recorder-archive`, and this format
+asks none of them again:
 
 | Question | Where it is answered |
 |---|---|

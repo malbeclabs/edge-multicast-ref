@@ -41,8 +41,9 @@ a configuration the reader has to be told about.
 **The two extensions differ on purpose.** `pcapng` and `dzus` are the only cheap
 discriminator an object store has, and a shipper that put one shape under the
 other's extension would hand a pcapng reader bytes it cannot refuse gracefully.
-Never rewrite an extension. `UPSTREAM-OBJECT-FORMAT.md` holds the `dzus` shape in
-full.
+Never rewrite an extension.
+[`UPSTREAM-OBJECT-FORMAT.md`](../dz-recorder-upstream/UPSTREAM-OBJECT-FORMAT.md)
+holds the `dzus` shape in full.
 
 **Note where the manifest suffix goes.** The multicast manifest *replaces* the
 object's extension; the upstream manifest is *appended* to the whole object name.

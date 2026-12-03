@@ -20,6 +20,7 @@ members = [
     "venue/dz-venue-composition",
     "recorder/dz-recorder-core",
     "recorder/dz-recorder-archive",
+    "recorder/dz-recorder-upstream",
     "recorder/dz-recorder-replay",
     "recorder/dz-recorder-capture",
     "recorder/dz-recorder-health",

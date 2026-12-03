@@ -1,0 +1,21 @@
+[package]
+name = "dz-recorder-upstream"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "The upstream object format: a venue's own upstream messages, as the DoubleZero Edge recorder writes them"
+
+# The layout and nothing else. No compression and no capture library, so a
+# publisher that replays a recording can read one without linking `zstd`, a C
+# build, or `pcap-file`. A compressed object is decompressed by whoever holds
+# it, through `dz-recorder-archive::open_sealed` or `zstd -d`.
+[dependencies]
+dz-recorder-core = { path = "../dz-recorder-core" }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# The receive-stamp kind's manifest token is asserted as JSON.
+serde_json = { workspace = true }
