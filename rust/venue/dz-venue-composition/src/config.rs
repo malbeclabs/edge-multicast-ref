@@ -268,7 +268,13 @@ pub struct UnknownSourceRole {
     pub supported: &'static str,
 }
 
-/// `[adapter.replay]`: a fixture directory for an offline run.
+/// `[adapter.replay]`: a fixture directory or an upstream object for an
+/// offline run.
+///
+/// What `path` names decides the replay. A directory is one recording replayed
+/// under the primary's connection, one payload per file in name order. A
+/// regular file is an upstream object, the format the recorder writes, and
+/// replays every connection it holds under the document's `[[source]]` names.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ReplayConfig {
