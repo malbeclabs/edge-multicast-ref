@@ -241,7 +241,16 @@ fn default_backoff_max() -> Duration {
 /// arriving from the other direction. This is the second implementation of it
 /// in this repository, and it should be the last: the third is the point at
 /// which it needs one home rather than a copy per crate that parses a section.
-fn parse_duration(raw: &str) -> Result<Duration, String> {
+///
+/// **This is that home.** It is public so that a transport crate parsing its
+/// own table takes the grammar from here: `dz-ingress-filetail` does, rather
+/// than adding a sixth copy. The copies that predate it are not moved here,
+/// because each move changes another crate's parsing and is its own task.
+///
+/// # Errors
+///
+/// A message naming what is wrong with `raw` and the units accepted.
+pub fn parse_duration(raw: &str) -> Result<Duration, String> {
     let digits = raw
         .find(|c: char| !c.is_ascii_digit())
         .ok_or_else(|| format!("`{raw}` has no unit (ns, us, ms, s, m, h)"))?;
@@ -271,7 +280,13 @@ fn parse_duration(raw: &str) -> Result<Duration, String> {
         .ok_or_else(|| format!("`{raw}` does not fit in a 64-bit nanosecond count"))
 }
 
-fn de_duration<'de, D: Deserializer<'de>>(de: D) -> Result<Duration, D::Error> {
+/// A serde `deserialize_with` over [`parse_duration`], for a transport's own
+/// duration keys.
+///
+/// # Errors
+///
+/// The deserializer's error, carrying [`parse_duration`]'s message.
+pub fn de_duration<'de, D: Deserializer<'de>>(de: D) -> Result<Duration, D::Error> {
     let raw = String::deserialize(de)?;
     parse_duration(&raw).map_err(D::Error::custom)
 }

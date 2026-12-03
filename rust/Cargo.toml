@@ -16,6 +16,7 @@ members = [
     "ingress/dz-ingress-websocket",
     "ingress/dz-ingress-fix",
     "ingress/dz-ingress-poll",
+    "ingress/dz-ingress-filetail",
     "venue/dz-venue-composition",
     "recorder/dz-recorder-core",
     "recorder/dz-recorder-archive",

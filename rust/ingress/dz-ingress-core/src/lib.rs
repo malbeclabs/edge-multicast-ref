@@ -78,7 +78,7 @@ pub use backoff::{Backoff, BackoffPolicy};
 #[cfg(feature = "tokio")]
 pub use clock::TokioClock;
 pub use clock::{BoxFuture, Clock};
-pub use config::{IngressConfig, Policy};
+pub use config::{de_duration, parse_duration, IngressConfig, Policy};
 pub use driver::{Driver, UpstreamQueue, UPSTREAM_POLL};
 pub use error::{ConfigError, ConnectFailureReason, IngressError};
 pub use input::{Input, Received, StampSource, UpstreamMessage};
