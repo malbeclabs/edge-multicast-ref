@@ -1,0 +1,9 @@
+on_connected primary
+on_payload primary {"n":1}
+on_payload primary {"n":10}
+on_payload primary {"n":2}
+on_payload primary {"n":20}
+on_payload primary {"n":3}
+on_disconnected primary remote_close
+sent {"subscribe":"all"}
+driver returned: upstream connection is not usable as configured: a replay does not reconnect; its payloads are spent
