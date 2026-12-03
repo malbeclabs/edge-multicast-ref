@@ -5,10 +5,12 @@
 //! name are `dz-recorder-archive`'s, and its own tests hold them.
 #![forbid(unsafe_code)]
 
+use dz_adapter_core::DisconnectReason;
 use dz_recorder_core::{RecvTsKind, SinkError};
 use dz_recorder_upstream::{
-    RecvTsKindLabel, UpstreamConnection, UpstreamFormatError, UpstreamObjectReader,
-    UpstreamSegmentWriter, MAX_UPSTREAM_MESSAGE_BYTES, UPSTREAM_FORMAT_VERSION, UPSTREAM_MAGIC,
+    RecvTsKindLabel, UpstreamConnection, UpstreamFormatError, UpstreamMessage,
+    UpstreamObjectReader, UpstreamRecord, UpstreamSegmentWriter, MAX_UPSTREAM_MESSAGE_BYTES,
+    OLDEST_UPSTREAM_FORMAT_VERSION, UPSTREAM_FORMAT_VERSION, UPSTREAM_MAGIC,
 };
 
 const KEY: &str = "feed=top-of-book/env=test/site=site-1/recorder=recorder-1/\
@@ -164,7 +166,8 @@ fn a_truncated_object_is_refused_rather_than_read_short() {
             assert_eq!(object_key, KEY);
             assert_eq!(what, "a record header");
             assert_eq!(messages_read, 2);
-            assert_eq!((wanted, got), (14, 11));
+            // Version 2's message header: the kind byte, then version 1's 14.
+            assert_eq!((wanted, got), (15, 12));
         }
         other => panic!("a record header cut short was not refused: {other:?}"),
     }
@@ -391,15 +394,11 @@ fn a_header_that_declares_one_name_twice_is_refused_by_the_reader() {
 
 /// The reader answers with the version its **own header** states.
 ///
-/// The same number as this build's constant today, and the wrong answer the
-/// moment a build reads a version it did not write: it would stamp its own
-/// version on every row derived from the older object, and `format_version` is
-/// the column that exists to expose exactly that disagreement.
-///
-/// One version is admitted, so this cannot yet be shown by reading two. What it
-/// holds is where the value comes from: the header's version field is read out
-/// of the object's bytes here and compared against what the reader answers, so
-/// a reader that stopped keeping it has nothing to answer with.
+/// This build's constant would be the wrong answer for an object it did not
+/// write: it would stamp its own version on every row derived from the older
+/// object, and `format_version` is the column that exists to expose exactly
+/// that disagreement. This build reads two versions, so both are checked: an
+/// object it wrote, and the committed version 1 object.
 #[test]
 fn a_reader_answers_with_the_format_version_its_header_states() {
     let object = write(&[(0, 1_700_000_000_000_000_000, b"one".to_vec())]);
@@ -410,4 +409,375 @@ fn a_reader_answers_with_the_format_version_its_header_states() {
     );
     let reader = UpstreamObjectReader::open(KEY, &object[..]).expect("the object opens");
     assert_eq!(reader.format_version(), stated);
+
+    let reader = UpstreamObjectReader::open(KEY, VERSION_1).expect("a version 1 object opens");
+    assert_eq!(reader.format_version(), 1);
+}
+
+/// A version 1 object, written by the version 1 writer before version 2
+/// existed. Never regenerated: it stands for every object a recorder in the
+/// field already wrote.
+const VERSION_1: &[u8] = include_bytes!("fixtures/version-1.dzus");
+
+/// Every record of an object, owned, so a test can compare whole sequences.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Owned {
+    Message {
+        connection: String,
+        recv_ts_ns: u64,
+        bytes: Vec<u8>,
+    },
+    Connected {
+        connection: String,
+        recv_ts_ns: u64,
+    },
+    Disconnected {
+        connection: String,
+        recv_ts_ns: u64,
+        reason: DisconnectReason,
+    },
+}
+
+fn owned(record: UpstreamRecord<'_>) -> Owned {
+    match record {
+        UpstreamRecord::Message(UpstreamMessage {
+            connection,
+            recv_ts_ns,
+            bytes,
+            ..
+        }) => Owned::Message {
+            connection: connection.to_owned(),
+            recv_ts_ns,
+            bytes: bytes.to_vec(),
+        },
+        UpstreamRecord::Connected {
+            connection,
+            recv_ts_ns,
+        } => Owned::Connected {
+            connection: connection.to_owned(),
+            recv_ts_ns,
+        },
+        UpstreamRecord::Disconnected {
+            connection,
+            recv_ts_ns,
+            reason,
+        } => Owned::Disconnected {
+            connection: connection.to_owned(),
+            recv_ts_ns,
+            reason,
+        },
+    }
+}
+
+fn records(object: &[u8]) -> Result<Vec<Owned>, UpstreamFormatError> {
+    let mut reader = UpstreamObjectReader::open(KEY, object)?;
+    let mut out = Vec::new();
+    while let Some(record) = reader.next_record()? {
+        out.push(owned(record));
+    }
+    Ok(out)
+}
+
+/// An object holding a disconnect and a reconnect mid-window, which version 1
+/// could not state.
+fn with_connection_records() -> Vec<u8> {
+    let mut writer =
+        UpstreamSegmentWriter::open(Vec::new(), &connections()).expect("the header is writable");
+    writer.write_connected(0, 100).expect("connected");
+    writer.write_message(0, 110, b"first").expect("a message");
+    writer
+        .write_disconnected(0, 120, DisconnectReason::RateLimit)
+        .expect("disconnected");
+    writer.write_connected(0, 130).expect("connected again");
+    writer.write_message(0, 140, b"second").expect("a message");
+    writer.finish().expect("the segment flushes")
+}
+
+/// **Connection records come back in place, with their stamps and reason, and
+/// `next_message` reads past them.**
+///
+/// The disconnect's reason byte sits between it and the next record. A reader
+/// that decoded kind `2` without reading that byte would take it as the next
+/// record's kind, and every record after it would be misread.
+#[test]
+fn connection_records_round_trip() {
+    let object = with_connection_records();
+
+    assert_eq!(
+        records(&object).expect("a whole object reads"),
+        vec![
+            Owned::Connected {
+                connection: "mktdata".to_owned(),
+                recv_ts_ns: 100,
+            },
+            Owned::Message {
+                connection: "mktdata".to_owned(),
+                recv_ts_ns: 110,
+                bytes: b"first".to_vec(),
+            },
+            Owned::Disconnected {
+                connection: "mktdata".to_owned(),
+                recv_ts_ns: 120,
+                reason: DisconnectReason::RateLimit,
+            },
+            Owned::Connected {
+                connection: "mktdata".to_owned(),
+                recv_ts_ns: 130,
+            },
+            Owned::Message {
+                connection: "mktdata".to_owned(),
+                recv_ts_ns: 140,
+                bytes: b"second".to_vec(),
+            },
+        ]
+    );
+
+    // A derivation that never calls `on_connected` sees the two messages, as
+    // it would have in a version 1 object.
+    let messages = read_all(&object).expect("a whole object reads");
+    assert_eq!(
+        messages
+            .iter()
+            .map(|m| (m.recv_ts_ns, m.bytes.clone()))
+            .collect::<Vec<_>>(),
+        vec![(110, b"first".to_vec()), (140, b"second".to_vec())]
+    );
+}
+
+/// Connection records are not messages, so the writer's counts and window,
+/// which a manifest states, still describe messages only.
+#[test]
+fn connection_records_leave_the_message_count_and_window_alone() {
+    let mut writer =
+        UpstreamSegmentWriter::open(Vec::new(), &connections()).expect("the header is writable");
+    writer.write_connected(0, 50).expect("connected");
+    writer.write_message(0, 110, b"x").expect("a message");
+    writer
+        .write_disconnected(0, 200, DisconnectReason::Timeout)
+        .expect("disconnected");
+    assert_eq!(writer.message_count(), 1);
+    assert_eq!((writer.start_ns(), writer.end_ns()), (Some(110), Some(110)));
+
+    let accounted = writer.bytes_written();
+    let object = writer.finish().expect("the segment flushes");
+    assert_eq!(
+        accounted,
+        object.len() as u64,
+        "connection records are bytes on the disk too"
+    );
+}
+
+/// **An object a version 1 recorder wrote still reads, message for message.**
+///
+/// The fixture was written by the version 1 writer and committed before the
+/// version changed. Version 1 has no kind byte, so a reader that read one
+/// anyway would take the low byte of the connection index as a kind.
+#[test]
+fn a_version_1_object_still_reads() {
+    assert_eq!(u16::from_le_bytes([VERSION_1[8], VERSION_1[9]]), 1);
+
+    let messages = read_all(VERSION_1).expect("a version 1 object reads");
+    assert_eq!(
+        messages,
+        vec![
+            Read {
+                connection: "catalogue".to_owned(),
+                recv_ts_kind: RecvTsKind::ApplicationFallback,
+                recv_ts_ns: 1_700_000_000_000_000_001,
+                bytes: br#"["AAA","BBB"]"#.to_vec(),
+            },
+            Read {
+                connection: "mktdata".to_owned(),
+                recv_ts_kind: RecvTsKind::KernelSoftware,
+                recv_ts_ns: 1_700_000_000_000_000_002,
+                bytes: br#"{"t":"quote"}"#.to_vec(),
+            },
+            Read {
+                connection: "mktdata".to_owned(),
+                recv_ts_kind: RecvTsKind::KernelSoftware,
+                recv_ts_ns: 1_700_000_000_000_000_003,
+                bytes: Vec::new(),
+            },
+            Read {
+                connection: "mktdata".to_owned(),
+                recv_ts_kind: RecvTsKind::KernelSoftware,
+                recv_ts_ns: 1_700_000_000_000_000_003,
+                bytes: br#"{"t":"trade"}"#.to_vec(),
+            },
+        ]
+    );
+    // And through `next_record`, as messages and nothing else: a version 1
+    // object reads as every connection up for the whole window.
+    let all = records(VERSION_1).expect("a version 1 object reads");
+    assert_eq!(all.len(), 4);
+    assert!(all.iter().all(|r| matches!(r, Owned::Message { .. })));
+}
+
+/// **A reason is written as its position in `DisconnectReason::ALL`.**
+///
+/// Pinned here, because the bytes are in every object a recorder writes and
+/// a reordering of `ALL` would change what every one of them means.
+#[test]
+fn reason_codes_are_the_position_in_disconnect_reason_all() {
+    let expected = [
+        (0u8, "timeout"),
+        (1, "remote_close"),
+        (2, "rate_limit"),
+        (3, "auth_expired"),
+    ];
+    assert_eq!(DisconnectReason::ALL.len(), expected.len());
+    for (code, token) in expected {
+        let reason = DisconnectReason::ALL[usize::from(code)];
+        assert_eq!(reason.as_str(), token);
+
+        let mut writer =
+            UpstreamSegmentWriter::open(Vec::new(), &connections()).expect("the header");
+        writer
+            .write_disconnected(1, 7, reason)
+            .expect("disconnected");
+        let object = writer.finish().expect("the segment flushes");
+        assert_eq!(
+            object.last(),
+            Some(&code),
+            "{token} is not written as {code}"
+        );
+        assert_eq!(
+            records(&object).expect("the object reads"),
+            vec![Owned::Disconnected {
+                connection: "catalogue".to_owned(),
+                recv_ts_ns: 7,
+                reason,
+            }]
+        );
+    }
+}
+
+/// The header's own length, so a test can find the first record.
+fn header_len(object: &[u8]) -> usize {
+    let reader = UpstreamObjectReader::open(KEY, object).expect("the header reads");
+    12 + reader
+        .connections()
+        .iter()
+        .map(|c| 3 + c.name.len())
+        .sum::<usize>()
+}
+
+/// A record kind this reader does not know is refused, never skipped: the kind
+/// decides the record's length, so a skip would read the next header out of
+/// the middle of it.
+#[test]
+fn an_unknown_record_kind_is_refused() {
+    let mut object = with_connection_records();
+    let first = header_len(&object);
+    object[first] = 3;
+    match records(&object) {
+        Err(UpstreamFormatError::UnknownRecordKind {
+            object_key,
+            messages_read,
+            kind,
+        }) => {
+            assert_eq!(object_key, KEY);
+            assert_eq!((messages_read, kind), (0, 3));
+        }
+        other => panic!("an unknown record kind was not refused: {other:?}"),
+    }
+}
+
+/// A reason byte this reader does not know is refused, rather than telling an
+/// adapter the connection ended for some other reason.
+#[test]
+fn an_unknown_disconnect_reason_is_refused() {
+    let mut writer = UpstreamSegmentWriter::open(Vec::new(), &connections()).expect("the header");
+    writer.write_message(0, 1, b"x").expect("a message");
+    writer
+        .write_disconnected(0, 2, DisconnectReason::Timeout)
+        .expect("disconnected");
+    let mut object = writer.finish().expect("the segment flushes");
+    *object.last_mut().expect("the reason byte") = 4;
+    match records(&object) {
+        Err(UpstreamFormatError::UnknownDisconnectReason {
+            object_key,
+            messages_read,
+            byte,
+        }) => {
+            assert_eq!(object_key, KEY);
+            assert_eq!((messages_read, byte), (1, 4));
+        }
+        other => panic!("an unknown reason was not refused: {other:?}"),
+    }
+}
+
+/// An object cut inside a connection record is a truncation that says so.
+#[test]
+fn a_cut_inside_a_connection_record_is_refused_as_truncated() {
+    let object = with_connection_records();
+    let first = header_len(&object);
+    // Inside the opening `connected` record: its kind and four more bytes.
+    match records(&object[..first + 5]) {
+        Err(UpstreamFormatError::Truncated {
+            what,
+            messages_read,
+            wanted,
+            got,
+            ..
+        }) => {
+            assert_eq!(what, "a connection record");
+            assert_eq!(messages_read, 0);
+            assert_eq!((wanted, got), (11, 5));
+        }
+        other => panic!("a cut connection record was not refused: {other:?}"),
+    }
+
+    // Inside a `disconnected` record, at its missing reason byte.
+    let mut writer = UpstreamSegmentWriter::open(Vec::new(), &connections()).expect("the header");
+    writer
+        .write_disconnected(0, 2, DisconnectReason::Timeout)
+        .expect("disconnected");
+    let object = writer.finish().expect("the segment flushes");
+    match records(&object[..object.len() - 1]) {
+        Err(UpstreamFormatError::Truncated {
+            what, wanted, got, ..
+        }) => {
+            assert_eq!(what, "a connection record");
+            assert_eq!((wanted, got), (12, 11));
+        }
+        other => panic!("a disconnect cut before its reason was not refused: {other:?}"),
+    }
+}
+
+/// A connection record names a declared connection, at both ends.
+#[test]
+fn a_connection_record_for_an_undeclared_connection_is_refused() {
+    let mut writer = UpstreamSegmentWriter::open(Vec::new(), &connections()).expect("the header");
+    assert!(writer.write_connected(2, 1).is_err());
+    assert!(writer
+        .write_disconnected(2, 1, DisconnectReason::Timeout)
+        .is_err());
+
+    let mut object = with_connection_records();
+    let first = header_len(&object);
+    object[first + 1..first + 3].copy_from_slice(&9u16.to_le_bytes());
+    match records(&object) {
+        Err(UpstreamFormatError::UnknownConnection {
+            index, declared, ..
+        }) => assert_eq!((index, declared), (9, 2)),
+        other => panic!("an undeclared connection was not refused: {other:?}"),
+    }
+}
+
+/// The refusal of a version outside the range names the range.
+#[test]
+fn an_unsupported_version_names_the_versions_this_reader_knows() {
+    for version in [0, UPSTREAM_FORMAT_VERSION + 1] {
+        let mut object = write(&[]);
+        object[8..10].copy_from_slice(&version.to_le_bytes());
+        let error = UpstreamObjectReader::open(KEY, &object[..]).expect_err("refused");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "{KEY} states format version {version}, and this reader knows versions \
+                 {OLDEST_UPSTREAM_FORMAT_VERSION} to {UPSTREAM_FORMAT_VERSION}"
+            )
+        );
+    }
 }

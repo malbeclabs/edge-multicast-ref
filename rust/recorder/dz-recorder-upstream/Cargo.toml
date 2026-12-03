@@ -12,6 +12,9 @@ description = "The upstream object format: a venue's own upstream messages, as t
 # build, or `pcap-file`. A compressed object is decompressed by whoever holds
 # it, through `dz-recorder-archive::open_sealed` or `zstd -d`.
 [dependencies]
+# `DisconnectReason`, which a `disconnected` record carries. The boundary
+# crate depends only on `thiserror`, so this adds no build weight.
+dz-adapter-core = { path = "../../adapter/dz-adapter-core" }
 dz-recorder-core = { path = "../dz-recorder-core" }
 serde = { workspace = true }
 thiserror = { workspace = true }

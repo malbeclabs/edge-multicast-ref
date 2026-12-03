@@ -46,6 +46,7 @@
 
 use std::io::{self, Read, Write};
 
+use dz_adapter_core::DisconnectReason;
 use dz_recorder_core::{RecvTsKind, SinkError};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -57,11 +58,25 @@ use thiserror::Error;
 /// so rather than read a pcapng section header block as a record length.
 pub const UPSTREAM_MAGIC: [u8; 8] = *b"DZUPSTRM";
 
-/// The layout this crate writes and the only one it reads.
+/// The layout this crate writes, and the newest one it reads.
 ///
 /// Stated in the object rather than inferred from a file name, because a name
 /// is a shipper's to change and the bytes are not.
-pub const UPSTREAM_FORMAT_VERSION: u16 = 1;
+///
+/// Version 2 adds a record kind, so an object can state that a connection
+/// opened or closed. A replay has to reproduce a connection that closes and
+/// reopens mid-window, and version 1 could not say so. A silent gap is not
+/// the same thing: a quiet connection and a closed one are different adapter
+/// calls, and inferring one from the other is a guess in the evidence.
+pub const UPSTREAM_FORMAT_VERSION: u16 = 2;
+
+/// The oldest layout this crate still reads.
+///
+/// Every version from this one through [`UPSTREAM_FORMAT_VERSION`] is read.
+/// A version 1 object holds messages only, and reads as every connection up
+/// for the whole window. The recorder has written version 1 objects, and
+/// those are the evidence for the windows they cover, so they stay readable.
+pub const OLDEST_UPSTREAM_FORMAT_VERSION: u16 = 1;
 
 /// The largest message the format admits, at 8 MiB.
 ///
@@ -144,7 +159,15 @@ pub enum UpstreamFormatError {
     #[error("{object_key} does not begin with an upstream object header")]
     NotAnUpstreamObject { object_key: String },
 
-    #[error("{object_key} states format version {version}, and this reader knows {known}")]
+    /// The header states a version outside the range this reader knows.
+    ///
+    /// `known` is the newest version this reader knows, so the message tells
+    /// an operator whether the object is from a newer recorder (upgrade the
+    /// reader) or is not one of these objects at all.
+    #[error(
+        "{object_key} states format version {version}, and this reader knows versions \
+         {OLDEST_UPSTREAM_FORMAT_VERSION} to {known}"
+    )]
     UnsupportedVersion {
         object_key: String,
         version: u16,
@@ -186,7 +209,7 @@ pub enum UpstreamFormatError {
     TooManyConnections { object_key: String, count: u16 },
 
     #[error(
-        "{object_key} attributes the message after {messages_read} to connection \
+        "{object_key} attributes the record after {messages_read} messages to connection \
          {index}, and its header declares {declared}"
     )]
     UnknownConnection {
@@ -194,6 +217,37 @@ pub enum UpstreamFormatError {
         messages_read: u64,
         index: u16,
         declared: usize,
+    },
+
+    /// A version 2 record states a kind this reader does not know.
+    ///
+    /// A refusal and not a skip: the kind decides how long the record is, so
+    /// a reader that skipped an unknown one would read the next record header
+    /// out of the middle of it.
+    #[error(
+        "{object_key} holds a record of kind {kind} after {messages_read} messages, \
+         and this reader knows kinds 0 to 2; read it with a newer reader"
+    )]
+    UnknownRecordKind {
+        object_key: String,
+        messages_read: u64,
+        kind: u8,
+    },
+
+    /// A `disconnected` record states a reason this reader does not know.
+    ///
+    /// The byte is a position in `DisconnectReason::ALL`. A reason added
+    /// there is a new byte here, and a reader built before it refuses the
+    /// record rather than telling an adapter a connection ended for some other
+    /// reason.
+    #[error(
+        "{object_key} states disconnect reason {byte} after {messages_read} messages, \
+         and this reader knows 0 to 3; read it with a newer reader"
+    )]
+    UnknownDisconnectReason {
+        object_key: String,
+        messages_read: u64,
+        byte: u8,
     },
 
     #[error("{object_key} declares a receive-stamp kind this reader does not know: {byte}")]
@@ -231,6 +285,36 @@ pub enum UpstreamFormatError {
     },
 }
 
+/// One record of an object, borrowed from the reader.
+///
+/// A version 1 object holds messages only. A version 2 object also states
+/// when a connection came up and when it ended, so a replay can call
+/// `on_connected` and `on_disconnected` where the live run did. A connection
+/// record's stamp is the driver's wall clock when it saw the connect complete
+/// or the connection end, the same clock a payload's receive stamp falls back
+/// to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpstreamRecord<'a> {
+    /// A message, exactly as it arrived.
+    Message(UpstreamMessage<'a>),
+    /// The connection came up.
+    Connected {
+        /// The connection, as the object's header names it.
+        connection: &'a str,
+        /// When the driver saw the connect complete.
+        recv_ts_ns: u64,
+    },
+    /// The connection ended.
+    Disconnected {
+        /// The connection, as the object's header names it.
+        connection: &'a str,
+        /// When the driver saw the connection end.
+        recv_ts_ns: u64,
+        /// Why, as the driver told the adapter.
+        reason: DisconnectReason,
+    },
+}
+
 /// One archived upstream message, borrowed from the reader's own buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UpstreamMessage<'a> {
@@ -245,7 +329,8 @@ pub struct UpstreamMessage<'a> {
     pub bytes: &'a [u8],
 }
 
-/// The open segment: upstream messages appended in the order they arrived.
+/// The open segment: upstream messages, and the connection records around
+/// them, appended in the order they happened.
 ///
 /// Generic over the writer for the reason the pcapng segment writer is — the
 /// tests write into a `Vec<u8>` and need neither a filesystem nor a privilege
@@ -364,21 +449,81 @@ impl<W: Write> UpstreamSegmentWriter<W> {
             )));
         }
 
-        self.inner
-            .write_all(&connection.to_le_bytes())
-            .map_err(SinkError::Io)?;
-        self.inner
-            .write_all(&recv_ts_ns.to_le_bytes())
-            .map_err(SinkError::Io)?;
-        self.inner
-            .write_all(&len.to_le_bytes())
-            .map_err(SinkError::Io)?;
+        let mut header = [0u8; MESSAGE_HEADER_LEN];
+        header[0] = KIND_MESSAGE;
+        header[1..3].copy_from_slice(&connection.to_le_bytes());
+        header[3..11].copy_from_slice(&recv_ts_ns.to_le_bytes());
+        header[11..15].copy_from_slice(&len.to_le_bytes());
+        self.inner.write_all(&header).map_err(SinkError::Io)?;
         self.inner.write_all(bytes).map_err(SinkError::Io)?;
 
-        self.bytes_written += RECORD_HEADER_LEN as u64 + u64::from(len);
+        self.bytes_written += MESSAGE_HEADER_LEN as u64 + u64::from(len);
         self.message_count += 1;
         self.start_ns = Some(self.start_ns.map_or(recv_ts_ns, |at| at.min(recv_ts_ns)));
         self.end_ns = Some(self.end_ns.map_or(recv_ts_ns, |at| at.max(recv_ts_ns)));
+        Ok(())
+    }
+
+    /// Appends a record saying connection `index` came up at `recv_ts_ns`.
+    ///
+    /// Not a message: [`message_count`](Self::message_count),
+    /// [`start_ns`](Self::start_ns) and [`end_ns`](Self::end_ns) are
+    /// unchanged, so a manifest's counts and window still describe messages.
+    ///
+    /// # Errors
+    ///
+    /// [`SinkError::Encode`] when the connection is not one this segment
+    /// declared; [`SinkError::Io`] when the record cannot be written.
+    pub fn write_connected(&mut self, index: u16, recv_ts_ns: u64) -> Result<(), SinkError> {
+        self.write_connection_record(KIND_CONNECTED, index, recv_ts_ns, None)
+    }
+
+    /// Appends a record saying connection `index` ended at `recv_ts_ns`, for
+    /// `reason`.
+    ///
+    /// Not a message, as [`write_connected`](Self::write_connected) says.
+    ///
+    /// # Errors
+    ///
+    /// [`SinkError::Encode`] when the connection is not one this segment
+    /// declared; [`SinkError::Io`] when the record cannot be written.
+    pub fn write_disconnected(
+        &mut self,
+        index: u16,
+        recv_ts_ns: u64,
+        reason: DisconnectReason,
+    ) -> Result<(), SinkError> {
+        self.write_connection_record(KIND_DISCONNECTED, index, recv_ts_ns, Some(reason))
+    }
+
+    fn write_connection_record(
+        &mut self,
+        kind: u8,
+        index: u16,
+        recv_ts_ns: u64,
+        reason: Option<DisconnectReason>,
+    ) -> Result<(), SinkError> {
+        if usize::from(index) >= self.connections.len() {
+            return Err(SinkError::Encode(format!(
+                "connection {index} is not one of the {} this segment declared",
+                self.connections.len()
+            )));
+        }
+        let mut record = [0u8; CONNECTION_HEADER_LEN + 1];
+        record[0] = kind;
+        record[1..3].copy_from_slice(&index.to_le_bytes());
+        record[3..11].copy_from_slice(&recv_ts_ns.to_le_bytes());
+        let len = match reason {
+            Some(reason) => {
+                record[CONNECTION_HEADER_LEN] = reason_code(reason);
+                CONNECTION_HEADER_LEN + 1
+            }
+            None => CONNECTION_HEADER_LEN,
+        };
+        self.inner
+            .write_all(&record[..len])
+            .map_err(SinkError::Io)?;
+        self.bytes_written += len as u64;
         Ok(())
     }
 
@@ -433,8 +578,54 @@ impl<W: Write> UpstreamSegmentWriter<W> {
     }
 }
 
-/// `connection` + `recv_ts_ns` + `len`.
-const RECORD_HEADER_LEN: usize = 2 + 8 + 4;
+/// A version 1 record header: `connection` + `recv_ts_ns` + `len`.
+const V1_RECORD_HEADER_LEN: usize = 2 + 8 + 4;
+
+/// A version 2 message header: `kind` + `connection` + `recv_ts_ns` + `len`.
+const MESSAGE_HEADER_LEN: usize = 1 + 2 + 8 + 4;
+
+/// A version 2 connection record before its reason: `kind` + `connection` +
+/// `recv_ts_ns`. A `disconnected` record adds one reason byte.
+const CONNECTION_HEADER_LEN: usize = 1 + 2 + 8;
+
+/// The record kinds of version 2.
+const KIND_MESSAGE: u8 = 0;
+const KIND_CONNECTED: u8 = 1;
+const KIND_DISCONNECTED: u8 = 2;
+
+/// The byte a reason is written as: its position in
+/// [`DisconnectReason::ALL`].
+///
+/// The position and not a table of its own, so a reason added to the boundary
+/// gets the next byte and no second list can disagree with the first.
+fn reason_code(reason: DisconnectReason) -> u8 {
+    let position = DisconnectReason::ALL
+        .iter()
+        .position(|candidate| *candidate == reason)
+        .expect("every reason is in DisconnectReason::ALL");
+    u8::try_from(position).expect("DisconnectReason::ALL has fewer than 256 entries")
+}
+
+/// What one record held, before the reader lends out its connection name and
+/// bytes. Split from the borrowed [`UpstreamRecord`] so that
+/// [`UpstreamObjectReader::next_message`] can skip connection records in a
+/// loop without holding a borrow of the reader across iterations.
+#[derive(Debug, Clone, Copy)]
+enum Header {
+    Message {
+        index: usize,
+        recv_ts_ns: u64,
+    },
+    Connected {
+        index: usize,
+        recv_ts_ns: u64,
+    },
+    Disconnected {
+        index: usize,
+        recv_ts_ns: u64,
+        reason: DisconnectReason,
+    },
+}
 
 /// The first pair of entries that share a name, as `(first, second)`.
 ///
@@ -469,11 +660,9 @@ pub struct UpstreamObjectReader<R: Read> {
     /// exists to expose a disagreement between the reader that derived a window
     /// and the object that window was written in, and a reader answering with
     /// its own constant would write the build's version on every row and the
-    /// disagreement could never appear. Equal to
-    /// [`UPSTREAM_FORMAT_VERSION`] for every object *this* build admits — `open`
-    /// refuses any other — which is precisely why it has to be read out of the
-    /// header rather than restated: the day a build reads two versions, the
-    /// constant becomes the wrong answer with nothing to say so.
+    /// disagreement could never appear. This build reads versions 1 and 2, so
+    /// the constant would now be the wrong answer for every version 1 object.
+    /// It also decides whether a record starts with a kind byte.
     format_version: u16,
     connections: Vec<UpstreamConnection>,
     buffer: Vec<u8>,
@@ -500,7 +689,7 @@ impl<R: Read> UpstreamObjectReader<R> {
             return Err(UpstreamFormatError::NotAnUpstreamObject { object_key });
         }
         let version = u16::from_le_bytes([fixed[8], fixed[9]]);
-        if version != UPSTREAM_FORMAT_VERSION {
+        if !(OLDEST_UPSTREAM_FORMAT_VERSION..=UPSTREAM_FORMAT_VERSION).contains(&version) {
             return Err(UpstreamFormatError::UnsupportedVersion {
                 object_key,
                 version,
@@ -589,17 +778,79 @@ impl<R: Read> UpstreamObjectReader<R> {
         self.messages_read
     }
 
-    /// The next message, or `Ok(None)` at a **clean** end of the object.
+    /// The next record, connection records included, or `Ok(None)` at a
+    /// **clean** end of the object.
     ///
     /// Clean means the object ended exactly where a record ended. Anything else
     /// is [`UpstreamFormatError::Truncated`] and never `Ok(None)`: a silent stop
     /// at a half-written record turns a segment somebody cut into a venue that
     /// went quiet, and the rows either way are indistinguishable.
     ///
+    /// A version 1 object yields messages only.
+    ///
+    /// # Errors
+    ///
+    /// [`UpstreamFormatError`], naming the object.
+    pub fn next_record(&mut self) -> Result<Option<UpstreamRecord<'_>>, UpstreamFormatError> {
+        Ok(self.advance()?.map(|header| self.lend(header)))
+    }
+
+    /// The next message, skipping connection records, or `Ok(None)` at a
+    /// **clean** end of the object.
+    ///
+    /// A derivation that never calls `on_connected` reads a version 2 object
+    /// through this exactly as it read version 1, which is what keeps the
+    /// relower and the venue derivation working unchanged.
+    ///
     /// # Errors
     ///
     /// [`UpstreamFormatError`], naming the object.
     pub fn next_message(&mut self) -> Result<Option<UpstreamMessage<'_>>, UpstreamFormatError> {
+        loop {
+            match self.advance()? {
+                None => return Ok(None),
+                Some(header @ Header::Message { .. }) => {
+                    let UpstreamRecord::Message(message) = self.lend(header) else {
+                        unreachable!("a message header lends a message");
+                    };
+                    return Ok(Some(message));
+                }
+                Some(Header::Connected { .. } | Header::Disconnected { .. }) => {}
+            }
+        }
+    }
+
+    /// The record `header` describes, borrowing the connection's name and the
+    /// message bytes from the reader.
+    fn lend(&self, header: Header) -> UpstreamRecord<'_> {
+        match header {
+            Header::Message { index, recv_ts_ns } => {
+                let connection = &self.connections[index];
+                UpstreamRecord::Message(UpstreamMessage {
+                    connection: &connection.name,
+                    recv_ts_kind: connection.recv_ts_kind.kind(),
+                    recv_ts_ns,
+                    bytes: &self.buffer,
+                })
+            }
+            Header::Connected { index, recv_ts_ns } => UpstreamRecord::Connected {
+                connection: &self.connections[index].name,
+                recv_ts_ns,
+            },
+            Header::Disconnected {
+                index,
+                recv_ts_ns,
+                reason,
+            } => UpstreamRecord::Disconnected {
+                connection: &self.connections[index].name,
+                recv_ts_ns,
+                reason,
+            },
+        }
+    }
+
+    /// Reads one record into the reader's buffer and says what it was.
+    fn advance(&mut self) -> Result<Option<Header>, UpstreamFormatError> {
         if self.refused {
             return Err(UpstreamFormatError::Truncated {
                 object_key: self.object_key.clone(),
@@ -609,75 +860,85 @@ impl<R: Read> UpstreamObjectReader<R> {
                 got: 0,
             });
         }
+        let result = self.read_record();
+        if result.is_err() {
+            self.refused = true;
+        }
+        result
+    }
 
-        let mut header = [0u8; RECORD_HEADER_LEN];
-        match read_some(&mut self.inner, &mut header) {
-            Err(source) => {
-                self.refused = true;
-                return Err(UpstreamFormatError::Io {
-                    object_key: self.object_key.clone(),
-                    source,
-                });
-            }
+    fn read_record(&mut self) -> Result<Option<Header>, UpstreamFormatError> {
+        // A version 1 record has no kind byte and is always a message.
+        let kind_len = usize::from(self.format_version >= 2);
+        let mut header = [0u8; MESSAGE_HEADER_LEN];
+
+        // The first byte decides between a clean end and a record. Read alone,
+        // because a version 2 record's length depends on it.
+        let first =
+            read_some(&mut self.inner, &mut header[..1]).map_err(|source| self.io(source))?;
+        if first == 0 {
             // The one place an end of file is an answer rather than a refusal:
-            // no byte of a record header had been read, so the object ended
-            // where the previous record did.
-            Ok(0) => return Ok(None),
-            Ok(got) if got < RECORD_HEADER_LEN => {
-                self.refused = true;
-                return Err(UpstreamFormatError::Truncated {
-                    object_key: self.object_key.clone(),
-                    what: "a record header",
-                    messages_read: self.messages_read,
-                    wanted: RECORD_HEADER_LEN as u64,
-                    got: got as u64,
-                });
-            }
-            Ok(_) => {}
+            // no byte of a record had been read, so the object ended where the
+            // previous record did.
+            return Ok(None);
         }
-
-        let index = u16::from_le_bytes([header[0], header[1]]);
-        let recv_ts_ns = u64::from_le_bytes(
-            header[2..10]
-                .try_into()
-                .expect("range width matches the target array"),
-        );
-        let len = u32::from_le_bytes(
-            header[10..14]
-                .try_into()
-                .expect("range width matches the target array"),
-        );
-
-        if len > MAX_UPSTREAM_MESSAGE_BYTES {
-            self.refused = true;
-            return Err(UpstreamFormatError::MessageTooLarge {
-                object_key: self.object_key.clone(),
-                messages_read: self.messages_read,
-                len,
-            });
-        }
-        let Some(connection) = self.connections.get(usize::from(index)) else {
-            self.refused = true;
-            return Err(UpstreamFormatError::UnknownConnection {
-                object_key: self.object_key.clone(),
-                messages_read: self.messages_read,
-                index,
-                declared: self.connections.len(),
-            });
+        let kind = if kind_len == 1 {
+            header[0]
+        } else {
+            KIND_MESSAGE
         };
-
-        self.buffer.clear();
-        self.buffer.resize(len as usize, 0);
-        match read_some(&mut self.inner, &mut self.buffer) {
-            Err(source) => {
-                self.refused = true;
-                return Err(UpstreamFormatError::Io {
+        let (wanted, what) = match kind {
+            KIND_MESSAGE if kind_len == 0 => (V1_RECORD_HEADER_LEN, "a record header"),
+            KIND_MESSAGE => (MESSAGE_HEADER_LEN, "a record header"),
+            KIND_CONNECTED => (CONNECTION_HEADER_LEN, "a connection record"),
+            KIND_DISCONNECTED => (CONNECTION_HEADER_LEN + 1, "a connection record"),
+            kind => {
+                return Err(UpstreamFormatError::UnknownRecordKind {
                     object_key: self.object_key.clone(),
-                    source,
+                    messages_read: self.messages_read,
+                    kind,
+                })
+            }
+        };
+        let got = 1 + read_some(&mut self.inner, &mut header[1..wanted])
+            .map_err(|source| self.io(source))?;
+        if got < wanted {
+            return Err(UpstreamFormatError::Truncated {
+                object_key: self.object_key.clone(),
+                what,
+                messages_read: self.messages_read,
+                wanted: wanted as u64,
+                got: got as u64,
+            });
+        }
+
+        let fields = &header[kind_len..wanted];
+        let index = u16::from_le_bytes([fields[0], fields[1]]);
+        let recv_ts_ns = u64::from_le_bytes(
+            fields[2..10]
+                .try_into()
+                .expect("range width matches the target array"),
+        );
+
+        if kind == KIND_MESSAGE {
+            let len = u32::from_le_bytes(
+                fields[10..14]
+                    .try_into()
+                    .expect("range width matches the target array"),
+            );
+            if len > MAX_UPSTREAM_MESSAGE_BYTES {
+                return Err(UpstreamFormatError::MessageTooLarge {
+                    object_key: self.object_key.clone(),
+                    messages_read: self.messages_read,
+                    len,
                 });
             }
-            Ok(got) if got < self.buffer.len() => {
-                self.refused = true;
+            let index = self.declared(index)?;
+            self.buffer.clear();
+            self.buffer.resize(len as usize, 0);
+            let got =
+                read_some(&mut self.inner, &mut self.buffer).map_err(|source| self.io(source))?;
+            if got < self.buffer.len() {
                 return Err(UpstreamFormatError::Truncated {
                     object_key: self.object_key.clone(),
                     what: "a message body",
@@ -686,16 +947,48 @@ impl<R: Read> UpstreamObjectReader<R> {
                     got: got as u64,
                 });
             }
-            Ok(_) => {}
+            self.messages_read += 1;
+            return Ok(Some(Header::Message { index, recv_ts_ns }));
         }
 
-        self.messages_read += 1;
-        Ok(Some(UpstreamMessage {
-            connection: &connection.name,
-            recv_ts_kind: connection.recv_ts_kind.kind(),
+        let index = self.declared(index)?;
+        if kind == KIND_CONNECTED {
+            return Ok(Some(Header::Connected { index, recv_ts_ns }));
+        }
+        let byte = fields[10];
+        let Some(reason) = DisconnectReason::ALL.get(usize::from(byte)).copied() else {
+            return Err(UpstreamFormatError::UnknownDisconnectReason {
+                object_key: self.object_key.clone(),
+                messages_read: self.messages_read,
+                byte,
+            });
+        };
+        Ok(Some(Header::Disconnected {
+            index,
             recv_ts_ns,
-            bytes: &self.buffer,
+            reason,
         }))
+    }
+
+    /// `index` as a position in the header's table, or the refusal naming it.
+    fn declared(&self, index: u16) -> Result<usize, UpstreamFormatError> {
+        if usize::from(index) < self.connections.len() {
+            Ok(usize::from(index))
+        } else {
+            Err(UpstreamFormatError::UnknownConnection {
+                object_key: self.object_key.clone(),
+                messages_read: self.messages_read,
+                index,
+                declared: self.connections.len(),
+            })
+        }
+    }
+
+    fn io(&self, source: io::Error) -> UpstreamFormatError {
+        UpstreamFormatError::Io {
+            object_key: self.object_key.clone(),
+            source,
+        }
     }
 }
 
