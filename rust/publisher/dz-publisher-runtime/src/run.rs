@@ -53,7 +53,7 @@ use dz_adapter_core::{
 use dz_edge_core::{PortRole, MAX_DATAGRAM_SIZE};
 use dz_edge_mbp::MarketByPrice;
 use dz_edge_tob::TopOfBook;
-use dz_ingress_core::{Driver, IngressError, Input};
+use dz_ingress_core::Input;
 use dz_publisher_egress::{
     EraStore, FailureScope, KernelRoute, MulticastTransmitter, ReferenceStream, RouteState, Tee,
 };
@@ -65,7 +65,7 @@ use dz_publisher_refdata::{
 use crate::clock::{Clock, SystemClock};
 use crate::config::{Config, Feed, FeedSpec, ShardName, Source, SourceRole};
 use crate::error::StartupError;
-use crate::guard::{Exit, Inconsistency};
+use crate::guard::Exit;
 use crate::observer::MetricsObserver;
 use crate::pipeline::{FeedPipeline, Port, Ports, RouteSink};
 use crate::publisher::{Feeds, Publisher, ShardFeeds, SnapshotError};
@@ -480,7 +480,7 @@ fn compose_and_run(
     // publish every payload as many times as there are sources — and a race
     // between two copies of one recording is not a race. Replaying the primary
     // is the run the offline comparison is defined against.
-    let mut inputs: Vec<Box<dyn Input>> = match &config.adapter.replay {
+    let inputs: Vec<Box<dyn Input>> = match &config.adapter.replay {
         replay if replay.enabled => {
             let path = replay
                 .path
@@ -668,117 +668,23 @@ fn compose_and_run(
             &runtime, &publisher, &adapter, shared, inputs, &clock, &observer, &config, &metrics,
         )?
     } else {
+        // Whether a fatal error from each connection ends the process.
+        //
+        // This connection's role decides it, and that is the whole of what a
+        // role decides about a live run — `primary_connection` reads it too,
+        // but only on the replay path above, and the credential rule reads it
+        // at load, where nothing is running yet. See `fatal_ends_the_process`
+        // for why a `comparison` connection answers `false`.
+        let inputs: Vec<(Box<dyn Input>, bool, dz_ingress_core::Policy)> = inputs
+            .into_iter()
+            .map(|input| {
+                let ends = fatal_ends_the_process(&config.sources, input.connection());
+                (input, ends, config.ingress)
+            })
+            .collect();
         runtime.block_on(async {
-            // One driver per source, which is the shape `Driver` was written for:
-            // the connection, the backoff and the rate limit are per upstream, and
-            // a second source being rate limited must not pace the first. The
-            // clock, the observer and the adapter are shared, and the adapter
-            // through the same lock a single-source publisher already used —
-            // uncontended, because every driver and the tick are futures in one
-            // task on a current-thread runtime and none of them locks across an
-            // await.
-            let mut shared_adapters: Vec<SharedAdapter> = inputs
-                .iter()
-                .map(|_| SharedAdapter::new(Arc::clone(&adapter), message_types.clone()))
-                .collect();
-            let mut sinks: Vec<SharedSink<'_, _, _>> =
-                inputs.iter().map(|_| SharedSink(&publisher)).collect();
-            // Whether a fatal error from this connection ends the process.
-            //
-            // This connection's role decides it, and that is the whole of what a
-            // role decides about a live run — `primary_connection` reads it too,
-            // but only on the replay path above, and the credential rule reads it
-            // at load, where nothing is running yet.
-            // `Driver::run` returns only on `IngressError::Fatal`, which any
-            // non-retryable connect, send or receive operation can report: a
-            // per-connection configuration fault found at connect most of all, an
-            // invalid endpoint, a missing credential path or an unsupported scheme,
-            // and equally a message the transport cannot carry at all. A
-            // `comparison` connection answers `false`, because everything it
-            // carries arrives on the primary too — so a mistyped URL on a
-            // connection that by design must not reach the wire cannot take the
-            // healthy primary down, and cannot keep it down across restarts with a
-            // fault that lives in the file. A `primary` and an `upstream-partition`
-            // answer `true`: the instruments an upstream partition carries arrive
-            // on no other connection, so carrying on without it would serve that
-            // subset stale.
-            //
-            // A document that declares no upstream connections has one implicit
-            // connection and no role to read, so every input ends the process and
-            // the behaviour is exactly what a single-connection publisher has
-            // always had. An input the document does not name cannot happen —
-            // `check_sources` holds the two sets equal before this — and if it ever
-            // did, ending the process is the answer that does not silently keep a
-            // publisher running past a fault.
-            let mut drivers: Vec<(&'static str, bool, Driver<'_>)> = inputs
-                .iter_mut()
-                .zip(shared_adapters.iter_mut())
-                .map(|(input, shared)| {
-                    let connection = input.connection();
-                    (
-                        connection.as_str(),
-                        fatal_ends_the_process(&config.sources, connection),
-                        Driver::new(&mut **input, shared, &clock, &*observer, config.ingress),
-                    )
-                })
-                .collect();
-            // Not `dz_ingress_core::BoxFuture`, which is `Send`: none of these are.
-            // They reach the publisher through the `RefCell` this whole module is
-            // built around, which is sound precisely because everything stays in
-            // one task on a current-thread runtime.
-            type Run<'a> = std::pin::Pin<
-                Box<dyn std::future::Future<Output = (&'static str, IngressError)> + 'a>,
-            >;
-            let mut runs: Vec<(bool, Run<'_>)> = drivers
-                .iter_mut()
-                .zip(sinks.iter_mut())
-                .map(|((name, ends_the_process, driver), sink)| {
-                    let name = *name;
-                    (
-                        *ends_the_process,
-                        Box::pin(async move { (name, driver.run(sink).await) }) as Run<'_>,
-                    )
-                })
-                .collect();
-
-            // The first driver **whose failure is fatal** to give up ends the
-            // process, and it is named. There is no `select!` over a count decided
-            // at runtime, and no task per connection either: the composed publisher
-            // is deliberately not `Send`, so polling them in turn from one future
-            // is what keeps every borrow in this task. Each returns `Pending`
-            // having registered its own waker, so this parks rather than spins.
-            //
-            // A driver whose failure is not fatal — a `comparison` connection's —
-            // is **dropped from the set and named**, and the publisher carries on.
-            // `Driver::run` returns only on a fatal error, so such a driver is
-            // permanently done and polling it again would panic; leaving it out is
-            // also what leaves its `connection_state` at 0, which is the alert for
-            // a connection that never came up. What the published set depends on is
-            // the primary and every upstream partition, and those are what the wire
-            // feels the failure of.
-            let first_to_give_up = std::future::poll_fn(|cx| {
-                poll_first_fatal_run_to_give_up(&mut runs, cx, |connection, error| {
-                    // Named here rather than counted into a new family: the series
-                    // that says this happened already exists and is already
-                    // alerted on, and what a log adds is the reason.
-                    eprintln!(
-                        "`{connection}` gave up. It is neither the primary nor an upstream \
-                     partition, so this publisher carries on without it. Nothing retries it: \
-                     its connection_state stays at 0 until this process is restarted, which is \
-                     what retries it — and several causes of a fatal error are only fatal for \
-                     one attempt, a credential path that does not exist yet most of all. \
-                     {error}"
-                    );
-                })
-            });
-
             tokio::select! {
-                (connection, error) = first_to_give_up => Exit::ConsistencyGuard(
-                    Inconsistency::UpstreamUnusable {
-                        detail: format!("`{connection}`: {error}"),
-                    },
-                ),
-                exit = tick_loop(&publisher, &adapter, &clock) => exit,
+                exit = crate::inline::publish(&publisher, &adapter, inputs, &clock, &*observer) => exit,
                 () = signalled() => Exit::Signal,
             }
         })
@@ -1407,28 +1313,6 @@ fn undeclared_venue_key_line(declined: u64) -> String {
     )
 }
 
-/// Poll listings and tick until a guard fires.
-async fn tick_loop<S: StateStore, K: Clock + Clone>(
-    publisher: &RefCell<Publisher<S, K>>,
-    adapter: &Arc<Mutex<Box<dyn Adapter>>>,
-    clock: &K,
-) -> Exit {
-    let mut ticker = Ticker::new();
-    loop {
-        clock.sleep(TICK).await;
-        let now_ns = publisher.borrow().unix_ns();
-        if let Some(exit) = ticker.tick(
-            publisher,
-            adapter,
-            Tick {
-                now_ns: Some(now_ns),
-            },
-        ) {
-            return exit;
-        }
-    }
-}
-
 /// What one tick body is handed: everything a caller decides about the tick,
 /// so that [`Ticker::tick`] is the one way into the body.
 ///
@@ -1451,9 +1335,9 @@ pub struct Tick {
 /// One tick body, and what it remembers between ticks.
 ///
 /// Its own type so that both input models run the same one: the inline model
-/// from [`tick_loop`], the threaded one between batches. Public so a test can
-/// drive one tick body against a harness publisher, as
-/// [`Drain`](crate::threaded::Drain) is.
+/// from [`inline::publish`](crate::inline::publish), between inputs' turns,
+/// and the threaded one between batches. Public so a test can drive one tick
+/// body against a harness publisher, as [`Drain`](crate::threaded::Drain) is.
 #[derive(Default)]
 pub struct Ticker {
     /// A fan-out member is named the first time it is seen to be gone and
@@ -1496,11 +1380,15 @@ impl Ticker {
     /// The only way into the tick body. The hook is handed the larger of
     /// `tick.now_ns` and the last time it was handed: that clamp lives here and
     /// nowhere else, so no caller can hand the adapter a time that goes back.
+    ///
+    /// `late` is how long after it was due this body starts, recorded as
+    /// `dz_publisher_tick_lateness_seconds`.
     pub fn tick<S: StateStore, K: Clock + Clone>(
         &mut self,
         publisher: &RefCell<Publisher<S, K>>,
         adapter: &Arc<Mutex<Box<dyn Adapter>>>,
         tick: Tick,
+        late: Duration,
     ) -> Option<Exit> {
         let Self {
             named_dropped,
@@ -1513,6 +1401,10 @@ impl Ticker {
         // than a compile error.
         {
             let mut publisher = publisher.borrow_mut();
+            publisher
+                .metrics()
+                .process()
+                .observe_tick_lateness(late.as_secs_f64());
             {
                 let mut held = adapter.lock().unwrap_or_else(|held| held.into_inner());
                 publisher.poll_listings(&mut **held);
@@ -1806,8 +1698,8 @@ impl<E: EventSink + ?Sized> EventSink for TickSink<'_, E> {
 ///
 /// # Why this exists
 ///
-/// [`Driver`] takes `&mut dyn Adapter` and holds it for as long as it runs,
-/// which is forever. The runtime also has to call
+/// [`Driver`](dz_ingress_core::Driver) takes `&mut dyn Adapter` and holds it
+/// for as long as it runs, which is forever. The runtime also has to call
 /// [`Adapter::poll_listings`] on a cadence and
 /// [`Adapter::snapshot`] on demand, and those are the runtime's precisely
 /// because the cadence and the framing are what a subscriber's recovery depends
@@ -1823,13 +1715,16 @@ impl<E: EventSink + ?Sized> EventSink for TickSink<'_, E> {
 /// of a lock. Copying is correct rather than a workaround — the boundary
 /// declares the set up front, at startup, so that every series exists before a
 /// message arrives.
-struct SharedAdapter {
+pub(crate) struct SharedAdapter {
     inner: Arc<Mutex<Box<dyn Adapter>>>,
     message_types: Vec<&'static str>,
 }
 
 impl SharedAdapter {
-    fn new(inner: Arc<Mutex<Box<dyn Adapter>>>, message_types: Vec<&'static str>) -> Self {
+    pub(crate) fn new(
+        inner: Arc<Mutex<Box<dyn Adapter>>>,
+        message_types: Vec<&'static str>,
+    ) -> Self {
         Self {
             inner,
             message_types,
@@ -1994,24 +1889,60 @@ pub(crate) fn poll_first_fatal_run_to_give_up<F, E>(
 where
     F: std::future::Future<Output = (&'static str, E)> + Unpin,
 {
-    let mut done: Vec<usize> = Vec::new();
-    for (index, (ends_the_process, run)) in runs.iter_mut().enumerate() {
-        let std::task::Poll::Ready((connection, error)) = std::pin::Pin::new(run).poll(cx) else {
-            continue;
-        };
-        if *ends_the_process {
-            return std::task::Poll::Ready((connection, error));
+    let mut index = 0;
+    while index < runs.len() {
+        match poll_run(runs, index, cx, &mut report) {
+            RunStep::Pending => index += 1,
+            // The next run now sits at this index.
+            RunStep::Dropped => {}
+            RunStep::GaveUp(connection, error) => {
+                return std::task::Poll::Ready((connection, error))
+            }
         }
-        report(connection, &error);
-        done.push(index);
-    }
-    // Back to front, so the earlier indices stay valid.
-    for index in done.into_iter().rev() {
-        // Dropped, and deliberately: the future has already returned `Ready`,
-        // so there is nothing left in it to await.
-        drop(runs.remove(index));
     }
     std::task::Poll::Pending
+}
+
+/// What polling one run once came to.
+pub(crate) enum RunStep<E> {
+    /// Still running. It has registered its waker, or woken itself to take
+    /// another turn.
+    Pending,
+    /// It gave up and its failure is not fatal: reported and removed from the
+    /// set, so the run that followed it now sits at its index.
+    Dropped,
+    /// It gave up and its failure is fatal: the process ends, naming it.
+    GaveUp(&'static str, E),
+}
+
+/// Poll the run at `index` once.
+///
+/// One step of [`poll_first_fatal_run_to_give_up`], and its own function so
+/// that the inline loop can check its tick between one run's turn and the
+/// next. The rules are that function's: a run whose failure is not fatal is
+/// passed to `report` and dropped, here and now, because `Driver::run` returns
+/// only on a fatal error and polling it again would panic.
+pub(crate) fn poll_run<F, E>(
+    runs: &mut Vec<(bool, F)>,
+    index: usize,
+    cx: &mut std::task::Context<'_>,
+    report: &mut impl FnMut(&'static str, &E),
+) -> RunStep<E>
+where
+    F: std::future::Future<Output = (&'static str, E)> + Unpin,
+{
+    let (ends_the_process, run) = &mut runs[index];
+    let std::task::Poll::Ready((connection, error)) = std::pin::Pin::new(run).poll(cx) else {
+        return RunStep::Pending;
+    };
+    if *ends_the_process {
+        return RunStep::GaveUp(connection, error);
+    }
+    report(connection, &error);
+    // Dropped, and deliberately: the future has already returned `Ready`, so
+    // there is nothing left in it to await.
+    drop(runs.remove(index));
+    RunStep::Dropped
 }
 
 /// The registry this publisher exposes, with the build that is running stamped

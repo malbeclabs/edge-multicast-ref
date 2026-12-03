@@ -780,29 +780,35 @@ where
 
 /// The publisher loop: the tick beside the queue, until a tick says to exit.
 ///
-/// `tick` is one tick body and `apply` applies the batch just taken; both are
-/// the caller's, so this is the scheduling and nothing else. The tick goes
-/// first whenever it is due: it runs between batches, and a connection that
-/// stays ready cannot hold it off.
+/// `tick` is one tick body, handed how late it starts, and `apply` applies the
+/// batch just taken; both are the caller's, so this is the scheduling and
+/// nothing else. The tick goes first whenever it is due: it runs between
+/// batches, and a connection that stays ready cannot hold it off.
 async fn publish(
     drain: &mut Drain,
     clock: &dyn dz_ingress_core::Clock,
-    mut tick: impl FnMut(&mut Drain) -> Option<Exit>,
+    mut tick: impl FnMut(&mut Drain, Duration) -> Option<Exit>,
     mut apply: impl FnMut(&mut Drain),
 ) -> Exit {
+    let tick_ns = u64::try_from(TICK.as_nanos()).unwrap_or(u64::MAX);
+    // When the sleep below was asked to end, on the steady clock, so the
+    // tick's lateness is measured from the moment it was due.
+    let mut due_ns = clock.steady_ns().saturating_add(tick_ns);
     let mut tick_due = clock.sleep(TICK);
     let mut open = true;
     loop {
         tokio::select! {
             biased;
             () = &mut tick_due => {
-                if let Some(exit) = tick(drain) {
+                let late = Duration::from_nanos(clock.steady_ns().saturating_sub(due_ns));
+                if let Some(exit) = tick(drain, late) {
                     return exit;
                 }
-                // After the body, as the inline loop sleeps after it. Started
+                // After the body, as the inline loop schedules it. Started
                 // before, a body that takes a whole `TICK` — a tick serving
                 // snapshots — would leave the next one already due, and the
                 // biased select would serve ticks and never the queue.
+                due_ns = clock.steady_ns().saturating_add(tick_ns);
                 tick_due = clock.sleep(TICK);
             }
             taken = drain.recv(), if open => {
@@ -875,7 +881,7 @@ pub(crate) fn run<S: StateStore, K: Clock + Clone + 'static>(
             let publishing = publish(
                 drain,
                 clock,
-                |drain| {
+                |drain, late| {
                     drain.upstream(&mut SharedSink(publisher));
                     let now_ns = publisher.borrow().unix_ns();
                     ticker.tick(
@@ -884,6 +890,7 @@ pub(crate) fn run<S: StateStore, K: Clock + Clone + 'static>(
                         Tick {
                             now_ns: Some(now_ns),
                         },
+                        late,
                     )
                 },
                 |drain| drain.apply(shared, &mut SharedSink(publisher)),
@@ -1177,7 +1184,7 @@ mod tests {
         let exit = runtime.block_on(publish(
             &mut drain,
             &clock,
-            |_| {
+            |_, _| {
                 ticks += 1;
                 clock.now_ns.fetch_add(tick_ns, Ordering::SeqCst);
                 (ticks == 8).then_some(Exit::Signal)
