@@ -428,3 +428,77 @@ fn an_idle_order_intent_channel_heartbeats_on_mktdata_only() {
         "no heartbeat on refdata"
     );
 }
+
+// ---------------------------------------------------------------------------
+// No `EndOfSession`
+// ---------------------------------------------------------------------------
+
+/// The `ManifestSummary` messages on one recorder, in order.
+fn manifests(recorder: &Recorder) -> Vec<dz_edge_refdata::ManifestSummary> {
+    recorder
+        .messages()
+        .into_iter()
+        .filter(|(type_id, _)| *type_id == 0x07)
+        .map(|(_, bytes)| dz_edge_refdata::ManifestSummary::decode(&bytes).expect("composed"))
+        .collect()
+}
+
+/// The teardown ends an order-intent channel with the final manifest, `Valid
+/// = 0`, and sends no `EndOfSession`: the feed does not carry `0x06`, and a
+/// publisher going away is signalled by a `Reset Count` change on its return.
+/// Nothing is refused on the way, so no egress error is counted, and the
+/// teardown keeps its six steps.
+///
+/// **The revert:** remove the `carries` test from `send_end_of_session`. The
+/// builder refuses `0x06` and the not-carried count is 1.
+#[test]
+fn shutdown_sends_a_final_manifest_and_no_end_of_session() {
+    let (mut h, instrument) = intent_only();
+    let _ = h.publisher.tick();
+    let intent = harness::order_new(instrument, 1_000, 1);
+    h.publisher.event(Event::Intent(&intent));
+    h.publisher.drained();
+
+    let teardown = h.publisher.shut_down(dz_publisher_runtime::Exit::Signal);
+
+    let recorders = h.intent.as_ref().expect("intent");
+    let last = recorders
+        .refdata
+        .messages()
+        .last()
+        .cloned()
+        .expect("refdata");
+    assert_eq!(last.0, 0x07, "the last refdata message is the manifest");
+    assert_eq!(manifests(&recorders.refdata).last().expect("one").valid, 0);
+    for recorder in [&recorders.mktdata, &recorders.refdata] {
+        assert!(!recorder.type_ids().contains(&0x06), "no EndOfSession");
+    }
+    assert_eq!(
+        rendered(
+            &h.metrics.render(),
+            "dz_publisher_egress_errors_total{port_role=\"mktdata\",reason=\"not_carried_by_feed\""
+        ),
+        0.0
+    );
+    assert_eq!(teardown.steps(), dz_publisher_runtime::TeardownStep::ORDER);
+}
+
+/// Beside order-intent on one shard, top-of-book still ends its session: the
+/// rule is the feed's own `CARRIES`, not a list of which feeds end sessions.
+///
+/// **The revert:** skip `send_end_of_session` for every feed. Top-of-book's
+/// mktdata ends without `0x06`.
+#[test]
+fn top_of_book_still_ends_its_session_beside_order_intent() {
+    let mut h = harness::harness_of(&[harness::feed(), harness::order_intent_feed()]);
+    let mut adapter = FakeAdapter::new(&["A-B"]);
+    h.publisher.poll_listings(&mut adapter);
+    let _ = h.publisher.tick();
+
+    h.publisher.shut_down(dz_publisher_runtime::Exit::Signal);
+
+    let tob = &h.tob.as_ref().expect("top-of-book").mktdata;
+    assert_eq!(tob.type_ids().last(), Some(&0x06));
+    let intent = &h.intent.as_ref().expect("intent").mktdata;
+    assert!(!intent.type_ids().contains(&0x06));
+}
