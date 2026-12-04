@@ -2245,13 +2245,20 @@ impl Adapter for Costly {
 /// How many payloads each poll of `run` handled, over a connection of
 /// `payloads` payloads that are all ready, each costing `cost`. The last entry
 /// is the poll that returned `Ready`.
+fn turns(cost: Duration, payloads: usize) -> Vec<usize> {
+    polls(cost, (0..payloads).map(|_| Read::Payload(b"one")).collect())
+}
+
+/// How many payloads each poll of `run` handled, over a connection that reads
+/// `reads` and then fails for good, each payload costing `cost`. The last
+/// entry is the poll that returned `Ready`.
 ///
 /// Polled by hand rather than through [`block_on`], so each `Pending` is seen
-/// and checked to be one the driver woke itself for.
-fn turns(cost: Duration, payloads: usize) -> Vec<usize> {
+/// and checked to be one that exactly one wake answers: the driver's own at
+/// the end of a turn, or the transport's.
+fn polls(cost: Duration, mut reads: Vec<Read>) -> Vec<usize> {
     let clock = TestClock::new();
     let observer = TestObserver::default();
-    let mut reads: Vec<Read> = (0..payloads).map(|_| Read::Payload(b"one")).collect();
     reads.push(Read::Fatal);
     let mut input = ScriptedInput::new(
         CONNECTION,
@@ -2289,7 +2296,8 @@ fn turns(cost: Duration, payloads: usize) -> Vec<usize> {
             Poll::Pending => assert_eq!(
                 wakes.count(),
                 before + 1,
-                "a turn ended without the driver waking itself, which no executor would poll again"
+                "a poll returned `Pending` with no wake to answer it, which no executor would \
+                 poll again, or with a second wake that polls for nothing"
             ),
         }
     }
@@ -2320,4 +2328,30 @@ fn an_input_that_stays_ready_ends_its_turn_on_the_clock_and_on_the_count() {
         "every turn should end after {TURN_PAYLOADS} payloads"
     );
     assert_eq!(*last, 1_000 % TURN_PAYLOADS);
+}
+
+#[test]
+fn a_transport_that_yields_on_its_own_hands_the_task_back_every_time() {
+    // A transport that yields as the file tail does: it wakes itself and
+    // returns `Pending` once, then has the next payload ready. Every one of
+    // those yields must reach the caller of `run`, because in the inline model
+    // the caller is the loop that checks the tick. A driver that answered the
+    // `Pending` by polling the receive again would see `Ready` at once and
+    // keep the task for all ten payloads, and it would also start a new turn
+    // each time, so its own turn budget would never end one either.
+    let reads = (0..10)
+        .map(|_| Read::NotYet(Box::new(Read::Payload(b"one"))))
+        .collect();
+    let handled = polls(Duration::ZERO, reads);
+    let (last, yielded) = handled.split_last().expect("at least one poll");
+    assert_eq!(
+        yielded.len(),
+        10,
+        "one `Pending` to the caller per transport yield: {handled:?}"
+    );
+    assert_eq!(
+        yielded.iter().sum::<usize>() + last,
+        10,
+        "and every payload still arrives"
+    );
 }

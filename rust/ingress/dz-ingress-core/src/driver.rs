@@ -137,14 +137,37 @@ pub const TURN_BUDGET: Duration = Duration::from_millis(1);
 /// rows.
 pub const TURN_PAYLOADS: usize = 256;
 
-/// `Pending` once, having woken its own waker, then `Ready`.
+/// `Pending` once, then `Ready`.
 ///
-/// How a driver ends its turn. Hand-rolled rather than `tokio::task::yield_now`
-/// because this crate names no runtime in its default build (see
-/// [`crate::clock`]), and a self-wake behaves the same under any executor.
-#[derive(Default)]
+/// How a driver hands the task back. Hand-rolled rather than
+/// `tokio::task::yield_now` because this crate names no runtime in its default
+/// build (see [`crate::clock`]), and a self-wake behaves the same under any
+/// executor.
 struct YieldOnce {
     yielded: bool,
+    /// Whether the yield wakes its own waker. See the two constructors.
+    wake: bool,
+}
+
+impl YieldOnce {
+    /// Ends a turn while the input is still ready. Nothing else will wake the
+    /// task, so the yield wakes it itself.
+    fn ending_a_turn() -> Self {
+        Self {
+            yielded: false,
+            wake: true,
+        }
+    }
+
+    /// Hands back a receive whose first poll returned `Pending`. That poll
+    /// already arranged the wake, so this one adds none: a second wake would
+    /// poll an idle input again for nothing.
+    fn waiting_on_the_input() -> Self {
+        Self {
+            yielded: false,
+            wake: false,
+        }
+    }
 }
 
 impl std::future::Future for YieldOnce {
@@ -157,7 +180,9 @@ impl std::future::Future for YieldOnce {
         if std::mem::replace(&mut self.yielded, true) {
             Poll::Ready(())
         } else {
-            cx.waker().wake_by_ref();
+            if self.wake {
+                cx.waker().wake_by_ref();
+            }
             Poll::Pending
         }
     }
@@ -408,9 +433,10 @@ enum Stop {
 ///   returns `Pending` having woken itself, then carries on when polled
 ///   again. Without it, an input that stays ready holds the whole task, and in
 ///   the inline model the tick that sends heartbeats and snapshots runs in
-///   that task. The turn starts again whenever the driver waits on its input,
-///   because waiting already let the task run. An executor driving this must
-///   poll again after a self-wake, as any executor does.
+///   that task. The turn starts again whenever a receive's first poll returns
+///   `Pending`, because the driver then returns that `Pending` to its caller
+///   before it polls the receive again, so the task has run. An executor
+///   driving this must poll again after a self-wake, as any executor does.
 pub struct Driver<'a> {
     input: &'a mut dyn Input,
     adapter: &'a mut dyn Adapter,
@@ -654,16 +680,25 @@ impl<'a> Driver<'a> {
                     Duration::from_nanos(self.clock.steady_ns().saturating_sub(last_payload_ns));
                 limit.saturating_sub(waited)
             });
-            // Pending on the first poll means the input drained.
+            // Pending on the first poll means the input drained, or the
+            // transport is taking a turn of its own.
             let received = {
                 let mut recv = self.input.recv(budget);
                 match std::future::poll_fn(|cx| Poll::Ready(recv.as_mut().poll(cx))).await {
                     Poll::Ready(received) => received,
                     Poll::Pending => {
                         events.drained();
+                        // The `Pending` goes to the task before `recv` is
+                        // polled again. Awaiting `recv` here would poll it a
+                        // second time inside the same task poll, and a
+                        // transport that yields by waking itself, as the
+                        // file tail does, would answer `Ready` at once: the
+                        // task would never yield, and the runtime would never
+                        // get to check its tick.
+                        YieldOnce::waiting_on_the_input().await;
                         let received = recv.await;
-                        // The wait let the task run, so a new turn starts
-                        // with this receive.
+                        // The task has run since the last payload, so a new
+                        // turn starts with this receive.
                         turn_started_ns = self.clock.steady_ns();
                         turn_payloads = 0;
                         received
@@ -774,7 +809,7 @@ impl<'a> Driver<'a> {
             if Duration::from_nanos(now_ns.saturating_sub(turn_started_ns)) >= TURN_BUDGET
                 || turn_payloads >= TURN_PAYLOADS
             {
-                YieldOnce::default().await;
+                YieldOnce::ending_a_turn().await;
                 // From when the driver runs again, so the time the rest of
                 // the task took is not charged to the next turn.
                 turn_started_ns = self.clock.steady_ns();
