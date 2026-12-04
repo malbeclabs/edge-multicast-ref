@@ -204,7 +204,7 @@ The code does not wait on any of these. Each says what this design does meanwhil
 16. **Funding interval in whole hours** (`perp-stats/spec.md:140`). An interval under an hour, or not whole, cannot be stated. The design writes `None`, published as `0`.
 17. **The slower request** (`perp-stats/spec.md:173-180`). Is it optional, and on failure does a publisher send the last value or unavailable? The design clears its values on disconnect.
 18. **A pass has no marker.** Should every message of one pass carry one `Source Timestamp`? The design does.
-19. **An admitted perpetual the response omits** (`perp-stats/spec.md:133`, `:184`). Sent with every value unavailable, or not sent? The design does not send it.
+19. **An admitted perpetual the response omits** (`perp-stats/spec.md:133`, `:184`). Sent with every value unavailable, or not sent? The design sends it with every value unavailable, so each pass holds the published set (`:128`, `:184`). A perpetual the venue stops listing leaves the published set through the listing, not the pass.
 
 ## Part 1. Order-intent: the codec and the boundary
 
@@ -1159,7 +1159,7 @@ Transcribed from `spec.md:72-78`; the magic is `spec.md:26`. `0x03`, `0x04`, `0x
 | 8 | Source ID | `source_id` | `u16` | |
 | 10 | Funding Interval Hours | `funding_interval_hours` | `u8` | whole hours |
 | 11 | Reserved | | `u8` | written 0 |
-| 12 | Source Timestamp | `source_timestamp_ns` | `u64` | |
+| 12 | Source Timestamp | `fetched_ts_ns` | `u64` | |
 | 20 | Mark Price | `mark_price_raw` | `i64` | instrument Price Exponent |
 | 28 | Oracle Price | `oracle_price_raw` | `i64` | instrument Price Exponent |
 | 36 | Mid Price | `mid_price_raw` | `i64` | instrument Price Exponent |
@@ -1188,7 +1188,7 @@ impl PerpStats {
 
     /// This instrument's message with every value unavailable: only the
     /// identity and the fetch time are stated.
-    pub const fn unavailable(instrument_id: u32, source_id: u16, source_timestamp_ns: u64) -> Self;
+    pub const fn unavailable(instrument_id: u32, source_id: u16, fetched_ts_ns: u64) -> Self;
 }
 ```
 
@@ -1206,8 +1206,8 @@ The builder refuses `OrderNew` in a perp-stats datagram, and `PerpStats` in an o
 
 | File | Values |
 |---|---|
-| `perp-stats-v3.bin` | `instrument_id` 1, `source_id` 2, `funding_interval_hours` 1, `source_timestamp_ns` 1700000000000000013, `mark_price_raw` 10000250, `oracle_price_raw` 10000100, `mid_price_raw` 10000000, `prev_day_price_raw` 9800000, `impact_bid_price_raw` 9999000, `impact_ask_price_raw` 10001000, `open_interest_raw` 1234567, `day_base_volume_raw` 7654321, `day_notional_volume_raw` 98765432101, `funding_raw` 12500000, `predicted_funding_raw` -6250000, `premium_raw` -310000000, `next_funding_time_ns` 1700003600000000000 |
-| `perp-stats-unavailable-v3.bin` | `instrument_id` 1, `source_id` 2, `source_timestamp_ns` 1700000000000000014, every other field 0 |
+| `perp-stats-v3.bin` | `instrument_id` 1, `source_id` 2, `funding_interval_hours` 1, `fetched_ts_ns` 1700000000000000013, `mark_price_raw` 10000250, `oracle_price_raw` 10000100, `mid_price_raw` 10000000, `prev_day_price_raw` 9800000, `impact_bid_price_raw` 9999000, `impact_ask_price_raw` 10001000, `open_interest_raw` 1234567, `day_base_volume_raw` 7654321, `day_notional_volume_raw` 98765432101, `funding_raw` 12500000, `predicted_funding_raw` -6250000, `premium_raw` -310000000, `next_funding_time_ns` 1700003600000000000 |
+| `perp-stats-unavailable-v3.bin` | `instrument_id` 1, `source_id` 2, `fetched_ts_ns` 1700000000000000014, every other field 0 |
 
 **Transcribed, not captured**: an `#[ignore]`d generator writes each field at the table's offset with its own little-endian writer and never calls `encode_into`. **The values join the corpus.** `instrument_id` and `source_id` are `trade-v3.bin`'s; `mark_price_raw` is `liquidation-v3.bin`'s mark; `mid_price_raw` is `quote-v3.bin`'s mid, (9,999,500 + 10,000,500) / 2. At the lowering's golden exponents, price `-4` and quantity `-2` (`dz-publisher-lowering/tests/golden.rs:36-41`), they read as a venue would state them: mark `1000.025`, open interest `12345.67`, notional `987654321.01`, funding `0.0000125`, predicted funding `-0.00000625`, premium `-0.00031`. Two rates are negative, so a sign error cannot hide, and every value fits an `i64`, which the Go manifest reader requires (`go/internal/golden/golden.go:123`).
 
@@ -1286,10 +1286,11 @@ Why this shape:
 
 #### Decision 5: the fetch time, not the venue's
 
-The wire's `Source Timestamp` is "when this poll's data was fetched" (`spec.md:142`), our clock, and the glossary reserves `source_ts` for the venue's (`.github/skills/code-review/GLOSSARY.md:110-118`). So the boundary names it `fetched_ts_ns`, and the codec keeps the wire's name.
+The wire's `Source Timestamp` is "when this poll's data was fetched" (`spec.md:142`), our clock, and the glossary reserves `source_ts` for the venue's (`.github/skills/code-review/GLOSSARY.md:110-118`). So the boundary and the codec both name it `fetched_ts_ns`, and the manifest entries use the codec's name. The wire label stays `Source Timestamp` at offset 12.
 
 - **The adapter copies `Payload::recv_ts_ns`**, which the driver stamps for a polled body (`dz-ingress-poll/src/poll.rs:470-476`). Every event of one pass carries the same value, so a subscriber and the judge (3.6) can tell passes apart. A replay is exact.
 - Rejected: **the runtime stamps it.** The lowering would take an input beside the event (`publisher.rs:2413-2418`, `:2945-2950`), and a golden vector could no longer be lowered from an event alone.
+- Rejected: **`source_timestamp_ns` in the codec**, the wire's name, as order-intent's codec keeps it. There the value is the venue's time, which the name means; here it is ours, and the glossary governs identifiers.
 - Rejected: **`source_ts_ns`.** The publisher reads that as the venue's time for the venue-to-receive latency (`publisher.rs:2580-2601`), which would read nearly zero.
 
 The venue's own time, where its response states one, is not carried (open question 15).
@@ -1392,7 +1393,7 @@ A free function, as `lower_batch_boundary` is (`dz-publisher-lowering/src/batch.
 - **A rate is signed**, so `price_at` (`scale.rs:29-37`). **The notional is unsigned**, so `qty_at` (`scale.rs:46-64`), which refuses a negative value as `malformed`, as `Contract Value` does (`dz-publisher-refdata/src/definition.rs:93-100`).
 - **No contract factor on either.** A rate is dimensionless, and a notional is a quote-currency value, not a size (`definition.rs:93-97`). Open interest and base volume are base units (`spec.md:149-150`) and take the factor, as every quantity does.
 - **Overflow** is `overflow`: an `i64` at `10^-12` holds a rate up to about 9.2 million, and a `u64` at `10^-2` a notional above `10^17`.
-- **The five existing reasons** (`error.rs:68-78`). `too_precise` on a fixed field does not mean the instrument's exponent is wrong (`error.rs:14-19`); the log line names the field. `LoweringError::Scale`'s doc (`error.rs:52-56`) and `Refusals::too_precise`'s (`publisher.rs:788`) change to "the field's exponent". Rejected: **a sixth reason.** The family carries exactly five (`publisher.rs:771-773`), `ScaleError` knows no field, and the remedy is a wire-spec answer (open question 14).
+- **The five existing reasons** (`error.rs:68-78`). `too_precise` on a fixed field does not mean the instrument's exponent is wrong (`error.rs:14-19`). The runtime counts a refusal by reason only: `Refusals::record` (`publisher.rs:864-893`) drops the field, as it does for every feed, and no log names it. The field shows on the wire as `0`, and the lowered message's `refused` names it, which the tests read. A field-level diagnostic is Follow-up 9. `LoweringError::Scale`'s doc (`error.rs:52-56`) and `Refusals::too_precise`'s (`publisher.rs:788`) change to "the field's exponent". Rejected: **a sixth reason.** The family carries exactly five (`publisher.rs:771-773`), `ScaleError` knows no field, and the remedy is a wire-spec answer (open question 14).
 
 #### Decision 8: a field that does not convert is published unavailable, and counted
 
@@ -1490,7 +1491,7 @@ The routing table at `publisher.rs:20-42` gains the row: `PerpStats` on the perp
 
 #### Decision 12: the cadence, and nothing paced
 
-"On each poll, the publisher emits a full pass: one `PerpStats` message per active perpetual" (`spec.md:182-186`), departing from the definition cycle's rule against bursts on purpose (`spec.md:186`). **The adapter emits the whole pass per poll**: one poll is one payload (`dz-ingress-poll/src/poll.rs:470-476`), and its `on_payload` emits one event per perpetual the response states and the runtime admitted. The runtime keeps no state about a pass. **The runtime paces nothing**: the egress sends each datagram when the next message does not fit (`dz-publisher-egress/src/egress.rs:286-320`), and the last partial one at drain.
+"On each poll, the publisher emits a full pass: one `PerpStats` message per active perpetual" (`spec.md:182-186`), departing from the definition cycle's rule against bursts on purpose (`spec.md:186`). **The adapter emits the whole pass per poll**: one poll is one payload (`dz-ingress-poll/src/poll.rs:470-476`), and its `on_payload` emits one event per perpetual the runtime admitted: the response's values where it states the perpetual, and `PerpStats::fetched_at` alone, every value unavailable, where it omits one (open question 19). Each pass then holds the whole published set, as `PS.FULL_PASS` requires, and no subscriber keeps an earlier pass's values for a perpetual this one did not state. The adapter knows the set, since `list` answered it with each admitted instrument (`dz-adapter-core/src/sink.rs:423`). The runtime keeps no state about a pass. **The runtime paces nothing**: the egress sends each datagram when the next message does not fit (`dz-publisher-egress/src/egress.rs:286-320`), and the last partial one at drain.
 
 | Perpetuals in the pass | Datagrams | Bytes on the wire |
 |---|---|---|
@@ -1547,7 +1548,7 @@ Rejected: **the adapter re-emits its last pass from `on_tick`.** That is a timer
 - `dz-venue-composition/src/config.rs:297-311`: the `FeedSpec` doc.
 - `rust/publisher/README.md`: perp-stats alone on its shard, perpetuals only, packed, paced by nothing.
 - `rust/publisher/dz-publisher-metrics/README.md`: `perp-stats` as a `feed` value (`:34`), `perp_stats` as a `message_type` (`:70`), and no latency arrival.
-- `BRINGING-UP-A-FEED.md`: "1. Implement the adapter": one event per perpetual per poll, `fetched_ts_ns` from the payload, text for rates, the slow request's values held and cleared on disconnect, a market-data payload under the allocation rule (#271). "5. Configuration" (`:559`): the block and `deliver_unchanged`, and that the motivating upstream needs a `POST` body. "A new feed type" (`:31-64`): it ships without a Go parser, an exception to step 6. "Checklists" (`:1436`): its own process, perpetuals only, every poll a pass, the slow request's role, a price exponent fine enough for a mid between two ticks (#272).
+- `BRINGING-UP-A-FEED.md`: "1. Implement the adapter": one event per admitted perpetual per poll, every value unavailable where the response omits it, `fetched_ts_ns` from the payload, text for rates, the slow request's values held and cleared on disconnect, a market-data payload under the allocation rule (#271). "5. Configuration" (`:559`): the block and `deliver_unchanged`, and that the motivating upstream needs a `POST` body. "A new feed type" (`:31-64`): it ships without a Go parser, an exception to step 6. "Checklists" (`:1436`): its own process, perpetuals only, every poll a pass, the slow request's role, a price exponent fine enough for a mid between two ticks (#272).
 
 ### Breaks
 
@@ -1604,3 +1605,4 @@ Listed here, not opened by this design.
 6. **Pacing a large perp-stats pass**, if a venue's pass reaches hundreds of datagrams: a pacer over the poll interval, the shape of `SnapshotPacer`.
 7. **A pass-duration measure**: from the poll's receipt to its pass's last datagram. No family today, and no `event_kind` value fits.
 8. **A count of what an order-intent adapter withholds** before it emits: malformed, unmappable and oversized actions (`order-intent/spec.md:9`, `:212`). Today only lowering refusals and lost claims are counted.
+9. **A field-level refusal diagnostic**, a bounded log line or a `field` label, so an operator can tell a perp-stats refusal at a fixed exponent from one at the instrument's. Today `Refusals::record` counts by reason only (`dz-publisher-runtime/src/publisher.rs:864-893`).

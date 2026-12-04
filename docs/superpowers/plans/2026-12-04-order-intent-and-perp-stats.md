@@ -871,7 +871,7 @@ Further tests:
 ### 8. The local judge
 
 - [ ] `dz-recorder-e2e/tests/perp_stats_feed.rs`: the runtime composed over the harness's recording sinks, as `order_feed.rs` composes it; both port roles in one archive; the six rules of Part 3, 3.6, as functions over the decoded archive, each returning its findings.
-- [ ] Scenarios: three passes of a dozen perpetuals one poll interval apart, some values absent; an instrument listed between passes; a field refused.
+- [ ] Scenarios: three passes of a dozen perpetuals one poll interval apart, some values absent; an instrument listed between passes; a field refused; an admitted perpetual one response omits, sent with every value unavailable.
 - [ ] The recorder crates' counts over the archive: `foreign_magic` or `unknown_type` for every perp-stats message, by the magic asked for.
 
 **Test** (`a_recorded_run_passes_every_rule_of_the_local_judge`): each rule reports no finding and states how many opportunities it judged, above zero.
