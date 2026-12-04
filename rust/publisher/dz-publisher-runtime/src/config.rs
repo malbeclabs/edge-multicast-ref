@@ -1563,6 +1563,15 @@ impl FeedSection {
                 named
             }
         };
+        // Order-intent fixes its `Channel ID` at 0 in this version. Checked
+        // here, once the shard the refusal names is known, and for that one
+        // specification only: every other feed's ID is the document's.
+        if spec == FeedSpec::OrderIntent && self.channel_id != 0 {
+            return Err(StartupError::OrderIntentChannelNotZero {
+                shard: shard.as_str().to_owned(),
+                channel_id: self.channel_id,
+            });
+        }
         let source_id = SourceId::new(self.source_id).ok_or(StartupError::BadSourceId {
             source_id: self.source_id,
         })?;
