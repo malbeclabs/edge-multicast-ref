@@ -503,9 +503,9 @@ pub enum StartupError {
     #[error(
         "the `[[feed]]` blocks for `{first_spec}` on shard `{first_shard}` and `{second_spec}` \
          on shard `{second_shard}` both claim `channel_id = {channel_id}` under \
-         `source_id = {source_id}`. A `Channel ID` identifies a channel instance on the wire \
-         and in every series keyed on one, so two blocks of one feed and one matching engine \
-         sharing it publish into one set of numbers."
+         `source_id = {source_id}`. A `Channel ID` names one logical shard of the instrument \
+         set, on the wire and in every series keyed on one, so two blocks of one feed and one \
+         matching engine sharing it publish into one set of numbers."
     )]
     DuplicateChannelId {
         channel_id: u8,
