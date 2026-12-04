@@ -18,6 +18,8 @@ dz-edge-mbo = { path = "../../codec/dz-edge-mbo" }
 # For the sizes of the five order-intent messages, for the same buckets and
 # the same reason.
 dz-edge-order-intent = { path = "../../codec/dz-edge-order-intent" }
+# For the size of `PerpStats`, for the same buckets and the same reason.
+dz-edge-perp-stats = { path = "../../codec/dz-edge-perp-stats" }
 prometheus = { workspace = true }
 thiserror = { workspace = true }
 tiny_http = { workspace = true }
@@ -25,9 +27,9 @@ tiny_http = { workspace = true }
 [dev-dependencies]
 # Only so the port-role table below can be held to the codec's own
 # `AppMessage::PORT_ROLES`; the library reads nothing of the feeds but the
-# top-of-book, order and order-intent message sizes, which is why
-# `dz-edge-tob`, `dz-edge-mbo` and `dz-edge-order-intent` are dependencies
-# above.
+# top-of-book, order, order-intent and perp-stats message sizes, which is
+# why `dz-edge-tob`, `dz-edge-mbo`, `dz-edge-order-intent` and
+# `dz-edge-perp-stats` are dependencies above.
 # The depth feed's message types are held to their port roles the same way,
 # and that check is the only thing here that reads them.
 dz-edge-mbp = { path = "../../codec/dz-edge-mbp" }
