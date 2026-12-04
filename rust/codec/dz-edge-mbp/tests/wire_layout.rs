@@ -423,3 +423,23 @@ fn reset_reason_values_match_the_specification() {
     assert_eq!(dz_edge_mbp::RESET_UPSTREAM_GAP, 3);
     assert_eq!(dz_edge_mbp::RESET_OTHER, 255);
 }
+
+#[test]
+fn the_depth_feeds_share_one_type_for_each_shared_payload() {
+    // A copy in this crate would compile, encode the same bytes and pass every
+    // layout test, and it would still be a second definition free to drift.
+    // One type is what makes the drift impossible rather than merely tested.
+    use std::any::TypeId;
+    assert_eq!(
+        TypeId::of::<dz_edge_mbp::InstrumentReset>(),
+        TypeId::of::<dz_edge_core::InstrumentReset>()
+    );
+    assert_eq!(
+        TypeId::of::<dz_edge_mbp::SnapshotEnd>(),
+        TypeId::of::<dz_edge_core::SnapshotEnd>()
+    );
+    assert_eq!(
+        TypeId::of::<dz_edge_mbp::BatchBoundary>(),
+        TypeId::of::<dz_edge_core::BatchBoundary>()
+    );
+}

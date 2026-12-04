@@ -1,4 +1,13 @@
-use dz_edge_core::{AppMessage, DecodeError, PortRole};
+//! `0x14 InstrumentReset`, which both depth feeds carry byte for byte.
+//!
+//! Here rather than in a feed crate because market-by-price and market-by-order
+//! share the layout and the reason table, and two definitions of one layout is
+//! the drift the codec exists to prevent. Whether a feed carries it is still
+//! that feed's `CARRIES` table's answer: top-of-book does not.
+
+use crate::error::DecodeError;
+use crate::message::AppMessage;
+use crate::port_role::PortRole;
 
 /// No reason given.
 pub const RESET_UNSPECIFIED: u8 = 0;
@@ -16,18 +25,20 @@ pub const RESET_OTHER: u8 = 255;
 ///
 /// **This is the message a publisher owes when it has lost confidence in its own
 /// book for one instrument** — an integrity check that found divergence, a gap
-/// in the upstream event stream, a venue that resynchronised underneath it. The
-/// specification is explicit that `BookClear` is not the answer: that one
-/// asserts the named levels are gone and a subscriber applying it stays ready,
-/// while this one says the state is untrustworthy and must be rebuilt.
+/// in the upstream event stream, a venue that resynchronised underneath it. It
+/// says the instrument's state is untrustworthy and must be rebuilt, which no
+/// delta can say: a delta asserts a change to a book the subscriber is told to
+/// keep.
 ///
-/// Without it, a publisher that dropped one delta has only bad options. Every
-/// later quantity at that price is wrong by the dropped amount **for the rest of
-/// the era**, not for one update — because a level update states the absolute
-/// resting quantity and a subscriber that missed one is not corrected by the
-/// next. Publishing on is publishing a book that diverged silently; clearing is
-/// telling subscribers levels are gone when they are not; saying nothing is the
-/// same as publishing on.
+/// Without it, a publisher that dropped one delta has only bad options. A
+/// subscriber that missed a level update holds a wrong quantity at that price,
+/// and one that missed an order add holds a book without the order, **for the
+/// rest of the era**: no later delta corrects either. Publishing on is
+/// publishing a book that diverged silently, and saying nothing is the same as
+/// publishing on.
+///
+/// The same 28 bytes in market-by-price and market-by-order, reason table
+/// included.
 ///
 /// # The obligation it carries
 ///
@@ -47,7 +58,7 @@ pub const RESET_OTHER: u8 = 255;
 pub struct InstrumentReset {
     pub instrument_id: u32,
     /// One of the `RESET_*` values. Informational, and a subscriber must accept
-    /// any `u8`.
+    /// any `u8`. [`RESET_UNSPECIFIED`] is the absent value.
     pub reason: u8,
     /// The `mktdata` sequence number from which the recovery snapshot will be
     /// valid, and the number of the datagram this message goes out in.
@@ -98,16 +109,16 @@ impl AppMessage for InstrumentReset {
         dst[20..28].copy_from_slice(&self.timestamp_ns.to_le_bytes());
     }
 
-    // Byte-for-byte identical to the market-by-order feed's `0x14`, which
-    // carries no redundant Channel ID either.
+    // InstrumentReset carries no redundant Channel ID, in either depth feed.
     fn stamp_channel_id(_dst: &mut [u8], _channel_id: u8) {}
 }
 
 impl InstrumentReset {
     /// # Errors
     ///
-    /// The header errors [`LevelUpdate::decode`](crate::LevelUpdate::decode)
-    /// returns.
+    /// The framing errors only: a short buffer, another Type ID, a declared
+    /// length that is not 28. `reason` is kept as sent, since a subscriber
+    /// must accept any `u8`, and the three reserved bytes are not kept.
     pub fn decode(buf: &[u8]) -> Result<Self, DecodeError> {
         if buf.len() < Self::SIZE {
             return Err(DecodeError::ShortBuffer {

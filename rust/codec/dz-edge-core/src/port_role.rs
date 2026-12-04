@@ -5,11 +5,12 @@ pub enum PortRole {
     Mktdata,
     Refdata,
     /// The depth feeds' third port, carrying book state rather than book
-    /// changes. `dz-edge-mbp`'s `SnapshotBegin`, `SnapshotLevel` and
-    /// `SnapshotEnd` are the message types that list it; a builder constructed
-    /// with this role refuses every other message these crates define, which is
-    /// what keeps a live update off the snapshot port and a snapshot off the
-    /// live one.
+    /// changes. The message types that list it come from two crates: this
+    /// crate's `SnapshotEnd`, which both depth feeds share, and `dz-edge-mbp`'s
+    /// `SnapshotBegin` and `SnapshotLevel`, which are that feed's own. A
+    /// builder constructed with this role refuses every other message these
+    /// crates define, which is what keeps a live update off the snapshot port
+    /// and a snapshot off the live one.
     Snapshot,
 }
 

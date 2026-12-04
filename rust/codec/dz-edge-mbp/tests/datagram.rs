@@ -229,3 +229,43 @@ fn a_clear_the_specification_allows_still_pushes() {
     let mut b = builder(PortRole::Mktdata);
     b.push(&book_clear()).expect("an ordinary clear");
 }
+
+#[test]
+fn top_of_book_refuses_the_depth_payloads() {
+    // The three moved to `dz-edge-core`, which constrains no feed's Type IDs.
+    // What keeps them out of a top-of-book datagram is that feed's own table,
+    // and this is the test that it still does.
+    use dz_edge_core::{BatchBoundary, InstrumentReset};
+    use dz_edge_tob::TopOfBook;
+
+    let top_of_book = |role| {
+        DatagramBuilder::<TopOfBook>::new(ChannelSequence::new(CHANNEL, ResetCount(0)), role, MTU)
+    };
+    let refused = |type_id| EncodeError::NotCarriedByFeed {
+        feed: "top-of-book",
+        type_id,
+    };
+
+    let mut mktdata = top_of_book(PortRole::Mktdata);
+    assert_eq!(
+        mktdata.push(&BatchBoundary {
+            batch_id: 1,
+            batch_time_ns: 2,
+        }),
+        Err(refused(0x13))
+    );
+    assert_eq!(
+        mktdata.push(&InstrumentReset::anchored_at(1, 0, 2, 3)),
+        Err(refused(0x14))
+    );
+    let mut snapshot = top_of_book(PortRole::Snapshot);
+    assert_eq!(
+        snapshot.push(&SnapshotEnd {
+            instrument_id: 1,
+            anchor_seq: 2,
+            snapshot_id: 3,
+        }),
+        Err(refused(0x22))
+    );
+    assert!(mktdata.is_empty() && snapshot.is_empty());
+}
