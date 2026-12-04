@@ -30,7 +30,7 @@
 //!   [`Recording::steps`] is the single statement of the order it replays in:
 //!   opening connects, the recorded steps in the order they were written,
 //!   ticks from [`RecordedTicks`] starting at the first
-//!   record's stamp, the tail, and the closing disconnects.
+//!   payload's stamp, the tail, and the closing disconnects.
 //!
 //! # Why a recording has a cursor
 //!

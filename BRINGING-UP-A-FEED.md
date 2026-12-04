@@ -406,7 +406,11 @@ and the tick take their turn from one cursor over these steps:
 A tick at exactly a payload's stamp comes before it, and `on_tick` is handed the
 tick's recorded time, so an adapter that closes units by time sees the same
 ticks between the same payloads as the recorder's re-lowering of that object,
-whose grid also starts at the first message.
+whose grid also starts at the first message. The tail is where they part: the
+replay ticks through one second after its last record, connection records
+included, and the re-lowering through one second after its last payload. A
+recording that ends with a `disconnected` stamped after its last payload, such
+as an idle timeout's, therefore calls `on_tick` for longer at its end.
 Because the listings are polled on recorded time too, a catalogue that arrives
 as a payload is admitted at the next poll, at most a second of recorded time
 later, as it would be live, and payloads before that poll are dropped as they
