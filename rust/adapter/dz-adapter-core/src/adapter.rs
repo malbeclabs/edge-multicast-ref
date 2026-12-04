@@ -299,11 +299,29 @@ pub trait Adapter: Send {
     /// below the `now_ns` this was last handed, and a deadline of
     /// `recv_ts_ns + grace` can already be behind the hook's time.
     ///
-    /// **Compute a deadline as `max(recv_ts_ns, the last now_ns this was
-    /// handed) + grace`.** That keeps the grace whole across a step: a unit
-    /// opened after a backward step waits its full grace by the hook's time,
-    /// instead of closing on the next tick for as long as the step lasts. Keep
-    /// the last `now_ns` in the adapter's state; it is 0 before the first tick.
+    /// **Compute a deadline as `recv_ts_ns + grace`, and clamp it only on a
+    /// real backward step:** when `recv_ts_ns` plus a step threshold is still
+    /// below the last `now_ns` this was handed, use that `now_ns + grace`
+    /// instead. The threshold is the adapter's own constant, well above
+    /// [`TICK_INTERVAL`](crate::TICK_INTERVAL) plus the longest a payload waits
+    /// between its receipt and this adapter reading it. One second suits a
+    /// loop that keeps up. Keep the last `now_ns` in the adapter's state; it is
+    /// 0 before the first tick.
+    ///
+    /// Clamping every deadline would cost more than the step. Live, a tick can
+    /// fall between a payload's receipt and its read, while it waits on the
+    /// threaded model's queue or in a transport buffer, so the last `now_ns`
+    /// can sit just above a fresh stamp with no clock step at all. Offline it
+    /// never does: [`RecordedTicks`](crate::RecordedTicks) yields no tick above
+    /// a payload's stamp before that payload. A clamp on every payload would
+    /// move the deadline by that wait live and not offline, and a payload
+    /// stamped in between would join the unit in one run and close it in the
+    /// other.
+    ///
+    /// What the threshold costs: a backward step shorter than it is not
+    /// corrected, so a unit opened inside that step closes up to the step's
+    /// length early. A longer step is clamped live and offline alike, and
+    /// around it the two runs can still place a deadline one queue wait apart.
     ///
     /// What the wall clock still costs:
     ///
@@ -359,8 +377,9 @@ pub trait Adapter: Send {
     /// whose output must match between the two closes a unit on payload stamps
     /// as well as on ticks**, by checking its deadlines against
     /// `payload.recv_ts_ns` at the top of `on_payload`. A busy market then
-    /// closes every unit from stamps alone, identically in both runs, and the
-    /// tick matters only when nothing arrives.
+    /// closes every unit from stamps alone, the same way in both runs unless a
+    /// backward step was clamped, and the tick matters only when nothing
+    /// arrives.
     ///
     /// # Defaulted, and what a wrapper owes
     ///
@@ -381,6 +400,9 @@ pub trait Adapter: Send {
     /// };
     ///
     /// const GRACE_NS: u64 = 500_000_000;
+    /// /// A stamp this far below the hook's last time is a backward step of the
+    /// /// host clock, not a payload that waited to be read.
+    /// const STEP_NS: u64 = 1_000_000_000;
     ///
     /// struct Blocks {
     ///     instrument: InstrumentRef,
@@ -388,7 +410,7 @@ pub trait Adapter: Send {
     ///     /// block, and the block's deadline.
     ///     held: Option<(i64, u64, u64)>,
     ///     /// The last `now_ns` the hook was handed, so a deadline survives a
-    ///     /// backward step of the host clock.
+    ///     /// long backward step of the host clock.
     ///     last_now_ns: u64,
     /// }
     ///
@@ -439,7 +461,10 @@ pub trait Adapter: Send {
     ///             .map_err(|_| ParseError::malformed("not text"))?;
     ///         let bid = text.parse().map_err(|_| ParseError::malformed("not a price"))?;
     ///         out.upstream_message("block");
-    ///         let opened_ns = payload.recv_ts_ns.max(self.last_now_ns);
+    ///         // Clamped only on a real step, so a tick that fell while this
+    ///         // payload waited does not move its deadline.
+    ///         let stepped = payload.recv_ts_ns.saturating_add(STEP_NS) < self.last_now_ns;
+    ///         let opened_ns = if stepped { self.last_now_ns } else { payload.recv_ts_ns };
     ///         let deadline_ns = opened_ns.saturating_add(GRACE_NS);
     ///         self.held = Some((bid, payload.recv_ts_ns, deadline_ns));
     ///         Ok(())
@@ -474,6 +499,9 @@ pub trait Adapter: Send {
     ///     recv_ts_ns: 1_000_000_000,
     ///     connection: dz_adapter_core::ConnectionId::new("primary"),
     /// };
+    /// // A tick that fell while the payload waited to be read does not move
+    /// // its deadline: the block still closes at its stamp plus the grace.
+    /// adapter.on_tick(1_005_000_000, &mut quotes);
     /// adapter.on_payload(&payload, &mut quotes)?;
     ///
     /// // Nothing more is written, and the tick releases the block at its deadline.
