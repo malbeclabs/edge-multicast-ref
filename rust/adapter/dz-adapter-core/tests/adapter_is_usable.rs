@@ -366,6 +366,41 @@ fn re_offering_an_instrument_returns_the_handle_already_minted() {
 }
 
 #[test]
+fn a_sink_that_implements_only_list_on_answers_list_stated_with_list_on() {
+    // `Listings` implements `list_on` and `delist` and nothing else, as a
+    // venue's test double written before stated IDs does. Offered an ID, it
+    // records the offer as `list_on` would and returns its own handle: the
+    // default drops the ID rather than declining.
+    let mut listings = Listings {
+        cap: 4,
+        ..Listings::default()
+    };
+    let spec = InstrumentSpec {
+        symbol: "EXAMPLE-0",
+        venue_key: None,
+        leg1: None,
+        leg2: None,
+        asset_class: AssetClass::PredictionBinary,
+        price_exponent: -2,
+        qty_exponent: 0,
+        market_model: MarketModel::Clob,
+        tick_size: Scalar::text("0.01"),
+        lot_size: Scalar::text("1"),
+        contract_value: None,
+        quoted_per_contract: None,
+        expiry_ns: None,
+        settle_type: SettleType::Cash,
+        price_bound: PriceBound::UnitInterval,
+    };
+    let sink: &mut dyn ListingSink = &mut listings;
+    let handle = sink.list_stated("east", &spec, 0);
+
+    assert_eq!(handle, Some(InstrumentRef::from_admission(0)));
+    assert_eq!(listings.admitted, vec!["EXAMPLE-0".to_owned()]);
+    assert_eq!(listings.shards, vec!["east".to_owned()]);
+}
+
+#[test]
 fn a_declined_listing_is_ordinary() {
     // The published cap is the playbook's policy, not the venue's, and an
     // adapter has to keep working when it says no.

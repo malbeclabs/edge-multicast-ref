@@ -8,7 +8,9 @@
 //! `Action`, the datagram and its 1,232-byte cap — belongs to the crates above
 //! this one, and **none of it is expressible through any type here**. Not as a
 //! convention a venue is asked to observe: there is no parameter to pass one
-//! through.
+//! through. The one exception is narrow, and stated below: a venue that already
+//! publishes its own `Instrument ID`s may state one when it lists an
+//! instrument, and never in an event.
 //!
 //! That is the whole design, and it comes from what the existing publishers
 //! did. Every defect a fleet-wide audit found was a publisher re-deciding
@@ -108,6 +110,16 @@
 //! unroutable, so the trade would vanish from the tape in any build that had
 //! not caught up. A compile error is the better failure. `venue_update_id` on
 //! [`Event::Quote`] is the precedent, and the tag message names the break.
+//!
+//! # The one `Instrument ID` an adapter may state: [`ListingSink::list_stated`]
+//!
+//! A venue that already publishes stable IDs, and whose subscribers hold them,
+//! may state each instrument's ID when it lists it. That is the only place an
+//! `Instrument ID` crosses this boundary: an event still names an instrument by
+//! the [`InstrumentRef`] the listing returned, so an adapter cannot send an
+//! event for an ID that was never published. The runtime declares the mode in
+//! configuration, checks every stated ID, stores it, and publishes it. The
+//! method is defaulted, so no implementor breaks.
 //!
 //! # A second input model: [`threaded`]
 //!

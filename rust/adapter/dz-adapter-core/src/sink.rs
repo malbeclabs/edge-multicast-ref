@@ -428,6 +428,113 @@ pub trait ListingSink {
         self.list_on(DEFAULT_SHARD, spec)
     }
 
+    /// Offer one instrument on a named shard, under the `Instrument ID` its
+    /// venue already publishes for it.
+    ///
+    /// For a publisher moving onto this runtime whose subscribers already hold
+    /// its IDs, `0` included where its first instrument is index 0. This is
+    /// the one place an adapter may state an `Instrument ID`, and it is at
+    /// listing only: events still carry the [`InstrumentRef`] this returns, so
+    /// an adapter cannot send an event for an ID that was never published. The
+    /// runtime still owns the ID. It checks the stated value, stores it in its
+    /// state record, and publishes it.
+    ///
+    /// # Declared, never inferred
+    ///
+    /// The configuration declares stated IDs with
+    /// `[refdata] id_allocation = "stated"`. Under that declaration an offer
+    /// through [`list_on`](Self::list_on) or [`list`](Self::list), which
+    /// states no ID, is declined. Under any other allocation an offer through
+    /// this method is declined. Both are counted. An adapter that states IDs
+    /// under a document that does not declare them gets nothing published and
+    /// a loud count, not runtime-minted IDs its subscribers do not hold.
+    ///
+    /// # A collision is refused, and so is a moved ID
+    ///
+    /// `Instrument ID`s are unique across the process, whatever the shard or
+    /// its `Source ID`. A stated ID another instrument holds, published or
+    /// delisted, is declined as a collision, and the instrument holding it
+    /// keeps it. A venue that numbers each matching engine from 0 cannot state
+    /// IDs for two engines in one process.
+    ///
+    /// An instrument the runtime holds under one ID, stated under another, is
+    /// a moved ID. It is never followed. A published instrument keeps
+    /// publishing under the ID it has, and one not yet published in this
+    /// process is declined. Both are counted and named, since the instrument
+    /// stays as it is until an operator acts.
+    ///
+    /// # Defaulted, and what that costs
+    ///
+    /// The default forwards to [`list_on`](Self::list_on) and drops the ID. A
+    /// test double, or a sink that resolves offers by `Symbol` against an
+    /// archive and mints nothing, keeps working, and adding the method breaks
+    /// no implementor. The runtime's registry overrides it.
+    ///
+    /// An adapter whose venue numbers its catalogue, and whose subscribers
+    /// hold those numbers, states each one as it lists:
+    ///
+    /// ```
+    /// use dz_adapter_core::{
+    ///     Adapter, AssetClass, EventSink, InstrumentRef, InstrumentSpec, ListingSink, MarketModel,
+    ///     ParseError, Payload, PriceBound, Scalar, SettleType, DEFAULT_SHARD,
+    /// };
+    ///
+    /// struct Catalogue {
+    ///     /// Each product's name, at the index the venue publishes as its ID.
+    ///     products: Vec<&'static str>,
+    ///     handles: Vec<Option<InstrumentRef>>,
+    /// }
+    ///
+    /// impl Adapter for Catalogue {
+    ///     fn message_types(&self) -> &[&'static str] {
+    ///         &["book"]
+    ///     }
+    ///
+    ///     fn poll_listings(&mut self, out: &mut dyn ListingSink) {
+    ///         self.handles = (0u32..)
+    ///             .zip(&self.products)
+    ///             .map(|(index, &symbol)| {
+    ///                 let spec = InstrumentSpec {
+    ///                     symbol,
+    ///                     venue_key: None,
+    ///                     leg1: None,
+    ///                     leg2: None,
+    ///                     asset_class: AssetClass::CryptoSpot,
+    ///                     price_exponent: -2,
+    ///                     qty_exponent: 0,
+    ///                     market_model: MarketModel::Clob,
+    ///                     tick_size: Scalar::text("0.01"),
+    ///                     lot_size: Scalar::text("1"),
+    ///                     contract_value: None,
+    ///                     quoted_per_contract: None,
+    ///                     expiry_ns: None,
+    ///                     settle_type: SettleType::NotApplicable,
+    ///                     price_bound: PriceBound::NonNegative,
+    ///                 };
+    ///                 out.list_stated(DEFAULT_SHARD, &spec, index)
+    ///             })
+    ///             .collect();
+    ///     }
+    ///
+    ///     fn on_payload(
+    ///         &mut self,
+    ///         _payload: &Payload<'_>,
+    ///         _out: &mut dyn EventSink,
+    ///     ) -> Result<(), ParseError> {
+    ///         Ok(())
+    ///     }
+    /// }
+    /// ```
+    fn list_stated(
+        &mut self,
+        shard: &str,
+        spec: &InstrumentSpec<'_>,
+        instrument_id: u32,
+    ) -> Option<InstrumentRef> {
+        let _ = instrument_id;
+        self.list_on(shard, spec)
+    }
+
     /// Withdraw an instrument that has reached the end of its life.
     ///
     /// The runtime stops defining it and stops counting it in the manifest. It
