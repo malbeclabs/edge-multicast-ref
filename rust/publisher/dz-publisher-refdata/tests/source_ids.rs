@@ -645,6 +645,59 @@ fn an_unkeyed_two_engine_record_moves_to_stated_keys_in_one_call() {
 }
 
 #[test]
+fn a_second_engine_seeded_with_the_first_engines_key_keeps_both() {
+    // `alpha` holds `K` as 1. `beta` is a second engine listing a ticker of
+    // the same name, under its own ID.
+    let record = StateRecord {
+        source_ids: RecordSourceIds::PerShard(BTreeMap::from([
+            (ALPHA.to_string(), 32_768),
+            (BETA.to_string(), 32_769),
+        ])),
+        next_id: 2,
+        entries: vec![Entry::keyed(1, 32_768, "K", None)],
+        allocation: IdAllocation::Sequential,
+        keyed: Some(VenueKeys::Symbol),
+    };
+    let store = MemoryStore::new();
+    store.set_record(record.encode());
+    let before = store.record();
+    let seed_beta = |entries: &[(&str, u32)]| Seed {
+        venue_keys: VenueKeys::Symbol,
+        ..stated(32_769, 3, entries, false)
+    };
+
+    // `Instrument ID`s are one space for the process: `beta` cannot claim
+    // `alpha`'s, under any key.
+    for key in ["K", "L"] {
+        let refused = seed(store.clone(), &seed_beta(&[(key, 1)]));
+        assert!(
+            matches!(
+                &refused,
+                Err(SeedError::Conflict { seeded_id: 1, held_key, held_id: 1, .. })
+                    if held_key == "K"
+            ),
+            "{key}: {refused:?}"
+        );
+        assert_eq!(store.record(), before, "a refused seed writes nothing");
+    }
+
+    seed(store.clone(), &seed_beta(&[("K", 2)])).expect("one key, two engines");
+    let record = record_of(&store);
+    assert_eq!(
+        record
+            .entries
+            .iter()
+            .map(|entry| (entry.instrument_id, entry.source_id, entry.key()))
+            .collect::<Vec<_>>(),
+        [(1, 32_768, &b"K"[..]), (2, 32_769, &b"K"[..])]
+    );
+
+    let mut registry = by_key(&store, VenueKeys::Symbol);
+    assert_eq!(admit(&mut registry, ALPHA, "K"), 1);
+    assert_eq!(admit(&mut registry, BETA, "K"), 2);
+}
+
+#[test]
 fn one_call_seeds_each_engine_once_under_one_declaration() {
     let store = MemoryStore::new();
     let mut registry = opened(&store, two_engines(32_769));
