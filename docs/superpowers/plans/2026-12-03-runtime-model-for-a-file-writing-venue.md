@@ -624,11 +624,11 @@ These tasks belong to later issues, not to this stack. Each issue cites the sect
 
 #### 6. The Go consumers read instrument 0
 
-- [x] `go/marketbyorder-bot/shard.go:599`: mark an instrument dirty when the event is instrument-scoped, not when its ID is not 0.
-- [x] Every parser and bot record: drop `omitempty` from `instrument_id` (`marketbyorder-parser/parser.go:21`, `marketbyprice-parser/parser.go:28`, `topofbook-parser/tob/parser.go:21`, and the rest a search for `instrument_id,omitempty` finds).
-- [x] `go/marketbyorder-bot/events_writer.go` and `go/marketbyprice-bot/events_writer.go`: `events` rows gain a `scope` column, `channel` or `instrument`; each bot's `buildChannelScopedEventRow` writes `channel`. Each table's migration adds the column with `DEFAULT if(instrument_id = 0, 'channel', 'instrument')`, so rows written before it read right with no backfill.
+- [x] The market-by-order book-builder's `shard.go:599`: mark an instrument dirty when the event is instrument-scoped, not when its ID is not 0.
+- [x] Every parser and book-builder record: drop `omitempty` from `instrument_id` (`marketbyorder-parser/parser.go:21`, `marketbyprice-parser/parser.go:28`, `topofbook-parser/tob/parser.go:21`, and the rest a search for `instrument_id,omitempty` finds).
+- [x] The market-by-order and market-by-price book-builders' `events_writer.go`: `events` rows gain a `scope` column, `channel` or `instrument`; each book-builder's `buildChannelScopedEventRow` writes `channel`. Each table's migration adds the column with `DEFAULT if(instrument_id = 0, 'channel', 'instrument')`, so rows written before it read right with no backfill.
 
-**Test:** `TestInstrumentZeroIsAnInstrument`: an applied delta for instrument 0 marks it dirty and its snapshot is written; its parser record carries `"instrument_id":0`; its `events` row has scope `instrument`, and a batch boundary's has scope `channel`, in both bots. A migration test inserts a channel-scoped and an instrument row before `ADD COLUMN` and reads `channel` and `instrument` after it.
+**Test:** `TestInstrumentZeroIsAnInstrument`: an applied delta for instrument 0 marks it dirty and its snapshot is written; its parser record carries `"instrument_id":0`; its `events` row has scope `instrument`, and a batch boundary's has scope `channel`, in both book-builders. A migration test inserts a channel-scoped and an instrument row before `ADD COLUMN` and reads `channel` and `instrument` after it.
 
 **Mutation:** restore the `!= 0` check, and the snapshot is never written.
 
