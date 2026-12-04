@@ -9,15 +9,20 @@
 //! process in another language publishes what a Rust adapter would have, and a
 //! reference stream can be re-lowered and compared.
 
+use core::num::NonZeroU64;
+
 use dz_adapter_core::{
-    Adapter, Aggressor, AssetClass, CancelReason, ClearScope, ConnectionId, Event, EventSink,
-    ExecFlags, InstrumentRef, InstrumentSpec, LiquidatedSide, Liquidation, LiquidationMethod,
-    ListingSink, MarketModel, OrderFlags, Payload, Presence, PriceBound, Scalar, SettleType, Side,
-    SideUpdate, TradeFlags,
+    ActionEntry, ActionTag, Adapter, Aggressor, AssetClass, CancelReason, CancelSchedule,
+    ClearScope, ConnectionId, Event, EventSink, ExecFlags, Grouping, InstrumentRef, InstrumentSpec,
+    Intent, IntentKind, LiquidatedSide, Liquidation, LiquidationMethod, ListingSink, MarketModel,
+    ModifyTarget, OrderFlags, OrderTerms, OrderType, Payload, Presence, PriceBound, Scalar,
+    SettleType, Side, SideUpdate, Signer, TimeInForce, TradeFlags, TriggerRole,
 };
 use dz_adapter_uds::{decode, Record, RecordError, RecordWriter, UdsAdapter, UdsListing, VERSION};
 use dz_edge_core::AppMessage;
-use dz_publisher_lowering::{DepthLowering, Instrument, InstrumentTable, Lowering, SourceId};
+use dz_publisher_lowering::{
+    lower_intent, DepthLowering, Instrument, InstrumentTable, IntentMessage, Lowering, SourceId,
+};
 
 const SYMBOL: &str = "EXAMPLE-1";
 const PRICE_EXPONENT: i8 = -4;
@@ -191,6 +196,20 @@ impl EventSink for Lowered {
                 let mut b = vec![0u8; dz_edge_mbp::BookClear::SIZE];
                 c.encode_into(&mut b);
                 b
+            }
+            Event::Intent(intent) => {
+                fn encode<M: AppMessage>(message: &M) -> Vec<u8> {
+                    let mut b = vec![0u8; M::SIZE];
+                    message.encode_into(&mut b);
+                    b
+                }
+                match lower_intent(&self.instruments, intent, source_id()).expect("lowers") {
+                    IntentMessage::New(m) => encode(&m),
+                    IntentMessage::Cancel(m) => encode(&m),
+                    IntentMessage::CancelByClientId(m) => encode(&m),
+                    IntentMessage::Modify(m) => encode(&m),
+                    IntentMessage::ScheduleCancel(m) => encode(&m),
+                }
             }
             other => panic!("unhandled {other:?}"),
         };
@@ -1023,5 +1042,155 @@ fn an_order_flags_byte_with_an_undefined_bit_is_malformed() {
         Err(RecordError::Malformed {
             detail: "a cancel reason is outside its range"
         })
+    );
+}
+
+/// One intent of each kind, with every value distinct, over the instrument
+/// above: price exponent -4, quantity exponent -2. Text and fixed scalars
+/// both, and each optional field present in one and absent in another.
+fn one_intent_of_each_kind() -> [Intent<'static>; 6] {
+    let terms = OrderTerms {
+        side: None,
+        order_type: OrderType::TriggerMarket {
+            px: Some(Scalar::text("0.4105")),
+            trigger_px: Scalar::fixed(4_110, PRICE_EXPONENT),
+            role: TriggerRole::TakeProfit,
+        },
+        tif: TimeInForce::Alo,
+        grouping: Grouping::PositionTpsl,
+        reduce_only: true,
+        qty: Scalar::text("5.25"),
+    };
+    let limit = OrderTerms {
+        side: Some(Side::Bid),
+        order_type: OrderType::Limit {
+            px: Scalar::fixed(4_120, PRICE_EXPONENT),
+        },
+        tif: TimeInForce::Ioc,
+        grouping: Grouping::NotApplicable,
+        reduce_only: false,
+        qty: Scalar::fixed(700, QTY_EXPONENT),
+    };
+    let kinds = [
+        IntentKind::New {
+            instrument: handle(),
+            entry: ActionEntry::new(0, 6).expect("0 of 6"),
+            terms,
+            client_order_id: Some([0x61; 16]),
+        },
+        IntentKind::New {
+            instrument: handle(),
+            entry: ActionEntry::new(1, 6).expect("1 of 6"),
+            terms: limit,
+            client_order_id: None,
+        },
+        IntentKind::Cancel {
+            instrument: handle(),
+            entry: ActionEntry::new(2, 6).expect("2 of 6"),
+            order_id: 5_000_000_001,
+        },
+        IntentKind::CancelByClientId {
+            instrument: handle(),
+            entry: ActionEntry::new(3, 6).expect("3 of 6"),
+            client_order_id: [0x62; 16],
+        },
+        IntentKind::Modify {
+            instrument: handle(),
+            entry: ActionEntry::new(5, 6).expect("5 of 6"),
+            target: ModifyTarget::ClientOrderId([0x63; 16]),
+            terms: limit,
+            new_client_order_id: Some([0x71; 16]),
+        },
+        IntentKind::ScheduleCancel {
+            schedule: CancelSchedule::Set {
+                fires_at_ms: NonZeroU64::new(1_700_000_060_000).expect("not zero"),
+            },
+        },
+    ];
+    let mut n = 0;
+    kinds.map(|kind| {
+        n += 1;
+        Intent {
+            source_ts_ns: 1_700_000_000_000_000_000 + n,
+            action_tag: if n % 2 == 0 {
+                ActionTag::Fallback(0x1122_3344_5566_7700 + n)
+            } else {
+                ActionTag::Primary(0x1122_3344_5566_7700 + n)
+            },
+            nonce: 1_700_000_000_100 + n,
+            signer: if n % 3 == 0 {
+                None
+            } else {
+                Signer::new([0x20 + n as u8; 20])
+            },
+            vault: (n % 2 == 1).then_some([0x40 + n as u8; 20]),
+            kind,
+        }
+    })
+}
+
+#[test]
+fn every_intent_lowers_the_same_before_and_after_the_encoding() {
+    let intents = one_intent_of_each_kind();
+    let events = intents.each_ref().map(Event::Intent);
+    assert_eq!(
+        lowered_directly(&events),
+        lowered_through_the_encoding(&events),
+        "the encoding changed what reaches the wire"
+    );
+}
+
+/// Holds each intent it is handed against the one written in its place.
+struct Intents {
+    expected: Vec<Intent<'static>>,
+    received: usize,
+}
+
+impl EventSink for Intents {
+    fn upstream_message(&mut self, _message_type: &'static str) {}
+
+    fn event(&mut self, event: Event<'_>) {
+        let Event::Intent(intent) = event else {
+            panic!("expected an intent, got {event:?}");
+        };
+        assert_eq!(
+            Some(intent),
+            self.expected.get(self.received),
+            "record {}",
+            self.received
+        );
+        self.received += 1;
+    }
+}
+
+#[test]
+fn the_uds_adapter_emits_each_intent_record() {
+    let intents = one_intent_of_each_kind();
+    let mut writer = RecordWriter::new();
+    let mut stream = Vec::new();
+    for intent in &intents {
+        writer
+            .write(SYMBOL, &Event::Intent(intent), &mut stream)
+            .expect("the encoding covers every intent");
+    }
+
+    let mut sink = Intents {
+        expected: intents.to_vec(),
+        received: 0,
+    };
+    admitted_adapter()
+        .on_payload(
+            &Payload {
+                bytes: &stream,
+                recv_ts_ns: 1,
+                connection: ConnectionId::new("mktdata"),
+            },
+            &mut sink,
+        )
+        .expect("every record reads");
+    assert_eq!(
+        sink.received,
+        intents.len(),
+        "every record reached the sink"
     );
 }
