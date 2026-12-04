@@ -274,3 +274,157 @@ fn a_refused_intent_is_counted_by_reason_and_sends_nothing() {
         1.0
     );
 }
+
+// ---------------------------------------------------------------------------
+// Heartbeats, the definition cycle and the manifest
+// ---------------------------------------------------------------------------
+
+/// Three hundred instruments, two of them with a strike, listed at once.
+struct ManyListings {
+    symbols: Vec<String>,
+}
+
+impl ManyListings {
+    fn new(count: usize) -> Self {
+        Self {
+            symbols: (0..count).map(|n| format!("I-{n:03}")).collect(),
+        }
+    }
+}
+
+impl dz_adapter_core::Adapter for ManyListings {
+    fn message_types(&self) -> &[&'static str] {
+        &[]
+    }
+
+    fn poll_listings(&mut self, out: &mut dyn dz_adapter_core::ListingSink) {
+        use dz_adapter_core::{Scalar, Strike, StrikeBound};
+        for (n, symbol) in self.symbols.iter().enumerate() {
+            let Some(handle) = out.list(&harness::spec(symbol)) else {
+                continue;
+            };
+            if n < 2 {
+                out.strike(
+                    handle,
+                    &Strike::Fixed {
+                        lower: Some(StrikeBound::inclusive(Scalar::text("82506.23"))),
+                        upper: None,
+                        fixing_time_ns: None,
+                    },
+                );
+            }
+        }
+    }
+
+    fn on_payload(
+        &mut self,
+        _payload: &dz_adapter_core::Payload<'_>,
+        _out: &mut dyn EventSink,
+    ) -> Result<(), dz_adapter_core::ParseError> {
+        Ok(())
+    }
+}
+
+/// The symbol of every definition in one datagram.
+fn defined_in(datagram: &[u8]) -> Vec<String> {
+    Datagram::decode(datagram, MAGIC_ORDER_INTENT)
+        .expect("composed")
+        .messages()
+        .filter(|message| message.type_id == 0x02)
+        .map(|message| {
+            let definition = dz_edge_refdata::InstrumentDefinition::decode(message.bytes, 3)
+                .expect("a definition");
+            String::from_utf8_lossy(&definition.symbol)
+                .trim_end_matches('\0')
+                .to_owned()
+        })
+        .collect()
+}
+
+fn counter(exposition: &str, prefix: &str) -> f64 {
+    rendered(exposition, prefix)
+}
+
+/// The shard's pacer is drained once per tick and handed to the intent
+/// pipeline, so a lap of 300 definitions spreads over the cycle: every
+/// instrument is defined within 3 s, and no tick sends more than one datagram
+/// of definitions. The feed does not carry `0x09`, so the two with a strike
+/// are defined alone and no strike is offered.
+///
+/// **The revert:** in `ShardFeeds::tick`, hand the order-intent pipeline no
+/// owed definitions. None reaches its refdata.
+#[test]
+fn definitions_spread_over_the_cycle_and_none_is_offered_with_a_strike() {
+    let feed = dz_publisher_runtime::Feed {
+        definition_cycle: Duration::from_secs(3),
+        ..harness::order_intent_feed()
+    };
+    let mut h = harness::harness_publishing(&[feed], 512);
+    let mut adapter = ManyListings::new(300);
+    h.publisher.poll_listings(&mut adapter);
+    let refdata = h.intent.as_ref().expect("intent").refdata.clone();
+
+    let mut defined = std::collections::BTreeSet::new();
+    let ticks = Duration::from_secs(3).as_nanos() / dz_publisher_runtime::run::TICK.as_nanos();
+    for _ in 0..ticks {
+        let before = refdata.len();
+        h.clock.advance(dz_publisher_runtime::run::TICK);
+        let _ = h.publisher.tick();
+        let this_tick: Vec<Vec<String>> = refdata.datagrams()[before..]
+            .iter()
+            .map(|datagram| defined_in(datagram))
+            .filter(|symbols| !symbols.is_empty())
+            .collect();
+        assert!(
+            this_tick.len() <= 1,
+            "one tick sent {} datagrams of definitions",
+            this_tick.len()
+        );
+        defined.extend(this_tick.into_iter().flatten());
+    }
+
+    assert_eq!(defined.len(), 300, "every instrument within one cycle");
+    assert!(
+        !refdata.type_ids().contains(&0x09),
+        "order-intent carries no strike"
+    );
+    let exposition = h.metrics.render();
+    assert_eq!(
+        counter(
+            &exposition,
+            "dz_publisher_egress_errors_total{port_role=\"refdata\""
+        ),
+        0.0
+    );
+}
+
+/// An idle order-intent channel heartbeats on mktdata within its interval,
+/// and never on refdata: the specification asks for one on mktdata only.
+///
+/// The refdata half is also the codec's: `Heartbeat` lists mktdata as its one
+/// port role, and the builder refuses it anywhere else, so a send path that
+/// pushed one on refdata would count an egress error and send nothing.
+///
+/// **The revert:** skip the heartbeat in `tick_pipeline` for the order-intent
+/// feed. Idle mktdata carries none.
+#[test]
+fn an_idle_order_intent_channel_heartbeats_on_mktdata_only() {
+    let (mut h, _instrument) = intent_only();
+    for _ in 0..3 {
+        h.clock.advance(Duration::from_millis(1_100));
+        let _ = h.publisher.tick();
+    }
+
+    let recorders = h.intent.as_ref().expect("intent");
+    let heartbeats = recorders
+        .mktdata
+        .type_ids()
+        .iter()
+        .filter(|type_id| **type_id == 0x01)
+        .count();
+    assert_eq!(heartbeats, 3, "one per interval on idle mktdata");
+    assert!(
+        !recorders.refdata.type_ids().contains(&0x01),
+        "no heartbeat on refdata"
+    );
+}
