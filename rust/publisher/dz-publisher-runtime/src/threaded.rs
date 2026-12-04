@@ -55,11 +55,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use dz_adapter_core::threaded::{carried, Admission, Dedupe};
+use dz_adapter_core::threaded::{carried, carried_intent, Admission, Dedupe};
 use dz_adapter_core::{
     Adapter, AdapterError, ConnectionId, Decoded, DecodedSink, Decoder, DepthBound, Desync,
-    DisconnectReason, Event, EventSink, InstrumentRef, ListingSink, Order, OrderSnapshotSink,
-    ParseError, Payload, SnapshotSink, ThreadedAdapter, UpstreamSink, VenueTimestampKind,
+    DisconnectReason, Event, EventSink, InstrumentRef, Intent, ListingSink, Order,
+    OrderSnapshotSink, ParseError, Payload, SnapshotSink, ThreadedAdapter, UpstreamSink,
+    VenueTimestampKind,
 };
 use dz_ingress_core::{
     BoxFuture, Driver, IngressError, IngressObserver, Input, Policy, Received, StampSource,
@@ -363,6 +364,17 @@ impl<O: IngressObserver> DecodedSink for ConnectionSink<'_, O> {
             connection: self.connection,
             recv_ts_ns: self.recv_ts_ns,
         });
+    }
+
+    /// Refused whole, as `push` refused an intent before: the queue carries
+    /// none yet.
+    fn push_intent(&mut self, intent: Intent<'static>, order: Order) {
+        let refusal = carried_intent(&intent, order)
+            .err()
+            .unwrap_or(ParseError::schema(
+                "the threaded runtime carries no order intent yet",
+            ));
+        self.refused.get_or_insert(refusal);
     }
 
     /// The connection stage's duplicates, counted where they are found.

@@ -169,8 +169,8 @@ pub use sink::{
 };
 pub use strike::{Strike, StrikeBound};
 pub use threaded::{
-    Admission, Claim, ClaimTable, CounterGenerations, Decoded, DecodedSink, Decoder, Order,
-    ThreadedAdapter,
+    Admission, Claim, ClaimTable, CounterGenerations, Decoded, DecodedIntent, DecodedSink, Decoder,
+    Order, ThreadedAdapter,
 };
 pub use tick::{RecordedTicks, RECORDED_TICK_TAIL, TICK_INTERVAL};
 pub use timestamp::VenueTimestampKind;
