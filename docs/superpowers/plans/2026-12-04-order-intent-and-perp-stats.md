@@ -764,9 +764,9 @@ Further tests:
 
 ### 1. Every poll is a payload
 
-- [ ] `dz-ingress-poll/src/config.rs`: `PollConfig::deliver_unchanged: bool`, `#[serde(default)]`; `Debug` prints it.
-- [ ] `src/poll.rs`: with it set, `request` offers no validator, `recv` keeps none, and the identical-body comparison (`:462-467`) does not apply.
-- [ ] `src/lib.rs`: a paragraph on a state response, which is not a catalogue.
+- [x] `dz-ingress-poll/src/config.rs`: `PollConfig::deliver_unchanged: bool`, `#[serde(default)]`; `Debug` prints it.
+- [x] `src/poll.rs`: with it set, `request` offers no validator, `recv` keeps none, and the identical-body comparison (`:462-467`) does not apply.
+- [x] `src/lib.rs`: a paragraph on a state response, which is not a catalogue.
 
 **Test** (`tests/polling.rs`, `with_deliver_unchanged_an_identical_body_is_a_payload_and_no_validator_is_offered`): the scripted endpoint answers every request with the same body and an `etag`. With `deliver_unchanged = true`, three polls are three `Received::Payload`s, and no request carries a validator. With it `false`, the second and third are `Received::Liveness`.
 
@@ -778,9 +778,9 @@ Further: `an_input_without_the_key_keeps_todays_behavior`: a table without the k
 
 ### 2. The specification and the document
 
-- [ ] `dz-venue-composition/src/config.rs`: `FeedSpec::PerpStats`; `ALL`, `SUPPORTED`, `as_str`, `port_roles` (`[Mktdata, Refdata]`), `has_snapshot_port` (`false`).
-- [ ] `dz-publisher-runtime/src/config.rs`: `impl EmittedFeed for PerpStatsFeed`; in `check_shards_carry_the_same_specifications` (`:1840-1860`), `PerpStatsNotAlone { shard, other }`. `error.rs`: the variant and its doc.
-- [ ] `tests/feed_specs.rs`: the token, the supported list, the settle-type match (`PerpStats => true`), and the type-level agreement.
+- [x] `dz-venue-composition/src/config.rs`: `FeedSpec::PerpStats`; `ALL`, `SUPPORTED`, `as_str`, `port_roles` (`[Mktdata, Refdata]`), `has_snapshot_port` (`false`).
+- [x] `dz-publisher-runtime/src/config.rs`: `impl EmittedFeed for PerpStatsFeed`; in `check_shards_carry_the_same_specifications` (`:1840-1860`), `PerpStatsNotAlone { shard, other }`. `error.rs`: the variant and its doc.
+- [x] `tests/feed_specs.rs`: the token, the supported list, the settle-type match (`PerpStats => true`), and the type-level agreement.
 
 **Test** (`tests/config_document.rs`, `a_perp_stats_block_resolves_with_two_ports_and_refuses_the_snapshot_keys`): a block with mktdata and refdata ports resolves to `FeedSpec::PerpStats`. With `snapshot_port`: `SnapshotPortNotCarried { spec: "perp-stats", .. }`. With `snapshot_cycle`: `SnapshotCycleWithoutPort`.
 
@@ -793,8 +793,8 @@ Further:
 
 ### 3. Perpetuals only
 
-- [ ] `dz-publisher-refdata/src/registry.rs`: `ShardConfig::admits: Admits` (`Any` by default), the check in `offer` after the shard is resolved and before the recall (`:1470-1504`), `Counts::declined_asset_class` in `count_refusal` (`:2015-2039`). `refusal.rs`: `AssetClassNotCarried`.
-- [ ] `dz-publisher-runtime`: `Admits::Only(AssetClass::PerpetualFuture)` for a perp-stats shard. `run.rs:1448-1491`: the exit line.
+- [x] `dz-publisher-refdata/src/registry.rs`: `ShardConfig::admits: Admits` (`Any` by default), the check in `offer` after the shard is resolved and before the recall (`:1470-1504`), `Counts::declined_asset_class` in `count_refusal` (`:2015-2039`). `refusal.rs`: `AssetClassNotCarried`.
+- [x] `dz-publisher-runtime`: `Admits::Only(AssetClass::PerpetualFuture)` for a perp-stats shard. `run.rs:1448-1491`: the exit line.
 
 **Test** (`dz-publisher-refdata/tests/shards.rs`, `a_spot_listing_on_a_perp_stats_shard_is_refused_counted_and_mints_nothing`): offer a `CryptoSpot` and a `PerpetualFuture` on a shard that admits perpetuals only. The spot offer is `Err(AssetClassNotCarried)`, `declined_asset_class == 1`, and the next minted `Instrument ID` is the one the perpetual took.
 
@@ -808,10 +808,10 @@ Further:
 
 ### 4. The label and the bucket
 
-- [ ] `dz-publisher-metrics/src/labels.rs`: `EgressMessageType::PerpStats` (`perp_stats`, mktdata), in `ALL` (25), in `port_roles_match_the_codec`. `Cargo.toml`: `dz-edge-perp-stats` as a dependency.
-- [ ] `src/buckets.rs`: `PERP_STATS_PER_DATAGRAM`, derived from the codec size, in `messages_per_datagram_buckets`. It adds no bound: 8 and 9 are #268's.
-- [ ] `tests/normative_names.rs`, `tests/precreated_at_startup.rs`: the new pre-created zero series, and no new bound.
-- [ ] `README.md`: the `feed` value and the `message_type` value.
+- [x] `dz-publisher-metrics/src/labels.rs`: `EgressMessageType::PerpStats` (`perp_stats`, mktdata), in `ALL` (25), in `port_roles_match_the_codec`. `Cargo.toml`: `dz-edge-perp-stats` as a dependency.
+- [x] `src/buckets.rs`: `PERP_STATS_PER_DATAGRAM`, derived from the codec size, in `messages_per_datagram_buckets`. It adds no bound: 8 and 9 are #268's.
+- [x] `tests/normative_names.rs`, `tests/precreated_at_startup.rs`: the new pre-created zero series, and no new bound.
+- [x] `README.md`: the `feed` value and the `message_type` value.
 
 **Test** (`port_roles_match_the_codec`, extended).
 
@@ -825,11 +825,11 @@ Further:
 
 ### 5. The shard's perp-stats slot
 
-- [ ] `publisher.rs`: `ShardFeeds { .., perp_stats }`; `new` takes it after `order_intent`; accessors `perp_stats_on`, `perp_stats_on_mut`; `source_id`, `channel_ids`, `dark_transmitter`, `dropped_sinks`, `route_states` and `tick` (`:301-379`) read it.
-- [ ] `run.rs`: the `FeedSpec::PerpStats` branch, with `eras.begin_era::<PerpStatsFeed>(..)`.
-- [ ] `pipeline.rs:421`: `packs_live` for `PerpStatsFeed`.
-- [ ] `shut_down` (`publisher.rs:1924-1980`), `flush_live`, `flush_expired_live` and `settle_live` (`:2425-2510`) walk the slot.
-- [ ] `tests/harness/mod.rs`: the new constructor shape.
+- [x] `publisher.rs`: `ShardFeeds { .., perp_stats }`; `new` takes it after `order_intent`; accessors `perp_stats_on`, `perp_stats_on_mut`; `source_id`, `channel_ids`, `dark_transmitter`, `dropped_sinks`, `route_states` and `tick` (`:301-379`) read it.
+- [x] `run.rs`: the `FeedSpec::PerpStats` branch, with `eras.begin_era::<PerpStatsFeed>(..)`.
+- [x] `pipeline.rs:421`: `packs_live` for `PerpStatsFeed`.
+- [x] `shut_down` (`publisher.rs:1924-1980`), `flush_live`, `flush_expired_live` and `settle_live` (`:2425-2510`) walk the slot.
+- [x] `tests/harness/mod.rs`: the new constructor shape.
 
 **Test** (`tests/perp_stats.rs`, `a_perp_stats_shard_heartbeats_cycles_its_definitions_and_ends_its_session`): one perp-stats shard with two admitted perpetuals, stepped on a `ManualClock` past one `definition_cycle`. Refdata holds both definitions and manifests; mktdata holds heartbeats while idle; shutdown sends the final manifest and then `EndOfSession` on mktdata. Every datagram has magic `0x4450`.
 
@@ -843,8 +843,8 @@ Further:
 
 ### 6. The event branch
 
-- [ ] `pipeline.rs`: `send_perp_stats`, over `live_mktdata` (`:1247-1260`), labelled `EgressMessageType::PerpStats`.
-- [ ] `publisher.rs`: the `Event::PerpStats` branch of Part 3, Decision 11, steps 1 to 5; no `arrival`; `event_kind` names the variant with its comment. The routing table at `:20-42` gains the row.
+- [x] `pipeline.rs`: `send_perp_stats`, over `live_mktdata` (`:1247-1260`), labelled `EgressMessageType::PerpStats`.
+- [x] `publisher.rs`: the `Event::PerpStats` branch of Part 3, Decision 11, steps 1 to 5; no `arrival`; `event_kind` names the variant with its comment. The routing table at `:20-42` gains the row.
 
 **Test** (`tests/perp_stats.rs`, `a_pass_of_twenty_perpetuals_leaves_as_nine_nine_and_two_at_drain`): one payload whose adapter emits twenty `Event::PerpStats`, then `drained`. Mktdata holds three datagrams, of 9, 9 and 2 messages, at `Sequence Number`s 0, 1, 2, every message carrying the payload's fetch time.
 
@@ -860,7 +860,7 @@ Further tests:
 
 ### 7. The loopback example
 
-- [ ] `examples/loopback_publisher.rs` and `examples/loopback/document.rs`: a `--perp-stats` form, a perp-stats block on its own shard, and a fake adapter that states one pass of a dozen perpetuals from one payload, some values absent.
+- [x] `examples/loopback_publisher.rs` and `examples/loopback/document.rs`: a `--perp-stats` form, a perp-stats block on its own shard, and a fake adapter that states one pass of a dozen perpetuals from one payload, some values absent.
 
 **Test** (`tests/perp_stats.rs`, `the_loopback_example_publishes_one_full_pass`), over the example's own composition with recording sinks: mktdata holds every perpetual once, in two datagrams; refdata holds their definitions.
 
@@ -870,9 +870,9 @@ Further tests:
 
 ### 8. The local judge
 
-- [ ] `dz-recorder-e2e/tests/perp_stats_feed.rs`: the runtime composed over the harness's recording sinks, as `order_feed.rs` composes it; both port roles in one archive; the six rules of Part 3, 3.6, as functions over the decoded archive, each returning its findings.
-- [ ] Scenarios: three passes of a dozen perpetuals one poll interval apart, some values absent; an instrument listed between passes; a field refused; an admitted perpetual one response omits, sent with every value unavailable.
-- [ ] The recorder crates' counts over the archive: `foreign_magic` or `unknown_type` for every perp-stats message, by the magic asked for.
+- [x] `dz-recorder-e2e/tests/perp_stats_feed.rs`: the runtime composed over the harness's recording sinks, as `order_feed.rs` composes it; both port roles in one archive; the six rules of Part 3, 3.6, as functions over the decoded archive, each returning its findings.
+- [x] Scenarios: three passes of a dozen perpetuals one poll interval apart, some values absent; an instrument listed between passes; a field refused; an admitted perpetual one response omits, sent with every value unavailable.
+- [x] The recorder crates' counts over the archive: `foreign_magic` or `unknown_type` for every perp-stats message, by the magic asked for.
 
 **Test** (`a_recorded_run_passes_every_rule_of_the_local_judge`): each rule reports no finding and states how many opportunities it judged, above zero.
 
@@ -887,4 +887,4 @@ Further tests:
 
 ### 9. Documents
 
-- [ ] Part 3's "Docs to update" for #272: `publisher.rs:20-42` and `:787-788`, `pipeline.rs:32-46`, `error.rs:126-131`, `definition.rs:116-122`, the `FeedSpec` doc, `rust/publisher/README.md`, `rust/publisher/dz-publisher-metrics/README.md`, `dz-ingress-poll`'s docs, and `BRINGING-UP-A-FEED.md`: the configuration block, the checklist row, and the step 6 exception.
+- [x] Part 3's "Docs to update" for #272: `publisher.rs:20-42` and `:787-788`, `pipeline.rs:32-46`, `error.rs:126-131`, `definition.rs:116-122`, the `FeedSpec` doc, `rust/publisher/README.md`, `rust/publisher/dz-publisher-metrics/README.md`, `dz-ingress-poll`'s docs, and `BRINGING-UP-A-FEED.md`: the configuration block, the checklist row, and the step 6 exception.
