@@ -13,7 +13,7 @@ type Record struct {
 	RecvTSKind     string         `json:"recv_ts_kind,omitempty"`
 	ChannelID      uint8          `json:"channel_id"`
 	SequenceNumber uint64         `json:"seq"`
-	InstrumentID   uint32         `json:"instrument_id,omitempty"`
+	InstrumentID   uint32         `json:"instrument_id"`
 	Symbol         string         `json:"symbol,omitempty"`
 	Fields         map[string]any `json:"fields,omitempty"`
 }

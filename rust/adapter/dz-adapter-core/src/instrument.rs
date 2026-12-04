@@ -10,11 +10,16 @@ use crate::scalar::Scalar;
 /// admission and carried in the adapter's per-symbol state so that the hot path
 /// costs an array index rather than a hash of a venue ticker. The wire
 /// `Instrument ID` is minted, persisted and published by the reference-data
-/// owner, and never appears in this crate — an adapter that could name one
-/// could name one that was never published, and a subscriber resolving it would
-/// find nothing.
+/// owner. An event never names one: an adapter that could would name one that
+/// was never published, and a subscriber resolving it would find nothing.
 ///
-/// What it guarantees, precisely: an adapter cannot express a wire identifier,
+/// **The one exception is at listing.** A venue that already publishes stable
+/// IDs may state one when it lists, through
+/// [`ListingSink::list_stated`](crate::ListingSink::list_stated), and never in
+/// an event. The reference-data owner still checks, stores and publishes it,
+/// and hands back this handle for the adapter to carry.
+///
+/// What it guarantees, precisely: an event cannot express a wire identifier,
 /// and an index the runtime does not hold is refused where the refusal can be
 /// counted. It is a handle, not a capability — it carries no proof of its own
 /// origin, and the constructor is public because the runtime that admits

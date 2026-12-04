@@ -190,7 +190,9 @@ pub enum Refusal {
 
     /// Under [`IdAllocation::Derived`](crate::IdAllocation::Derived), the ID
     /// this symbol derives is `0`, below the record's floor, or held by another
-    /// symbol.
+    /// symbol. Under [`IdAllocation::Stated`](crate::IdAllocation::Stated), the
+    /// ID the adapter states is held by another key, published or delisted, on
+    /// any shard: `Instrument ID`s are unique across the process.
     ///
     /// **Declined, never moved.** The instrument holding the ID keeps it, and
     /// nothing probes to a free neighbour: which neighbour is free depends on
@@ -204,8 +206,58 @@ pub enum Refusal {
     /// collision is rare enough to be worth a line, and
     /// [`Registry::take_unavailable_ids`](crate::Registry::take_unavailable_ids)
     /// names the symbol that holds the ID.
-    #[error("the Instrument ID this symbol derives is unavailable")]
+    ///
+    /// A stated collision is the venue's, not the hash's, so it is the one
+    /// the runtime records under the load-error family's `schema` reason: what
+    /// failed is the venue's statement of the instrument.
+    #[error("the Instrument ID this instrument derives or states is held by another")]
     IdUnavailable,
+
+    /// Under [`IdAllocation::Stated`](crate::IdAllocation::Stated), an offer
+    /// stated no `Instrument ID`: it came through
+    /// [`ListingSink::list_on`](dz_adapter_core::ListingSink::list_on) or
+    /// [`list`](dz_adapter_core::ListingSink::list).
+    ///
+    /// Checked on every offer rather than trusted, as
+    /// [`VenueKeyNotDeclared`](Self::VenueKeyNotDeclared) is. Nothing is minted
+    /// under `"stated"`, so there is no ID to give it, and a runtime number
+    /// would be one the venue's subscribers do not hold.
+    #[error("the offer states no Instrument ID, and id_allocation = \"stated\" mints none")]
+    IdNotStated,
+
+    /// An offer stated an `Instrument ID` through
+    /// [`ListingSink::list_stated`](dz_adapter_core::ListingSink::list_stated),
+    /// and `id_allocation` does not declare `"stated"`.
+    ///
+    /// Refused rather than minted: an adapter that states IDs under a document
+    /// that does not declare them would otherwise publish runtime-minted IDs
+    /// its subscribers do not hold, with nothing said anywhere.
+    #[error("the offer states an Instrument ID, and id_allocation does not declare \"stated\"")]
+    StatedIdUndeclared,
+
+    /// Under [`IdAllocation::Stated`](crate::IdAllocation::Stated), a key the
+    /// record holds under one `Instrument ID` was stated under another.
+    ///
+    /// **Refused, never followed.** A published instrument keeps publishing
+    /// under the ID it has, and the handle is returned: withdrawing it would
+    /// tell every subscriber the instrument ended, a larger claim than the
+    /// venue made. One not yet published in this process is declined, so no
+    /// host ever publishes a key under a stated ID while its record holds the
+    /// key under another.
+    /// [`Registry::take_moved_ids`](crate::Registry::take_moved_ids) names the
+    /// key and both IDs, since the instrument stays as it is until an operator
+    /// acts.
+    #[error("the offer states an Instrument ID other than the one the record holds for its key")]
+    IdMoved,
+
+    /// Under [`IdAllocation::Stated`](crate::IdAllocation::Stated), the stated
+    /// `Instrument ID` is `0xFFFFFFFF`.
+    ///
+    /// The order-intent specification reserves that value as "no instrument",
+    /// because a real venue may have an instrument with ID 0, so no instrument
+    /// may hold it.
+    #[error("the stated Instrument ID 4294967295 is reserved as no instrument")]
+    StatedIdReserved,
 
     /// The persisted state could not be written, so no further ID is minted.
     ///

@@ -527,9 +527,10 @@ pub struct RefdataSection {
     pub forget_delisted_after: Option<Duration>,
     /// How a symbol the record does not hold is given its `Instrument ID`:
     /// `"sequential"`, the next number, `"derived"`, the CRC-32 of its
-    /// `Symbol` at or above the record's floor, or `"derived_key"`, the CRC-32
-    /// of its venue key, under `identity = "venue_key"` only. Absent is
-    /// `"sequential"`.
+    /// `Symbol` at or above the record's floor, `"derived_key"`, the CRC-32
+    /// of its venue key, under `identity = "venue_key"` only, or `"stated"`,
+    /// the ID the adapter states when it lists, under `identity = "venue_key"`
+    /// only. Absent is `"sequential"`.
     ///
     /// `"derived"` is what lets two publishers of one channel agree on every
     /// ID without sharing anything. **Every path of a channel starts from the
@@ -543,6 +544,15 @@ pub struct RefdataSection {
     /// `"derived"` forgets nothing, so it is refused together with
     /// `forget_delisted_after`, and a record written under it is refused by a
     /// later `"sequential"` start.
+    ///
+    /// `"stated"` is for a publisher moving onto this runtime whose
+    /// subscribers already hold its venue's IDs, `0` included. The runtime
+    /// mints nothing: it checks each stated ID, stores it and publishes it,
+    /// and an offer stating no ID is declined. A stated ID another instrument
+    /// holds is declined as a collision, and a key stated under an ID other
+    /// than the one the record holds is declined as a moved ID; neither is
+    /// followed. It takes no seed and no `forget_delisted_after`, and a record
+    /// is never moved to or from it.
     #[serde(default)]
     pub id_allocation: IdAllocationKey,
     /// What an instrument is recalled by: `"symbol"`, the padded wire
@@ -622,6 +632,7 @@ pub enum IdAllocationKey {
     Sequential,
     Derived,
     DerivedKey,
+    Stated,
 }
 
 impl From<IdAllocationKey> for IdAllocation {
@@ -630,6 +641,7 @@ impl From<IdAllocationKey> for IdAllocation {
             IdAllocationKey::Sequential => Self::Sequential,
             IdAllocationKey::Derived => Self::Derived,
             IdAllocationKey::DerivedKey => Self::DerivedKey,
+            IdAllocationKey::Stated => Self::Stated,
         }
     }
 }
@@ -1163,6 +1175,9 @@ impl Document {
             ) {
                 return Err(StartupError::ForgettingUnderDerivedIds);
             }
+            if self.refdata.id_allocation == IdAllocationKey::Stated {
+                return Err(StartupError::ForgettingUnderStatedIds);
+            }
         }
 
         if self.refdata.venue_keys == VenueKeysKey::Stated
@@ -1174,6 +1189,11 @@ impl Document {
             && self.refdata.identity == IdentityKey::Symbol
         {
             return Err(StartupError::DerivedKeyWithoutVenueKey);
+        }
+        if self.refdata.id_allocation == IdAllocationKey::Stated
+            && self.refdata.identity == IdentityKey::Symbol
+        {
+            return Err(StartupError::StatedWithoutVenueKey);
         }
         if self.refdata.id_allocation == IdAllocationKey::Derived
             && self.refdata.venue_keys == VenueKeysKey::Stated

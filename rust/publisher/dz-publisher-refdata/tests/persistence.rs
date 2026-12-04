@@ -861,3 +861,172 @@ fn a_registry_over_a_real_directory_reads_back_what_it_appended() {
     let handle = registry.list(&spec("DDD")).expect("admitted");
     assert_eq!(id_of(&registry, handle), 4);
 }
+
+// ---------------------------------------------------------------------------
+// The stated record: version 6
+// ---------------------------------------------------------------------------
+
+/// A version-6 base holding `0`, `7` and a delisted `3`, in the form for one
+/// `Source ID` (`shards` empty) or for several (each shard and its ID). In
+/// the second, `0` and `3` are the first shard's and `7` the second's.
+fn stated_record(shards: &[(&str, u16)]) -> dz_publisher_refdata::StateRecord {
+    use dz_publisher_refdata::{Entry, RecordSourceIds, VenueKeys};
+    let (first, second) = match shards {
+        [] => (SOURCE_ID, SOURCE_ID),
+        [(_, a), (_, b), ..] => (*a, *b),
+        [(_, a)] => (*a, *a),
+    };
+    StateRecord {
+        source_ids: if shards.is_empty() {
+            RecordSourceIds::One(SOURCE_ID)
+        } else {
+            RecordSourceIds::PerShard(
+                shards
+                    .iter()
+                    .map(|(name, id)| ((*name).to_owned(), *id))
+                    .collect(),
+            )
+        },
+        next_id: 0,
+        entries: vec![
+            Entry::keyed(0, first, "FIRST", None),
+            Entry::keyed(7, second, "SEVENTH", None),
+            Entry::keyed(3, first, "THIRD", Some(1_800_000_000)),
+        ],
+        allocation: IdAllocation::Stated,
+        keyed: Some(VenueKeys::Stated),
+    }
+}
+
+#[test]
+fn a_stated_record_holding_instrument_id_0_round_trips() {
+    use dz_publisher_refdata::{encode_keyed_line, Entry};
+    for (shards, header) in [
+        (
+            &[][..],
+            format!("dz-refdata-state 6 {SOURCE_ID} 0 3 stated stated -\n"),
+        ),
+        (
+            &[("engine-a", 7), ("engine-b", 8)][..],
+            "dz-refdata-state 6 0 3 stated stated engine-a=7,engine-b=8\n".to_owned(),
+        ),
+    ] {
+        let record = stated_record(shards);
+        let bytes = record.encode();
+        let text = String::from_utf8(bytes.clone()).expect("text");
+        assert!(text.starts_with(&header), "{text}");
+        let base = StateRecord::load(&bytes).expect("a stated base reads back");
+        assert_eq!(base.version, 6);
+        let mut sorted = record.clone();
+        sorted.entries.sort_by_key(|entry| entry.instrument_id);
+        assert_eq!(base.record, sorted);
+
+        // An appended line that mints 1, below 3 and 7: under `"stated"` the
+        // venue says which ID, in any order.
+        let per_shard = !shards.is_empty();
+        let second = if per_shard { 8 } else { SOURCE_ID };
+        let mut appended = bytes;
+        appended.extend(encode_keyed_line(
+            per_shard.then_some(second),
+            1,
+            &symbol_field("FIRST-LISTED-LATER").0,
+            None,
+        ));
+        let read = StateRecord::load(&appended).expect("an out-of-order stated mint");
+        assert_eq!(read.appended, 1);
+        assert_eq!(read.record.next_id, 0, "nothing is minted under stated");
+        let mut expected = sorted.clone();
+        expected
+            .entries
+            .push(Entry::keyed(1, second, "FIRST-LISTED-LATER", None));
+        assert_eq!(read.record, expected);
+        // Written back as a base, it decodes to itself.
+        assert_eq!(
+            StateRecord::decode(&read.record.encode()).expect("rewritten"),
+            {
+                let mut again = expected.clone();
+                again.entries.sort_by_key(|entry| entry.instrument_id);
+                again
+            }
+        );
+    }
+}
+
+#[test]
+fn instrument_id_0_is_still_refused_outside_the_stated_layout() {
+    use dz_publisher_refdata::VenueKeys;
+    let record = StateRecord {
+        next_id: 8,
+        allocation: IdAllocation::Sequential,
+        keyed: Some(VenueKeys::Stated),
+        ..stated_record(&[])
+    };
+    let bytes = record.encode();
+    assert!(bytes.starts_with(b"dz-refdata-state 4 "));
+    assert_eq!(StateRecord::load(&bytes).unwrap_err(), RecordError::ZeroId);
+    // An appended line holding 0, in a sequential record without it.
+    let mut appended = StateRecord {
+        entries: record.entries[1..].to_vec(),
+        ..record
+    }
+    .encode();
+    appended.extend(dz_publisher_refdata::encode_keyed_line(
+        None,
+        0,
+        &symbol_field("FIRST").0,
+        None,
+    ));
+    assert_eq!(
+        StateRecord::load(&appended).unwrap_err(),
+        RecordError::ZeroId
+    );
+}
+
+#[test]
+fn a_stated_header_is_version_6_with_a_second_number_of_0() {
+    for header in [
+        // A second number that says something was minted.
+        format!("dz-refdata-state 6 {SOURCE_ID} 1 0 stated stated -\n"),
+        // Another allocation under version 6.
+        format!("dz-refdata-state 6 {SOURCE_ID} 0 0 sequential stated -\n"),
+        // No declaration: a stated record is always keyed.
+        format!("dz-refdata-state 6 {SOURCE_ID} 0 0 stated - -\n"),
+        // The one-ID form without its last field.
+        format!("dz-refdata-state 6 {SOURCE_ID} 0 0 stated stated\n"),
+        // The one-ID form with a field too many.
+        format!("dz-refdata-state 6 {SOURCE_ID} 0 0 stated stated extra -\n"),
+        // The stated allocation under an older layout, which would let a
+        // record an older build reads hold `Instrument ID` 0.
+        format!("dz-refdata-state 4 {SOURCE_ID} 0 0 stated stated\n"),
+        "dz-refdata-state 5 0 0 stated stated default=7\n".to_owned(),
+    ] {
+        assert!(
+            matches!(
+                StateRecord::load(header.as_bytes()),
+                Err(RecordError::Malformed { line: 1, .. })
+            ),
+            "{header}"
+        );
+    }
+    let empty = StateRecord::load(
+        format!("dz-refdata-state 6 {SOURCE_ID} 0 0 stated symbol -\n").as_bytes(),
+    )
+    .expect("an empty stated record");
+    assert_eq!(empty.record.allocation, IdAllocation::Stated);
+}
+
+#[test]
+fn a_stated_record_holding_u32_max_is_refused_as_reserved() {
+    let record = stated_record(&[]);
+    let mut bytes = record.encode();
+    bytes.extend(dz_publisher_refdata::encode_keyed_line(
+        None,
+        u32::MAX,
+        &symbol_field("NONE").0,
+        None,
+    ));
+    assert_eq!(
+        StateRecord::load(&bytes).unwrap_err(),
+        RecordError::ReservedId { line: 5 }
+    );
+}

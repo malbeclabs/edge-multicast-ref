@@ -9,7 +9,17 @@
 //! the lowering's [`InstrumentTable`](dz_publisher_lowering::InstrumentTable) is
 //! populated, and its shard's `Manifest Seq` is advanced. None of that is
 //! expressible from the venue's side, which is the whole design: an adapter
-//! that could name an `Instrument ID` could name one that was never published.
+//! that could name an `Instrument ID` in an event could name one that was never
+//! published.
+//!
+//! **The one exception is at listing.** A venue that already publishes stable
+//! IDs may state each instrument's ID when it lists it, through
+//! [`ListingSink::list_stated`](dz_adapter_core::ListingSink::list_stated),
+//! under [`IdAllocation::Stated`]. The registry still owns the ID: it checks
+//! it, stores it in the state record and publishes it, and events still carry
+//! the handle the listing returned. A stated ID another instrument holds is
+//! refused as a collision, and a key stated under an ID other than the one the
+//! record holds is refused as a moved ID. Neither is ever followed.
 //!
 //! The one thing a venue may say about where an instrument goes is the
 //! **shard** it names at admission — its own word for a partition it computes,
@@ -79,7 +89,7 @@ pub use pacer::{definitions_per_datagram, CycleSchedule, DefinitionPacer, TickRo
 pub use policy::{Phase, PolicyError, SelectionPolicy};
 pub use refusal::Refusal;
 pub use registry::{
-    Counts, PublishedDefinition, Registry, RegistryConfig, ShardConfig, UnavailableId,
+    Counts, MovedId, PublishedDefinition, Registry, RegistryConfig, ShardConfig, UnavailableId,
     COMPACTION_FLOOR,
 };
 pub use seed::{seed, seed_engines, Seed, SeedError};

@@ -566,10 +566,10 @@ These tasks belong to later issues, not to this stack. Each issue cites the sect
 
 #### 1. The record: version 6
 
-- [ ] `state.rs`: `IdAllocation::Stated`; `FORMAT_VERSION_STATED = 6`; `STATED_TAG = "stated"`; `version`, `tag`, `from_tag`, `layout_version` and `derivation` (`None`) cover it.
-- [ ] `StateRecord::load`: accept version 6 only with allocation `stated` and a keyed header, whose last field is the shard map or `-`; a line carries a `Source ID` exactly when it is not `-`; refuse a second number other than 0 (`Malformed`); the `ZeroId` check becomes `instrument_id == 0 && allocation != Stated`; refuse `u32::MAX` under version 6 as `RecordError::ReservedId { line }`; base entries skip `IdNotBelowNext`; appended lines mint any unheld ID whose key is unheld.
-- [ ] `StateRecord::encode` writes version 6 for `Stated`. `starts_an_appended_line` needs no change (`0` is digits).
-- [ ] `FIRST_INSTRUMENT_ID`'s doc says it stays 1 for the other allocations and that `"stated"` mints nothing.
+- [x] `state.rs`: `IdAllocation::Stated`; `FORMAT_VERSION_STATED = 6`; `STATED_TAG = "stated"`; `version`, `tag`, `from_tag`, `layout_version` and `derivation` (`None`) cover it.
+- [x] `StateRecord::load`: accept version 6 only with allocation `stated` and a keyed header, whose last field is the shard map or `-`; a line carries a `Source ID` exactly when it is not `-`; refuse a second number other than 0 (`Malformed`); the `ZeroId` check becomes `instrument_id == 0 && allocation != Stated`; refuse `u32::MAX` under version 6 as `RecordError::ReservedId { line }`; base entries skip `IdNotBelowNext`; appended lines mint any unheld ID whose key is unheld.
+- [x] `StateRecord::encode` writes version 6 for `Stated`. `starts_an_appended_line` needs no change (`0` is digits).
+- [x] `FIRST_INSTRUMENT_ID`'s doc says it stays 1 for the other allocations and that `"stated"` mints nothing.
 
 **Test:** `a_stated_record_holding_instrument_id_0_round_trips`: a version-6 base, in both forms (shard map `-` and a map of two), with entries `0`, `7` and a delisted `3`, plus an appended line minting `1` out of order, encodes and decodes to itself. Beside it, `instrument_id_0_is_still_refused_outside_the_stated_layout`: the same entries in a version-4 `sequential` record are `RecordError::ZeroId`.
 
@@ -577,8 +577,8 @@ These tasks belong to later issues, not to this stack. Each issue cites the sect
 
 #### 2. `ListingSink::list_stated`
 
-- [ ] `sink.rs`: the defaulted method, its doc (declaration, collision and moved rules, why it is defaulted), and a doctest showing an adapter calling it.
-- [ ] `instrument.rs:8-21`: the narrowed rule. `lib.rs` crate doc: one paragraph.
+- [x] `sink.rs`: the defaulted method, its doc (declaration, collision and moved rules, why it is defaulted), and a doctest showing an adapter calling it.
+- [x] `instrument.rs:8-21`: the narrowed rule. `lib.rs` crate doc: one paragraph.
 
 **Test:** in `dz-adapter-core/tests/adapter_is_usable.rs`, `a_sink_that_implements_only_list_on_answers_list_stated_with_list_on`: the existing double, which records its offers, is offered through `list_stated` and records the offer and returns its own handle.
 
@@ -586,10 +586,10 @@ These tasks belong to later issues, not to this stack. Each issue cites the sect
 
 #### 3. Admission under `"stated"`
 
-- [ ] `registry.rs`: `offer_with`, `offer_stated`, the `list_stated` override; the declaration check; the moved-ID check in `reoffer` and `admit`; `StatedIdReserved`; `in_use` under `Stated`; `below_floor: false` under `Stated`; the `IdSpaceExhausted` guard exempts `Stated`; `MovedId`, `take_moved_ids`, `MAX_REPORTED_MOVED_IDS = 64`; `Counts::declined_stated_id_mismatch` and `declined_id_moved`; `count_refusal` branches.
-- [ ] `Registry::open`: `StatedWithoutVenueKey`, `ForgettingUnderStatedIds`, `StatedAllocationChanged`; `next_id` 0 for a missing record under `Stated`.
-- [ ] `refusal.rs`: the four variants with docs; `IdUnavailable`'s doc and message cover a stated ID.
-- [ ] New `dz-publisher-refdata/tests/stated.rs`.
+- [x] `registry.rs`: `offer_with`, `offer_stated`, the `list_stated` override; the declaration check; the moved-ID check in `reoffer` and `admit`; `StatedIdReserved`; `in_use` under `Stated`; `below_floor: false` under `Stated`; the `IdSpaceExhausted` guard exempts `Stated`; `MovedId`, `take_moved_ids`, `MAX_REPORTED_MOVED_IDS = 64`; `Counts::declined_stated_id_mismatch` and `declined_id_moved`; `count_refusal` branches.
+- [x] `Registry::open`: `StatedWithoutVenueKey`, `ForgettingUnderStatedIds`, `StatedAllocationChanged`; `next_id` 0 for a missing record under `Stated`.
+- [x] `refusal.rs`: the four variants with docs; `IdUnavailable`'s doc and message cover a stated ID.
+- [x] New `dz-publisher-refdata/tests/stated.rs`.
 
 **Test:** `tests/stated.rs`, each asserting counts and named reports:
 - `a_stated_id_survives_a_restart` and `instrument_id_0_is_published_persisted_and_reloaded`: key `a` stated as `0`; `definition_tick` yields a definition with `instrument_id == 0`; reopen on the same store; a re-offer recalls `0`.
@@ -605,7 +605,7 @@ These tasks belong to later issues, not to this stack. Each issue cites the sect
 
 #### 4. `seed` refuses a stated record
 
-- [ ] `seed.rs`: `SeedError::RecordIsStated`, checked before anything is written.
+- [x] `seed.rs`: `SeedError::RecordIsStated`, checked before anything is written.
 
 **Test:** `a_seed_into_a_stated_record_is_refused_and_writes_nothing`: a version-6 record in a store; `seed` returns `RecordIsStated`; the store's bytes are unchanged.
 
@@ -613,10 +613,10 @@ These tasks belong to later issues, not to this stack. Each issue cites the sect
 
 #### 5. The runtime
 
-- [ ] `config.rs`: `IdAllocationKey::Stated`, the `id_allocation` doc, `StatedWithoutVenueKey` and `ForgettingUnderStatedIds` at resolve; `error.rs`: the two `StartupError` variants.
-- [ ] `publisher.rs` forwarding loop: `declined_stated_id_mismatch` under `config`; `declined_id_moved`, and `declined_id_unavailable` under `"stated"` only, under `schema`. `take_moved_ids` passthrough.
-- [ ] `run.rs`: `moved_id_line`, one per `MovedId` beside `run.rs:1481-1483`; two exit-report lines beside `run.rs:1313-1320`.
-- [ ] Documentation: `BRINGING-UP-A-FEED.md` section 5 and `dz-publisher-refdata/src/lib.rs`, as the Design's "Documentation" list says. No test parses the guide, so this lands with the code it describes.
+- [x] `config.rs`: `IdAllocationKey::Stated`, the `id_allocation` doc, `StatedWithoutVenueKey` and `ForgettingUnderStatedIds` at resolve; `error.rs`: the two `StartupError` variants.
+- [x] `publisher.rs` forwarding loop: `declined_stated_id_mismatch` under `config`; `declined_id_moved`, and `declined_id_unavailable` under `"stated"` only, under `schema`. `take_moved_ids` passthrough.
+- [x] `run.rs`: `moved_id_line`, one per `MovedId` beside `run.rs:1481-1483`; two exit-report lines beside `run.rs:1313-1320`.
+- [x] Documentation: `BRINGING-UP-A-FEED.md` section 5 and `dz-publisher-refdata/src/lib.rs`, as the Design's "Documentation" list says. No test parses the guide, so this lands with the code it describes.
 
 **Test:** in `tests/config_document.rs`, `id_allocation_stated_resolves_only_under_the_venue_key` and the forgetting refusal. In the publisher's tests, `a_moved_id_moves_the_schema_load_error_and_a_mismatch_moves_config`: a scripted adapter states a moved ID and an undeclared one; the exposition shows `refdata_load_errors_total{reason="schema"} 1` and `{reason="config"} 1`. A second case under `"derived_key"` asserts a derived collision still moves neither.
 
@@ -624,11 +624,11 @@ These tasks belong to later issues, not to this stack. Each issue cites the sect
 
 #### 6. The Go consumers read instrument 0
 
-- [ ] `go/marketbyorder-bot/shard.go:599`: mark an instrument dirty when the event is instrument-scoped, not when its ID is not 0.
-- [ ] Every parser and bot record: drop `omitempty` from `instrument_id` (`marketbyorder-parser/parser.go:21`, `marketbyprice-parser/parser.go:28`, `topofbook-parser/tob/parser.go:21`, and the rest a search for `instrument_id,omitempty` finds).
-- [ ] `go/marketbyorder-bot/events_writer.go` and `go/marketbyprice-bot/events_writer.go`: `events` rows gain a `scope` column, `channel` or `instrument`; each bot's `buildChannelScopedEventRow` writes `channel`. Each table's migration adds the column with `DEFAULT if(instrument_id = 0, 'channel', 'instrument')`, so rows written before it read right with no backfill.
+- [x] The market-by-order book-builder's `shard.go:599`: mark an instrument dirty when the event is instrument-scoped, not when its ID is not 0.
+- [x] Every parser and book-builder record: drop `omitempty` from `instrument_id` (`marketbyorder-parser/parser.go:21`, `marketbyprice-parser/parser.go:28`, `topofbook-parser/tob/parser.go:21`, and the rest a search for `instrument_id,omitempty` finds).
+- [x] The market-by-order and market-by-price book-builders' `events_writer.go`: `events` rows gain a `scope` column, `channel` or `instrument`; each book-builder's `buildChannelScopedEventRow` writes `channel`. Each table's migration adds the column with `DEFAULT if(instrument_id = 0, 'channel', 'instrument')`, so rows written before it read right with no backfill.
 
-**Test:** `TestInstrumentZeroIsAnInstrument`: an applied delta for instrument 0 marks it dirty and its snapshot is written; its parser record carries `"instrument_id":0`; its `events` row has scope `instrument`, and a batch boundary's has scope `channel`, in both bots. A migration test inserts a channel-scoped and an instrument row before `ADD COLUMN` and reads `channel` and `instrument` after it.
+**Test:** `TestInstrumentZeroIsAnInstrument`: an applied delta for instrument 0 marks it dirty and its snapshot is written; its parser record carries `"instrument_id":0`; its `events` row has scope `instrument`, and a batch boundary's has scope `channel`, in both book-builders. A migration test inserts a channel-scoped and an instrument row before `ADD COLUMN` and reads `channel` and `instrument` after it.
 
 **Mutation:** restore the `!= 0` check, and the snapshot is never written.
 

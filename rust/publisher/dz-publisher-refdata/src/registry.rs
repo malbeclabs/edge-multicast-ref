@@ -114,6 +114,8 @@ pub struct RegistryConfig {
     ///
     /// [`Derived`](IdAllocation::Derived) forgets nothing, so it is refused
     /// together with [`forget_delisted_after`](Self::forget_delisted_after).
+    /// So is [`Stated`](IdAllocation::Stated), which also needs
+    /// [`Identity::VenueKey`].
     pub id_allocation: IdAllocation,
     /// `[refdata] identity`: what an instrument is recalled by. See
     /// [`Identity`].
@@ -124,8 +126,8 @@ pub struct RegistryConfig {
     pub venue_keys: VenueKeys,
 }
 
-/// An offer declined because the `Instrument ID` its symbol derives is not
-/// available, and what holds it.
+/// An offer declined because the `Instrument ID` its symbol derives, or its
+/// adapter states, is not available, and what holds it.
 ///
 /// Handed to the runtime by [`Registry::take_unavailable_ids`] for the line
 /// that goes with the count. Both symbols, because the declined one alone says
@@ -141,7 +143,7 @@ pub struct UnavailableId {
     /// Under [`Identity::VenueKey`], the venue key holding the ID, where one
     /// does. `None` under [`Identity::Symbol`].
     pub holder_venue_key: Option<Box<[u8]>>,
-    /// The ID it derives.
+    /// The ID it derives or states.
     pub instrument_id: u32,
     /// The symbol the record holds under that ID. `None` when no symbol does:
     /// the ID is `0`, or below the floor and never issued. One below the floor
@@ -151,8 +153,33 @@ pub struct UnavailableId {
     /// every publisher started from the same seed, so the decline does not
     /// depend on the order anything was admitted in. One at or above it is
     /// held, and a publisher that admitted the two symbols in the other order
-    /// holds it under this one instead.
+    /// holds it under this one instead. Always false under
+    /// [`IdAllocation::Stated`], which has no floor and takes 0 as an ID.
     pub below_floor: bool,
+}
+
+/// An offer declined, or a re-offer counted, because the adapter stated an
+/// `Instrument ID` other than the one the record holds for its key: see
+/// [`Refusal::IdMoved`].
+///
+/// Handed to the runtime by [`Registry::take_moved_ids`] for the line that
+/// goes with the count. Both IDs, because the operator's next step is to ask
+/// the venue which one is right.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MovedId {
+    /// The venue key whose ID moved.
+    pub venue_key: Box<[u8]>,
+    /// The `Symbol` the record holds beside it.
+    pub symbol: [u8; SYMBOL_LEN],
+    /// The ID the record holds for the key, and publishes where it publishes
+    /// it.
+    pub recorded: u32,
+    /// The ID the adapter stated.
+    pub stated: u32,
+    /// Whether the instrument stays published under
+    /// [`recorded`](Self::recorded). False when it was not yet published in
+    /// this process, so it stays unpublished until an operator acts.
+    pub published: bool,
 }
 
 /// The fewest appended lines that set off a compaction while running.
@@ -335,6 +362,14 @@ struct PublishedSet {
 /// - [`declined_venue_key_undeclared`](Self::declined_venue_key_undeclared)
 ///   is the same family under its `config` reason: the instrument was fine and
 ///   the configuration did not expect what the adapter stated.
+/// - [`declined_stated_id_mismatch`](Self::declined_stated_id_mismatch) is
+///   the `config` reason too, for the same reason: the adapter and the
+///   configuration disagree on whether IDs are stated.
+/// - [`declined_id_moved`](Self::declined_id_moved) is the `schema` reason,
+///   and so is [`declined_id_unavailable`](Self::declined_id_unavailable)
+///   under [`IdAllocation::Stated`] only: what failed is the venue's statement
+///   of the instrument. Under a derived allocation a collision is the hash's,
+///   and maps to nothing.
 ///
 /// [`declined_at_cap`](Self::declined_at_cap) maps to nothing, deliberately: it
 /// is the selection policy working, and a series that climbs whenever a venue
@@ -392,9 +427,18 @@ pub struct Counts {
     /// Strikes that changed after their instrument was first defined: a pending
     /// strike the venue fixed, or a fixed one it corrected.
     pub strikes_changed: u64,
-    /// Offers declined because the ID their symbol derives is unavailable; see
-    /// [`Refusal::IdUnavailable`]. Zero under sequential allocation.
+    /// Offers declined because the ID their symbol derives, or their adapter
+    /// states, is unavailable; see [`Refusal::IdUnavailable`]. Zero under
+    /// sequential allocation.
     pub declined_id_unavailable: u64,
+    /// Offers whose adapter and configuration disagree on whether IDs are
+    /// stated: [`Refusal::IdNotStated`] and [`Refusal::StatedIdUndeclared`].
+    /// Every offer is declined until they agree.
+    pub declined_stated_id_mismatch: u64,
+    /// Offers stating an ID other than the one the record holds for their
+    /// key; see [`Refusal::IdMoved`]. A published instrument counted here
+    /// stayed published under its recorded ID.
+    pub declined_id_moved: u64,
     /// Symbols or legs that could not be stated honestly in their fixed-width
     /// field: truncated, or not representable as NUL-padded ASCII. Reported
     /// once per load rather than per message, which is what the codec's own
@@ -439,6 +483,8 @@ pub struct Counts {
 /// - An ID is never re-used, not even for a delisted instrument, because a
 ///   subscriber holding a book keyed on one must never find it pointing at
 ///   something else. `next_id` is what guarantees it, and nothing lowers it.
+///   Under [`IdAllocation::Stated`], which mints nothing, the retained entry
+///   is: a key stating an ID another entry holds is declined as a collision.
 /// - A relisted symbol gets its own ID back, since a symbol is the identity —
 ///   unless it was delisted for longer than
 ///   [`forget_delisted_after`](RegistryConfig::forget_delisted_after), when
@@ -526,6 +572,10 @@ pub struct Registry<S: StateStore, C: Clock> {
     /// many a caller has been handed. Bounded as the unknown shard names are.
     unavailable: Vec<UnavailableId>,
     unavailable_taken: usize,
+    /// Offers counted as [`Refusal::IdMoved`], one per key, and how many a
+    /// caller has been handed. Bounded as the unknown shard names are.
+    moved: Vec<MovedId>,
+    moved_taken: usize,
     last_refusal: Option<Refusal>,
     fault: Option<StateError>,
 }
@@ -542,6 +592,17 @@ const MAX_REPORTED_UNKNOWN_SHARDS: usize = 64;
 /// The most distinct declined symbols one process names. A collision is rare,
 /// so reaching this says something else is wrong, and the count goes on.
 const MAX_REPORTED_UNAVAILABLE_IDS: usize = 64;
+
+/// The most distinct keys whose stated ID moved that one process names, for
+/// the reason [`MAX_REPORTED_UNAVAILABLE_IDS`] gives.
+const MAX_REPORTED_MOVED_IDS: usize = 64;
+
+/// Whether `allocation` keeps every held `Instrument ID` in
+/// [`Registry::in_use`]: where a new ID is not the next number, so the next
+/// number alone does not say it is free.
+const fn tracks_ids_in_use(allocation: IdAllocation) -> bool {
+    allocation.is_derived() || matches!(allocation, IdAllocation::Stated)
+}
 
 impl<S: StateStore, C: Clock> Registry<S, C> {
     /// Claim the state directory, read what is in it, and be ready to admit.
@@ -644,6 +705,13 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
         if config.id_allocation.is_derived() && config.forget_delisted_after.is_some() {
             return Err(RefdataError::ForgettingUnderDerivedIds);
         }
+        let stated = config.id_allocation == IdAllocation::Stated;
+        if stated && config.identity == Identity::Symbol {
+            return Err(RefdataError::StatedWithoutVenueKey);
+        }
+        if stated && config.forget_delisted_after.is_some() {
+            return Err(RefdataError::ForgettingUnderStatedIds);
+        }
 
         match store.claim() {
             Ok(()) => {}
@@ -676,6 +744,16 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
             |loaded| loaded.record.clone(),
         );
         let source_ids = resolve_source_ids(&record.source_ids, &config.shards, &configured)?;
+        // Never moved to or from `"stated"`, whatever the other side is. A
+        // missing record is not a change.
+        if let Some(loaded) = &loaded {
+            if (loaded.record.allocation == IdAllocation::Stated) != stated {
+                return Err(RefdataError::StatedAllocationChanged {
+                    persisted: loaded.record.allocation,
+                    configured: config.id_allocation,
+                });
+            }
+        }
         // A derived record cannot be continued sequentially. A sequential one
         // opened under derived allocation keeps its `next_id` as the floor and
         // is rewritten in the derived layout below, which is what seeding is.
@@ -751,7 +829,7 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
                     spaces.len() - 1
                 }
             };
-            if config.id_allocation.is_derived() {
+            if tracks_ids_in_use(config.id_allocation) {
                 in_use.insert(entry.instrument_id, (space, recall_key(entry)));
             }
             spaces[space].minted.insert(
@@ -783,7 +861,13 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
             spaces,
             shard_space,
             source_ids,
-            next_id: record.next_id,
+            // Nothing is minted under `"stated"`, so a record begun under it
+            // says 0, where an empty one would say the first ID minted.
+            next_id: if stated && loaded.is_none() {
+                0
+            } else {
+                record.next_id
+            },
             base_written: loaded.is_some(),
             base_entries: loaded.as_ref().map_or(0, |loaded| loaded.base),
             appended: loaded.as_ref().map_or(0, |loaded| loaded.appended),
@@ -804,6 +888,8 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
             in_use,
             unavailable: Vec::new(),
             unavailable_taken: 0,
+            moved: Vec::new(),
+            moved_taken: 0,
             last_refusal: None,
             fault: None,
             config,
@@ -1453,6 +1539,26 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
         taken
     }
 
+    /// The keys whose stated ID moved since the last call, each with both
+    /// IDs and whether it stays published; see [`Refusal::IdMoved`].
+    ///
+    /// Once per key, not once per offer, for the reason
+    /// [`take_unknown_shards`](Self::take_unknown_shards) gives.
+    pub fn take_moved_ids(&mut self) -> Vec<MovedId> {
+        let taken = self.moved[self.moved_taken..].to_vec();
+        self.moved_taken = self.moved.len();
+        taken
+    }
+
+    /// The allocation this registry was opened under.
+    ///
+    /// For the runtime, which records a stated collision under the load-error
+    /// family and a derived one under none.
+    #[must_use]
+    pub const fn id_allocation(&self) -> IdAllocation {
+        self.config.id_allocation
+    }
+
     /// Offer an instrument on a shard, and report why it was declined.
     ///
     /// [`ListingSink::list_on`] is this without the reason. An adapter is given
@@ -1467,16 +1573,64 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
     /// # Errors
     ///
     /// Every [`Refusal`]. [`Refusal::Capped`] is ordinary; the rest are not.
+    /// Under [`IdAllocation::Stated`] this is [`Refusal::IdNotStated`] for
+    /// every offer on a configured shard.
     pub fn offer(
         &mut self,
         shard: &str,
         spec: &InstrumentSpec<'_>,
+    ) -> Result<InstrumentRef, Refusal> {
+        self.offer_with(shard, spec, None)
+    }
+
+    /// Offer an instrument on a shard under the `Instrument ID` its adapter
+    /// states, and report why it was declined.
+    ///
+    /// [`ListingSink::list_stated`] is this without the reason, as
+    /// [`ListingSink::list_on`] is [`offer`](Self::offer) without it.
+    ///
+    /// # Errors
+    ///
+    /// Every [`Refusal`]. Under any allocation but [`IdAllocation::Stated`]
+    /// this is [`Refusal::StatedIdUndeclared`] for every offer on a
+    /// configured shard.
+    pub fn offer_stated(
+        &mut self,
+        shard: &str,
+        spec: &InstrumentSpec<'_>,
+        instrument_id: u32,
+    ) -> Result<InstrumentRef, Refusal> {
+        self.offer_with(shard, spec, Some(instrument_id))
+    }
+
+    /// The one body of [`offer`](Self::offer) and
+    /// [`offer_stated`](Self::offer_stated): `stated` is the ID an adapter
+    /// stated, if it stated one.
+    fn offer_with(
+        &mut self,
+        shard: &str,
+        spec: &InstrumentSpec<'_>,
+        stated: Option<u32>,
     ) -> Result<InstrumentRef, Refusal> {
         let Some(index) = self.shard_index(shard) else {
             self.remember_unknown_shard(shard);
             self.count_refusal(Refusal::UnknownShard);
             return Err(Refusal::UnknownShard);
         };
+        // The declaration, checked on every offer rather than trusted, as
+        // `VenueKeyNotDeclared` is: an adapter and a configuration that
+        // disagree publish nothing, rather than IDs the venue's subscribers
+        // do not hold.
+        let declared = self.config.id_allocation == IdAllocation::Stated;
+        let mismatch = match (declared, stated) {
+            (true, None) => Some(Refusal::IdNotStated),
+            (false, Some(_)) => Some(Refusal::StatedIdUndeclared),
+            (true, Some(_)) | (false, None) => None,
+        };
+        if let Some(refusal) = mismatch {
+            self.count_refusal(refusal);
+            return Err(refusal);
+        }
         let (symbol, _fit) = definition::symbol_field(spec.symbol);
         let key: &[u8] = match self.config.identity {
             Identity::Symbol => &symbol,
@@ -1491,10 +1645,10 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
         // Recalled in its own engine's space only: another engine's instrument
         // under the same key is another instrument.
         if let Some(&handle) = self.spaces[self.shard_space[index]].handles.get(key) {
-            self.reoffer(handle, index, spec);
+            self.reoffer(handle, index, spec, stated);
             return Ok(handle);
         }
-        self.admit(key, symbol, index, spec)
+        self.admit(key, symbol, index, spec, stated)
             .inspect_err(|&refusal| {
                 self.count_refusal(refusal);
             })
@@ -1526,10 +1680,34 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
     /// this is one hash lookup, one composition — arithmetic on stack values,
     /// no allocation and no I/O — and a comparison. Only a definition that has
     /// actually changed touches anything.
-    fn reoffer(&mut self, handle: InstrumentRef, shard: usize, spec: &InstrumentSpec<'_>) {
+    fn reoffer(
+        &mut self,
+        handle: InstrumentRef,
+        shard: usize,
+        spec: &InstrumentSpec<'_>,
+        stated: Option<u32>,
+    ) {
         let Some(entry) = self.slot(handle).copied() else {
             return;
         };
+        // A moved ID, first: the published definition stands and the move is
+        // counted and named. Withdrawing a live instrument because the venue
+        // restated a number would tell every subscriber the instrument ended,
+        // a larger claim than the venue made.
+        if let Some(stated) = stated {
+            let recorded = entry.definition.instrument_id;
+            if stated != recorded {
+                if let Some((space, key)) = self.slot_keys[handle.index() as usize].clone() {
+                    let symbol = self.spaces[space]
+                        .minted
+                        .get(&key)
+                        .map_or(entry.definition.symbol, |minted| minted.symbol);
+                    self.remember_moved(&key, symbol, recorded, stated, true);
+                }
+                self.count_refusal(Refusal::IdMoved);
+                return;
+            }
+        }
         // Checked before the definition is composed, because it is not a
         // question about the definition. The instrument stays on the shard it
         // was admitted to and the restatement is counted; moving it would be a
@@ -1591,6 +1769,7 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
         symbol: SymbolKey,
         shard: usize,
         spec: &InstrumentSpec<'_>,
+        stated: Option<u32>,
     ) -> Result<InstrumentRef, Refusal> {
         if matches!(self.phase, Phase::ShuttingDown) {
             return Err(Refusal::ShuttingDown);
@@ -1610,19 +1789,53 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
         let source_id = self.config.shards[shard].source_id;
         let recalled = self.spaces[space].minted.get(key).copied();
         let derived = recalled.is_none() && self.config.id_allocation.is_derived();
-        let instrument_id = match (recalled, self.config.id_allocation) {
-            (Some(minted), _) => minted.instrument_id,
-            (None, IdAllocation::Sequential) => self.next_id,
-            (None, IdAllocation::Derived) => derive_instrument_id(&symbol),
-            (None, IdAllocation::DerivedKey) => derive_instrument_id_from_key(key),
+        let allocation = self.config.id_allocation;
+        // Under `"stated"` the definition is composed with the stated ID,
+        // which the declaration check made sure is there, and checked against
+        // the recalled one below rather than replaced by it.
+        let instrument_id = match (stated, recalled, allocation) {
+            (Some(stated), _, _) => stated,
+            (None, Some(minted), _) => minted.instrument_id,
+            (None, None, IdAllocation::Derived) => derive_instrument_id(&symbol),
+            (None, None, IdAllocation::DerivedKey) => derive_instrument_id_from_key(key),
+            (None, None, _) => self.next_id,
         };
-        if instrument_id == 0 && !derived {
+        // 0 is the venue's own ID under `"stated"`, not an exhausted space.
+        if instrument_id == 0 && !derived && allocation != IdAllocation::Stated {
             return Err(Refusal::IdSpaceExhausted);
         }
-        // Composed before a derived ID is checked. A definition that could
-        // never be published is refused for that, rather than reported as a
-        // collision that sends the operator after another publisher's record.
+        // Composed before a derived or stated ID is checked. A definition that
+        // could never be published is refused for that, rather than reported
+        // as a collision that sends the operator after another publisher's
+        // record.
         let composed = definition::compose(spec, instrument_id, source_id)?;
+        if stated.is_some() {
+            if instrument_id == u32::MAX {
+                return Err(Refusal::StatedIdReserved);
+            }
+            // A moved ID is refused, never followed: nothing is admitted, so
+            // no host publishes a key under a stated ID while its record
+            // holds the key under another.
+            if let Some(minted) = recalled {
+                if minted.instrument_id != instrument_id {
+                    self.remember_moved(
+                        key,
+                        minted.symbol,
+                        minted.instrument_id,
+                        instrument_id,
+                        false,
+                    );
+                    return Err(Refusal::IdMoved);
+                }
+            }
+            // A collision is refused, never moved. `in_use` is the process's,
+            // whatever the shard or its `Source ID`, because `Instrument ID`s
+            // are one space. A recalled key holds its own ID, checked above.
+            if recalled.is_none() && self.in_use.contains_key(&instrument_id) {
+                self.remember_unavailable(key, symbol, instrument_id);
+                return Err(Refusal::IdUnavailable);
+            }
+        }
         // Declined, never moved: see `Refusal::IdUnavailable`. `next_id` is the
         // floor here, and nothing below it is derived into.
         if derived
@@ -1643,7 +1856,9 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
                         .next_id
                         .checked_add(1)
                         .ok_or(Refusal::IdSpaceExhausted)?,
-                    IdAllocation::Derived | IdAllocation::DerivedKey => self.next_id,
+                    IdAllocation::Derived | IdAllocation::DerivedKey | IdAllocation::Stated => {
+                        self.next_id
+                    }
                 };
                 // Persisted before it is admitted, and a failure to persist
                 // admits nothing: an `Instrument ID` published from memory and
@@ -1660,7 +1875,7 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
                         last_published_s: 0,
                     },
                 );
-                if self.config.id_allocation.is_derived() {
+                if tracks_ids_in_use(self.config.id_allocation) {
                     self.in_use.insert(instrument_id, (space, key.into()));
                 }
                 self.next_id = next_id;
@@ -2003,7 +2218,38 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
             holder_venue_key,
             instrument_id,
             holder,
-            below_floor: instrument_id == 0 || instrument_id < self.next_id,
+            // No floor under `"stated"`, where 0 is an ID like any other.
+            below_floor: self.config.id_allocation != IdAllocation::Stated
+                && (instrument_id == 0 || instrument_id < self.next_id),
+        });
+    }
+
+    /// Remember a key whose stated ID moved, once, with both IDs, for the
+    /// caller that logs it.
+    ///
+    /// Once per recorded ID, not per venue key: a venue key is scoped to its
+    /// `Source ID`, so two engines can hold one key under two recorded IDs,
+    /// and each move is its own refusal. The recorded ID is the process's
+    /// own, whatever the engine.
+    fn remember_moved(
+        &mut self,
+        key: &[u8],
+        symbol: SymbolKey,
+        recorded: u32,
+        stated: u32,
+        published: bool,
+    ) {
+        if self.moved.len() >= MAX_REPORTED_MOVED_IDS
+            || self.moved.iter().any(|seen| seen.recorded == recorded)
+        {
+            return;
+        }
+        self.moved.push(MovedId {
+            venue_key: key.into(),
+            symbol,
+            recorded,
+            stated,
+            published,
         });
     }
 
@@ -2020,6 +2266,10 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
         match refusal {
             Refusal::Capped => self.counts.declined_at_cap += 1,
             Refusal::IdUnavailable => self.counts.declined_id_unavailable += 1,
+            Refusal::IdNotStated | Refusal::StatedIdUndeclared => {
+                self.counts.declined_stated_id_mismatch += 1;
+            }
+            Refusal::IdMoved => self.counts.declined_id_moved += 1,
             Refusal::UnknownShard => self.counts.declined_unknown_shard += 1,
             Refusal::VenueKeyNotDeclared => self.counts.declined_venue_key_undeclared += 1,
             Refusal::ShardRestated => self.counts.declined_shard_restated += 1,
@@ -2033,6 +2283,7 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
             | Refusal::ScaleRestated
             | Refusal::DatedFutureTerms
             | Refusal::IdSpaceExhausted
+            | Refusal::StatedIdReserved
             | Refusal::Unpersistable
             | Refusal::ShuttingDown => self.counts.declined_unrepresentable += 1,
         }
@@ -2146,6 +2397,15 @@ fn resolve_source_ids(
 impl<S: StateStore, C: Clock> ListingSink for Registry<S, C> {
     fn list_on(&mut self, shard: &str, spec: &InstrumentSpec<'_>) -> Option<InstrumentRef> {
         self.offer(shard, spec).ok()
+    }
+
+    fn list_stated(
+        &mut self,
+        shard: &str,
+        spec: &InstrumentSpec<'_>,
+        instrument_id: u32,
+    ) -> Option<InstrumentRef> {
+        self.offer_stated(shard, spec, instrument_id).ok()
     }
 
     fn delist(&mut self, instrument: InstrumentRef) {

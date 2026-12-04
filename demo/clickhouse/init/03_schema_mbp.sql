@@ -39,6 +39,12 @@ CREATE TABLE IF NOT EXISTS marketbyprice.events (
     kind                   LowCardinality(String),
     instrument_id          UInt32,
     symbol                 LowCardinality(String),
+    -- `channel` for a row that names no instrument, `instrument` for one that
+    -- does. Filter on this, not on instrument_id = 0: a publisher keeping its
+    -- venue's own IDs may publish instrument 0. The default is an expression on
+    -- the row so that a row written before the column, when 0 meant no
+    -- instrument, reads right with no backfill.
+    scope                  LowCardinality(String) DEFAULT if(instrument_id = 0, 'channel', 'instrument'),
     source_id              UInt16 DEFAULT 0,
     per_instrument_seq     UInt32 DEFAULT 0,
 
