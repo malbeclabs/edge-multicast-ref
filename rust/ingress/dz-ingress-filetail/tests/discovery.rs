@@ -169,3 +169,37 @@ fn two_names_for_the_newest_place_refuse_the_connect() {
         other => panic!("expected a refused connect, got {other:?}"),
     }
 }
+
+#[test]
+fn two_names_for_one_place_ahead_of_a_resumed_cursor_refuse_the_reconnect() {
+    // A resume opens the cursor's file by name and does not walk, so the
+    // walk at connect is the first to see the two names. Its failure is a
+    // connect failure, which the driver counts and logs. As an ending it was
+    // retried at the backoff ceiling with nothing to say why.
+    let series = Series::new();
+    write(&series, "part-8.log", b"a\n");
+    let clock = TestClock::new();
+    let mut harness = Harness::new();
+    let mut input = seq_input(&series, &clock, "start = \"beginning\"");
+    connect(&mut harness, &mut input).expect("connects");
+    assert_eq!(next_line(&mut harness, &mut input), "a");
+    shutdown(&mut harness, &mut input);
+
+    write(&series, "part-9.log", b"b\n");
+    write(&series, "part-09.log", b"c\n");
+    match connect(&mut harness, &mut input) {
+        Err(IngressError::Connect {
+            reason: ConnectFailureReason::Refused,
+            detail,
+        }) => {
+            for word in ["part-9.log", "part-09.log", "one place"] {
+                assert!(detail.contains(word), "`{word}` missing from: {detail}");
+            }
+        }
+        other => panic!("expected a refused connect, got {other:?}"),
+    }
+
+    std::fs::remove_file(series.dir.path().join("part-09.log")).expect("removed");
+    connect(&mut harness, &mut input).expect("reconnects once one name is gone");
+    assert_eq!(next_line(&mut harness, &mut input), "b");
+}

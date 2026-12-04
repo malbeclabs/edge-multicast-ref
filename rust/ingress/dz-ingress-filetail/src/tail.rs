@@ -760,41 +760,52 @@ impl FileTailInput {
     /// lag gauges, and checks the current file is still the one under its
     /// name. A walk that fails ends the connection.
     fn rescan(&mut self, now: u64) -> Result<(), IngressError> {
+        match self.walk_newer(now) {
+            Ok(()) => Ok(()),
+            Err(RescanFailed::Replaced(detail)) => {
+                let error = self.end(detail);
+                self.restart = Some(Restart::FromZero);
+                Err(error)
+            }
+            // A walk that failed found nothing, and nothing is not the same
+            // as no newer file: rotating past a directory it could not read
+            // would skip every file in it, and `at_end = "stop"` would take
+            // it for the end of the series. The next connect resumes at the
+            // cursor.
+            Err(RescanFailed::Walk(error)) => {
+                let detail = format!("walking {}: {error}", self.pattern.as_str());
+                Err(self.end(detail))
+            }
+        }
+    }
+
+    /// What [`rescan`](Self::rescan) does, with its failure returned as it
+    /// is, for a caller to end a connection with or fail a connect with.
+    fn walk_newer(&mut self, now: u64) -> Result<(), RescanFailed> {
         self.next_rescan_ns = now.saturating_add(nanos(RESCAN_INTERVAL));
         let Some(current) = self.current.as_ref() else {
             return Ok(());
         };
         if let Ok(metadata) = std::fs::metadata(&current.path) {
             if (metadata.dev(), metadata.ino()) != current.id {
-                let detail = format!(
+                return Err(RescanFailed::Replaced(format!(
                     "{} was replaced by another file under the same name; the next connect reads \
                      it from byte 0",
                     current.path.display()
-                );
-                let error = self.end(detail);
-                self.restart = Some(Restart::FromZero);
-                return Err(error);
+                )));
             }
         }
         let key = current.key;
         let path = current.path.clone();
         let wake = &mut self.wake;
-        let walked = self.pattern.newer_than(&key, &path, &mut |dir| {
-            if let Some(wake) = wake.as_mut() {
-                wake.watch(dir);
-            }
-        });
-        // A walk that failed found nothing, and nothing is not the same as
-        // no newer file: rotating past a directory it could not read would
-        // skip every file in it, and `at_end = "stop"` would take it for the
-        // end of the series. The next connect resumes at the cursor.
-        let found = match walked {
-            Ok(found) => found,
-            Err(error) => {
-                let detail = format!("walking {}: {error}", self.pattern.as_str());
-                return Err(self.end(detail));
-            }
-        };
+        let found = self
+            .pattern
+            .newer_than(&key, &path, &mut |dir| {
+                if let Some(wake) = wake.as_mut() {
+                    wake.watch(dir);
+                }
+            })
+            .map_err(RescanFailed::Walk)?;
         let mut lag = found.iter().map(|file| file.size).sum::<u64>();
         if let Some(current) = self.current.as_ref() {
             lag = lag.saturating_add(current.unread(&self.current_buf));
@@ -923,6 +934,19 @@ impl FileTailInput {
         }
     }
 
+    /// Lets go of what is the connection's: the open files, what their
+    /// buffers hold, the files in grace, the newer files found and the wake.
+    /// The position and the restart flag stay, for the next connect.
+    fn release(&mut self) {
+        self.close_all_graced();
+        self.current = None;
+        self.current_buf.release();
+        self.pending.clear();
+        self.wake = None;
+        self.since_yield_bytes = 0;
+        self.since_yield_lines = 0;
+    }
+
     /// The checks at the end of the current file, by `fstat`: a file shorter
     /// than what was read was truncated, and a file with no links left was
     /// removed. A removed file with a newer one beside it was rotated away
@@ -1038,6 +1062,8 @@ impl Input for FileTailInput {
     /// and on Linux creates the inotify instance and its watches.
     ///
     /// Every step is a local system call, so `timeout` is not consulted.
+    /// A failure is an [`IngressError::Connect`], by the error's kind, and
+    /// lets go of whatever the attempt opened; only a spent series is fatal.
     ///
     /// # Panics
     ///
@@ -1067,9 +1093,27 @@ impl Input for FileTailInput {
             })?;
             self.wake = Some(wake);
             let now = self.clock.steady_ns();
-            self.attach()?;
+            if let Err(error) = self.attach() {
+                self.release();
+                return Err(error);
+            }
+            // Not through `rescan`, whose failures end a connection: none is
+            // established yet. The driver counts and logs only a connect
+            // failure, and retries anything else without a word, so a
+            // persistent fault here, such as two names for one place ahead
+            // of a resumed cursor, which only this walk sees, would retry at
+            // the backoff ceiling with nothing to say why.
+            if let Err(failed) = self.walk_newer(now) {
+                let error = match failed {
+                    RescanFailed::Replaced(detail) => {
+                        IngressError::connect(ConnectFailureReason::Refused, detail)
+                    }
+                    RescanFailed::Walk(error) => self.walk_failed(&error),
+                };
+                self.release();
+                return Err(error);
+            }
             self.behind_since_ns = Some(now);
-            self.rescan(now)?;
             self.liveness_from_ns = now;
             Ok(())
         })
@@ -1208,13 +1252,7 @@ impl Input for FileTailInput {
         Box::pin(async move {
             self.save_position();
             self.stop_behind_clock(self.clock.steady_ns());
-            self.close_all_graced();
-            self.current = None;
-            self.current_buf.release();
-            self.pending.clear();
-            self.wake = None;
-            self.since_yield_bytes = 0;
-            self.since_yield_lines = 0;
+            self.release();
         })
     }
 }
@@ -1245,6 +1283,14 @@ impl std::future::Future for YieldToTask {
         cx.waker().wake_by_ref();
         std::task::Poll::Pending
     }
+}
+
+/// Why a walk for newer files found the connection cannot go on.
+enum RescanFailed {
+    /// The current file is no longer the one under its name.
+    Replaced(String),
+    /// The walk could not read the series.
+    Walk(io::Error),
 }
 
 /// Why a read brought nothing in.
