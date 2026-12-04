@@ -2178,7 +2178,9 @@ mod recording_tests {
 mod replay_tests {
     use super::{RecordedClock, Recording};
     use crate::guard::Exit;
-    use crate::harness::{depth_feed_with_rotation, feed, harness, Harness};
+    use crate::harness::{
+        depth_feed_with_rotation, feed, harness, order_feed_with_rotation, Harness,
+    };
     use crate::inline::publish_with;
     use crate::run::{SharedSink, Ticker};
     use crate::ManualClock;
@@ -2260,6 +2262,12 @@ mod replay_tests {
     ///
     /// `levels` is the book a snapshot writes, that many bids; none refuses
     /// as a book not yet built.
+    ///
+    /// `orders` is the book an order snapshot writes, that many bids; none
+    /// refuses as a book not yet built.
+    ///
+    /// A payload `reset <symbol>` desynchronises the symbol, whose order book
+    /// is then not ready until another symbol's order book has been read.
     #[derive(Default)]
     struct Logs {
         log: Log,
@@ -2268,6 +2276,8 @@ mod replay_tests {
         refuse: Option<ConnectionId>,
         host: Option<(ManualClock, Duration)>,
         levels: u32,
+        orders: u64,
+        rebuilding: std::cell::Cell<Option<InstrumentRef>>,
     }
 
     impl Adapter for Logs {
@@ -2339,6 +2349,7 @@ mod replay_tests {
                 .and_then(|symbol| self.handles.get(symbol))
             {
                 out.desynchronised(instrument, dz_adapter_core::Desync::UpstreamGap);
+                self.rebuilding.set(Some(instrument));
                 line(&self.log, text);
             } else if let Some(&instrument) = self.handles.get(&text) {
                 out.upstream_message("quote");
@@ -2384,6 +2395,46 @@ mod replay_tests {
                 );
             }
             Ok(DepthBound::Complete)
+        }
+
+        /// Logged with its symbol. Refused while the book has no orders, or
+        /// while it is the one rebuilding after a reset.
+        fn snapshot_orders(
+            &self,
+            instrument: InstrumentRef,
+            out: &mut dyn dz_adapter_core::OrderSnapshotSink,
+        ) -> Result<(), AdapterError> {
+            let symbol = self
+                .handles
+                .iter()
+                .find(|(_, handle)| **handle == instrument)
+                .map_or("?", |(symbol, _)| symbol.as_str());
+            line(&self.log, format!("snapshot_orders {symbol}"));
+            match self.rebuilding.get() {
+                Some(rebuilding) if rebuilding == instrument => {
+                    return Err(AdapterError::NotReady {
+                        detail: "the book is rebuilding",
+                    });
+                }
+                Some(_) => self.rebuilding.set(None),
+                None => {}
+            }
+            if self.orders == 0 {
+                return Err(AdapterError::NotReady {
+                    detail: "no book in this test adapter",
+                });
+            }
+            for order_id in 1..=self.orders {
+                out.order(dz_adapter_core::RestingOrder {
+                    order_id,
+                    side: dz_adapter_core::Side::Bid,
+                    px: Scalar::text("90.00"),
+                    qty: Scalar::text("2.500"),
+                    flags: dz_adapter_core::OrderFlags::NONE,
+                    enter_ts_ns: 0,
+                });
+            }
+            Ok(())
         }
     }
 
@@ -2498,7 +2549,11 @@ mod replay_tests {
         // The snapshot port role's recorder, on a harness with a depth feed:
         // after each tick that sent on it, the log gains its datagram count,
         // so a test reads where snapshot datagrams fell among the calls.
-        let snapshots = h.mbp.as_ref().and_then(|feed| feed.snapshot.clone());
+        let snapshots = h
+            .mbp
+            .as_ref()
+            .or(h.mbo.as_ref())
+            .and_then(|feed| feed.snapshot.clone());
         let mut snapshot_datagrams = 0;
         let publisher = RefCell::new(h.publisher);
         adapter.host = Some((host.clone(), per_payload));
@@ -3055,15 +3110,17 @@ mod replay_tests {
     }
 
     /// **A replay drains its last snapshot.** At 10 datagrams a second, a
-    /// book of 1,000 levels is 28 datagrams, which the second of recorded
-    /// tail cannot carry, and the reset on the last payload owes a recovery
-    /// that waits behind it. The last recorded tick finishes the snapshot in
-    /// flight and serves the recovery, at the reset's anchor, and starts no
-    /// new capture. The drain calls no adapter method but the recovery's, so
-    /// two hosts of different speeds log the same calls.
+    /// book of 1,000 orders is 38 datagrams, which the second of recorded
+    /// tail cannot carry. The reset on the last payload owes `X-Y` a
+    /// recovery that the adapter refuses until it has read `Z-W`, and by
+    /// then the rotation's capture of `Z-W` holds the slot, so the recovery
+    /// waits behind it. The last recorded tick finishes the snapshot in
+    /// flight, serves the recovery at the reset's anchor, and starts no new
+    /// capture. The drain calls no adapter method but the recovery's, so two
+    /// hosts of different speeds log the same calls.
     ///
     /// **The revert:** pace the last recorded tick as any other. The run
-    /// ends with the snapshot 11 datagrams in and the recovery never sent.
+    /// ends with `Z-W`'s snapshot cut short and the recovery never sent.
     #[tokio::test(start_paused = true)]
     async fn a_replay_drains_its_last_snapshot_and_serves_the_recovery_behind_it() {
         const MS: u64 = 1_000_000;
@@ -3078,17 +3135,17 @@ mod replay_tests {
         let on_a_host = |per_payload| {
             let feed = crate::config::Feed {
                 snapshot_rate: std::num::NonZeroU32::new(10),
-                ..depth_feed_with_rotation(Duration::from_millis(100))
+                ..order_feed_with_rotation(Duration::from_millis(100))
             };
             let h = harness(feed);
-            let recorders = h.mbp.clone().expect("a market-by-price feed");
+            let recorders = h.mbo.clone().expect("a market-by-order feed");
             async move {
                 let replayed = replay_through(
                     h,
                     recording(&declared, records()),
                     Logs {
-                        catalogue: vec!["X-Y".to_owned()],
-                        levels: 1_000,
+                        catalogue: vec!["X-Y".to_owned(), "Z-W".to_owned()],
+                        orders: 1_000,
                         ..Logs::default()
                     },
                     per_payload,
@@ -3101,11 +3158,19 @@ mod replay_tests {
         let (slow, _) = on_a_host(Duration::from_millis(300)).await;
         assert_eq!(quick, slow);
 
-        // One periodic capture, which held the slot to the end, and the
-        // recovery: no capture on the drained tick.
-        let captures = quick.iter().filter(|l| *l == "snapshot").count();
-        assert_eq!(captures, 2, "{quick:?}");
+        // The drained tick: the recovery's capture and nothing else.
+        let last_tick = quick
+            .iter()
+            .rposition(|l| l.starts_with("on_tick"))
+            .expect("ticks");
+        let drained: Vec<&str> = quick[last_tick + 1..]
+            .iter()
+            .map(String::as_str)
+            .filter(|l| l.starts_with("snapshot_orders"))
+            .collect();
+        assert_eq!(drained, ["snapshot_orders X-Y"], "{quick:?}");
 
+        // Every group whole, the last one the recovery at the reset's anchor.
         let messages = recorders
             .snapshot
             .as_ref()
@@ -3120,8 +3185,11 @@ mod replay_tests {
         let ends: Vec<usize> = (0..type_ids.len())
             .filter(|&i| type_ids[i] == END)
             .collect();
-        assert_eq!(begins, [0, 1_002], "two whole groups, one after the other");
-        assert_eq!(ends, [1_001, type_ids.len() - 1]);
+        assert!(begins.len() >= 2, "{begins:?}");
+        assert_eq!(begins.len(), ends.len(), "a group was cut short");
+        for (begin, end) in begins.iter().zip(&ends) {
+            assert_eq!(end - begin, 1_001, "a group was cut short");
+        }
 
         let reset = recorders
             .mktdata
@@ -3130,7 +3198,8 @@ mod replay_tests {
             .find(|(t, _)| *t == 0x14)
             .map(|(_, bytes)| dz_edge_core::InstrumentReset::decode(&bytes).expect("composed"))
             .expect("the reset");
-        let recovery = dz_edge_mbp::SnapshotBegin::decode(&messages[1_002].1).expect("composed");
+        let last = *begins.last().expect("a begin");
+        let recovery = dz_edge_mbo::SnapshotBegin::decode(&messages[last].1).expect("composed");
         assert_eq!(recovery.anchor_seq, reset.new_anchor_seq);
     }
 
