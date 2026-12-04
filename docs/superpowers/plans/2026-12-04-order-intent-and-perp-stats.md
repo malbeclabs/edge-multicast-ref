@@ -500,8 +500,8 @@ Further tests, in `intent_feed.rs`:
 
 ### 1. The owned intent at the boundary
 
-- [ ] `dz-adapter-core/src/threaded.rs`: `DecodedSink::push_intent(&mut self, intent: Intent<'static>, order: Order)`, not defaulted; `DecodedIntent`; `ThreadedAdapter::on_decoded_intent`, defaulted to forward; `carried_intent(intent, order)`, refusing an `Order` other than `None` and any `Scalar::Text`; `carried` refuses `Event::Intent` with "an order intent is pushed owned, with `push_intent`". Re-exports from `lib.rs`.
-- [ ] Every `DecodedSink` in the workspace implements `push_intent`: `InPlace` (task 2), `ConnectionSink` (task 3), and the test sinks in `dz-adapter-core/tests/threaded.rs`.
+- [x] `dz-adapter-core/src/threaded.rs`: `DecodedSink::push_intent(&mut self, intent: Intent<'static>, order: Order)`, not defaulted; `DecodedIntent`; `ThreadedAdapter::on_decoded_intent`, defaulted to forward; `carried_intent(intent, order)`, refusing an `Order` other than `None` and any `Scalar::Text`; `carried` refuses `Event::Intent` with "an order intent is pushed owned, with `push_intent`". Re-exports from `lib.rs`.
+- [x] Every `DecodedSink` in the workspace implements `push_intent`: `InPlace` (task 2), `ConnectionSink` (task 3), and the test sinks in `dz-adapter-core/tests/threaded.rs`.
 
 **Test** (`dz-adapter-core/tests/threaded.rs`, `an_intent_crosses_only_as_order_none_and_only_without_text`): `carried_intent` accepts a fixed-scalar intent under `Order::None`; refuses it under `Order::Identity(7)` and `Order::Supersedes(7)`; refuses one whose price is `Scalar::Text`. `carried(&Event::Intent(..))` is refused.
 
@@ -514,8 +514,8 @@ Further tests:
 
 ### 2. `Inline` drives the same decoder
 
-- [ ] `InPlace::push_intent`: `carried_intent`, then `adapter.on_decoded_intent` with a `DecodedIntent` stamped from the payload. A refusal is kept as `push`'s is.
-- [ ] The module's inline section and `Inline`'s doc.
+- [x] `InPlace::push_intent`: `carried_intent`, then `adapter.on_decoded_intent` with a `DecodedIntent` stamped from the payload. A refusal is kept as `push`'s is.
+- [x] The module's inline section and `Inline`'s doc.
 
 **Test** (`dz-adapter-core/tests/threaded.rs`, `the_inline_helper_applies_intents_through_on_decoded_intent_in_push_order`): a decoder pushes a quote, two intents and a trade from one payload. The sink sees all four in that order, and `on_decoded_intent` saw the two intents with the payload's connection and stamp.
 
@@ -528,8 +528,8 @@ Further tests:
 
 ### 3. The queue carries both kinds
 
-- [ ] `dz-publisher-runtime/src/threaded.rs`: the private `Queued` enum; `Outbox`, `Held`, `Drain` and `spawn` over it; `ConnectionSink::push_intent`; `Drain::recv`'s queue wait from either kind; `Drain::apply` runs the loop stage for an event and calls `on_decoded_intent` for an intent, under its payload's scope, with no dedupe.
-- [ ] The module note (`:1-46`).
+- [x] `dz-publisher-runtime/src/threaded.rs`: the private `Queued` enum; `Outbox`, `Held`, `Drain` and `spawn` over it; `ConnectionSink::push_intent`; `Drain::recv`'s queue wait from either kind; `Drain::apply` runs the loop stage for an event and calls `on_decoded_intent` for an intent, under its payload's scope, with no dedupe.
+- [x] The module note (`:1-46`).
 
 **Test** (`dz-publisher-runtime/tests/threaded.rs`, `an_intent_pushed_twice_is_published_twice`): one connection's decoder pushes one intent twice under `Order::None`. Both reach the publisher; `dz_publisher_ingress_duplicates_total` is 0.
 
@@ -562,7 +562,7 @@ Further tests:
 
 ### 6. The adapter's dedupe, through the boundary
 
-- [ ] `dz-adapter-core/tests/threaded.rs`: a worked example adapter whose `decoder` hands each connection a handle to one shared table, claims each action by a full-precision identity before a stand-in for the expensive recovery, and calls `out.duplicate()` on a lost claim. The table evicts by the payload's stated time and keeps its storage.
+- [x] `dz-adapter-core/tests/threaded.rs`: a worked example adapter whose `decoder` hands each connection a handle to one shared table, claims each action by a full-precision identity before a stand-in for the expensive recovery, and calls `out.duplicate()` on a lost claim. The table evicts by the payload's stated time and keeps its storage.
 
 **Test** (`dz-publisher-runtime/tests/threaded.rs`, `two_connections_delivering_one_action_publish_it_once_and_count_the_copy`): two connections deliver the same actions, interleaved. Each action's intents are published once; `dz_publisher_ingress_duplicates_total` equals the number of copies; the stand-in recovery ran once per action.
 
@@ -583,8 +583,8 @@ Further tests:
 
 ### 8. Documents
 
-- [ ] Part 2's "Docs to update" for #269: `BRINGING-UP-A-FEED.md` "1. Implement the adapter"; `dz-adapter-core/src/threaded.rs` module, `push`, `Order::None` and `carried`; `dz-publisher-runtime/src/threaded.rs` module note.
-- [ ] `dz-adapter-core/src/lib.rs`: a "What breaks an implementor" entry for `DecodedSink::push_intent`.
+- [x] Part 2's "Docs to update" for #269: `BRINGING-UP-A-FEED.md` "1. Implement the adapter"; `dz-adapter-core/src/threaded.rs` module, `push`, `Order::None` and `carried`; `dz-publisher-runtime/src/threaded.rs` module note.
+- [x] `dz-adapter-core/src/lib.rs`: a "What breaks an implementor" entry for `DecodedSink::push_intent`.
 
 ## Pull request 5: the perp-stats codec, `dz-edge-perp-stats` (#270)
 
