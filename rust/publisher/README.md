@@ -87,7 +87,7 @@ The tick sends heartbeats, manifests, definitions and snapshots, and flushes wha
 | Model | The tick body starts within | And between inputs |
 |---|---|---|
 | Inline | `TURN_BUDGET` plus one receive and its `on_payload` call of the moment it is due, however many inputs are ready: the loop checks the tick before every driver's turn | one input's backlog delays another input's next payload by at most one turn |
-| Threaded | one batch of `BATCH` (32) `on_decoded` calls, as before | connection tasks sharing a worker thread take turns, but the queue is shared and first in, first out: one connection's backlog can put up to `QUEUE_DEPTH` events ahead of another's |
+| Threaded | one batch of `BATCH` (32) `on_decoded` calls: the loop reads the clock between batches, where its timer alone waited on tokio's cooperative budget and a backlog held the tick for dozens of batches | connection tasks sharing a worker thread take turns, but the queue is shared and first in, first out: one connection's backlog can put up to `QUEUE_DEPTH` events ahead of another's |
 
 No receive and no `on_payload` call is cut short, so the bound is only as tight as the longest of them; a transport whose one receive can run long, such as a file read, yields on its own. Once every `UPSTREAM_POLL` (5 s) the adapter's upstream ask and its writes join that step.
 
