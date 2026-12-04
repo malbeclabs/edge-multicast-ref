@@ -10,17 +10,18 @@
 //!
 //! - **[`Decoder::decode`] runs on the connection's own task**, one decoder per
 //!   connection, in parallel with the others. It turns a payload into owned
-//!   [`Event<'static>`](Event)s, each tagged with an [`Order`], and may drop a
-//!   copy another connection already claimed before it has paid for the rest of
-//!   the decode.
+//!   [`Event<'static>`](Event)s, each tagged with an [`Order`], and owned
+//!   [`Intent<'static>`](Intent)s, and may drop a copy another connection
+//!   already claimed before it has paid for the rest of the decode.
 //! - **[`ThreadedAdapter::on_decoded`] runs on the publisher loop**, serially,
 //!   for every event that survived the runtime's dedupe. An adapter holding a
 //!   book suppresses an unchanged quote here, as it would in `on_payload`.
+//!   [`ThreadedAdapter::on_decoded_intent`] runs there too, for every intent.
 //!
 //! Nothing a specification decided moves into the decode stage: a decoder
 //! produces the same events an adapter produces today.
 //!
-//! # Dedupe has two stages, and the runtime owns both
+//! # Dedupe has two stages, and the runtime owns both, except for an intent
 //!
 //! - **The connection stage, for [`Order::Supersedes`] only.** A decoder reads
 //!   the instrument and the key first and calls [`ClaimTable::claim`]. A lost
@@ -38,10 +39,23 @@
 //! out: a generation it advances when it judges a restart, carried in the key, which
 //! both stages then order correctly.
 //!
-//! # Only quotes and trades, and no text
+//! **An intent's dedupe is the adapter's.** No rule here fits it: an action
+//! tag is a hash, not a key that grows, so `Order::Identity` would drop it as
+//! late once its window let one go; the venue's identity is wider than a
+//! `u64`; an account-wide intent has no instrument to key on; and the loop
+//! stage runs after the signer recovery that dedupe exists to save. So the
+//! adapter computes the venue's full-precision identity for an action, claims
+//! it once in a table whose handle [`ThreadedAdapter::decoder`] gives every
+//! decoder, calls [`DecodedSink::duplicate`] on a lost claim before the
+//! recovery, and forgets claims by the venue's stated time. The runtime
+//! applies every intent it is handed, under [`Order::None`].
+//!
+//! # Quotes, trades and order intents, and no text
 //!
 //! [`DecodedSink::push`] carries [`Event::Quote`] and [`Event::Trade`], a
-//! trade's liquidation with it, as one event. A
+//! trade's liquidation with it, as one event. [`DecodedSink::push_intent`]
+//! carries an order intent, which is a point event like a trade, not a delta.
+//! A
 //! [`Event::Level`] or [`Event::Clear`] is a delta, and so is each order event,
 //! [`Event::OrderAdd`], [`Event::OrderCancel`] and [`Event::OrderExecute`]. Two
 //! connections' deltas reordered on a queue corrupt a book while every
@@ -50,13 +64,14 @@
 //! order, and a redundant upstream under [`Order::None`] adds each order twice.
 //! The loop half still may emit order events, from `on_decoded` or `on_tick`,
 //! because nothing reorders them there; only the queue refuses them. An
-//! [`Event::Intent`] is refused too, for another reason: it borrows its
-//! [`Intent`](crate::Intent), and an owned event cannot hold a reference built
-//! at run time. An intent that must cross the queue crosses as the struct
-//! itself, which this model does not carry yet. A [`Scalar::Text`] is the expensive
-//! half of the decode left undone, and an owned event cannot borrow the payload
-//! it came from anyway. Both are refused at `push`: the event is dropped and the
-//! payload is counted as a parse error. See [`carried`].
+//! [`Event::Intent`] pushed with `push` is refused too, for another reason:
+//! it borrows its [`Intent`], and an owned event cannot hold a reference
+//! built at run time. So an intent crosses as the struct itself, by value,
+//! through `push_intent`, under [`Order::None`] only. A [`Scalar::Text`] is
+//! the expensive half of the decode left undone, and an owned event cannot
+//! borrow the payload it came from anyway. Each is refused at its push: the
+//! event or the intent is dropped and the payload is counted as a parse
+//! error. See [`carried`] and [`carried_intent`].
 //!
 //! # A threaded adapter is also an inline one
 //!
@@ -254,6 +269,20 @@ pub trait ThreadedAdapter: Adapter {
 /// for ever on a quiet connection. A unit of work that ends by time is held in
 /// the loop half, fed by [`ThreadedAdapter::on_decoded`], and closed in
 /// `on_tick`.
+///
+/// # One decoder per connection; a pool lives inside it
+///
+/// The runtime runs one decoder per connection and never two, because two
+/// decoders' pushes for one connection would interleave and need a reorder
+/// stage to undo. A venue whose one connection needs more than one thread,
+/// such as a signer recovery for each of hundreds of intents in a payload,
+/// runs a pool inside its decoder. The runtime relies on three things:
+/// `decode` returns only after it has pushed every intent of the payload, in
+/// publication order; the pool and its buffers are built in
+/// [`ThreadedAdapter::decoder`], not per payload; and the pool's threads are
+/// the venue's, outside `[ingress] decode_threads`. While `decode` waits on
+/// its pool it holds its worker thread, which is the one wait allowed here,
+/// and a full queue still holds the next receive.
 pub trait Decoder: Send {
     /// One upstream payload in; zero or more owned events out.
     ///
@@ -451,7 +480,7 @@ pub fn carried(event: &Event<'_>) -> Result<InstrumentRef, ParseError> {
             }
         }
         Event::Level { .. } | Event::Clear { .. } => Err(ParseError::schema(
-            "the threaded model carries only quotes and trades",
+            "the threaded model carries no level or clear: each is a delta",
         )),
         Event::OrderAdd { .. } | Event::OrderCancel { .. } | Event::OrderExecute { .. } => {
             Err(ParseError::schema(
