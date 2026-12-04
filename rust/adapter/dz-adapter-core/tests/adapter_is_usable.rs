@@ -8,13 +8,13 @@
 //! mapping tests depend on, and the same property that makes the offline
 //! re-lowering comparison possible at all.
 
-use dz_adapter_core::Desync;
 use dz_adapter_core::{
     Adapter, AdapterError, AssetClass, ConnectionId, DepthBound, DisconnectReason, Event,
     EventSink, InstrumentRef, InstrumentSpec, ListingSink, MarketModel, ParseError, Payload,
     Presence, PriceBound, Scalar, SettleType, Side, SideUpdate, SnapshotSink, TradeFlags,
     UpstreamSink, VenueTimestampKind, DEFAULT_SHARD,
 };
+use dz_adapter_core::{Desync, OrderSnapshotSink, RestingOrder};
 
 // ---------------------------------------------------------------- the runtime
 
@@ -629,4 +629,41 @@ fn a_sink_that_ignores_a_lost_book_still_compiles() {
     );
     assert!(events.message_types.is_empty());
     assert!(events.scopes.is_empty());
+}
+
+#[derive(Default)]
+struct OrderCount(usize);
+
+impl OrderSnapshotSink for OrderCount {
+    fn order(&mut self, _order: RestingOrder<'_>) {
+        self.0 += 1;
+    }
+}
+
+#[test]
+fn an_adapter_with_no_order_book_refuses_an_order_snapshot() {
+    // `LineAdapter` holds a level book and was written before order snapshots
+    // existed. Asked for one, it refuses rather than writing nothing: an empty
+    // snapshot would claim the book is empty, which is the strongest claim the
+    // feed can make.
+    let mut adapter: Box<dyn Adapter> = Box::new(LineAdapter::default());
+    let conn = ConnectionId::new("mktdata");
+    let mut listings = Listings {
+        cap: 4,
+        ..Listings::default()
+    };
+    adapter.poll_listings(&mut listings);
+    let mut events = Events::default();
+    adapter
+        .on_payload(&payload("level 0.41 5", conn), &mut events)
+        .expect("level");
+    let mut orders = OrderCount::default();
+
+    let refused = adapter.snapshot_orders(InstrumentRef::from_admission(0), &mut orders);
+
+    assert!(
+        matches!(refused, Err(AdapterError::Internal { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(orders.0, 0, "a refusal writes no order");
 }

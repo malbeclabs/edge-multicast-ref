@@ -9,7 +9,7 @@
 //! consumed as tagged releases, and a boundary whose every extension is a
 //! breaking change strands its consumers on old tags.
 
-use crate::event::{Desync, Event, Side};
+use crate::event::{Desync, Event, OrderFlags, Side};
 use crate::instrument::{InstrumentRef, InstrumentSpec};
 use crate::scalar::Scalar;
 use crate::strike::Strike;
@@ -470,6 +470,41 @@ pub trait ListingSink {
 pub trait SnapshotSink {
     /// One resting price level.
     fn level(&mut self, side: Side, px: Scalar<'_>, qty: Scalar<'_>, order_count: Option<u16>);
+}
+
+/// Where an adapter writes its resting orders, when asked for an order
+/// snapshot.
+///
+/// The framing is the runtime's, as [`SnapshotSink`]'s is: the begin, the
+/// anchor, the snapshot's number, the count of orders and the end are what a
+/// subscriber's state machine depends on, and none of them is the adapter's
+/// to state. The adapter writes each resting order once, and nothing else.
+pub trait OrderSnapshotSink {
+    /// One resting order.
+    fn order(&mut self, order: RestingOrder<'_>);
+}
+
+/// One resting order, as an order snapshot captures it: the wire's
+/// `SnapshotOrder`, before the instrument is resolved and the scalars are
+/// scaled.
+///
+/// A struct rather than six arguments, because six would read badly at every
+/// call. Public fields and not `#[non_exhaustive]`, so a venue's own tests can
+/// build one, as [`Decoded`](crate::Decoded) is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestingOrder<'a> {
+    /// The venue's own identifier for the order, the one its
+    /// [`Event::OrderAdd`] stated.
+    pub order_id: u64,
+    pub side: Side,
+    pub px: Scalar<'a>,
+    /// What still rests, at capture: after every execution the adapter has
+    /// emitted for it.
+    pub qty: Scalar<'a>,
+    /// [`OrderFlags::NONE`] where the venue states none, as on the add.
+    pub flags: OrderFlags,
+    /// When the order entered the book, in the venue's time. 0 where unknown.
+    pub enter_ts_ns: u64,
 }
 
 /// Where an adapter writes what it needs to send upstream.

@@ -58,8 +58,8 @@ use std::time::Duration;
 use dz_adapter_core::threaded::{carried, Admission, Dedupe};
 use dz_adapter_core::{
     Adapter, AdapterError, ConnectionId, Decoded, DecodedSink, Decoder, DepthBound, Desync,
-    DisconnectReason, Event, EventSink, InstrumentRef, ListingSink, Order, ParseError, Payload,
-    SnapshotSink, ThreadedAdapter, UpstreamSink, VenueTimestampKind,
+    DisconnectReason, Event, EventSink, InstrumentRef, ListingSink, Order, OrderSnapshotSink,
+    ParseError, Payload, SnapshotSink, ThreadedAdapter, UpstreamSink, VenueTimestampKind,
 };
 use dz_ingress_core::{
     BoxFuture, Driver, IngressError, IngressObserver, Input, Policy, Received, StampSource,
@@ -320,6 +320,16 @@ impl<O: IngressObserver + Send + Sync> Adapter for ConnectionAdapter<O> {
         out: &mut dyn SnapshotSink,
     ) -> Result<DepthBound, AdapterError> {
         self.held().snapshot(instrument, out)
+    }
+
+    /// Written out for the rule, and never called: the runtime snapshots the
+    /// shared box, on the publisher loop, and never a connection.
+    fn snapshot_orders(
+        &self,
+        instrument: InstrumentRef,
+        out: &mut dyn OrderSnapshotSink,
+    ) -> Result<(), AdapterError> {
+        self.held().snapshot_orders(instrument, out)
     }
 }
 

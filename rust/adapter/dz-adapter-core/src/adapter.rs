@@ -4,7 +4,7 @@ use crate::depth::DepthBound;
 use crate::error::{AdapterError, ParseError};
 use crate::instrument::InstrumentRef;
 use crate::payload::{ConnectionId, DisconnectReason, Payload};
-use crate::sink::{EventSink, ListingSink, SnapshotSink, UpstreamSink};
+use crate::sink::{EventSink, ListingSink, OrderSnapshotSink, SnapshotSink, UpstreamSink};
 use crate::timestamp::VenueTimestampKind;
 
 /// What a venue implements.
@@ -595,6 +595,14 @@ pub trait Adapter: Send {
     /// venue has no resting interest — an empty book is a book, and refusing to
     /// snapshot one would hold a quiet instrument out of the rotation.
     ///
+    /// # The book as emitted, not as held
+    ///
+    /// What is written is the instrument's state after the last event this
+    /// adapter emitted for it, and before the next. An adapter that holds a
+    /// block's events until its grace ends writes the book without them.
+    /// Written with them, a subscriber applies the snapshot and then the held
+    /// deltas when they are released, and counts each change twice.
+    ///
     /// # Errors
     ///
     /// [`AdapterError::NotReady`] when the book has not bootstrapped yet — the
@@ -621,6 +629,83 @@ pub trait Adapter: Send {
         let _ = (instrument, out);
         Err(AdapterError::Internal {
             detail: "this adapter holds no book: `snapshot` is not implemented",
+        })
+    }
+
+    /// Write every order resting in this adapter's book for one instrument,
+    /// for a market-by-order snapshot.
+    ///
+    /// The order-grain twin of [`snapshot`](Self::snapshot): pulled, for the
+    /// reason that one is, and framed by the runtime. The runtime calls
+    /// `snapshot` for a market-by-price channel and this for a market-by-order
+    /// one.
+    ///
+    /// # Who supplies what
+    ///
+    /// | Field | Supplied by |
+    /// | --- | --- |
+    /// | The orders | this method, one [`RestingOrder`](crate::RestingOrder) per [`order`](crate::OrderSnapshotSink::order) call |
+    /// | `Anchor Seq` | the runtime: the last delta datagram it sent |
+    /// | `Snapshot ID` | the runtime's lowering, one counter per feed |
+    /// | `Last Instrument Seq` | the runtime's lowering, from the feed's own series |
+    /// | `Total Orders` | the runtime, from the orders written here |
+    /// | `Timestamp` | the runtime's clock at capture |
+    ///
+    /// **No [`DepthBound`] is returned.** The market-by-order snapshot has
+    /// none: it is the whole book, and its count is the orders written. An
+    /// adapter that holds only part of a book cannot serve this feed honestly.
+    ///
+    /// # The capture rules
+    ///
+    /// 1. **One call holds the whole book, each resting order once.** Write
+    ///    every resting order of the instrument within this call. It takes
+    ///    `&self`, and the runtime holds the adapter across the tick that asks,
+    ///    so no event is applied between the first order written and the last.
+    /// 2. **The book as emitted, not as held.** Write the instrument's orders
+    ///    as they stand after the last order event this adapter emitted for it.
+    ///    An adapter that holds a block's events until its grace ends writes
+    ///    the book without them, or a subscriber applies each held change
+    ///    twice: once in the snapshot and once when it is released. An order
+    ///    executed to zero that the venue's book still holds is written, at
+    ///    quantity zero, until the cancel that removes it is emitted.
+    /// 3. **Prefer a whole batch per call.** An adapter that emits each batch
+    ///    inside one [`on_payload`](Self::on_payload) or
+    ///    [`on_tick`](Self::on_tick), then states its
+    ///    [`batch_boundary`](crate::EventSink::batch_boundary), never has a
+    ///    snapshot fall inside a batch, because the runtime asks only between
+    ///    calls.
+    ///
+    /// The order of the orders is the adapter's: the wire imposes none, so a
+    /// book need not be sorted into scratch to be written, and this allocates
+    /// nothing, as `snapshot` does not.
+    ///
+    /// # An adapter that publishes both depth feeds
+    ///
+    /// Implements both pulls from its one book. How it folds orders into
+    /// levels, and whether an order executed to zero still counts in a level's
+    /// order count, is its own microstructure; the runtime folds nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`snapshot`](Self::snapshot): [`AdapterError::NotReady`] for a book
+    /// that has not bootstrapped, [`AdapterError::UnknownInstrument`] for a
+    /// handle this adapter does not hold.
+    ///
+    /// # Defaulted, and what the default says
+    ///
+    /// The default refuses with [`AdapterError::Internal`]. A default that
+    /// wrote nothing would publish `Total Orders` 0, a positive claim that the
+    /// book is empty. The refusal also makes a wrapper that forgets to forward
+    /// this loud: every order snapshot it serves is a counted refusal, not an
+    /// empty book.
+    fn snapshot_orders(
+        &self,
+        instrument: InstrumentRef,
+        out: &mut dyn OrderSnapshotSink,
+    ) -> Result<(), AdapterError> {
+        let _ = (instrument, out);
+        Err(AdapterError::Internal {
+            detail: "this adapter holds no order book: `snapshot_orders` is not implemented",
         })
     }
 }
