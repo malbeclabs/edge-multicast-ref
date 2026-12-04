@@ -19,21 +19,23 @@
 //!
 //! # The routing, and why `Trade` is lowered once
 //!
-//! A shard carries top-of-book and at most one depth feed, market-by-price or
-//! market-by-order.
+//! A shard carries top-of-book, at most one depth feed, market-by-price or
+//! market-by-order, and order-intent, in any combination with at least one.
 //!
-//! | Event | Top-of-book feed | Market-by-price feed | Market-by-order feed |
-//! |---|---|---|---|
-//! | `Quote` | `0x03` on mktdata | — | — |
-//! | `Trade` | `0x04` on mktdata | `0x04` on mktdata | `0x04` on mktdata |
-//! | `Trade` with a liquidation | `0x04` and `0x08`, in one mktdata datagram | the same | the same |
-//! | `Level` | — | `0x40` on mktdata | — |
-//! | `Clear` | — | `0x41` on mktdata | — |
-//! | `OrderAdd`, `OrderCancel`, `OrderExecute` | — | — | `0x10`, `0x11`, `0x12` on mktdata |
-//! | `batch_boundary` | — | `0x13` on mktdata, every shard | the same |
-//! | `desynchronised` | — | `0x14` on mktdata | `0x14`, and the instrument is held |
-//! | `book_lost` | the process exits | the process exits | the process exits |
-//! | a pulled snapshot | — | `0x20`/`0x42`/`0x22` on snapshot | `0x20`/`0x21`/`0x22` on snapshot |
+//! | Event | Top-of-book feed | Market-by-price feed | Market-by-order feed | Order-intent feed |
+//! |---|---|---|---|---|
+//! | `Quote` | `0x03` on mktdata | — | — | — |
+//! | `Trade` | `0x04` on mktdata | `0x04` on mktdata | `0x04` on mktdata | — |
+//! | `Trade` with a liquidation | `0x04` and `0x08`, in one mktdata datagram | the same | the same | — |
+//! | `Level` | — | `0x40` on mktdata | — | — |
+//! | `Clear` | — | `0x41` on mktdata | — | — |
+//! | `OrderAdd`, `OrderCancel`, `OrderExecute` | — | — | `0x10`, `0x11`, `0x12` on mktdata | — |
+//! | `Intent` naming an instrument | — | — | — | `0x30` to `0x33` on mktdata, on that instrument's shard |
+//! | `Intent` naming none | — | — | — | `0x34` on mktdata, every shard, each with its shard's `Source ID` |
+//! | `batch_boundary` | — | `0x13` on mktdata, every shard | the same | — |
+//! | `desynchronised` | — | `0x14` on mktdata | `0x14`, and the instrument is held | — |
+//! | `book_lost` | the process exits | the process exits | the process exits | the process exits |
+//! | a pulled snapshot | — | `0x20`/`0x42`/`0x22` on snapshot | `0x20`/`0x21`/`0x22` on snapshot | — |
 //!
 //! `Trade` is the row that needs an argument. The wire's cross-specification
 //! policy requires `0x04` to be **byte-for-byte identical** across the feeds in
@@ -53,8 +55,14 @@
 //! its liquidation with it and counts once.
 //!
 //! An event no enabled feed carries — a `Quote` on a publisher that emits only
-//! depth, or a variant a later boundary release adds — is counted and dropped
-//! **before** it is lowered. See [`Publisher::unroutable`].
+//! depth, an intent on one with no order-intent feed, or a variant a later
+//! boundary release adds — is counted and dropped **before** it is lowered.
+//! See [`Publisher::unroutable`].
+//!
+//! An intent is lowered per copy and never shared between feeds: it is on one
+//! feed only. An account-wide one is lowered once per order-intent shard,
+//! because each copy states its own shard's `Source ID`. The runtime holds no
+//! dedupe key for an intent; an adapter claims each action once.
 //!
 //! # The hold, the batch boundary and the lost book
 //!
@@ -91,7 +99,8 @@
 use std::sync::Arc;
 
 use dz_adapter_core::{
-    Adapter, AdapterError, DepthBound, Desync, Event, EventSink, InstrumentRef, VenueTimestampKind,
+    Adapter, AdapterError, DepthBound, Desync, Event, EventSink, InstrumentRef, Intent,
+    VenueTimestampKind,
 };
 use dz_edge_core::fixed_point::ScaleError;
 use dz_edge_core::{InstrumentReset, RESET_PUBLISHER_INCONSISTENCY};
@@ -102,8 +111,8 @@ use dz_edge_refdata::ManifestSummary;
 use dz_edge_tob::TopOfBook;
 use dz_publisher_egress::EgressError;
 use dz_publisher_lowering::{
-    lower_batch_boundary, DepthLowering, Lowering, LoweringError, OrderLowering,
-    OrderLoweringError, OrderSnapshot, Snapshot, SourceId,
+    lower_batch_boundary, lower_intent, DepthLowering, IntentMessage, Lowering, LoweringError,
+    OrderLowering, OrderLoweringError, OrderSnapshot, Snapshot, SourceId,
 };
 use dz_publisher_metrics::{
     EgressMessageType, EventKind, LoweringRefusalReason, PublisherMetrics, RecoveryOutcome,
@@ -2843,6 +2852,109 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             })
     }
 
+    /// Whether an intent for an instrument on this shard reaches an
+    /// order-intent feed. As [`top_of_book_carries`](Self::top_of_book_carries):
+    /// a handle on no shard answers `true`, so the lowering refuses it as an
+    /// unknown instrument.
+    fn order_intent_carries(&self, shard: Option<usize>) -> bool {
+        self.feeds.carries_order_intent()
+            && shard.is_none_or(|shard| self.feeds.order_intent_on(shard).is_some())
+    }
+
+    /// One intent, routed (design, Part 2, Decision 5).
+    ///
+    /// **An intent that names an instrument** goes to that instrument's shard,
+    /// as a quote does: routed before it is lowered, so an intent no
+    /// order-intent feed carries is counted unroutable and never refused. A
+    /// handle on no shard reaches the lowering and is refused there as an
+    /// unknown instrument.
+    ///
+    /// **An account-wide intent** goes to every shard's order-intent feed,
+    /// one copy per shard, each lowered with that shard's `Source ID`: its
+    /// scope is the account, so a subscriber of each channel must see the
+    /// dead-man switch set or cleared, and each copy is one engine's
+    /// observation. The adapter does not route, because routing an adapter
+    /// could influence per event is routing an adapter decides. With no
+    /// order-intent feed in the process it is counted unroutable.
+    ///
+    /// A refusal is counted by reason and sends nothing. Its arrival is
+    /// recorded once, on the first copy packed, because the latency family
+    /// measures an upstream event and not each channel it reached.
+    fn intent(&mut self, intent: &Intent<'_>, arrival: Option<Arrival>) {
+        let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
+        let now_unix = self.clock.unix_ns();
+        if let Some(instrument) = intent.instrument() {
+            let shard = self.shard_of(instrument);
+            if !self.order_intent_carries(shard) {
+                self.unroutable += 1;
+                return;
+            }
+            // Read only for an account-wide intent; an instrument's intent
+            // states its instrument's own. A handle on no shard has none and
+            // is refused as an unknown instrument before the value is read,
+            // so the first shard's stands in. A shard exists: one carries
+            // order-intent.
+            let Some(account_source_id) = self.feeds.source_id_on(shard.unwrap_or(0)) else {
+                self.unroutable += 1;
+                return;
+            };
+            let lowered = match lower_intent(self.refdata.instruments(), intent, account_source_id)
+            {
+                Ok(lowered) => lowered,
+                Err(error) => {
+                    self.refusals.record(error, &self.metrics);
+                    return;
+                }
+            };
+            let Some(pipeline) = shard.and_then(|shard| self.feeds.order_intent_on_mut(shard))
+            else {
+                self.unroutable += 1;
+                return;
+            };
+            let sent = timed(&self.metrics, intent_message_type(&lowered), || {
+                pipeline.send_intent(&lowered, now_mono, now_unix)
+            });
+            if let (Ok(()), Some(arrival)) = (sent, arrival) {
+                pipeline.packed_arrival(arrival);
+            }
+            self.settle_live(shard);
+            return;
+        }
+
+        if !self.feeds.carries_order_intent() {
+            self.unroutable += 1;
+            return;
+        }
+        let mut arrival = arrival;
+        for shard in 0..self.feeds.shard_count() {
+            let Some(source_id) = self
+                .feeds
+                .order_intent_on(shard)
+                .map(FeedPipeline::source_id)
+            else {
+                continue;
+            };
+            let lowered = match lower_intent(self.refdata.instruments(), intent, source_id) {
+                Ok(lowered) => lowered,
+                Err(error) => {
+                    self.refusals.record(error, &self.metrics);
+                    continue;
+                }
+            };
+            let Some(pipeline) = self.feeds.order_intent_on_mut(shard) else {
+                continue;
+            };
+            let sent = timed(&self.metrics, intent_message_type(&lowered), || {
+                pipeline.send_intent(&lowered, now_mono, now_unix)
+            });
+            if let (Ok(()), Some(first)) = (sent, arrival) {
+                pipeline.packed_arrival(first);
+                arrival = None;
+            }
+            self.settle_live(Some(shard));
+        }
+    }
+
     /// The shard an order event leaves by, or `None` when it is counted and
     /// dropped instead: no market-by-order feed carries it, or its instrument
     /// is held for recovery.
@@ -3478,6 +3590,17 @@ fn observe_arrival_latency(
     }
 }
 
+/// The egress label of one lowered intent, for its encode duration.
+const fn intent_message_type(intent: &IntentMessage) -> EgressMessageType {
+    match intent {
+        IntentMessage::New(_) => EgressMessageType::OrderNew,
+        IntentMessage::Cancel(_) => EgressMessageType::OrderCancelByOrderId,
+        IntentMessage::CancelByClientId(_) => EgressMessageType::OrderCancelByClientId,
+        IntentMessage::Modify(_) => EgressMessageType::OrderModify,
+        IntentMessage::ScheduleCancel(_) => EgressMessageType::ScheduleCancel,
+    }
+}
+
 /// A nanosecond difference as the seconds a histogram takes.
 const fn seconds(nanos: u64) -> f64 {
     nanos as f64 / 1_000_000_000.0
@@ -3500,6 +3623,12 @@ const fn seconds(nanos: u64) -> f64 {
 /// two values are set by the normative playbook and the per-message-type
 /// egress counters already split the order messages (design, Part 3,
 /// Decision 14). A batch boundary is no event and records no arrival.
+///
+/// **An intent is a book update by name.** It changes no book, but a new
+/// value would change a normative family's label set, which market-by-order
+/// declined for the same reason. In an intent process `book_update` means
+/// intents (order-intent design, Part 2, Decision 15). Named before the
+/// wildcard, so it is a decision and not a default.
 const fn event_kind(event: &Event<'_>) -> EventKind {
     match event {
         Event::Quote { .. }
@@ -3507,7 +3636,8 @@ const fn event_kind(event: &Event<'_>) -> EventKind {
         | Event::Clear { .. }
         | Event::OrderAdd { .. }
         | Event::OrderCancel { .. }
-        | Event::OrderExecute { .. } => EventKind::BookUpdate,
+        | Event::OrderExecute { .. }
+        | Event::Intent(_) => EventKind::BookUpdate,
         Event::Trade { .. } => EventKind::Trade,
         // A new feed's message is a book update until somebody decides
         // otherwise, which is the safer default: the alternative labels it a
@@ -3591,6 +3721,41 @@ mod event_kind_tests {
         };
         assert_eq!(event_kind(&trade(None)), EventKind::Trade);
         assert_eq!(event_kind(&trade(Some(liquidation))), EventKind::Trade);
+    }
+
+    /// An intent is a book update by name, whether it names an instrument or
+    /// none. It changes no book, but the family's two values are normative,
+    /// and `trade` would put it in a panel counting executions.
+    ///
+    /// **The revert:** map `Event::Intent` to `Trade`.
+    #[test]
+    fn an_intent_is_a_book_update() {
+        use dz_adapter_core::{ActionEntry, ActionTag, CancelSchedule, Intent, IntentKind};
+        let cancel = Intent {
+            source_ts_ns: 1,
+            action_tag: ActionTag::Primary(9),
+            nonce: 9,
+            signer: None,
+            vault: None,
+            kind: IntentKind::Cancel {
+                instrument: INSTRUMENT,
+                entry: ActionEntry::SINGLE,
+                order_id: 7,
+            },
+        };
+        let clear = Intent {
+            kind: IntentKind::ScheduleCancel {
+                schedule: CancelSchedule::Clear,
+            },
+            ..cancel
+        };
+        for intent in [cancel, clear] {
+            assert_eq!(
+                event_kind(&Event::Intent(&intent)),
+                EventKind::BookUpdate,
+                "{intent:?}"
+            );
+        }
     }
 }
 
@@ -4276,12 +4441,16 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
                 );
             }
 
+            // An intent, on the order-intent feed and no other: to its
+            // instrument's shard, or to every shard when it names none.
+            Event::Intent(intent) => {
+                let arrival = self.arrival(intent.source_ts_ns, kind);
+                self.intent(intent, arrival);
+            }
+
             // A variant a later boundary release adds. Counted and dropped
             // without being lowered, for the same reason the depth branches
-            // check first. An `Event::Intent` lands here too until the
-            // order-intent feed exists: no shard carries one, so an intent
-            // has nowhere to go. That arrives with the order-intent runtime
-            // feed, which routes it by `Intent::instrument()`.
+            // check first.
             _ => self.unroutable += 1,
         }
     }
