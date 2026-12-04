@@ -868,6 +868,46 @@ fn a_derived_id_of_u32_max_is_declined() {
 }
 
 #[test]
+fn a_recalled_id_of_u32_max_is_declined() {
+    // A record written before order-intent reserved 0xFFFFFFFF can hold a
+    // symbol that derived it. Recalled, it would be published and its intents
+    // read as account-wide, so it is declined like a derived one, not moved.
+    let key = key_deriving_u32_max();
+    let record = StateRecord {
+        source_ids: dz_publisher_refdata::RecordSourceIds::One(SOURCE_ID),
+        next_id: 1,
+        entries: vec![Entry {
+            instrument_id: u32::MAX,
+            source_id: SOURCE_ID,
+            symbol: symbol_of(&key),
+            venue_key: None,
+            delisted_at: None,
+        }],
+        allocation: IdAllocation::Derived,
+        keyed: None,
+    };
+    let store = holding(&record.encode());
+    let mut registry = opened(
+        store.clone(),
+        config(Identity::Symbol, VenueKeys::Symbol, IdAllocation::Derived),
+    );
+    let (appends, stores) = (store.appends(), store.stores());
+    assert_eq!(
+        registry.offer("default", &spec(&key, None)),
+        Err(Refusal::IdUnavailable)
+    );
+    assert_eq!(
+        (store.appends(), store.stores()),
+        (appends, stores),
+        "nothing is written for a declined recall"
+    );
+    let declined = registry.take_unavailable_ids();
+    assert_eq!(declined.len(), 1);
+    assert_eq!(declined[0].instrument_id, u32::MAX);
+    assert!(declined[0].below_floor);
+}
+
+#[test]
 fn under_derived_key_two_keys_on_one_symbol_derive_two_ids() {
     let long = ticker("KXDERIVE-", 64);
     let (one, other) = (format!("{long}1"), format!("{long}2"));
