@@ -39,8 +39,13 @@ type ManifestState struct {
 type ChannelEvent struct {
 	Kind         string // "applied_delta" | "applied_snapshot" | "instrument_reset" | "channel_reset" | "per_instrument_gap"
 	InstrumentID uint32
-	Symbol       string
-	Record       Record
+	// InstrumentScoped says the event belongs to InstrumentID. An event the
+	// shard reports for no instrument leaves both unset, and InstrumentID
+	// cannot say so alone: 0 is also a real instrument's ID, since a
+	// publisher keeping its venue's own IDs may publish one.
+	InstrumentScoped bool
+	Symbol           string
+	Record           Record
 }
 
 // openGroup identifies the currently-open snapshot group on one channel: the
@@ -199,7 +204,7 @@ func (s *Shard) applyInstrumentDefinition(k instKey, rec Record) []ChannelEvent 
 	} else {
 		s.instruments[k] = NewInstrument(k.id, symbol, priceExp, qtyExp)
 	}
-	return []ChannelEvent{{Kind: "applied_delta", InstrumentID: k.id, Symbol: symbol, Record: rec}}
+	return []ChannelEvent{{Kind: "applied_delta", InstrumentID: k.id, InstrumentScoped: true, Symbol: symbol, Record: rec}}
 }
 
 func (s *Shard) applySnapshotBegin(k instKey, rec Record) []ChannelEvent {
@@ -322,7 +327,7 @@ func (s *Shard) applySnapshotEnd(k instKey, rec Record) []ChannelEvent {
 		return nil // discard shadow only; live book & status unchanged
 	}
 	s.replayBuffer(k, inst)
-	return []ChannelEvent{{Kind: "applied_snapshot", InstrumentID: k.id, Symbol: inst.Symbol, Record: rec}}
+	return []ChannelEvent{{Kind: "applied_snapshot", InstrumentID: k.id, InstrumentScoped: true, Symbol: inst.Symbol, Record: rec}}
 }
 
 func (s *Shard) applyDelta(k instKey, rec Record) []ChannelEvent {
@@ -349,7 +354,7 @@ func (s *Shard) applyOne(inst *Instrument, rec Record) ChannelEvent {
 	}
 	inst.LastAppliedMktdataSeq = rec.SequenceNumber
 	inst.LastAppliedInstrumentSeq = toUint32(rec.Fields["per_instrument_seq"])
-	return ChannelEvent{Kind: "applied_delta", InstrumentID: inst.ID, Symbol: inst.Symbol, Record: rec}
+	return ChannelEvent{Kind: "applied_delta", InstrumentID: inst.ID, InstrumentScoped: true, Symbol: inst.Symbol, Record: rec}
 }
 
 func (s *Shard) applyDeltaToReady(k instKey, inst *Instrument, rec Record) []ChannelEvent {
@@ -375,7 +380,7 @@ func (s *Shard) applyDeltaToReady(k instKey, inst *Instrument, rec Record) []Cha
 		if s.metrics != nil {
 			s.metrics.BookDemotionsTotal.Inc()
 		}
-		return []ChannelEvent{{Kind: "per_instrument_gap", InstrumentID: inst.ID, Symbol: inst.Symbol, Record: rec}}
+		return []ChannelEvent{{Kind: "per_instrument_gap", InstrumentID: inst.ID, InstrumentScoped: true, Symbol: inst.Symbol, Record: rec}}
 	}
 	// piSeq == expected: apply, then drain contiguous reordered deltas.
 	evs := []ChannelEvent{s.applyOne(inst, rec)}
@@ -404,7 +409,7 @@ func (s *Shard) applyInstrumentReset(k instKey, rec Record) []ChannelEvent {
 	s.deltaBuf[k] = filterBuffer(s.deltaBuf[k], func(b BufferedDelta) bool {
 		return b.MktdataSeq > newAnchor
 	})
-	return []ChannelEvent{{Kind: "instrument_reset", InstrumentID: k.id, Symbol: inst.Symbol, Record: rec}}
+	return []ChannelEvent{{Kind: "instrument_reset", InstrumentID: k.id, InstrumentScoped: true, Symbol: inst.Symbol, Record: rec}}
 }
 
 func (s *Shard) bufferDelta(k instKey, rec Record) {
@@ -596,7 +601,10 @@ func (s *Shard) handle(rec Record) {
 
 		switch ev.Kind {
 		case "applied_delta", "applied_snapshot":
-			if ev.InstrumentID != 0 && s.sw != nil {
+			// Instrument-scoped, not "InstrumentID != 0": instrument 0 is
+			// an instrument, and its book snapshots would otherwise never
+			// be written.
+			if ev.InstrumentScoped && s.sw != nil {
 				s.sw.MarkDirty(ev.InstrumentID)
 			}
 		case "instrument_reset":

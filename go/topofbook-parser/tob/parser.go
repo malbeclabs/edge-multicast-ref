@@ -18,7 +18,7 @@ type Record struct {
 	ChannelID       uint8          `json:"channel_id"`
 	SequenceNumber  uint64         `json:"seq"`
 	ResetCount      uint8          `json:"reset_count"`
-	InstrumentID    uint32         `json:"instrument_id,omitempty"`
+	InstrumentID    uint32         `json:"instrument_id"`
 	Symbol          string         `json:"symbol,omitempty"`
 	Fields          map[string]any `json:"fields,omitempty"`
 }
