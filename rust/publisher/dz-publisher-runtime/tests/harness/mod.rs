@@ -31,6 +31,7 @@ use dz_adapter_core::{
 use dz_edge_core::{Datagram, PortRole, ResetCount};
 use dz_edge_mbo::{MarketByOrder, MAGIC_MBO};
 use dz_edge_mbp::{MarketByPrice, MAGIC_MBP};
+use dz_edge_order_intent::{OrderIntent, MAGIC_ORDER_INTENT};
 use dz_edge_tob::{TopOfBook, MAGIC_TOB};
 use dz_publisher_egress::{DatagramSink, EgressEndpoint, FailureScope, SinkError, Tee};
 use dz_publisher_lowering::SourceId;
@@ -69,6 +70,9 @@ pub const MBP_ERA: u8 = 5;
 /// The market-by-order feed's era, distinct from the other two so a header
 /// read off the wrong feed's datagram fails.
 pub const MBO_ERA: u8 = 6;
+/// The order-intent feed's era, distinct from the other three for the same
+/// reason.
+pub const INTENT_ERA: u8 = 7;
 /// In the assigned production range, which is what `SourceId` admits.
 pub const SOURCE_ID: u16 = 41;
 /// The order-intent feed's `Channel ID` and ports. The ID is 0, the one
@@ -427,6 +431,9 @@ pub struct Harness {
     /// The market-by-order feed's recorders on the first shard, when this
     /// publisher emits it.
     pub mbo: Option<FeedRecorders>,
+    /// The order-intent feed's recorders on the first shard, when this
+    /// publisher emits it.
+    pub intent: Option<FeedRecorders>,
     /// Every shard's recorders, in the order the send paths are indexed.
     ///
     /// What a test asserting *and no other shard's* reads: an emptiness across
@@ -441,6 +448,7 @@ pub struct ShardRecorders {
     pub tob: Option<FeedRecorders>,
     pub mbp: Option<FeedRecorders>,
     pub mbo: Option<FeedRecorders>,
+    pub intent: Option<FeedRecorders>,
 }
 
 /// What one feed's port roles recorded, and the switches that break them.
@@ -595,6 +603,20 @@ pub fn order_feed() -> Feed {
     Feed {
         spec: FeedSpec::MarketByOrder,
         ..depth_feed()
+    }
+}
+
+/// The order-intent `[[feed]]`: `Channel ID` 0, its own two ports, no
+/// snapshot port role, on the default shard under the harness's `Source ID`,
+/// so it composes alone or beside the other blocks.
+#[must_use]
+pub fn order_intent_feed() -> Feed {
+    Feed {
+        spec: FeedSpec::OrderIntent,
+        channel_id: INTENT_CHANNEL_ID,
+        mktdata_port: INTENT_MKTDATA_PORT,
+        refdata_port: INTENT_REFDATA_PORT,
+        ..feed()
     }
 }
 
@@ -1048,6 +1070,7 @@ fn harness_selecting_inner(
         let mut top_of_book = None;
         let mut market_by_price = None;
         let mut market_by_order = None;
+        let mut order_intent = None;
         for feed in configured.iter().filter(|feed| &feed.shard == shard) {
             match feed.spec {
                 FeedSpec::TopOfBook => {
@@ -1074,12 +1097,20 @@ fn harness_selecting_inner(
                         MAGIC_MBO,
                     ));
                 }
-                FeedSpec::OrderIntent => panic!("no harness composes order-intent yet"),
+                FeedSpec::OrderIntent => {
+                    order_intent = Some(pipeline::<OrderIntent>(
+                        feed,
+                        &metrics,
+                        INTENT_ERA + restarts,
+                        MAGIC_ORDER_INTENT,
+                    ));
+                }
             }
         }
         let (top_of_book, tob) = split(top_of_book);
         let (market_by_price, mbp) = split(market_by_price);
         let (market_by_order, mbo) = split(market_by_order);
+        let (order_intent, intent) = split(order_intent);
         // One depth feed per shard, as the load refuses otherwise.
         let depth = match (market_by_price, market_by_order) {
             (Some(pipeline), None) => Some(DepthPipeline::MarketByPrice(pipeline)),
@@ -1088,10 +1119,15 @@ fn harness_selecting_inner(
             (Some(_), Some(_)) => panic!("a shard carries at most one depth feed"),
         };
         feeds.push(
-            ShardFeeds::new(top_of_book, depth)
+            ShardFeeds::new(top_of_book, depth, order_intent)
                 .expect("a shard in the list has at least one block"),
         );
-        recorded.push(ShardRecorders { tob, mbp, mbo });
+        recorded.push(ShardRecorders {
+            tob,
+            mbp,
+            mbo,
+            intent,
+        });
     }
 
     let store = MemoryStore::new();
@@ -1140,9 +1176,14 @@ fn harness_selecting_inner(
         identity.idle_guard,
     );
 
-    let (tob, mbp, mbo) = {
+    let (tob, mbp, mbo, intent) = {
         let first = recorded.first().expect("at least one shard");
-        (first.tob.clone(), first.mbp.clone(), first.mbo.clone())
+        (
+            first.tob.clone(),
+            first.mbp.clone(),
+            first.mbo.clone(),
+            first.intent.clone(),
+        )
     };
     Harness {
         publisher,
@@ -1151,6 +1192,7 @@ fn harness_selecting_inner(
         tob,
         mbp,
         mbo,
+        intent,
         shards: recorded,
     }
 }
