@@ -49,8 +49,10 @@ pub enum LoweringError {
     #[error("{field}: the contract size does not divide this value exactly")]
     InexactContract { field: &'static str },
 
-    /// A price or quantity could not be represented exactly at the instrument's
-    /// exponent.
+    /// A value could not be represented exactly at the field's exponent: the
+    /// instrument's, for a price or a quantity, or the one the specification
+    /// fixes, for a perp-stats rate or notional. There, `too_precise` does not
+    /// mean the instrument's exponent is wrong.
     ///
     /// `field` names the wire field, for the log line. It is never a label:
     /// the reason is.
