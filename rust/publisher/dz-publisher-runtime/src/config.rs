@@ -1523,9 +1523,9 @@ impl FeedSection {
     }
 }
 
-/// What the `Channel ID` rule reads of one block: its specification's token,
-/// its shard, its `Source ID`, its `Channel ID` and its three destination
-/// ports by key.
+/// What the `Channel ID` and port rules read of one block: its
+/// specification's token, its shard, its `Source ID`, its `Channel ID`, its
+/// group and its three destination ports by key.
 ///
 /// The specification is a token and not a [`FeedSpec`] so the rule can be
 /// tested on a specification this build has no codec for. With two
@@ -1537,6 +1537,7 @@ pub(crate) struct ChannelClaim<'a> {
     pub(crate) shard: &'a str,
     pub(crate) source_id: u16,
     pub(crate) channel_id: u8,
+    pub(crate) group: Ipv4Addr,
     pub(crate) ports: [(&'static str, Option<u16>); 3],
 }
 
@@ -1547,6 +1548,7 @@ impl<'a> ChannelClaim<'a> {
             shard: feed.shard.as_str(),
             source_id: feed.source_id.get(),
             channel_id: feed.channel_id,
+            group: feed.group,
             ports: [
                 ("mktdata_port", Some(feed.mktdata_port)),
                 ("refdata_port", Some(feed.refdata_port)),
@@ -1568,6 +1570,15 @@ impl<'a> ChannelClaim<'a> {
 /// 3. a destination port in common, whatever the shard or `Source ID`:
 ///    [`StartupError::ChannelInstancePortShared`], one channel instance
 ///    carrying two `Sequence Number` series.
+///
+/// Then against every earlier block on the group, whatever its `Channel ID`:
+///
+/// 4. another `Source ID` and a destination port in common:
+///    [`StartupError::SourceIdsShareAPort`], two matching engines in what one
+///    recorder feed archives and one parser reads.
+///
+/// Rules 1 to 3 go first, so a port shared on one `Channel ID` is named as
+/// the one channel instance it is, which is the worse of the two failures.
 ///
 /// Anything else is a shard's two feeds on one ID, which the specification
 /// allows (one ID names one instrument set, carried by both), or two engines
@@ -1607,25 +1618,54 @@ pub(crate) fn check_channel_claim(
                 second_shard: claim.shard.to_owned(),
             });
         }
-        for (first_key, first_port) in first.ports {
-            let Some(port) = first_port else { continue };
-            for (second_key, second_port) in claim.ports {
-                if second_port == Some(port) {
-                    return Err(StartupError::ChannelInstancePortShared {
-                        channel_id: claim.channel_id,
-                        port,
-                        first_spec: first.spec.to_owned(),
-                        first_shard: first.shard.into(),
-                        first_key,
-                        second_spec: claim.spec.to_owned(),
-                        second_shard: claim.shard.into(),
-                        second_key,
-                    });
-                }
-            }
+        if let Some((port, first_key, second_key)) = shared_port(first, claim) {
+            return Err(StartupError::ChannelInstancePortShared {
+                channel_id: claim.channel_id,
+                port,
+                first_spec: first.spec.to_owned(),
+                first_shard: first.shard.into(),
+                first_key,
+                second_spec: claim.spec.to_owned(),
+                second_shard: claim.shard.into(),
+                second_key,
+            });
+        }
+    }
+    for first in earlier
+        .iter()
+        .filter(|first| first.group == claim.group && first.source_id != claim.source_id)
+    {
+        if let Some((port, _, _)) = shared_port(first, claim) {
+            return Err(StartupError::SourceIdsShareAPort {
+                group: claim.group,
+                port,
+                first_spec: first.spec.to_owned(),
+                first_shard: first.shard.to_owned(),
+                one: first.source_id,
+                second_spec: claim.spec.to_owned(),
+                second_shard: claim.shard.to_owned(),
+                another: claim.source_id,
+            });
         }
     }
     Ok(())
+}
+
+/// The first destination port two blocks have in common, with the key each
+/// states it under.
+fn shared_port(
+    first: &ChannelClaim<'_>,
+    claim: &ChannelClaim<'_>,
+) -> Option<(u16, &'static str, &'static str)> {
+    for (first_key, first_port) in first.ports {
+        let Some(port) = first_port else { continue };
+        for (second_key, second_port) in claim.ports {
+            if second_port == Some(port) {
+                return Some((port, first_key, second_key));
+            }
+        }
+    }
+    None
 }
 
 /// Every shard carries the same specifications, or the publisher refuses.
@@ -1940,6 +1980,7 @@ mod tests {
             shard: "default",
             source_id: 7,
             channel_id: 1,
+            group: std::net::Ipv4Addr::new(233, 252, 0, 1),
             ports: [
                 ("mktdata_port", Some(ports[0])),
                 ("refdata_port", Some(ports[1])),

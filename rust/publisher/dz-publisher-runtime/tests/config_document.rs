@@ -477,6 +477,90 @@ fn two_engines_on_one_channel_id_resolve_and_a_shared_port_between_them_is_refus
     }
 }
 
+/// Two engines on one group, each a Top-of-Book block on a `Channel ID` of
+/// its own, with one port in common, are refused; one engine's two shards so
+/// placed, and two engines on distinct ports, resolve.
+///
+/// The wire tells the two apart by `Channel ID`. The recorder feed and the
+/// in-repo parsers take one group and one port per role, so a shared port
+/// would put both engines in one archive and one subscriber's state.
+///
+/// **The revert:** drop the group check, and the shared port resolves.
+/// Check it before the `Channel ID` rules, and a port shared on one ID is
+/// misnamed.
+#[test]
+fn two_engines_on_one_group_may_not_share_a_port_whatever_their_channel_id() {
+    use harness::{ENGINE_A, ENGINE_A_SOURCE_ID, ENGINE_B, ENGINE_B_SOURCE_ID};
+
+    let block = |shard: &str, source_id: u16, channel_id: u8, ports: [u16; 2]| {
+        format!(
+            "[[feed]]\n\
+             spec = \"top-of-book\"\n\
+             enabled = true\n\
+             shard = \"{shard}\"\n\
+             channel_id = {channel_id}\n\
+             source_id = {source_id}\n\
+             multicast_group = \"{GROUP}\"\n\
+             mktdata_port = {}\n\
+             refdata_port = {}\n",
+            ports[0], ports[1]
+        )
+    };
+    let on = |b_channel_id: u8, b_source_id: u16, b_ports: [u16; 2]| {
+        let blocks = format!(
+            "{}\n{}",
+            block(ENGINE_A, ENGINE_A_SOURCE_ID, 0, [30_101, 30_102]),
+            block(ENGINE_B, b_source_id, b_channel_id, b_ports),
+        );
+        Document::parse(&Doc::valid().feed(blocks).render())
+            .expect("parses")
+            .resolve()
+    };
+    let resolve = |b_source_id: u16, b_ports: [u16; 2]| on(1, b_source_id, b_ports);
+
+    // `engine-b`'s refdata port is `engine-a`'s market-data port.
+    let shared = [30_201, 30_101];
+    let error = resolve(ENGINE_B_SOURCE_ID, shared).expect_err("two engines on one port");
+    let message = error.to_string();
+    match error {
+        StartupError::SourceIdsShareAPort {
+            group,
+            port,
+            first_shard,
+            one,
+            second_shard,
+            another,
+            ..
+        } => {
+            assert_eq!(group, GROUP);
+            assert_eq!(port, 30_101);
+            assert_eq!(first_shard, ENGINE_A);
+            assert_eq!(second_shard, ENGINE_B);
+            assert_eq!((one, another), (ENGINE_A_SOURCE_ID, ENGINE_B_SOURCE_ID));
+        }
+        other => panic!("expected two engines sharing a port, got {other:?}"),
+    }
+    assert!(
+        message.contains("give one of them its own ports"),
+        "{message}"
+    );
+
+    // One engine may put two shards on one port set: one archive, one engine.
+    resolve(ENGINE_A_SOURCE_ID, shared).expect("one engine's two shards share a port");
+    // Two engines on one group, each on ports of its own.
+    resolve(ENGINE_B_SOURCE_ID, [30_201, 30_202]).expect("two engines on distinct ports");
+
+    // On one `Channel ID` the shared port is one channel instance, the worse
+    // failure, and is named as that.
+    assert!(
+        matches!(
+            on(0, ENGINE_B_SOURCE_ID, shared),
+            Err(StartupError::ChannelInstancePortShared { port: 30_101, .. })
+        ),
+        "a port shared on one Channel ID is a channel instance's"
+    );
+}
+
 #[test]
 fn two_feeds_naming_different_source_ids_are_refused() {
     // Two blocks of the default shard. A shard publishes one matching engine,

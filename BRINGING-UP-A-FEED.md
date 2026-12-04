@@ -475,7 +475,12 @@ kind = "a-venue-tob"
   blocks: two blocks of one specification and one `Source ID`
   (`DuplicateChannelId`), two shards of one `Source ID`
   (`ChannelIdOnTwoShards`), and a port two blocks have in common, whatever
-  their shard or `Source ID` (`ChannelInstancePortShared`).
+  their shard or `Source ID` (`ChannelInstancePortShared`). Two engines may
+  share a group but never a port on it, whatever their `channel_id`s
+  (`SourceIdsShareAPort`): the recorder's feed and the parser in front of each
+  in-repo subscriber read one group and one port per port role, so a shared
+  port puts two engines in one archive and one subscriber's state. One
+  engine's two shards may share a port set on two `channel_id`s.
 - **`shard` is optional, and an operator needs it only when one process carries
   several channels of one specification.** Absent means the default shard, which
   is what a publisher with one channel per specification has always been, so a

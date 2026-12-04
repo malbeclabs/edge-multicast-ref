@@ -578,6 +578,38 @@ pub enum StartupError {
         second_key: &'static str,
     },
 
+    /// Two blocks of **different `Source ID`s** on **one group** sharing a
+    /// destination port, whatever their `Channel ID`s.
+    ///
+    /// The wire tells them apart: their `Channel ID`s differ, or
+    /// [`ChannelInstancePortShared`](Self::ChannelInstancePortShared) would
+    /// have refused them first. What reads a feed does not. The recorder's
+    /// feed and the parser in front of each in-repo subscriber take one group
+    /// and one port per port role, so a port in common puts two matching
+    /// engines into one archive and into one subscriber's state, and both
+    /// key on `Channel ID`, not `Source ID`. The re-lowering refuses such an
+    /// archive as holding two `Source ID`s, so the feed could never be
+    /// compared with what its venue sent.
+    ///
+    /// One engine's two shards may share a port set on two `Channel ID`s:
+    /// one archive then holds one engine, which is what it can compare.
+    #[error(
+        "the `[[feed]]` blocks for `{first_spec}` on shard `{first_shard}` (Source ID {one}) \
+         and `{second_spec}` on shard `{second_shard}` (Source ID {another}) both send to port \
+         {port} on group {group}. Two matching engines may share a group but not a port on it: \
+         give one of them its own ports."
+    )]
+    SourceIdsShareAPort {
+        group: Ipv4Addr,
+        port: u16,
+        first_spec: String,
+        first_shard: String,
+        one: u16,
+        second_spec: String,
+        second_shard: String,
+        another: u16,
+    },
+
     /// Every `[[feed]]` block is disabled, or there are none.
     #[error("no `[[feed]]` block is enabled: this publisher would emit nothing")]
     NoEnabledFeed,
