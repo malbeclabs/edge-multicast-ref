@@ -5,7 +5,7 @@ The DoubleZero Edge wire format. One crate for what every feed shares, one per f
 | Crate | |
 |---|---|
 | [`dz-edge-core`](dz-edge-core/) | Datagram and message headers, sequencing, receive-side walk, decimal conversion, control messages, and the payloads the depth feeds share: `BatchBoundary` (`0x13`), `InstrumentReset` (`0x14`), `SnapshotEnd` (`0x22`) |
-| [`dz-edge-tob`](dz-edge-tob/) | Top-of-Book: `Quote` (`0x03`), `Trade` (`0x04`) |
+| [`dz-edge-tob`](dz-edge-tob/) | Top-of-Book: `Quote` (`0x03`), `Trade` (`0x04`), `Liquidation` (`0x08`) |
 | [`dz-edge-refdata`](dz-edge-refdata/) | Reference data: `InstrumentDefinition` (`0x02`), `ManifestSummary` (`0x07`), `StrikeInterval` (`0x09`) |
 | [`dz-edge-mbp`](dz-edge-mbp/) | Market-by-Price, the first depth feed: `LevelUpdate` (`0x40`), `BookClear` (`0x41`), `SnapshotBegin` (`0x20`, 40 bytes), `SnapshotLevel` (`0x42`); re-exports core's `BatchBoundary`, `InstrumentReset` and `SnapshotEnd` |
 | [`dz-edge-mbo`](dz-edge-mbo/) | Market-by-Order: `OrderAdd` (`0x10`), `OrderCancel` (`0x11`), `OrderExecute` (`0x12`), `SnapshotBegin` (`0x20`, 36 bytes), `SnapshotOrder` (`0x21`), and the typed value sets they carry; re-exports the same three from core |

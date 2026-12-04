@@ -16,7 +16,16 @@ carries, and `go/marketbyorder-parser`'s for the four its feed carries — so a
 drift on either side is caught. The Wireshark dissectors do not, and they live in a venue
 publisher's repository rather than this one; a drift there is not caught.
 
-`strike-interval-v3.bin` is the newest of them: transcribed the same way, from
+`liquidation-v3.bin` is transcribed the same way, from the top-of-book table at
+`3.3.0`, by a generator in `dz-edge-tob` that writes each field at its offset
+with its own little-endian writer and never calls the encoder; the encoder is
+then held to the file. It annotates `trade-v3.bin`: the same `Trade ID`,
+`Instrument ID` and `Source ID`. Its one Go reader is `go/marketbyprice-parser`,
+since neither the top-of-book nor the market-by-order parser decodes `0x08`.
+`liquidated_user` is twenty raw bytes, so the manifest states it as `0x` and
+forty lowercase hex digits, compared as text on both sides.
+
+`strike-interval-v3.bin` is transcribed the same way, from
 the reference-data supplement at `1.1.0`, and asserted by `dz-edge-refdata` and
 by the Go decoders of the two feeds whose specifications list `0x09`,
 `go/topofbook-parser` and `go/marketbyprice-parser`. The market-by-order feed
@@ -93,7 +102,8 @@ vector in the two tables is read by `go/marketbyprice-parser` except six:
 `order-execute-v3.bin`, `snapshot-begin-market-by-order-v3.bin` and
 `snapshot-order-v3.bin`. That parser also reads the two depth payloads
 the feeds share, `batch-boundary-v3.bin` and `instrument-reset-v3.bin`, and
-`snapshot-end-v3.bin`.
+`snapshot-end-v3.bin`. `liquidation-v3.bin` is read by
+`go/marketbyprice-parser` alone.
 `TestGoldenManifestHasNoVectorNobodyReads` holds
 the corpus to that, so a vector added here and asserted nowhere fails rather
 than sitting unnoticed.
@@ -104,6 +114,7 @@ than sitting unnoticed.
 | --- | --- | --- | --- | --- |
 | `quote-v3.bin` | Quote | `0x03` | 60 | 3 |
 | `trade-v3.bin` | Trade | `0x04` | 52 | 3 |
+| `liquidation-v3.bin` | Liquidation | `0x08` | 48 | 3 |
 | `instrument-definition-v3.bin` | InstrumentDefinition | `0x02` | 130 | 3 |
 | `instrument-definition-v1.bin` | InstrumentDefinition | `0x02` | 80 | 1 (decode-only) |
 | `manifest-summary-v3.bin` | ManifestSummary | `0x07` | 24 | 3 |
