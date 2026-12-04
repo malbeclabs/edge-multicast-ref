@@ -1,8 +1,9 @@
 use dz_edge_core::{AppMessage, PortRole, DATAGRAM_HEADER_SIZE, MAX_DATAGRAM_SIZE};
 use dz_publisher_metrics::{
     messages_per_datagram_buckets, PublisherMetrics, PublisherMetricsConfig,
-    INGRESS_BATCH_SIZE_BUCKETS, LATENCY_BUCKETS, QUOTES_PER_DATAGRAM, TICK_LATENESS_BUCKETS,
-    TRADES_PER_DATAGRAM,
+    INGRESS_BATCH_SIZE_BUCKETS, LATENCY_BUCKETS, ORDER_CANCELS_PER_DATAGRAM,
+    ORDER_EXECUTES_PER_DATAGRAM, QUOTES_PER_DATAGRAM, SNAPSHOT_ORDERS_PER_DATAGRAM,
+    TICK_LATENESS_BUCKETS, TRADES_PER_DATAGRAM,
 };
 
 #[test]
@@ -60,6 +61,52 @@ fn a_full_datagram_of_either_kind_has_a_bucket_of_its_own() {
     }
     for low in [1.0, 2.0, 4.0, 8.0, 12.0, 16.0] {
         assert!(buckets.contains(&low));
+    }
+    for pair in buckets.windows(2) {
+        assert!(pair[0] < pair[1], "sorted and deduplicated: {buckets:?}");
+    }
+}
+
+/// A full datagram of order-snapshot orders, and one of order cancels, each
+/// has a bound and one below it, so a full one can be told from a nearly full
+/// one as for quotes and trades.
+///
+/// The capacities are the codec's, re-derived here from its sizes, and also
+/// the numbers the design states (Part 3, 3.3 and 3.9): 27 orders of 44 bytes
+/// and 37 cancels of 32 in 1,208 bytes. A size change in the codec fails the
+/// second check. A capacity written as a number in place of its derivation
+/// fails the first, once the codec size moves.
+///
+/// An order execute fills a datagram at 21, one above the quotes' 20, so it
+/// has its bound too. An order add fills one at 23, the trades' bound.
+///
+/// **The revert:** state `SNAPSHOT_ORDERS_PER_DATAGRAM` as 27 and set
+/// `SnapshotOrder::SIZE` to 45. The derivation gives 26, and the constant
+/// stays at 27.
+#[test]
+fn a_full_datagram_of_snapshot_orders_has_a_bound_of_its_own() {
+    let room = MAX_DATAGRAM_SIZE - DATAGRAM_HEADER_SIZE;
+    assert_eq!(
+        SNAPSHOT_ORDERS_PER_DATAGRAM,
+        room / <dz_edge_mbo::SnapshotOrder as AppMessage>::SIZE
+    );
+    assert_eq!(
+        ORDER_CANCELS_PER_DATAGRAM,
+        room / <dz_edge_mbo::OrderCancel as AppMessage>::SIZE
+    );
+    assert_eq!(
+        ORDER_EXECUTES_PER_DATAGRAM,
+        room / <dz_edge_mbo::OrderExecute as AppMessage>::SIZE
+    );
+    assert_eq!(
+        TRADES_PER_DATAGRAM,
+        room / <dz_edge_mbo::OrderAdd as AppMessage>::SIZE,
+        "an order add is bounded by the trades' capacity"
+    );
+
+    let buckets = messages_per_datagram_buckets();
+    for bound in [26.0, 27.0, 36.0, 37.0, 20.0, 21.0, 22.0, 23.0] {
+        assert!(buckets.contains(&bound), "{bound} in {buckets:?}");
     }
     for pair in buckets.windows(2) {
         assert!(pair[0] < pair[1], "sorted and deduplicated: {buckets:?}");
