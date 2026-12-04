@@ -1440,9 +1440,11 @@ pub struct Tick {
     /// since the Unix epoch, the timeline a payload's receive stamp is on.
     /// [`Ticker::tick`] makes it non-decreasing before the hook sees it.
     ///
-    /// `None` runs the body without calling the hook, for a tick whose time
-    /// the adapter must not see: an offline run's tick taken from the host
-    /// clock, which would make the run's output depend on how fast it ran.
+    /// `None` runs the body without calling the hook. No live loop passes it:
+    /// both hand the publisher's own clock. It is reserved for a replay's
+    /// `RecordedTickSource`, whose ticks after the recording's last step are
+    /// timed by the host clock. The adapter must not see that time, which
+    /// would make the run's output depend on how fast it ran.
     pub now_ns: Option<u64>,
 }
 
