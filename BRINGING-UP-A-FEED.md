@@ -825,13 +825,15 @@ role = "comparison"         # connected, driven, counted — for the race
   **A late line** is one the writer finished in the old file after opening the
   next. It is delivered during the grace, after lines of the new file that were
   read first; that is the one exception to file order within a connection.
-  **A jump** happens when the reader has not stood at the end of the newest
-  file for `jump_after`: the connection ends, and the next connect attaches at
-  the live edge. The adapter sees `on_disconnected` then `on_connected`, and
-  the lines between are not delivered. Any other break, a truncated or
-  replaced file, a line past `max_line_bytes`, or a writer that rotates so
-  often that a fifth old file would be in its grace at once, also ends the
-  connection, so an adapter applying deltas never reads across a gap.
+  **A jump** happens when the reader has spent `jump_after` connected and
+  behind the end of the newest file, added up across connections and cleared
+  only when it gets there. Time disconnected does not count. The connection
+  ends, and the next connect attaches at the live edge. The adapter sees
+  `on_disconnected` then `on_connected`, and the lines between are not
+  delivered. Any other break, a truncated or replaced file, a line past
+  `max_line_bytes`, or a writer that rotates so often that a fifth old file
+  would be in its grace at once, also ends the connection, so an adapter
+  applying deltas never reads across a gap.
 
   The transport's own series carry `connection`, and the venue registry adds
   `venue` and `source_id`: `dz_ingress_filetail_lines_total`,

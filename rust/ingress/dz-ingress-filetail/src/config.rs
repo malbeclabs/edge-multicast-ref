@@ -59,8 +59,8 @@ pub struct FileTailConfig {
     #[serde(default = "default_rotation_grace", deserialize_with = "de_duration")]
     pub rotation_grace: Duration,
 
-    /// How long the reader may stay behind the live edge before the next
-    /// connect jumps to it. See [`JumpAfter`].
+    /// How long the reader may spend connected and behind the live edge
+    /// before the next connect jumps to it. See [`JumpAfter`].
     #[serde(default)]
     pub jump_after: JumpAfter,
 
@@ -105,10 +105,12 @@ pub enum JumpAfter {
     /// Never jump. A reader behind the writer reads everything, however
     /// late.
     Off,
-    /// Jump to the live edge at the next connect once the reader, while
-    /// connected, has not stood there for this long. Time disconnected does
-    /// not count, so a reconnect after a backoff of any length resumes at the
-    /// cursor.
+    /// Jump to the live edge at the next connect once the reader has spent
+    /// this long connected and behind it. The time adds up across
+    /// connections and clears only at the live edge and at a jump, so a
+    /// reader whose connection keeps ending while it is behind still jumps.
+    /// Time disconnected does not count, so a reconnect after a backoff of
+    /// any length resumes at the cursor.
     After(Duration),
 }
 

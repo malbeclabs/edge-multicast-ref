@@ -99,6 +99,92 @@ fn a_reconnect_after_a_backoff_longer_than_jump_after_resumes_at_the_cursor() {
 }
 
 #[test]
+fn short_connections_while_behind_add_up_to_a_jump() {
+    // A reader that falls behind and whose connection ends every few seconds
+    // never spends `jump_after` in one connection. Counting each connection
+    // from zero would replay stale lines for as long as the endings went on.
+    // The first connection here ends on a line past `max_line_bytes`, which
+    // recv returns; the second on a shutdown alone, as the driver's idle
+    // guard ends one. The time between connections does not count.
+    let series = Series::new();
+    let mut bytes = b"a\n".to_vec();
+    bytes.extend_from_slice(&[b'x'; 2_000]);
+    bytes.extend_from_slice(b"\nb\nc\nd\ne\n");
+    series.append("20261203/14", &bytes);
+    let clock = TestClock::new();
+    let mut harness = Harness::new();
+    let mut input = series.input(
+        &clock,
+        "start = \"beginning\"\nmax_line_bytes = 1024\njump_after = \"10s\"",
+    );
+
+    connect(&mut harness, &mut input).expect("connects");
+    assert_eq!(next_line(&mut harness, &mut input), "a");
+    clock.advance(Duration::from_secs(4));
+    match recv(&mut harness, &mut input, None) {
+        Err(IngressError::Ended { detail, .. }) => {
+            assert!(detail.contains("max_line_bytes"), "{detail}");
+        }
+        other => panic!("expected the long line to end the connection, got {other:?}"),
+    }
+    shutdown(&mut harness, &mut input);
+    clock.advance(Duration::from_secs(30));
+
+    connect(&mut harness, &mut input).expect("reconnects");
+    assert_eq!(next_line(&mut harness, &mut input), "b");
+    clock.advance(Duration::from_secs(4));
+    shutdown(&mut harness, &mut input);
+    clock.advance(Duration::from_secs(30));
+
+    connect(&mut harness, &mut input).expect("reconnects");
+    assert_eq!(next_line(&mut harness, &mut input), "c");
+    clock.advance(Duration::from_secs(4));
+    match recv(&mut harness, &mut input, None) {
+        Err(IngressError::Ended { detail, .. }) => {
+            assert!(detail.contains("behind the writer"), "{detail}");
+        }
+        other => panic!("expected 12 s behind over three connections to stall, got {other:?}"),
+    }
+    shutdown(&mut harness, &mut input);
+
+    connect(&mut harness, &mut input).expect("reconnects");
+    series.append("20261203/14", b"x\n");
+    assert_eq!(next_line(&mut harness, &mut input), "x");
+    let counts = input.stats().read();
+    assert_eq!(counts.jumps, 1);
+    assert_eq!(counts.skipped_bytes, 4, "`d` and `e` are passed over");
+}
+
+#[test]
+fn reaching_the_live_edge_clears_the_connected_time_behind() {
+    // The time behind adds up across connections only until the reader
+    // catches up. Kept past the live edge, it would jump a reader that fell
+    // behind twice, briefly, hours apart.
+    let series = Series::new();
+    series.append("20261203/14", b"a\nb\n");
+    let clock = TestClock::new();
+    let mut harness = Harness::new();
+    let mut input = series.input(&clock, "start = \"beginning\"\njump_after = \"10s\"");
+    connect(&mut harness, &mut input).expect("connects");
+    assert_eq!(next_line(&mut harness, &mut input), "a");
+    clock.advance(Duration::from_secs(8));
+    shutdown(&mut harness, &mut input);
+
+    connect(&mut harness, &mut input).expect("reconnects");
+    assert_eq!(next_line(&mut harness, &mut input), "b");
+    assert_eq!(
+        recv(&mut harness, &mut input, Some(Duration::ZERO)).ok(),
+        Some(Got::Idle),
+        "the reader is at the live edge"
+    );
+    series.append("20261203/14", b"c\nd\n");
+    assert_eq!(next_line(&mut harness, &mut input), "c");
+    clock.advance(Duration::from_secs(8));
+    assert_eq!(next_line(&mut harness, &mut input), "d");
+    assert_eq!(input.stats().read().jumps, 0);
+}
+
+#[test]
 fn a_reconnect_resumes_at_the_cursor_with_no_line_lost_or_repeated() {
     // Every ending saves the cursor the same way, whether a read failed or
     // the driver gave up on the connection. The lines a read brought in and
