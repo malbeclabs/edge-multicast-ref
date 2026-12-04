@@ -42,7 +42,7 @@ use dz_adapter_core::ConnectionId;
 use dz_edge_core::{Feed as WireFeed, PortRole};
 use dz_edge_mbp::MarketByPrice;
 use dz_edge_tob::TopOfBook;
-use dz_ingress_core::{IngressConfig, Kind, Policy};
+use dz_ingress_core::{IngressConfig, Kind, Policy, PolicyOverrides};
 use dz_publisher_egress::{EgressPolicy, Ipv4Prefix};
 use dz_publisher_lowering::SourceId;
 use dz_publisher_metrics::ChannelLabels;
@@ -254,6 +254,60 @@ pub struct SourceSection {
     /// Paths, never secrets — checked exactly as `[adapter.credentials]` is.
     #[serde(default)]
     pub credentials: toml::Table,
+
+    /// This connection's own `connect_timeout`, overriding `[ingress]`'s.
+    ///
+    /// Every key `[ingress]` sets for a connection's driver may be stated
+    /// here, in the same syntax and units, and overrides it for this block
+    /// alone. Absent inherits, so a block that states none of the five runs
+    /// exactly what it ran before they existed. Connections differ: a poll
+    /// connects at once and may answer every few minutes, a session to a far
+    /// venue negotiates TLS, and one value for both is wrong for one of them.
+    /// `decode_threads` stays in `[ingress]`: it sizes one pool for the
+    /// process.
+    #[serde(default, deserialize_with = "de_optional_duration")]
+    pub connect_timeout: Option<Duration>,
+
+    /// This connection's own `reconnect_backoff_initial`. See
+    /// [`connect_timeout`](Self::connect_timeout).
+    #[serde(default, deserialize_with = "de_optional_duration")]
+    pub reconnect_backoff_initial: Option<Duration>,
+
+    /// This connection's own `reconnect_backoff_max`. See
+    /// [`connect_timeout`](Self::connect_timeout).
+    #[serde(default, deserialize_with = "de_optional_duration")]
+    pub reconnect_backoff_max: Option<Duration>,
+
+    /// This connection's own `rate_limit_per_second`. See
+    /// [`connect_timeout`](Self::connect_timeout).
+    #[serde(default)]
+    pub rate_limit_per_second: Option<u32>,
+
+    /// This connection's own `idle_timeout`. See
+    /// [`connect_timeout`](Self::connect_timeout).
+    ///
+    /// A block cannot turn off a guard `[ingress]` sets: TOML has no null. A
+    /// block that wants none states a long one, or the document moves
+    /// `idle_timeout` out of `[ingress]` into the blocks that want it.
+    #[serde(default, deserialize_with = "de_optional_duration")]
+    pub idle_timeout: Option<Duration>,
+}
+
+/// Each enabled `[[source]]` block's connection, beside the policy its driver
+/// runs, in block order.
+type ConnectionPolicies = Vec<(ConnectionId, Policy)>;
+
+impl SourceSection {
+    /// The connection policy keys this block states for itself.
+    fn policy_overrides(&self) -> PolicyOverrides {
+        PolicyOverrides {
+            connect_timeout: self.connect_timeout,
+            reconnect_backoff_initial: self.reconnect_backoff_initial,
+            reconnect_backoff_max: self.reconnect_backoff_max,
+            rate_limit_per_second: self.rate_limit_per_second,
+            idle_timeout: self.idle_timeout,
+        }
+    }
 }
 
 /// `[egress]`: how the source address is chosen, and the TTL.
@@ -967,7 +1021,16 @@ pub struct Config {
     /// mutually exclusive by construction: naming a transport in both places is
     /// refused at load.
     pub ingress_kind: Option<Kind>,
-    pub ingress: Policy,
+    /// `[ingress]`'s connection policy, for a document with no `[[source]]`
+    /// block, whose one implicit input runs it.
+    ///
+    /// `None` when the document has blocks. Every input then runs its own
+    /// block's policy, since [`check_sources`](crate::check_sources) refuses
+    /// an input no block names, so `[ingress]` is validated only as merged
+    /// into each block. A pair that only the blocks complete, such as
+    /// `reconnect_backoff_initial = "40s"` in `[ingress]` with every block
+    /// stating `reconnect_backoff_max = "60s"`, is accepted.
+    pub ingress: Option<Policy>,
     /// `[ingress] decode_threads`: the threaded input model's worker count,
     /// when the document states one. See
     /// [`IngressConfig::decode_threads`](dz_ingress_core::IngressConfig::decode_threads).
@@ -975,6 +1038,10 @@ pub struct Config {
     /// Every enabled `[[source]]`, resolved. Empty means one source, named by
     /// the transport the venue builds — see [`SourceSection`].
     pub sources: Vec<Source>,
+    /// Each enabled `[[source]]` block's connection policy, in block order:
+    /// its own keys laid over `[ingress]`'s, validated. Read it through
+    /// [`policy_for`](Self::policy_for).
+    pub connection_policies: Vec<(ConnectionId, Policy)>,
     pub adapter: AdapterConfig,
 }
 
@@ -1127,7 +1194,7 @@ impl Document {
         let decode_threads = self.ingress.decode_threads;
         let (ingress_kind, ingress) = if self.sources.is_empty() {
             let (kind, policy) = self.ingress.resolve()?;
-            (Some(kind), policy)
+            (Some(kind), Some(policy))
         } else {
             if let Some(document) = self.ingress.kind.clone() {
                 return Err(StartupError::Ingress {
@@ -1137,10 +1204,12 @@ impl Document {
                     },
                 });
             }
-            (None, self.ingress.policy()?)
+            // Not validated alone: no input runs `[ingress]`'s policy unmerged
+            // once blocks exist. Each block's merge is validated below.
+            (None, None)
         };
 
-        let sources = resolve_sources(self.sources)?;
+        let (sources, connection_policies) = resolve_sources(self.sources, &self.ingress)?;
 
         check_credentials(&self.adapter.credentials)?;
         for source in &sources {
@@ -1172,12 +1241,52 @@ impl Document {
             ingress,
             decode_threads,
             sources,
+            connection_policies,
             adapter: self.adapter,
         })
     }
 }
 
 impl Config {
+    /// The connection policy the driver for `connection` runs.
+    ///
+    /// That block's own, when a `[[source]]` block names it. In a document
+    /// with no blocks, `[ingress]`'s, which the one implicit input runs under
+    /// whatever name the venue gave it. `None` for a name no block carries in
+    /// a document with blocks, which [`check_sources`](crate::check_sources)
+    /// refuses before any driver starts.
+    #[must_use]
+    pub fn policy_for(&self, connection: ConnectionId) -> Option<Policy> {
+        self.connection_policies
+            .iter()
+            .find(|(named, _)| *named == connection)
+            .map(|(_, policy)| *policy)
+            .or(self.ingress)
+    }
+
+    /// The startup lines for a reconnect delay with its jitter turned off,
+    /// one per policy whose pair is equal. See
+    /// [`BackoffPolicy::lockstep_line`](dz_ingress_core::BackoffPolicy::lockstep_line).
+    ///
+    /// `[ingress]`'s alone for a document with no `[[source]]` block. With
+    /// blocks, one per block whose own pair is equal, named, because the pair
+    /// in force may have been written in the block or inherited.
+    #[must_use]
+    pub fn lockstep_lines(&self) -> Vec<String> {
+        if let Some(ingress) = self.ingress {
+            return ingress.backoff.lockstep_line().into_iter().collect();
+        }
+        self.connection_policies
+            .iter()
+            .filter_map(|(connection, policy)| {
+                policy
+                    .backoff
+                    .lockstep_line()
+                    .map(|line| format!("`[[source]]` block `{connection}`: {line}"))
+            })
+            .collect()
+    }
+
     /// Read and check a document from a file.
     ///
     /// # Errors
@@ -1799,8 +1908,12 @@ fn check_shards_carry_the_same_specifications(feeds: &[Feed]) -> Result<(), Star
 /// disable one of them — was unactionable for such a venue, whose operator
 /// could satisfy it only by copying one key file to as many paths as there
 /// were connections.
-fn resolve_sources(sections: Vec<SourceSection>) -> Result<Vec<Source>, StartupError> {
+fn resolve_sources(
+    sections: Vec<SourceSection>,
+    ingress: &IngressConfig,
+) -> Result<(Vec<Source>, ConnectionPolicies), StartupError> {
     let mut sources: Vec<Source> = Vec::new();
+    let mut policies: Vec<(ConnectionId, Policy)> = Vec::new();
     let mut seen: BTreeMap<String, ()> = BTreeMap::new();
 
     for section in sections {
@@ -1840,11 +1953,21 @@ fn resolve_sources(sections: Vec<SourceSection>) -> Result<Vec<Source>, StartupE
             }
             None => SourceRole::default(),
         };
+        // The block's own keys over `[ingress]`'s, validated as merged. Only
+        // for an enabled block: a disabled one runs no driver.
+        let policy = ingress
+            .policy_with(&section.policy_overrides())
+            .map_err(|cause| StartupError::ConnectionPolicy {
+                name: section.name.clone(),
+                cause,
+            })?;
 
+        // Leaked once, here, before the metric registry exists. See
+        // `Source::connection` for why a label cannot be anything else.
+        let connection = ConnectionId::new(Box::leak(section.name.into_boxed_str()));
+        policies.push((connection, policy));
         sources.push(Source {
-            // Leaked once, here, before the metric registry exists. See
-            // `Source::connection` for why a label cannot be anything else.
-            connection: ConnectionId::new(Box::leak(section.name.into_boxed_str())),
+            connection,
             kind,
             role,
             upstream: section.upstream,
@@ -1858,7 +1981,7 @@ fn resolve_sources(sections: Vec<SourceSection>) -> Result<Vec<Source>, StartupE
     // Only when the array is in use: a document with no `[[source]]` block has
     // one implicit source and nothing to disambiguate.
     if seen.is_empty() {
-        return Ok(sources);
+        return Ok((sources, policies));
     }
 
     // Two enabled sources with one credential, refused naming both. See
@@ -1924,7 +2047,7 @@ fn resolve_sources(sections: Vec<SourceSection>) -> Result<Vec<Source>, StartupE
         });
     }
 
-    Ok(sources)
+    Ok((sources, policies))
 }
 
 /// Whether every entry of `inner` also appears in `outer`, under the same key

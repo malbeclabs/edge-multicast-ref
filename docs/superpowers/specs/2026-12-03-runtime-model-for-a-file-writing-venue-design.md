@@ -993,9 +993,9 @@ Why `due = end of body + TICK`: it is the threaded loop's rule (`threaded.rs:795
 
 **The bound** (stated in `rust/publisher/README.md`, `inline.rs`'s module note and `TURN_BUDGET`'s doc):
 
-- **Inline.** The tick body starts within `TURN_BUDGET` (1 ms) plus one `on_payload` call of the moment it is due, however many inputs are ready. Between two turns of its own, an always-ready input waits for at most one turn of each other input and one tick body. So one input's backlog delays another input's next payload by at most one turn.
+- **Inline.** The tick body starts within `TURN_BUDGET` (1 ms) plus one receive and its `on_payload` call of the moment it is due, however many inputs are ready. Neither is cut short, so the bound is only as tight as the longest of them. Between two turns of its own, an always-ready input waits for at most one turn of each other input, and one tick body for each tick that falls due meanwhile: one while a pass over every input's turn takes less than `TICK`. So one input's backlog delays another input's next payload by at most one turn.
 - **Threaded.** The tick body starts within one `Drain::apply` of `BATCH` (32) `on_decoded` calls of the moment it is due, because the loop reads the clock before each batch. Before #255 it waited on its timer alone, and under a backlog the bound was about 128 batches. Connection tasks yield per turn too, so connections sharing a worker thread take turns. The queue is shared and first in, first out: one connection's backlog can put up to `QUEUE_DEPTH` events ahead of another connection's. That is unchanged and out of scope. A venue that starts a file tail far behind under the threaded model will see the queue wait grow for every connection while it drains.
-- **Heartbeats under a backlog.** Two heartbeats on a channel with nothing else to send are at most `heartbeat_interval + TICK + one tick body + TURN_BUDGET + one on_payload` apart.
+- **Heartbeats under a backlog.** Two heartbeats on a channel with nothing else to send are at most `heartbeat_interval + TICK + one tick body + TURN_BUDGET + one receive + one on_payload` apart.
 
 #### The metric
 
@@ -1084,7 +1084,7 @@ For document authors:
 For operators:
 
 - One new proposed family, `dz_publisher_tick_lateness_seconds`. No existing series changes.
-- Under a backlog, heartbeats, manifests and snapshots now keep flowing, and the backlog drains about 10% slower than before because the tick takes its turns.
+- Under a backlog, heartbeats, manifests and snapshots now keep flowing, and the backlog drains slower than before by what the tick bodies that now run between its turns cost.
 
 ## Part 4. Replay of several named connections
 

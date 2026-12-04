@@ -230,8 +230,8 @@ fn a_manifest_states_its_own_shards_instrument_count() {
 ///
 /// **What this asserts, and what it does not.** It asserts the drain: the
 /// publisher hands the name up, once, and never again for the same name. It does
-/// **not** assert the `eprintln!` in `tick_loop` that writes it, because no test
-/// in this workspace runs that function and none captures stderr. That gap is
+/// **not** assert the `eprintln!` in the tick body that writes it, because no
+/// test in this workspace captures stderr. That gap is
 /// named here rather than papered over with an assertion that would pass either
 /// way; the line's own composition is asserted in `run.rs`'s unit tests.
 #[test]

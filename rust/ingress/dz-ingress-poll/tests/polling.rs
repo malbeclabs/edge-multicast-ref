@@ -13,10 +13,11 @@
 //!   and advances itself instead of waiting. So `poll_interval = "50ms"` and a
 //!   two-hundred-millisecond idle guard cost the suite nothing, and the cadence
 //!   is a list of readings to compare against.
-//! - [`block_on`] **panics on `Poll::Pending`**. Every future here is therefore
-//!   proven, by running, to wait on nothing outside the process: no timer, no
-//!   socket, no other task. Add an await on something real and this suite fails
-//!   rather than hanging in CI.
+//! - [`block_on`] **panics on a `Poll::Pending` nothing woke**. Every future
+//!   here is therefore proven, by running, to wait on nothing outside the
+//!   process: no timer, no socket, no other task. Add an await on something
+//!   real and this suite fails rather than hanging in CI. A `Pending` the
+//!   future woke itself for is the driver ending its turn, and is polled again.
 //!
 //! # How a test in this suite ends
 //!
@@ -38,8 +39,9 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use dz_adapter_core::{
@@ -88,22 +90,49 @@ const ANSWERS_BEFORE_THE_ENDPOINT_GIVES_UP: usize = 4_096;
 // Running a future without a runtime
 // ---------------------------------------------------------------------------
 
+/// Counts the wakes of the future it is handed to.
+///
+/// There is no reactor and no second task, so the only thing that can wake a
+/// future here is the future itself: a driver ending its turn.
+#[derive(Default)]
+struct Wakes(AtomicUsize);
+
+impl Wake for Wakes {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 /// Polls a future to completion, refusing to wait.
 ///
 /// The refusal is the point. This transport is meant to await nothing but the
-/// clock it was injected with and the client it was handed. A `Pending` here
-/// means one of those two claims has stopped being true, and it is better to be
-/// told that by a panic than by a suite that hangs on a machine with no
-/// network.
+/// clock it was injected with and the client it was handed. A `Pending` that
+/// nothing woke means one of those two claims has stopped being true, and it is
+/// better to be told that by a panic than by a suite that hangs on a machine
+/// with no network.
+///
+/// A `Pending` the future woke itself for is polled again: that is the driver
+/// ending a turn (see `dz_ingress_core::TURN_BUDGET`), and an executor answers
+/// it by polling.
 fn block_on<F: Future>(future: F) -> F::Output {
-    let mut context = Context::from_waker(Waker::noop());
+    let wakes = Arc::new(Wakes::default());
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut context = Context::from_waker(&waker);
     let mut future = Box::pin(future);
-    match future.as_mut().poll(&mut context) {
-        Poll::Ready(output) => output,
-        Poll::Pending => panic!(
-            "a future in this suite waited on something outside the process; the \
-             transport may only await the clock it was given and the client it was handed"
-        ),
+    loop {
+        let before = wakes.0.load(Ordering::SeqCst);
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(output) => return output,
+            Poll::Pending if wakes.0.load(Ordering::SeqCst) > before => {}
+            Poll::Pending => panic!(
+                "a future in this suite waited on something outside the process; the \
+                 transport may only await the clock it was given and the client it was handed"
+            ),
+        }
     }
 }
 

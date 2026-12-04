@@ -11,6 +11,7 @@ mod harness;
 
 use std::time::Duration;
 
+use dz_adapter_core::ConnectionId;
 use dz_edge_core::PortRole;
 use dz_publisher_egress::DEFAULT_TTL;
 use dz_publisher_refdata::{IdAllocation, Identity, VenueKeys};
@@ -2207,4 +2208,203 @@ fn feed_channels(config: &dz_publisher_runtime::Config) -> Vec<(&'static str, u8
         .iter()
         .map(|channel| (channel.feed, channel.channel_id))
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Connection policy per `[[source]]` block
+// ---------------------------------------------------------------------------
+
+/// A document whose transports are named per block, with `ingress` as its
+/// `[ingress]` section and `blocks` after the adapter's.
+fn with_blocks(ingress: &str, blocks: &str) -> Doc {
+    Doc::valid()
+        .ingress(format!("[ingress]\n{ingress}"))
+        .adapter(format!("{}\n{blocks}", Doc::valid().adapter))
+}
+
+/// A `[[source]]` block on the local-socket transport, with `keys` added.
+fn block(name: &str, role: &str, keys: &str) -> String {
+    format!("[[source]]\nname = \"{name}\"\ningress = \"uds\"\nrole = \"{role}\"\n{keys}\n")
+}
+
+fn resolve(doc: &Doc) -> Result<dz_publisher_runtime::Config, StartupError> {
+    Document::parse(&doc.render())?.resolve()
+}
+
+#[test]
+fn a_block_overrides_ingress_for_its_own_connection_and_no_other() {
+    let doc = with_blocks(
+        "idle_timeout = \"60s\"\n",
+        &format!(
+            "{}{}",
+            block("a", "primary", ""),
+            block(
+                "b",
+                "comparison",
+                "idle_timeout = \"15m\"\nconnect_timeout = \"10s\"\n"
+            )
+        ),
+    );
+    let config = resolve(&doc).expect("resolvable");
+    // What `[ingress]` did not state is its default.
+    let defaults = dz_ingress_core::IngressConfig::default()
+        .policy()
+        .expect("the defaults are a policy");
+
+    let a = config.policy_for(ConnectionId::new("a")).expect("a block");
+    assert_eq!(a.idle_timeout, Some(Duration::from_secs(60)));
+    assert_eq!(a.connect_timeout, defaults.connect_timeout);
+
+    let b = config.policy_for(ConnectionId::new("b")).expect("a block");
+    assert_eq!(b.idle_timeout, Some(Duration::from_secs(15 * 60)));
+    assert_eq!(b.connect_timeout, Duration::from_secs(10));
+    // What `b` did not state, it inherits.
+    assert_eq!(b.backoff, defaults.backoff);
+    assert_eq!(b.rate_limit_per_second, defaults.rate_limit_per_second);
+}
+
+#[test]
+fn keys_stated_once_in_ingress_reach_every_block() {
+    // The document every publisher with blocks had before a block could state
+    // its own: each connection runs `[ingress]`'s policy, as it always did.
+    let doc = with_blocks(
+        "connect_timeout = \"7s\"\nreconnect_backoff_initial = \"1s\"\n\
+         reconnect_backoff_max = \"20s\"\nrate_limit_per_second = 4\nidle_timeout = \"90s\"\n",
+        &format!(
+            "{}{}",
+            block("a", "primary", ""),
+            block("b", "comparison", "")
+        ),
+    );
+    let config = resolve(&doc).expect("resolvable");
+
+    for name in ["a", "b"] {
+        let policy = config.policy_for(ConnectionId::new(name)).expect("a block");
+        assert_eq!(policy.connect_timeout, Duration::from_secs(7), "{name}");
+        assert_eq!(policy.backoff.initial(), Duration::from_secs(1), "{name}");
+        assert_eq!(policy.backoff.max(), Duration::from_secs(20), "{name}");
+        assert_eq!(policy.rate_limit_per_second, 4, "{name}");
+        assert_eq!(policy.idle_timeout, Some(Duration::from_secs(90)), "{name}");
+    }
+}
+
+#[test]
+fn a_backoff_pair_made_wrong_by_one_blocks_override_is_refused_naming_that_block() {
+    // Both values are fine where they were written: 40 s in the block, and
+    // the 30 s default maximum in `[ingress]`. Merged, the pair is the wrong
+    // way round.
+    let doc = with_blocks(
+        "connect_timeout = \"5s\"\n",
+        &format!(
+            "{}{}",
+            block("a", "primary", ""),
+            block(
+                "slow",
+                "comparison",
+                "reconnect_backoff_initial = \"40s\"\n"
+            )
+        ),
+    );
+    let error = resolve(&doc).expect_err("an inverted pair");
+
+    assert!(
+        matches!(&error, StartupError::ConnectionPolicy { name, .. } if name == "slow"),
+        "{error:?}"
+    );
+    let message = error.to_string();
+    assert!(message.contains("`slow`"), "{message}");
+    assert!(message.contains("reconnect_backoff_initial"), "{message}");
+}
+
+#[test]
+fn an_ingress_pair_that_every_block_completes_is_accepted() {
+    // Wrong in `[ingress]` alone, 40 s under the 30 s default maximum, and
+    // right in every block, which states a 60 s maximum. No input runs
+    // `[ingress]`'s policy unmerged once blocks exist, so the merges are what
+    // is validated.
+    let doc = with_blocks(
+        "reconnect_backoff_initial = \"40s\"\n",
+        &format!(
+            "{}{}",
+            block("a", "primary", "reconnect_backoff_max = \"60s\"\n"),
+            block("b", "comparison", "reconnect_backoff_max = \"60s\"\n")
+        ),
+    );
+    let config = resolve(&doc).expect("every merged policy is valid");
+
+    assert!(config.ingress.is_none());
+    for name in ["a", "b"] {
+        let policy = config.policy_for(ConnectionId::new(name)).expect("a block");
+        assert_eq!(policy.backoff.initial(), Duration::from_secs(40), "{name}");
+        assert_eq!(policy.backoff.max(), Duration::from_secs(60), "{name}");
+    }
+    // A name no block carries has no policy: `check_sources` refuses such an
+    // input before any driver starts.
+    assert!(config.policy_for(ConnectionId::new("c")).is_none());
+
+    // Without blocks, `[ingress]` is the policy, and the same pair is refused.
+    let alone = Doc::valid()
+        .ingress("[ingress]\nkind = \"uds\"\nreconnect_backoff_initial = \"40s\"\n".to_owned());
+    let error = resolve(&alone).expect_err("an inverted pair");
+    assert!(
+        error.to_string().contains("reconnect_backoff_initial"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_zero_idle_timeout_in_a_block_is_refused_naming_that_block() {
+    let doc = with_blocks(
+        "connect_timeout = \"5s\"\n",
+        &format!(
+            "{}{}",
+            block("a", "primary", ""),
+            block("quiet", "comparison", "idle_timeout = \"0s\"\n")
+        ),
+    );
+    let error = resolve(&doc).expect_err("a zero guard");
+
+    assert!(
+        matches!(&error, StartupError::ConnectionPolicy { name, .. } if name == "quiet"),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("idle_timeout"), "{error}");
+}
+
+#[test]
+fn a_key_a_block_does_not_know_is_still_refused() {
+    // The five policy keys are new to a block; anything else still is not a
+    // key, so a misspelling is a load error rather than a default.
+    let doc = with_blocks(
+        "connect_timeout = \"5s\"\n",
+        &block("a", "primary", "idle_timout = \"15m\"\n"),
+    );
+    let error = resolve(&doc).expect_err("an unknown key");
+
+    assert!(matches!(error, StartupError::Document { .. }), "{error:?}");
+    assert!(error.to_string().contains("idle_timout"), "{error}");
+}
+
+#[test]
+fn the_lockstep_line_names_each_block_whose_own_pair_is_equal() {
+    let doc = with_blocks(
+        "connect_timeout = \"5s\"\n",
+        &format!(
+            "{}{}",
+            block("a", "primary", ""),
+            block(
+                "fixed",
+                "comparison",
+                "reconnect_backoff_initial = \"2s\"\nreconnect_backoff_max = \"2s\"\n"
+            )
+        ),
+    );
+    let config = resolve(&doc).expect("resolvable");
+
+    let lines = config.lockstep_lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with("`[[source]]` block `fixed`:"),
+        "{lines:?}"
+    );
 }

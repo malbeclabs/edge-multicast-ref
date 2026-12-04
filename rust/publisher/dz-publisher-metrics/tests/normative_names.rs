@@ -68,6 +68,7 @@ const PROPOSED_NAMES: &[&str] = &[
     "dz_publisher_egress_messages_per_datagram",
     "dz_publisher_ingress_late_identities_total",
     "dz_publisher_ingress_claims_lost_to_newer_generation_total",
+    "dz_publisher_tick_lateness_seconds",
 ];
 
 /// The `feed` label this crate proposes on three families keyed on `Channel
@@ -212,6 +213,7 @@ fn touch_every_family(m: &PublisherMetrics) {
 
     m.process().set_idle_guard_last_update(1.0);
     m.process().exit(ExitReason::Signal);
+    m.process().observe_tick_lateness(0.000_5);
 }
 
 #[test]

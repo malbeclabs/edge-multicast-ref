@@ -328,12 +328,11 @@ impl Bench {
             self.workers.handle(),
             scripts
                 .into_iter()
-                .map(|script| (Box::new(script) as Box<dyn Input>, true))
+                .map(|script| (Box::new(script) as Box<dyn Input>, true, policy()))
                 .collect(),
             &self.adapter,
             Arc::new(SystemClock::new()),
             Arc::new(MetricsObserver::new(Arc::clone(&self.metrics))),
-            policy(),
             Arc::clone(&self.metrics),
             depth,
         )
@@ -661,11 +660,10 @@ fn a_connection_whose_failure_is_fatal_is_named_when_it_gives_up() {
     let _entered = bench.publisher_loop.enter();
     let (mut connections, _drain) = threaded::spawn(
         bench.workers.handle(),
-        vec![(Box::new(Refused) as Box<dyn Input>, true)],
+        vec![(Box::new(Refused) as Box<dyn Input>, true, policy())],
         &bench.adapter,
         Arc::new(SystemClock::new()),
         Arc::new(MetricsObserver::new(Arc::clone(&bench.metrics))),
-        policy(),
         Arc::clone(&bench.metrics),
         4,
     );
@@ -897,13 +895,12 @@ fn a_connection_ending_mid_session_hands_its_held_events_to_the_loop_in_order() 
         let _entered = bench.publisher_loop.enter();
         threaded::spawn(
             bench.workers.handle(),
-            vec![(Box::new(input) as Box<dyn Input>, false)],
+            vec![(Box::new(input) as Box<dyn Input>, false, policy())],
             &adapter,
             Arc::new(Jumping {
                 steady_ns: std::sync::atomic::AtomicU64::new(0),
             }),
             Arc::new(MetricsObserver::new(Arc::clone(&bench.metrics))),
-            policy(),
             Arc::clone(&bench.metrics),
             1,
         )

@@ -25,7 +25,7 @@
 //!
 //! # Proposed additions the playbook does not yet carry
 //!
-//! Ten families and two label values here are **not** normative. Each exists
+//! Eleven families and two label values here are **not** normative. Each exists
 //! because a piece of work in this workspace produced a number with nowhere to
 //! go and refused to invent a series for it, leaving the count exposed on a
 //! struct or in a log line instead. They are marked as proposals in their own
@@ -51,6 +51,8 @@
 //!   [`IngressMetrics::late_identity`].
 //! - `dz_publisher_ingress_claims_lost_to_newer_generation_total` - see
 //!   [`IngressMetrics::claim_lost_to_newer_generation`].
+//! - `dz_publisher_tick_lateness_seconds` - see
+//!   [`ProcessMetrics::observe_tick_lateness`].
 //! - `not_carried_by_feed` and `malformed_message` on the normative
 //!   `dz_publisher_egress_errors_total{port_role,reason}` - see
 //!   [`EgressErrorReason`].
@@ -94,7 +96,7 @@ use prometheus::{Registry, TextEncoder};
 
 pub use buckets::{
     messages_per_datagram_buckets, INGRESS_BATCH_SIZE_BUCKETS, LATENCY_BUCKETS,
-    QUOTES_PER_DATAGRAM, REFDATA_LOAD_DURATION_BUCKETS, TRADES_PER_DATAGRAM,
+    QUOTES_PER_DATAGRAM, REFDATA_LOAD_DURATION_BUCKETS, TICK_LATENESS_BUCKETS, TRADES_PER_DATAGRAM,
 };
 pub use error::MetricsError;
 pub use labels::{

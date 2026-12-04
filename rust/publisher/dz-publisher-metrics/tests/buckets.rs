@@ -1,7 +1,8 @@
-use dz_edge_core::{AppMessage, DATAGRAM_HEADER_SIZE, MAX_DATAGRAM_SIZE};
+use dz_edge_core::{AppMessage, PortRole, DATAGRAM_HEADER_SIZE, MAX_DATAGRAM_SIZE};
 use dz_publisher_metrics::{
-    messages_per_datagram_buckets, INGRESS_BATCH_SIZE_BUCKETS, LATENCY_BUCKETS,
-    QUOTES_PER_DATAGRAM, TRADES_PER_DATAGRAM,
+    messages_per_datagram_buckets, PublisherMetrics, PublisherMetricsConfig,
+    INGRESS_BATCH_SIZE_BUCKETS, LATENCY_BUCKETS, QUOTES_PER_DATAGRAM, TICK_LATENESS_BUCKETS,
+    TRADES_PER_DATAGRAM,
 };
 
 #[test]
@@ -63,4 +64,47 @@ fn a_full_datagram_of_either_kind_has_a_bucket_of_its_own() {
     for pair in buckets.windows(2) {
         assert!(pair[0] < pair[1], "sorted and deduplicated: {buckets:?}");
     }
+}
+
+#[test]
+fn the_tick_lateness_buckets_bound_the_inline_turn() {
+    // The inline tick starts within a millisecond turn of when it is due, so
+    // `le="0.001"` and `le="0.002"` are what separate a healthy loop from one
+    // an input is holding, and a stall of seconds still lands below the top.
+    assert!(TICK_LATENESS_BUCKETS.contains(&0.001));
+    assert!(TICK_LATENESS_BUCKETS.contains(&0.002));
+    assert!(*TICK_LATENESS_BUCKETS.last().expect("not empty") >= 5.0);
+    for pair in TICK_LATENESS_BUCKETS.windows(2) {
+        assert!(
+            pair[0] < pair[1],
+            "strictly increasing: {TICK_LATENESS_BUCKETS:?}"
+        );
+    }
+
+    // One and a half milliseconds late is above one turn and within two.
+    let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
+        venue: "test-venue",
+        source_ids: &[7],
+        port_roles: &[PortRole::Mktdata],
+        connections: &[],
+        channels: &[],
+        ingress_message_types: &[],
+    });
+    metrics.process().observe_tick_lateness(0.001_5);
+    let rendered = metrics.render();
+    let bucket = |le: &str| -> u64 {
+        rendered
+            .lines()
+            .find(|line| {
+                line.starts_with("dz_publisher_tick_lateness_seconds_bucket{")
+                    && line.contains(&format!("le=\"{le}\""))
+            })
+            .unwrap_or_else(|| panic!("no le=\"{le}\" bucket in:\n{rendered}"))
+            .rsplit(' ')
+            .next()
+            .and_then(|count| count.parse().ok())
+            .expect("a count")
+    };
+    assert_eq!(bucket("0.001"), 0, "{rendered}");
+    assert_eq!(bucket("0.002"), 1, "{rendered}");
 }

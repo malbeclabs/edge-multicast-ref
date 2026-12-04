@@ -156,6 +156,7 @@ pub mod config;
 mod duration;
 pub mod error;
 pub mod guard;
+pub mod inline;
 pub mod observer;
 pub mod pipeline;
 pub mod publisher;

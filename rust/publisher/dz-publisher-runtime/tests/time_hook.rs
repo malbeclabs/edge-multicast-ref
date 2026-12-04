@@ -91,6 +91,7 @@ fn shared(adapter: impl Adapter + 'static) -> Arc<Mutex<Box<dyn Adapter>>> {
 fn on_the_clock(publisher: &RefCell<Publisher<MemoryStore, ManualClock>>) -> Tick {
     Tick {
         now_ns: Some(publisher.borrow().unix_ns()),
+        late: Duration::ZERO,
     }
 }
 
@@ -257,7 +258,14 @@ fn a_tick_with_no_time_calls_no_hook() {
 
     for _ in 0..3 {
         assert!(ticker
-            .tick(&publisher, &adapter, Tick { now_ns: None })
+            .tick(
+                &publisher,
+                &adapter,
+                Tick {
+                    now_ns: None,
+                    late: Duration::ZERO
+                }
+            )
             .is_none());
         clock.advance(Duration::from_millis(10));
     }
@@ -273,8 +281,9 @@ fn a_tick_with_no_time_calls_no_hook() {
             &publisher,
             &adapter,
             Tick {
-                now_ns: Some(now_ns)
-            }
+                now_ns: Some(now_ns),
+                late: Duration::ZERO,
+            },
         )
         .is_none());
     assert_eq!(*seen.lock().expect("uncontended"), vec![now_ns]);

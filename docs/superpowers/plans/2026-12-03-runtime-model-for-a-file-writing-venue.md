@@ -374,10 +374,10 @@ Task 6 lands before task 8. Task 7 lands before task 8. Task 9 needs nothing fro
 
 ### 6. The driver ends a turn and yields
 
-- [ ] `dz-ingress-core/src/driver.rs`: `TURN_BUDGET`, `TURN_PAYLOADS`, a private `YieldOnce`, and the turn accounting in `pump` per Decision 2. The reset on a first-poll `Pending` sits beside `events.drained()` (`driver.rs:584-587`).
-- [ ] `pump`'s first-poll `Pending` branch returns `Pending` to the task once before it awaits `recv`, and resets the turn there (Decision 2).
-- [ ] `Driver`'s doc gains a bullet under "What it decides": a turn, and why.
-- [ ] `dz-ingress-core/tests/driver.rs:62-74` and `dz-ingress-poll/tests/polling.rs:98-108`: `block_on` re-polls while the future woke itself, and still panics on a `Pending` with no wake, so the suites still catch an await on something outside the process.
+- [x] `dz-ingress-core/src/driver.rs`: `TURN_BUDGET`, `TURN_PAYLOADS`, a private `YieldOnce`, and the turn accounting in `pump` per Decision 2. The reset on a first-poll `Pending` sits beside `events.drained()` (`driver.rs:584-587`).
+- [x] `pump`'s first-poll `Pending` branch returns `Pending` to the task once before it awaits `recv`, and resets the turn there (Decision 2).
+- [x] `Driver`'s doc gains a bullet under "What it decides": a turn, and why.
+- [x] `dz-ingress-core/tests/driver.rs:62-74` and `dz-ingress-poll/tests/polling.rs:98-108`: `block_on` re-polls while the future woke itself, and still panics on a `Pending` with no wake, so the suites still catch an await on something outside the process.
 
 **Test:** `an_input_that_stays_ready_ends_its_turn_on_the_clock_and_on_the_count`. Drive `Driver::run` by hand with a waker that counts wakes. (a) A scripted connection of 1,000 ready payloads whose adapter advances the `TestClock` by 200 µs per payload: `run` returns `Pending` with a self-wake after at most 5 payloads each time. (b) The same with a clock that never moves: `Pending` after exactly `TURN_PAYLOADS` payloads each time.
 
@@ -389,9 +389,9 @@ Task 6 lands before task 8. Task 7 lands before task 8. Task 9 needs nothing fro
 
 ### 7. `dz_publisher_tick_lateness_seconds`
 
-- [ ] `dz-publisher-metrics/src/buckets.rs`: `TICK_LATENESS_BUCKETS`, with its reason.
-- [ ] `src/metrics/process.rs`: the histogram, labelled as every process series is, and `observe_tick_lateness(seconds: f64)`.
-- [ ] `src/lib.rs:27-56` and `README.md`: listed as a proposal. `tests/normative_names.rs`: in `PROPOSED_NAMES`.
+- [x] `dz-publisher-metrics/src/buckets.rs`: `TICK_LATENESS_BUCKETS`, with its reason.
+- [x] `src/metrics/process.rs`: the histogram, labelled as every process series is, and `observe_tick_lateness(seconds: f64)`.
+- [x] `src/lib.rs:27-56` and `README.md`: listed as a proposal. `tests/normative_names.rs`: in `PROPOSED_NAMES`.
 
 **Test:** `the_tick_lateness_buckets_bound_the_inline_turn`: `TICK_LATENESS_BUCKETS` holds `0.001` and `0.002` and its top bound is at least `5.0`; `observe_tick_lateness(0.0015)` lands in `le="0.002"` and not in `le="0.001"`.
 
@@ -399,10 +399,10 @@ Task 6 lands before task 8. Task 7 lands before task 8. Task 9 needs nothing fro
 
 ### 8. The inline loop checks the tick between turns
 
-- [ ] `dz-publisher-runtime/src/inline.rs` (new, `pub mod inline` in `lib.rs`): `publish` per Decision 2, with the module note stating the bound. It is generic over the event sink and the driver `Clock`, and takes its ticks from a crate-private `TickSource`, as the design's overview states. `WallTicks` is the live tick implementation. #256 adds a recorded one, so keep the seam narrow and do not read the clock for the tick anywhere but in `WallTicks`.
-- [ ] `run.rs`: `poll_run` and `RunStep`; `poll_first_fatal_run_to_give_up` becomes a loop over `poll_run`. `tick_loop` is deleted. `compose_and_run` selects `inline::publish` against `signalled()`.
-- [ ] `Tick` gains `late: Duration`, which `Ticker::tick` records through `publisher.metrics().process().observe_tick_lateness`.
-- [ ] `threaded.rs`: `publish` keeps `due_ns`, reads `steady_ns` before each `Drain::apply` and runs the tick body first when it is due, keeps the `Sleep` only to wake a quiet loop, and passes the lateness in the `Tick`.
+- [x] `dz-publisher-runtime/src/inline.rs` (new, `pub mod inline` in `lib.rs`): `publish` per Decision 2, with the module note stating the bound. It is generic over the event sink and the driver `Clock`, and takes its ticks from a crate-private `TickSource`, as the design's overview states. `WallTicks` is the live tick implementation. #256 adds a recorded one, so keep the seam narrow and do not read the clock for the tick anywhere but in `WallTicks`.
+- [x] `run.rs`: `poll_run` and `RunStep`; `poll_first_fatal_run_to_give_up` becomes a loop over `poll_run`. `tick_loop` is deleted. `compose_and_run` selects `inline::publish` against `signalled()`.
+- [x] `Tick` gains `late: Duration`, which `Ticker::tick` records through `publisher.metrics().process().observe_tick_lateness`.
+- [x] `threaded.rs`: `publish` keeps `due_ns`, reads `steady_ns` before each `Drain::apply` and runs the tick body first when it is due, keeps the `Sleep` only to wake a quiet loop, and passes the lateness in the `Tick`.
 
 **Test:** `inline.rs`'s tests, `an_input_that_stays_ready_delays_the_tick_by_at_most_one_turn`. A stepped clock (`threaded.rs:983-1010`), two scripted always-ready inputs whose adapter advances the clock 200 µs per payload, 5,000 payloads each, a tick closure that records each start time and its due time. Every recorded lateness is at most `TURN_BUDGET + 200µs`. The two inputs' handed-over counts never differ by more than one turn (`TURN_BUDGET / 200µs + 1` payloads) at any tick.
 
@@ -416,10 +416,10 @@ Third test, in `threaded.rs`, `a_threaded_backlog_delays_the_tick_by_at_most_one
 
 ### 9. Driver policy per `[[source]]` block
 
-- [ ] `dz-ingress-core/src/config.rs`: `PolicyOverrides`, `IngressConfig::policy_with`; `policy` delegates.
-- [ ] `dz-publisher-runtime/src/config.rs`: the five keys on `SourceSection`; `resolve_sources` (`config.rs:1718`) builds each block's `PolicyOverrides` and resolves it against `[ingress]`; `Config::connection_policies` and `Config::policy_for`.
-- [ ] `error.rs`: `StartupError::ConnectionPolicy { name: String, #[source] cause: ConfigError }`, whose message names the block.
-- [ ] `run.rs`: each driver gets `policy_for(input.connection())`; the lockstep line per block. `threaded.rs`: `spawn` takes the policy per input; `threaded::run` passes it; `tests/threaded.rs` updated.
+- [x] `dz-ingress-core/src/config.rs`: `PolicyOverrides`, `IngressConfig::policy_with`; `policy` delegates.
+- [x] `dz-publisher-runtime/src/config.rs`: the five keys on `SourceSection`; `resolve_sources` (`config.rs:1718`) builds each block's `PolicyOverrides` and resolves it against `[ingress]`; `Config::connection_policies` and `Config::policy_for`.
+- [x] `error.rs`: `StartupError::ConnectionPolicy { name: String, #[source] cause: ConfigError }`, whose message names the block.
+- [x] `run.rs`: each driver gets `policy_for(input.connection())`; the lockstep line per block. `threaded.rs`: `spawn` takes the policy per input; `threaded::run` passes it; `tests/threaded.rs` updated.
 
 **Test:** `tests/config_document.rs`, `a_block_overrides_ingress_for_its_own_connection_and_no_other`. `[ingress] idle_timeout = "60s"`, block `a` states nothing, block `b` states `idle_timeout = "15m"` and `connect_timeout = "10s"`: `policy_for(a)` is `[ingress]`'s policy, `policy_for(b)` has 15 min and 10 s and `[ingress]`'s backoff.
 
@@ -429,10 +429,10 @@ Further tests: a document stating the keys once in `[ingress]` and two blocks re
 
 ### 10. Docs for fairness
 
-- [ ] `rust/publisher/README.md`: the bound, both models, and the threaded queue limit.
-- [ ] `run.rs` module note, `MAX_LIVE_HOLD`'s doc, `TURN_BUDGET`'s doc.
-- [ ] `BRINGING-UP-A-FEED.md`: the per-block keys in the guide's section on several upstream connections for one feed, and the polled-input paragraph at `:717-728`.
-- [ ] Close #183 from this PR.
+- [x] `rust/publisher/README.md`: the bound, both models, and the threaded queue limit.
+- [x] `run.rs` module note, `MAX_LIVE_HOLD`'s doc, `TURN_BUDGET`'s doc.
+- [x] `BRINGING-UP-A-FEED.md`: the per-block keys in the guide's section on several upstream connections for one feed, and the polled-input paragraph at `:717-728`.
+- [x] Close #183 from this PR.
 
 **Test:** none of its own. The README's PromQL rule for tick lateness is evaluated against an exposition in the metrics crate's tests, as the other README rules are.
 

@@ -799,6 +799,36 @@ role = "comparison"         # connected, driven, counted — for the race
   a second logon of it on one credential is the copy-paste the rule exists to
   refuse. A venue whose connections need no credential writes none, and several
   blocks with no `credentials` table are not two logons with one credential.
+- **A block may state its own connection policy.** `connect_timeout`,
+  `reconnect_backoff_initial`, `reconnect_backoff_max`, `rate_limit_per_second`
+  and `idle_timeout` may each be written in a `[[source]]` block, in the same
+  syntax and units as `[ingress]`, and override `[ingress]`'s value for that
+  connection alone. A block that states none of them runs `[ingress]`'s policy.
+  Connections differ for the same reason their transports do: a poll connects at
+  once and may answer every few minutes, and a session to a far venue
+  negotiates TLS.
+
+  ```toml
+  [ingress]
+  idle_timeout = "60s"          # every block's, unless the block states its own
+
+  [[source]]
+  name = "catalogue"
+  ingress = "poll"
+  role = "comparison"
+  idle_timeout = "15m"          # this connection's own: it polls every 5 minutes
+  connect_timeout = "10s"
+  ```
+
+  The merged policy is checked per block, and a refusal names the block. A pair
+  can be made wrong by one side alone: `reconnect_backoff_initial = "40s"` in a
+  block under `[ingress]`'s default 30 s maximum is refused. `[ingress]` is not
+  checked alone once there are blocks, since no connection then runs it
+  unmerged: that same 40 s may sit in `[ingress]` when every block states a
+  larger maximum. A block cannot turn
+  off a guard `[ingress]` sets, since TOML has no null: state a long one, or move
+  `idle_timeout` out of `[ingress]` into the blocks that want it.
+  `decode_threads` stays in `[ingress]`, because it sizes one pool.
 - **The transport is named once.** Either `[ingress] kind` for a publisher with
   one source, or `[[source]] ingress` per source. Both is refused: a key read
   only when another is absent is a key an operator cannot reason about. A
@@ -817,18 +847,21 @@ role = "comparison"         # connected, driven, counted — for the race
   catalogue asked a thousand times a second is how a publisher's address gets
   blocked rather than merely being wrong.
 
-  **Keep `poll_interval` well under `[ingress] idle_timeout`.** The driver hands
-  a receive what is left of the idle guard, so a cadence longer than the guard
-  spends that budget and reports idle before the next request is due: the driver
-  ends the connection with `timeout`, reconnects, polls once, and does it again.
-  `poll_interval = "60s"` under `idle_timeout = "30s"` gives one payload per
-  window with `connection_state` flapping and
-  `reconnects_total{reason="timeout"}` climbing, on a document that reads as
-  correct. Nothing refuses it at load — the transport cannot see `[ingress]`,
-  and `[ingress]` does not know a source is polled — so this is the rule that
-  has to be read rather than enforced. An unchanged catalogue is liveness and
-  **does not reset the guard**, which is deliberate, so the guard has to be long
-  enough for a poll that answers.
+  **Keep `poll_interval` well under the `idle_timeout` in force for that
+  block**, which is the block's own when it states one and `[ingress]`'s
+  otherwise. The driver hands a receive what is left of the idle guard, so a
+  cadence longer than the guard spends that budget and reports idle before the
+  next request is due: the driver ends the connection with `timeout`,
+  reconnects, polls once, and does it again. `poll_interval = "60s"` under
+  `idle_timeout = "30s"` gives one payload per window with `connection_state`
+  flapping and `reconnects_total{reason="timeout"}` climbing, on a document that
+  reads as correct. Nothing refuses it at load — the transport cannot see the
+  policy, and the policy does not know an input is polled — so this is the rule
+  that has to be read rather than enforced. An unchanged catalogue is liveness
+  and **does not reset the guard**, which is deliberate, so the guard has to be
+  long enough for a poll that answers. A polled block beside a websocket that
+  wants a short guard states its own longer `idle_timeout`, and the websocket
+  keeps `[ingress]`'s.
 - **A file-tail block states its own path pattern.** A venue whose node writes
   its market data to files it rotates declares one `ingress = "filetail"` block
   per file series, and `dz-ingress-filetail` reads that block's
@@ -861,8 +894,8 @@ role = "comparison"         # connected, driven, counted — for the race
 
   Series the adapter joins are one `primary` and one `upstream-partition` per
   further series: each carries data no other carries, so a fatal error on any
-  of them must end the process. `[ingress] idle_timeout` is one value for the
-  whole document, so set it above the longest quiet spell of the quietest
+  of them must end the process. Set each block's `idle_timeout` (or
+  `[ingress]`'s, which a block inherits) above the longest quiet spell of that
   series, or a quiet series reconnects with `timeout` while it is healthy.
 
   **A late line** is one the writer finished in the old file after opening the

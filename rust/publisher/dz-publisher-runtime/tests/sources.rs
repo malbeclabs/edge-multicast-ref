@@ -474,7 +474,10 @@ fn a_document_with_sources_and_no_ingress_section_resolves() {
     assert_eq!(config.sources.len(), 1);
     assert_eq!(config.sources[0].kind, Kind::Uds);
     // And the defaults are the section's own, not zeros.
-    assert!(config.ingress.connect_timeout > std::time::Duration::ZERO);
+    let policy = config
+        .policy_for(config.sources[0].connection)
+        .expect("the block's");
+    assert!(policy.connect_timeout > std::time::Duration::ZERO);
 }
 
 /// And a document that names a transport in neither place still fails — with

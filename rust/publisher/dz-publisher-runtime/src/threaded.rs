@@ -704,7 +704,8 @@ impl EventSink for Applied<'_> {
 
 /// Start one task per connection on `workers`, and hand back the two halves.
 ///
-/// Each input is paired with whether a fatal error on it ends the process.
+/// Each input is paired with whether a fatal error on it ends the process,
+/// and with the connection policy its driver runs.
 /// Every connection's decoder is built here, once, from the shared adapter,
 /// with one [`ClaimTable`](dz_adapter_core::ClaimTable) shared among them,
 /// and is kept across reconnects. `depth` is [`QUEUE_DEPTH`] in a running
@@ -712,11 +713,10 @@ impl EventSink for Applied<'_> {
 #[allow(clippy::too_many_arguments)]
 pub fn spawn<K, O>(
     workers: &tokio::runtime::Handle,
-    inputs: Vec<(Box<dyn Input>, bool)>,
+    inputs: Vec<(Box<dyn Input>, bool, Policy)>,
     adapter: &SharedThreadedAdapter,
     clock: Arc<K>,
     observer: Arc<O>,
-    policy: Policy,
     metrics: Arc<PublisherMetrics>,
     depth: usize,
 ) -> (Connections, Drain)
@@ -732,7 +732,7 @@ where
     let mut runs = Vec::with_capacity(inputs.len());
     let mut aborts = Vec::with_capacity(inputs.len());
     let mut held = Vec::with_capacity(inputs.len());
-    for (input, ends_the_process) in inputs {
+    for (input, ends_the_process, policy) in inputs {
         let connection = input.connection();
         let outbox = Outbox {
             queue: queue.clone(),
@@ -780,31 +780,38 @@ where
 
 /// The publisher loop: the tick beside the queue, until a tick says to exit.
 ///
-/// `tick` is one tick body and `apply` applies the batch just taken; both are
-/// the caller's, so this is the scheduling and nothing else. The tick goes
-/// first whenever it is due: it runs between batches, and a connection that
-/// stays ready cannot hold it off.
+/// `tick` is one tick body, handed how late it starts, and `apply` applies the
+/// batch just taken; both are the caller's, so this is the scheduling and
+/// nothing else.
+///
+/// **The clock decides the tick, read between batches.** After each batch is
+/// applied and before the next is taken, the loop reads `steady_ns` and runs
+/// the tick body if it is due. So under a backlog the body starts within one
+/// batch of `BATCH` `on_decoded` calls of the moment it is due. The sleep
+/// only wakes a loop with nothing on the queue. Waiting on the sleep alone is
+/// not enough: a tokio `Sleep` reads as ready only once the runtime's time
+/// driver has run, and while `recv` keeps returning batches that waits on
+/// tokio's cooperative budget, which held the tick for dozens of batches.
+///
+/// Between batches, not inside one: every event taken off the queue before
+/// the tick has reached `on_decoded`, as [`Adapter::on_tick`] promises.
 async fn publish(
     drain: &mut Drain,
     clock: &dyn dz_ingress_core::Clock,
-    mut tick: impl FnMut(&mut Drain) -> Option<Exit>,
+    mut tick: impl FnMut(&mut Drain, Duration) -> Option<Exit>,
     mut apply: impl FnMut(&mut Drain),
 ) -> Exit {
+    let tick_ns = u64::try_from(TICK.as_nanos()).unwrap_or(u64::MAX);
+    // When the next tick is due, on the steady clock, so the tick's lateness
+    // is measured from that moment, whichever of the two checks runs it.
+    let mut due_ns = clock.steady_ns().saturating_add(tick_ns);
     let mut tick_due = clock.sleep(TICK);
     let mut open = true;
     loop {
+        let mut slept = false;
         tokio::select! {
             biased;
-            () = &mut tick_due => {
-                if let Some(exit) = tick(drain) {
-                    return exit;
-                }
-                // After the body, as the inline loop sleeps after it. Started
-                // before, a body that takes a whole `TICK` — a tick serving
-                // snapshots — would leave the next one already due, and the
-                // biased select would serve ticks and never the queue.
-                tick_due = clock.sleep(TICK);
-            }
+            () = &mut tick_due => slept = true,
             taken = drain.recv(), if open => {
                 if taken == 0 {
                     // Every connection has ended, and only one whose failure
@@ -815,6 +822,23 @@ async fn publish(
                     apply(drain);
                 }
             }
+        }
+        let now_ns = clock.steady_ns();
+        if now_ns >= due_ns {
+            if let Some(exit) = tick(drain, Duration::from_nanos(now_ns - due_ns)) {
+                return exit;
+            }
+            // After the body, as the inline loop schedules it. Scheduled
+            // before, a body that takes a whole `TICK` (a tick serving
+            // snapshots) would leave the next one already due, and the loop
+            // would serve ticks and never the queue.
+            due_ns = clock.steady_ns().saturating_add(tick_ns);
+            tick_due = clock.sleep(TICK);
+        } else if slept {
+            // The sleep ended before the clock says the tick is due, which a
+            // clock whose sleep and reading disagree can do. A fresh one for
+            // the rest, so the select does not spin on a spent future.
+            tick_due = clock.sleep(Duration::from_nanos(due_ns - now_ns));
         }
     }
 }
@@ -850,11 +874,18 @@ pub(crate) fn run<S: StateStore, K: Clock + Clone + 'static>(
         "threaded input: {} connection(s) decode on {threads} worker thread(s)",
         inputs.len()
     );
-    let inputs: Vec<(Box<dyn Input>, bool)> = inputs
+    let inputs: Vec<(Box<dyn Input>, bool, Policy)> = inputs
         .into_iter()
         .map(|input| {
-            let ends = fatal_ends_the_process(&config.sources, input.connection());
-            (input, ends)
+            let connection = input.connection();
+            let ends = fatal_ends_the_process(&config.sources, connection);
+            (
+                input,
+                ends,
+                config
+                    .policy_for(connection)
+                    .expect("check_sources matched every input to a block"),
+            )
         })
         .collect();
 
@@ -865,7 +896,6 @@ pub(crate) fn run<S: StateStore, K: Clock + Clone + 'static>(
             shared,
             Arc::new(clock.clone()),
             Arc::clone(observer),
-            config.ingress,
             Arc::clone(metrics),
             QUEUE_DEPTH,
         );
@@ -875,7 +905,7 @@ pub(crate) fn run<S: StateStore, K: Clock + Clone + 'static>(
             let publishing = publish(
                 drain,
                 clock,
-                |drain| {
+                |drain, late| {
                     drain.upstream(&mut SharedSink(publisher));
                     let now_ns = publisher.borrow().unix_ns();
                     ticker.tick(
@@ -883,6 +913,7 @@ pub(crate) fn run<S: StateStore, K: Clock + Clone + 'static>(
                         adapter,
                         Tick {
                             now_ns: Some(now_ns),
+                            late,
                         },
                     )
                 },
@@ -1177,7 +1208,7 @@ mod tests {
         let exit = runtime.block_on(publish(
             &mut drain,
             &clock,
-            |_| {
+            |_, _| {
                 ticks += 1;
                 clock.now_ns.fetch_add(tick_ns, Ordering::SeqCst);
                 (ticks == 8).then_some(Exit::Signal)
@@ -1189,5 +1220,80 @@ mod tests {
         ));
         assert!(matches!(exit, Exit::Signal));
         assert_eq!(applied, events, "the queue was starved by the tick");
+    }
+
+    /// A clock whose sleep never ends, and whose time moves only when the
+    /// test moves it.
+    struct NeverWakes {
+        now_ns: Arc<AtomicU64>,
+    }
+
+    impl dz_ingress_core::Clock for NeverWakes {
+        fn wall_ns(&self) -> u64 {
+            self.now_ns.load(Ordering::SeqCst)
+        }
+
+        fn steady_ns(&self) -> u64 {
+            self.now_ns.load(Ordering::SeqCst)
+        }
+
+        fn sleep(&self, _duration: Duration) -> BoxFuture<'_, ()> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[test]
+    fn a_threaded_backlog_delays_the_tick_by_at_most_one_batch() {
+        // A queue that stays full, and an `apply` that takes `STEP_NS` a
+        // batch. The sleep never ends, which is the worst a tokio `Sleep` does
+        // while `recv` keeps returning batches: it reads as ready only once
+        // the time driver runs, and that waits on the cooperative budget. So
+        // every tick here comes from the clock read between batches, and each
+        // starts within one batch of when it was due. `STEP_NS` does not
+        // divide `TICK`, so a tick is late by more than nothing.
+        const STEP_NS: u64 = 300_000;
+        const TICKS: usize = 10;
+        let tick_ns = u64::try_from(TICK.as_nanos()).expect("small");
+        // The batches `TICKS` ticks take, and twice that queued, so the queue
+        // never empties before the last tick.
+        let batches = usize::try_from(tick_ns / STEP_NS + 1).expect("small") * TICKS;
+        let (mut drain, _open) = drain_with(2 * BATCH * batches);
+        let now_ns = Arc::new(AtomicU64::new(0));
+        let clock = NeverWakes {
+            now_ns: Arc::clone(&now_ns),
+        };
+        let mut lateness = Vec::new();
+        let mut applied = 0;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+        let exit = runtime.block_on(publish(
+            &mut drain,
+            &clock,
+            |_, late| {
+                lateness.push(late);
+                (lateness.len() == TICKS).then_some(Exit::Signal)
+            },
+            |drain| {
+                now_ns.fetch_add(STEP_NS, Ordering::SeqCst);
+                applied += 1;
+                // A loop that ticks only on the sleep never ticks here. It
+                // fails on the last queued batch rather than waiting for ever
+                // on a queue that has emptied.
+                assert!(
+                    applied < 2 * batches,
+                    "{applied} batches applied and the tick has not run {TICKS} times"
+                );
+                drain.batch.clear();
+            },
+        ));
+
+        assert!(matches!(exit, Exit::Signal));
+        assert_eq!(lateness.len(), TICKS);
+        let step = Duration::from_nanos(STEP_NS);
+        assert!(
+            lateness.iter().all(|late| *late <= step),
+            "a tick started more than one batch ({step:?}) late under a backlog: {lateness:?}"
+        );
     }
 }

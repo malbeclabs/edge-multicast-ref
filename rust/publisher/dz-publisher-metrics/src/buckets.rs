@@ -28,6 +28,19 @@ pub const REFDATA_LOAD_DURATION_BUCKETS: &[f64] = &[
 /// up — or full batches, which is the loop falling behind its connections.
 pub const INGRESS_BATCH_SIZE_BUCKETS: &[f64] = &[1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
 
+/// Buckets for `dz_publisher_tick_lateness_seconds`.
+///
+/// From a tenth of a millisecond to five seconds. The runtime's driver ends a
+/// turn after a millisecond, so under the inline model the tick starts within
+/// about that of when it was due, and `0.002` is the first bound above that
+/// for an adapter whose payloads are cheap: the share of observations above it
+/// is the starvation signal. `0.010` is one whole tick, and above it a tick
+/// was lost. The top bounds are there so a stall of seconds is a number and
+/// not only `+Inf`.
+pub const TICK_LATENESS_BUCKETS: &[f64] = &[
+    0.000_1, 0.000_25, 0.000_5, 0.001, 0.002, 0.005, 0.010, 0.025, 0.050, 0.100, 0.250, 1.0, 5.0,
+];
+
 /// `Quote`s in a full datagram: the room a datagram has for messages, over one
 /// `Quote`, message header included. Derived from the codec, not stated.
 pub const QUOTES_PER_DATAGRAM: usize = (dz_edge_core::MAX_DATAGRAM_SIZE
