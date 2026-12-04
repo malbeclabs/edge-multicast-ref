@@ -419,7 +419,7 @@ impl Step {
 ///
 /// **The order is a pure function of the object and the declared names**, so
 /// one recording gives the adapter one sequence of calls on every run. The
-/// steps, in order, where `t0` is the first record's stamp:
+/// steps, in order, where `t0` is the first payload's stamp:
 ///
 /// 1. **Opening connects.** A `Connected` at `t0` for
 ///    every connection that starts the window up, in declared order. A
@@ -438,12 +438,14 @@ impl Step {
 ///    orders them as it writes, and that order is then the object's.
 /// 3. **Ticks.** The `Tick` steps come from one
 ///    [`RecordedTicks`], the one definition
-///    of when an offline run ticks. **The grid starts at `t0`**, and every
-///    recorded step's stamp is fed to it in record order. So ticks fall at
+///    of when an offline run ticks. **The grid starts at `t0`**, the first
+///    payload's stamp, which is where the re-lowering's grid starts, so one
+///    object ticks on one grid in both places. Connection steps before the
+///    first payload get no ticks. From the first payload on, every recorded
+///    step's stamp is fed to it in record order. So ticks fall at
 ///    `t0 + k * TICK_INTERVAL`, a tick at exactly a step's stamp comes
 ///    before that step, and a step stamped below the last tick gets none:
-///    ticks never go backwards. When the first record is a message, this is
-///    the re-lowering's grid, which starts at the first message. After the last recorded
+///    ticks never go backwards. After the last recorded
 ///    step, the ticks through the largest stamp plus
 ///    [`RECORDED_TICK_TAIL`] follow, so a
 ///    unit an adapter held at the end of the recording is released. Ticks are
@@ -468,14 +470,20 @@ pub struct Recording {
     recorded: Vec<Step>,
     /// Declared indices of the connections still up after their last record.
     closing: Vec<usize>,
-    /// `t0`: the first record's stamp, whatever its kind. Defined here and
-    /// read everywhere a replay needs a start: the tick grid starts at it,
-    /// the opening connects and the startup listings poll stand at it, and
-    /// [`RecordedClock`] reads it before the first step. Not the smallest
-    /// stamp: in record order a later record can be stamped earlier, and a
-    /// grid started there would tick before the first record for time the
-    /// replay has not reached.
+    /// `t0`: the first payload's stamp. Defined here and read everywhere a
+    /// replay needs a start: the tick grid starts at it, the opening
+    /// connects and the startup listings poll stand at it, and
+    /// [`RecordedClock`] reads it before the first step. The first payload
+    /// and not the first record, because the re-lowering reads payloads only
+    /// and starts its grid at the first one: started at a connection record,
+    /// the two offline runs of one object would tick on two grids. Not the
+    /// smallest stamp: in record order a later record can be stamped
+    /// earlier, and a grid started there would tick for time the replay has
+    /// not reached.
     t0_ns: u64,
+    /// The position in `recorded` of the first payload. The steps before it
+    /// are connection steps, and get no ticks.
+    first_payload: usize,
     smallest_ns: u64,
     last_ns: u64,
 }
@@ -693,6 +701,11 @@ impl Order {
                     None => self.phase = Phase::Recorded(0),
                 },
                 Phase::Recorded(i) => match recording.recorded.get(i) {
+                    Some(step) if i < recording.first_payload => {
+                        // Before the first payload the grid has not started.
+                        self.phase = Phase::Recorded(i + 1);
+                        return Some(*step);
+                    }
                     Some(step) => {
                         // One tick at a time: a tick `up_to` has not yet
                         // yielded is still owed, so asking again for the same
@@ -1049,7 +1062,7 @@ impl Input for RecordingInput {
 /// The clock a replay's drivers read: recorded time.
 ///
 /// `wall_ns` and `steady_ns` are both the largest stamp taken so far, or
-/// `t0`, the first record's stamp, before the first, so `steady_ns` never
+/// `t0`, the first payload's stamp, before the first, so `steady_ns` never
 /// decreases.
 /// `sleep` yields once and returns. So a backoff after a recorded disconnect
 /// costs no wall time, the backoff seed is the same on every run, and
@@ -1391,8 +1404,13 @@ impl<'d> Builder<'d> {
                 largest_ns: self.last_ns,
             });
         }
-        // There is a payload, so there is a record.
-        let t0_ns = self.records[0].at_ns();
+        // There is a payload, checked above.
+        let first_payload = self
+            .records
+            .iter()
+            .position(|step| matches!(step, Step::Payload { .. }))
+            .unwrap_or_default();
+        let t0_ns = self.records[first_payload].at_ns();
         let recorded = self.records;
         let opening = (0..self.declared.len())
             .filter(|&i| self.starts_up[i])
@@ -1411,6 +1429,7 @@ impl<'d> Builder<'d> {
             recorded,
             closing,
             t0_ns,
+            first_payload,
             smallest_ns: self.smallest_ns,
             last_ns: self.last_ns,
         })
@@ -1653,7 +1672,7 @@ mod recording_tests {
                 connection,
                 at_ns: T0 + 105
             }),
-            "the opening connects are at the first record's stamp, in the document's order"
+            "the opening connects are at the first payload's stamp, in the document's order"
         );
         assert_eq!(
             steps[steps.len() - 2..],
@@ -1717,17 +1736,17 @@ mod recording_tests {
         assert_eq!(recording.steps().collect::<Vec<_>>(), expected);
     }
 
-    /// **The tick grid starts at the first record's stamp**, `t0`, and not
+    /// **The tick grid starts at the first payload's stamp**, `t0`, and not
     /// at the smallest one.
     ///
     /// The records are @200, @100, @235. The grid is 210, 220, 230: all three
     /// come before the record @235, none comes before the record @100, which
     /// is stamped earlier than the grid's start, and none before the record
     /// @200. Started at the smallest stamp, the grid would tick 110 to 200
-    /// before the first record, for time the replay has not reached. The
+    /// before the first payload, for time the replay has not reached. The
     /// opening connect stands at `t0` too.
     #[test]
-    fn the_tick_grid_starts_at_the_first_record() {
+    fn the_tick_grid_starts_at_the_first_payload() {
         // Stamps in milliseconds past `T0`, so the grid reads as stated.
         const MS: u64 = 1_000_000;
         let recording = recording(
@@ -1761,6 +1780,51 @@ mod recording_tests {
                 tick(220),
                 tick(230),
                 payload(235, 2),
+            ]
+        );
+    }
+
+    /// **Connection steps before the first payload get no ticks**, and the
+    /// grid starts at the first payload, as the re-lowering's does.
+    ///
+    /// `b` connects @100, before `a`'s first payload @30. The opening connect
+    /// for `a` stands at `t0`, 30; `b`'s connect comes next with no tick
+    /// before it, though its stamp is past 40; the first tick, 40, follows
+    /// the first payload. Started at the first record, the grid would stand
+    /// at 100 and tick on another grid than the re-lowering of this object;
+    /// fed the connect's stamp, it would tick 40 to 100 before any payload.
+    #[test]
+    fn connection_steps_before_the_first_payload_get_no_ticks() {
+        const MS: u64 = 1_000_000;
+        let recording = recording(
+            &["a", "b"],
+            vec![
+                connected("b", T0 + 100 * MS),
+                message("a", T0 + 30 * MS, b"a"),
+                message("b", T0 + 125 * MS, b"b"),
+            ],
+            &[A, B],
+        );
+        let steps: Vec<Step> = recording.steps().take(4).collect();
+        assert_eq!(
+            steps,
+            vec![
+                Step::Connected {
+                    connection: A,
+                    at_ns: T0 + 30 * MS
+                },
+                Step::Connected {
+                    connection: B,
+                    at_ns: T0 + 100 * MS
+                },
+                Step::Payload {
+                    connection: A,
+                    at_ns: T0 + 30 * MS,
+                    payload: 0
+                },
+                Step::Tick {
+                    at_ns: T0 + 40 * MS
+                },
             ]
         );
     }

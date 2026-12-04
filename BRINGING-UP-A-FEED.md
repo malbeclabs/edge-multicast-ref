@@ -394,9 +394,9 @@ and the tick take their turn from one cursor over these steps:
 | Live run | Replay of a recording |
 |---|---|
 | A listings poll before any driver | The same call, unchanged |
-| A listings poll every second of the publisher's clock | A listings poll at the first tick at least a second of recorded time after the last, counting from the startup poll at the first record's stamp |
-| Ticks on a 10 ms wall-clock grid | Wall ticks for 1.5 s while definitions go out, calling no adapter method, then a tick every 10 ms of recorded time, from the first record's stamp, between the records |
-| `on_connected(c)` when `c`'s network answers | `on_connected(c)` for each connection up at the window's start, in document order, at the first record's stamp |
+| A listings poll every second of the publisher's clock | A listings poll at the first tick at least a second of recorded time after the last, counting from the startup poll at the first payload's stamp |
+| Ticks on a 10 ms wall-clock grid | Wall ticks for 1.5 s while definitions go out, calling no adapter method, then a tick every 10 ms of recorded time, from the first payload's stamp, between the records |
+| `on_connected(c)` when `c`'s network answers | `on_connected(c)` for each connection up at the window's start, in document order, at the first payload's stamp |
 | Payloads across connections in wake order | Record order, the order the recorder wrote them, whatever their stamps say |
 | `on_disconnected(c, reason)` and a reconnect | At the recorded `disconnected` and `connected` records |
 | `poll_upstream` every 5 s after a payload | Every 5 s of recorded time |
@@ -406,8 +406,7 @@ and the tick take their turn from one cursor over these steps:
 A tick at exactly a payload's stamp comes before it, and `on_tick` is handed the
 tick's recorded time, so an adapter that closes units by time sees the same
 ticks between the same payloads as the recorder's re-lowering of that object,
-whose grid starts at the first message: the same start whenever the object's
-first record is a message.
+whose grid also starts at the first message.
 Because the listings are polled on recorded time too, a catalogue that arrives
 as a payload is admitted at the next poll, at most a second of recorded time
 later, as it would be live, and payloads before that poll are dropped as they
