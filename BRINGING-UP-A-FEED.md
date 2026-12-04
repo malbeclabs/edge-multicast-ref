@@ -360,19 +360,96 @@ adapter cannot tell the difference, which is the property that makes the
 exercise worth anything: the real config document, the real registry, the real
 adapter, the real lowering, real sockets, real teardown.
 
-Lay recorded payloads out in name order, point `[adapter.replay] path` at them,
-and read the other end with this repository's own Go parser — asserting
-*values*, not datagram counts. Every end-to-end exercise here does exactly
-that, and each one has found bugs that no unit test did.
+`path` names one of two shapes, and what it names decides which:
 
-**A replay drives one connection, however many `[[source]]` blocks the document
-declares.** A fixture directory is one recording and nothing in it says which
-connection a payload arrived on, so one replaying input replaces every enabled
-block and takes the primary's name. Replaying the directory once per block would
-publish every payload as many times as there are enabled blocks, and a race
-between two copies of one recording is not a race. So a replay is a
-single-upstream exercise by construction, and a publisher with several enabled
-blocks has to plan its offline proof around that:
+| `path` names | What replays | Connections |
+|---|---|---|
+| A directory | One payload per file, in name order, stamped by the host clock | One, the primary's |
+| A regular file | An upstream object, the format the recorder writes ([`UPSTREAM-OBJECT-FORMAT.md`](rust/recorder/dz-recorder-upstream/UPSTREAM-OBJECT-FORMAT.md)) | Every connection it holds, under the document's `[[source]]` names |
+
+Either way, read the other end with this repository's own Go parser, asserting
+*values*, not datagram counts. Every end-to-end exercise here does exactly that,
+and each one has found bugs that no unit test did.
+
+#### A recording of several connections
+
+**An upstream object replays every connection it holds**, each under the
+`[[source]]` block of the same name, so an adapter that joins several streams is
+proven offline under the connection names it runs with live. The object's names
+and the document's enabled blocks (or, with no block, the one transport the
+venue built) must be the same set. A name on one side only is a startup error
+naming both sides. A declared connection the object holds no record for is up
+for the whole window and delivers nothing.
+
+The object must be uncompressed. The recorder publishes `.dzus.zst` by default,
+and the runtime does not link `zstd`: decompress with `zstd -d` first. A
+compressed object is refused with that instruction. An object whose stamps span more
+than 24 hours, from the smallest to the largest, is refused too: a replay ticks
+through every 10 ms of its window, and one stamp from an unsynced clock would
+make that window decades long.
+
+**The order is a property of the recording, not of the scheduler.** Every input
+and the tick take their turn from one cursor over these steps:
+
+| Live run | Replay of a recording |
+|---|---|
+| A listings poll before any driver | The same call, unchanged |
+| A listings poll every second of the publisher's clock | A listings poll at the first tick at least a second of recorded time after the last, counting from the startup poll at the first payload's stamp |
+| Ticks on a 10 ms wall-clock grid | Wall ticks for 1.5 s while definitions go out, calling no adapter method, then a tick every 10 ms of recorded time, from the first payload's stamp, between the records |
+| `on_connected(c)` when `c`'s network answers | `on_connected(c)` for each connection up at the window's start, in document order, at the first payload's stamp |
+| Payloads across connections in wake order | Record order, the order the recorder wrote them, whatever their stamps say |
+| `on_disconnected(c, reason)` and a reconnect | At the recorded `disconnected` and `connected` records |
+| `poll_upstream` every 5 s after a payload | Every 5 s of recorded time |
+| A periodic snapshot rotation on the publisher's clock | The same rotation on recorded time, from the first tick that carries it; none on a wall tick |
+| Runs until a guard or a signal | Ticks through one second after the last stamp, closing disconnects in document order, then wall ticks with no hook, no listings poll and no periodic snapshot until the failing exit below |
+
+A tick at exactly a payload's stamp comes before it, and `on_tick` is handed the
+tick's recorded time, so an adapter that closes units by time sees the same
+ticks between the same payloads as the recorder's re-lowering of that object,
+whose grid also starts at the first message. The tail is where they part: the
+replay ticks through one second after its last record, connection records
+included, and the re-lowering through one second after its last payload. A
+recording that ends with a `disconnected` stamped after its last payload, such
+as an idle timeout's, therefore calls `on_tick` for longer at its end.
+Because the listings are polled on recorded time too, a catalogue that arrives
+as a payload is admitted at the next poll, at most a second of recorded time
+later, as it would be live, and payloads before that poll are dropped as they
+would be live. How fast the host runs the replay changes neither.
+
+**The output can still differ from the re-lowering's where an instrument is
+listed inside the window.** The re-lowering polls listings after every payload,
+because the archive does not record the runtime's cadence. So a market-data
+payload less than a second after the catalogue payload that lists its
+instrument is dropped here, as live, and admitted there. The re-lowering
+reports that case as the caveat `InstrumentAdmittedInsideWindow`.
+
+**A threaded venue replays a recording on the inline model.** The order across
+worker threads is the order they reach a queue, which no recording can fix, so
+the venue's inline form runs, and `[ingress] decode_threads` is not used. A
+threaded adapter's `on_payload` must already run the decode and `on_decoded` in
+place, which is what the boundary requires.
+
+**The latency families are meaningless in a replay.** `recv_to_send` and
+`venue_to_recv` compare recorded stamps with the wall clock at send.
+
+**Writing a fixture object** is `dz_recorder_upstream::UpstreamSegmentWriter`:
+declare the connections, then `write_message`, `write_connected` and
+`write_disconnected` in the order things happened. `dz-adapter-uds`'s
+`write_records` example writes one with `--object`.
+
+#### A fixture directory
+
+Lay recorded payloads out in name order and point `[adapter.replay] path` at the
+directory.
+
+**A directory replay drives one connection, however many `[[source]]` blocks
+the document declares.** A fixture directory is one recording and nothing in it
+says which connection a payload arrived on, so one replaying input replaces
+every enabled block and takes the primary's name. Replaying the directory once
+per block would publish every payload as many times as there are enabled
+blocks, and a race between two copies of one recording is not a race. So a
+directory replay is a single-upstream exercise by construction, and a publisher
+with several enabled blocks proves the rest with a recording:
 
 - **Every payload reaches the adapter on the primary's connection**, so nothing
   that turns on *which* connection delivered a payload runs offline — the
@@ -382,17 +459,17 @@ blocks has to plan its offline proof around that:
   arrives, so the discard never runs — or `on_connected` and `on_disconnected`
   for any block but the primary's. The per-`conn` state failure in
   [Several sources for one feed](#several-sources-for-one-feed) is exactly the
-  failure a replay cannot reproduce.
+  failure a directory replay cannot reproduce.
 - **Metric pre-creation reads the input list after the substitution**, so the
   two families labelled by `connection` —
   `dz_publisher_ingress_connection_state` and
   `dz_publisher_ingress_messages_total` — come up with one connection value in a
-  replay run rather than one per enabled block. This is the quiet one: the run
-  publishes and nothing names the narrowing, and a venue checking that every
+  directory replay rather than one per enabled block. This is the quiet one: the
+  run publishes and nothing names the narrowing, and a venue checking that every
   series renders at startup gets a pass covering one connection out of however
-  many it enabled. That check belongs against a live run.
-- **What a replay does settle for several blocks is the document and the
-  composition**: the roles resolve, the venue's `main` builds one `Input` per
+  many it enabled. A recording's run pre-creates every declared name.
+- **What a directory replay does settle for several blocks is the document and
+  the composition**: the roles resolve, the venue's `main` builds one `Input` per
   enabled block, and the enabled set and the built set are held equal — so an
   enabled block the binary does not build is a startup failure offline too. A
   block carrying `enabled = false` is skipped before either set is formed, so it
@@ -400,31 +477,28 @@ blocks has to plan its offline proof around that:
   transports are built and never connected, and a line on stderr names how many
   payloads are being replayed, from where, and under which connection.
 
-For the single upstream source the mechanism was built for, that bounds nothing:
-the recorded bytes drive the whole of `run()` — the config document, the
-registry, the adapter, the lowering, the sockets and the teardown — which is the
-strongest offline proof this runtime offers.
+**A directory replay ticks `on_tick` from the host clock, as a live run does.**
+The replaying input stamps payloads with the time it read them, so an adapter
+that closes units by time can give a different output on each run. Replay a
+recording instead, or re-lower one with the recorder: both tick from the
+recorded receive stamps, a tick at exactly a payload's stamp comes before that
+payload, and ticks continue for one second
+(`dz_adapter_core::RECORDED_TICK_TAIL`) after the last payload.
 
-**A replay ticks `on_tick` from the host clock, as a live run does.** The
-replaying input stamps payloads with the time it read them, so an adapter that
-closes units by time can give a different output on each replay. The
-deterministic offline proof for such an adapter is the recorder's re-lowering,
-which ticks from the recorded receive stamps: a tick at exactly a payload's
-stamp comes before that payload, and ticks continue for one second
-(`dz_adapter_core::RECORDED_TICK_TAIL`) after the last payload, so one recording
-always gives one output.
+#### The exit
 
-**A replay that reaches the end of its recording exits non-zero**, so the exit
-code is not the thing to gate on. The payloads run out, the driver reads that as
-a connection that closed and reconnects, and the second connect is refused —
-a replay that reconnected would fold the same deltas into the book twice. That
-refusal is fatal, the replaying input carries the primary's connection, and the
-first primary to give up ends the process through the consistency guard, which
-is a failing exit code. `rust/publisher/dz-publisher-runtime/examples/replay.sh`
-runs the publisher accordingly. What an offline proof asserts on is what came
-out of the sockets — the records a subscriber decoded, read with this
-repository's own Go parser — together with the line stderr carries per replayed
-payload.
+**A replay that reaches the end of its recording exits non-zero**, either shape,
+so the exit code is not the thing to gate on. The recording runs out, the driver
+reconnects, and the connect is refused, because a replay that reconnected would
+fold the same deltas into the book twice. A recording refuses only once every
+step, every closing disconnect included, has been delivered. That refusal is
+fatal, and the first primary or upstream-partition connection to give up ends
+the process through the consistency guard, which is a failing exit code.
+`rust/publisher/dz-publisher-runtime/examples/replay.sh` runs the publisher
+accordingly, over a directory and over a recording of two connections. What an
+offline proof asserts on is what came out of the sockets (the records a
+subscriber decoded, read with this repository's own Go parser) together with
+the line stderr carries per replayed payload.
 
 ### 5. Configuration
 
@@ -922,11 +996,12 @@ role = "comparison"         # connected, driven, counted — for the race
   `connection`, pre-created at 0 for every declared source, so a second upstream
   that never came up is a series sitting at zero rather than no series at all. A
   name with leading or trailing whitespace is refused rather than trimmed —
-  `"ws"` and `"ws "` would be two series a dashboard cannot tell apart. Under
-  `[adapter.replay]` that pre-creation follows the one replaying input instead,
-  so `connection` takes one value whatever the document declares — a narrower
-  label, not a single series, since `dz_publisher_ingress_messages_total` keeps
-  a child per `message_type` under it: see
+  `"ws"` and `"ws "` would be two series a dashboard cannot tell apart. A
+  replay of a recording pre-creates every declared name, as a live run does.
+  A directory replay follows its one replaying input instead, so `connection`
+  takes one value whatever the document declares — a narrower label, not a
+  single series, since `dz_publisher_ingress_messages_total` keeps a child per
+  `message_type` under it: see
   [Prove it offline before you point it at anything](#4-prove-it-offline-before-you-point-it-at-anything).
 - **One session per source, and per nothing else.** One driver is opened per
   enabled `[[source]]`, so a publisher carrying sixty-two channel instances of
@@ -1011,9 +1086,10 @@ discontinuity — which an adapter that answers discontinuities with a reset tur
 into an `InstrumentReset` and a recovery snapshot on the live wire, from a
 connection that publishes nothing. Migration is one config block and one line in
 the venue's `main` with the adapter untouched, which is exactly why this is
-worth reading first — and an offline run is not what catches it, because a
-replay drives one connection, the `primary`'s, and no other block's
-`on_connected` ever runs. See
+worth reading first. A directory replay does not catch it, because it drives
+one connection, the `primary`'s, and no other block's `on_connected` ever runs.
+A replay of a recording does: every connection connects, flaps and delivers
+where the recording says it did. See
 [Prove it offline before you point it at anything](#4-prove-it-offline-before-you-point-it-at-anything).
 
 ## The recorder

@@ -283,6 +283,8 @@ dependencies = [
  "dz-edge-mbp",
  "dz-edge-tob",
  "dz-publisher-lowering",
+ "dz-recorder-core",
+ "dz-recorder-upstream",
  "thiserror 1.0.69",
 ]
 
@@ -455,6 +457,7 @@ dependencies = [
  "dz-publisher-lowering",
  "dz-publisher-metrics",
  "dz-publisher-refdata",
+ "dz-recorder-upstream",
  "dz-venue-composition",
  "serde",
  "tempfile",
@@ -490,6 +493,7 @@ version = "0.10.0"
 dependencies = [
  "dz-edge-core",
  "dz-recorder-core",
+ "dz-recorder-upstream",
  "pcap-file",
  "serde",
  "serde_json",
@@ -707,6 +711,17 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "dz-recorder-upstream"
+version = "0.10.0"
+dependencies = [
+ "dz-adapter-core",
+ "dz-recorder-core",
+ "serde",
+ "serde_json",
  "thiserror 1.0.69",
 ]
 

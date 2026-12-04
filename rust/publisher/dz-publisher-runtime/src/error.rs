@@ -947,4 +947,16 @@ pub enum StartupError {
         #[source]
         source: dz_ingress_core::IngressError,
     },
+
+    /// The replay recording, an upstream object, cannot be replayed under this
+    /// document.
+    ///
+    /// A startup error for the reason [`Self::Replay`] is: nothing a driver
+    /// retries will change the file.
+    #[error("the replay recording {} cannot be used: {cause}", path.display())]
+    ReplayRecording {
+        path: PathBuf,
+        #[source]
+        cause: crate::replay::ReplayError,
+    },
 }

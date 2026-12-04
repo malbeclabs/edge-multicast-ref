@@ -971,7 +971,9 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// it in at the two call sites that need it — this one and
     /// [`Self::snapshot`] — is what lets the driver keep its borrow.
     ///
-    /// Returns whether the listings were drained.
+    /// Due means [`LISTING_POLL`] has passed on this publisher's monotonic
+    /// clock since the last poll, or none has run yet. Returns whether the
+    /// listings were drained.
     pub fn poll_listings(&mut self, adapter: &mut dyn Adapter) -> bool {
         let now_ns = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
         let due = self
@@ -980,7 +982,20 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         if !due {
             return false;
         }
-        self.last_poll_ns = Some(now_ns);
+        self.poll_listings_now(adapter);
+        true
+    }
+
+    /// Drain the adapter's listings now, whether or not
+    /// [`poll_listings`](Self::poll_listings) would call the poll due.
+    ///
+    /// For a run whose schedule is not this publisher's clock. A replay of a
+    /// recording polls on recorded time, once per [`LISTING_POLL`] of it, so
+    /// which payloads find their instrument admitted is a property of the
+    /// recording. On this clock it would be a property of how fast the host
+    /// ran the replay. The gate's own timer restarts from here too.
+    pub fn poll_listings_now(&mut self, adapter: &mut dyn Adapter) {
+        self.last_poll_ns = Some(dz_publisher_refdata::Clock::monotonic_ns(&self.clock));
         // Through the registry's own `poll`, and not by handing it over as the
         // sink: that is what makes this call one advance of a shard's
         // `Manifest Seq` however many instruments it admitted or withdrew
@@ -997,7 +1012,6 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             self.seeded = true;
         }
         self.send_advanced_manifests(&before);
-        true
     }
 
     /// Each shard's `Manifest Seq`, in shard order.
@@ -1289,7 +1303,25 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         adapter: &dyn Adapter,
     ) -> Option<Result<Snapshot, SnapshotError>> {
         let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
-        let due = self.due_snapshot(now_mono)?;
+        self.periodic_snapshot_at(adapter, now_mono)
+    }
+
+    /// [`periodic_snapshot`](Self::periodic_snapshot), due on `now_ns` rather
+    /// than on this publisher's own clock.
+    ///
+    /// For a replay of a recording, which paces the rotation on recorded time
+    /// so that where each snapshot falls between the payloads is a property
+    /// of the recording and not of the host. The rotation schedules each
+    /// snapshot from the reading it was last handed, so a caller hands it
+    /// readings from one timeline only: this one or the publisher's clock,
+    /// never both. The snapshot itself is still anchored and stamped on this
+    /// publisher's clock, as every datagram it sends is.
+    pub fn periodic_snapshot_at(
+        &mut self,
+        adapter: &dyn Adapter,
+        now_ns: u64,
+    ) -> Option<Result<Snapshot, SnapshotError>> {
+        let due = self.due_snapshot(now_ns)?;
         Some(self.snapshot(adapter, due))
     }
 

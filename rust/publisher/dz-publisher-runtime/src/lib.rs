@@ -166,6 +166,16 @@ pub mod rotation;
 pub mod run;
 pub mod threaded;
 
+/// The integration tests' harness, for a unit test that needs a real
+/// publisher over recorders and drives something crate-private with it, as
+/// the replay tests drive the inline loop. It names this crate by its own
+/// name, hence the `extern crate`.
+#[cfg(test)]
+extern crate self as dz_publisher_runtime;
+#[cfg(test)]
+#[path = "../tests/harness/mod.rs"]
+mod harness;
+
 /// The composition seam, at the paths it has always had here.
 ///
 /// [`AdapterRegistry`], [`AdapterContext`], [`Venue`] and the built-in record

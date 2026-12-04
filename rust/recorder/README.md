@@ -96,7 +96,8 @@ One vantage point cannot tell those apart, which is why a `sequence_gap` row lan
 |---|---|
 | `dz-recorder-core` | The types every other crate speaks: `RecordedDatagram`, `ChannelInstance`, the `Source`/`Sink`/`Observer` traits, `RecorderIdentity`, and the configuration |
 | `dz-recorder-capture` | Live capture as a `Source`: membership, kernel receive timestamps, drop accounting, rejoin, source admission |
-| `dz-recorder-archive` | Two archive shapes: the pcapng writer for datagrams, the [upstream-message object format](dz-recorder-archive/UPSTREAM-OBJECT-FORMAT.md) for a venue's own bytes, and the rotation, compression, hashing, manifest and staging watermark both share. What lands in `completed_dir`, and what is required of whatever moves it, is the [shipper contract](dz-recorder-archive/SHIPPER-CONTRACT.md) |
+| `dz-recorder-archive` | Two archive shapes: the pcapng writer for datagrams, the [upstream-message object format](dz-recorder-upstream/UPSTREAM-OBJECT-FORMAT.md) for a venue's own bytes, and the rotation, compression, hashing, manifest and staging watermark both share. What lands in `completed_dir`, and what is required of whatever moves it, is the [shipper contract](dz-recorder-archive/SHIPPER-CONTRACT.md) |
+| `dz-recorder-upstream` | The [upstream object format](dz-recorder-upstream/UPSTREAM-OBJECT-FORMAT.md): the layout, the writer and the reader, with connection records from version 2. No compression or capture library, so `dz-publisher-runtime` replays an object without linking either; `dz-recorder-archive` re-exports all of it |
 | `dz-recorder-replay` | An archive read back as a `Source`, plus the synthetic publisher the tests are built on |
 | `dz-recorder-loss` | Which sequence values nobody delivered, per channel instance and per era, and whose they are |
 | `dz-recorder-relower` | An archive read back as decoded messages, and re-run against a venue's own mapping: *did the publisher publish what the venue said?* |
@@ -589,7 +590,7 @@ none may.
 **Three tiers, and none of them is a capture.** A capture is a receive path over
 a socket that observes datagrams, counts what the handle dropped and records
 link headers. A venue-side recording is none of the three, so it has its own
-[archive shape](dz-recorder-archive/UPSTREAM-OBJECT-FORMAT.md) — length-delimited
+[archive shape](dz-recorder-upstream/UPSTREAM-OBJECT-FORMAT.md) — length-delimited
 upstream messages, each with the connection that delivered it and a receive
 stamp — compressed, digested and keyed by the archive tier's own code rather
 than a second copy of it, and rotated under the archive tier's own policy: the

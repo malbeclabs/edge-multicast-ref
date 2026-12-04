@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use dz_ingress_filetail::config::MOST_MAX_LINE_BYTES;
 use dz_ingress_filetail::{AtEnd, ConfigError, FileTailConfig, JumpAfter, Start};
 
 /// Parses a table and runs its checks, rendering any refusal as the operator
@@ -30,6 +31,16 @@ fn assert_names(message: &str, words: &[&str]) {
 }
 
 const PATH: &str = r#"path = "/srv/series/hourly/{yyyy}{mm}{dd}/{H}""#;
+
+/// **The most a line may be is 1 GiB**, the bound of the upstream object a
+/// recorder writes each payload into
+/// (`dz_recorder_upstream::MAX_UPSTREAM_MESSAGE_BYTES`). Pinned here and
+/// there, because neither crate depends on the other: raising this one alone
+/// would let a publisher deliver a line its recorder refuses.
+#[test]
+fn the_most_a_line_may_be_is_the_upstream_objects_bound() {
+    assert_eq!(MOST_MAX_LINE_BYTES, 1 << 30);
+}
 
 #[test]
 fn a_table_stating_only_the_path_takes_every_default() {

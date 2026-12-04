@@ -1,10 +1,14 @@
 # The upstream-message object format
 
-The second archive shape this crate writes: a venue's own upstream messages,
+The second archive shape the recorder writes: a venue's own upstream messages,
 length-delimited, as the evidence a venue-side observation is derived from.
 
-This document states the layout. `src/upstream.rs` is the implementation and
-`tests/upstream_format.rs` holds it to what is written here.
+This document states the layout. `src/lib.rs` in this crate is the
+implementation and `tests/upstream_format.rs` holds it to what is written here.
+The layout is in its own crate so that a publisher replaying a recording can
+read one without linking `dz-recorder-archive`'s `zstd` and `pcap-file`.
+Publication, compression and the object's name stay in `dz-recorder-archive`,
+which re-exports everything here under `dz_recorder_archive::upstream`.
 
 ## Why there are two archive shapes
 
@@ -58,8 +62,8 @@ There is no path in the other direction, and that asymmetry is the point.
 
 ## What is not written twice
 
-Four questions have one answer each in this crate, and this format asks none of
-them again:
+Four questions have one answer each in `dz-recorder-archive`, and this format
+asks none of them again:
 
 | Question | Where it is answered |
 |---|---|
@@ -85,7 +89,7 @@ Written once, when the segment is opened.
 | Offset | Width | Field |
 |---|---|---|
 | 0 | 8 | Magic, `DZUPSTRM` |
-| 8 | 2 | Format version (`u16`), currently `1` |
+| 8 | 2 | Format version (`u16`), currently `2`. Readers read `1` and `2` |
 | 10 | 2 | Connection count (`u16`), at most 256 |
 
 Then, for each connection, in the order records index them:
@@ -140,14 +144,58 @@ the two archives then returns the rows of one of them and says nothing.
 
 ### A record
 
-Repeated, one per upstream message, in the order the transport yielded them.
+Repeated, in the order things happened: one per upstream message, in the order
+the transport yielded them, and, from version 2, one each time a connection came
+up or ended.
 
 | Width | Field |
 |---|---|
+| 1 | Record kind (`u8`): `0` message, `1` connected, `2` disconnected |
 | 2 | Connection index (`u16`) into the header's table |
 | 8 | Receive stamp, nanoseconds since the Unix epoch (`u64`) |
-| 4 | Message length in bytes (`u32`), at most 8,388,608 |
-| *n* | The message, verbatim |
+| then, for kind `0` | 4: message length in bytes (`u32`), at most 1,073,741,824; *n*: the message, verbatim |
+| then, for kind `1` | nothing |
+| then, for kind `2` | 1: reason (`u8`), the position in `DisconnectReason::ALL` |
+
+The reason codes:
+
+| Byte | Reason |
+|---|---|
+| `0` | `timeout` |
+| `1` | `remote_close` |
+| `2` | `rate_limit` |
+| `3` | `auth_expired` |
+
+A version 1 record has no kind byte. It is always a message: the connection
+index, the stamp, the length and the bytes, as in kind `0` above, except that
+the length is at most 8,388,608.
+
+**Version 2 exists so a replay can reproduce a connection that closes and
+reopens mid-window.** Version 1 cannot state one. A silent gap is not the same
+thing: a quiet connection and a closed one are different adapter calls, and
+inferring a disconnect from a gap is a guess in the evidence. A sidecar file of
+connection events was rejected for the same reason the header table exists: two
+files that must agree about one window will someday disagree.
+
+**A version 1 object reads as every connection up for the whole window.** It
+states no connection record, so a reader yields its messages and nothing else.
+
+**A connection record's stamp is the driver's wall clock** when it saw the
+connect complete or the connection end, which is the clock a payload's receive
+stamp falls back to when the transport has no stamp of its own.
+
+**A connection record is not a message.** The writer's message count and its
+first and last stamps, which the manifest states, count messages only.
+`next_message` skips connection records, so a derivation that never calls
+`on_connected` reads a version 2 object as it read version 1; `next_record`
+yields every record.
+
+**An unknown kind or reason byte is a refusal**, naming the object. The kind
+decides the record's length, so a reader that skipped a kind it did not know
+would read the next record header out of the middle of it. A reason added to
+`DisconnectReason::ALL` is a new byte, and a reader built before it refuses
+the record rather than telling an adapter a connection ended for another
+reason.
 
 **Order is receive order, and the writer is where that is fixed.** An adapter
 keeps a book, so an object replayed out of order re-derives a different book and
@@ -162,11 +210,15 @@ is most likely to lose: a reader that read a zero length as *no more records*
 would end the object at the first empty keep-alive a venue sends, and report
 every message after it as never having arrived.
 
-**The length is bounded at 8 MiB.** The prefix is read out of a file that may be
-damaged, and an unbounded length is an allocation that a half-written segment
-gets to choose. Eight mebibytes is above the largest thing a venue's own
-transport delivers in one piece — a full book response over a polled transport
-is the big case, and it is measured in hundreds of kilobytes.
+**The length is bounded at 1 GiB in version 2, and at 8 MiB in version 1.**
+The prefix is read out of a file that may be damaged, and an unbounded length is
+an allocation that a half-written segment gets to choose. The reader grows its
+buffer as the body arrives, so a damaged prefix over a short body costs only what
+the body holds. Version 2's bound is the most a file-tail line may be
+(`dz-ingress-filetail`'s `MOST_MAX_LINE_BYTES`): a line is one payload, and a
+bound below it would let a recorder refuse a payload the publisher it records
+delivered. A version 1 writer refused anything over 8 MiB, so a version 1 record
+stating more is refused on read as damage.
 
 ### The end of an object
 
@@ -180,8 +232,8 @@ would describe a venue that went quiet at the instant the segment was cut. A
 silent stop and a genuine outage produce the same rows, so the reader has to be
 the thing that can tell them apart.
 
-The refusal states which of the two places the object was cut in — a record
-header or a message body — how many whole messages had been read, and how many
+The refusal states which place the object was cut in (a record header, a
+message body or a connection record), how many whole messages had been read, and how many
 bytes were wanted against how many were there. A reader that has refused stays
 refused: a caller looping until it gets a clean end must not be able to walk
 past a truncation by asking again, because the next call would be reading a
@@ -255,6 +307,10 @@ while let Some(message) = reader.next_message()? {
     // message.connection, message.recv_ts_kind, message.recv_ts_ns, message.bytes
 }
 ```
+
+A reader that needs the connection records too calls `next_record`, which
+yields `UpstreamRecord::Message`, `Connected` and `Disconnected` in object
+order.
 
 `open_sealed` is the archive tier's own — the same module that wrote the suffix —
 so the two archive shapes cannot come to disagree about what `.zst` means. Handed

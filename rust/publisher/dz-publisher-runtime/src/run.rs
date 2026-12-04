@@ -74,6 +74,7 @@ use crate::guard::Exit;
 use crate::observer::MetricsObserver;
 use crate::pipeline::{FeedPipeline, Port, Ports, RouteSink};
 use crate::publisher::{Feeds, Publisher, ShardFeeds, SnapshotError};
+use crate::replay::{RecordedClock, RecordedTickSource, Recording, ReplayInput};
 use crate::{AdapterContext, AdapterRegistry};
 
 /// How often the tick body runs.
@@ -478,39 +479,46 @@ fn compose_and_run(
     // the difference, which is the property that makes the exercise worth
     // anything; the transport the venue built is never connected — it is held,
     // unused, for the length of the run — and a line says so rather than
-    // leaving an operator to wonder why nothing connected.
-    //
-    // **One replaying input replaces every source**, named after the primary. A
-    // fixture directory is one recording, so replaying it once per source would
-    // publish every payload as many times as there are sources — and a race
-    // between two copies of one recording is not a race. Replaying the primary
-    // is the run the offline comparison is defined against.
-    let inputs: Vec<Box<dyn Input>> = match &config.adapter.replay {
-        replay if replay.enabled => {
-            let path = replay
+    // leaving an operator to wonder why nothing connected. What the path names
+    // decides the shape: see `replay_plan`.
+    let plan = replay_plan(&config, &venue)?;
+    match &plan {
+        Some(ReplayPlan::Directory(replaying)) => eprintln!(
+            "replaying {} payloads as `{}` from {}: {}",
+            replaying.remaining(),
+            replaying.connection(),
+            config
+                .adapter
+                .replay
                 .path
                 .as_deref()
-                .ok_or(StartupError::ReplayWithoutPath)?;
-            let connection = primary_connection(&config, &venue);
-            let replaying = crate::ReplayInput::open(connection, path)
-                .map_err(|source| StartupError::Replay { source })?;
-            eprintln!(
-                "replaying {} payloads as `{connection}` from {}: {}",
-                replaying.remaining(),
-                path.display(),
-                replaying.names().join(", ")
-            );
-            vec![Box::new(replaying)]
+                .unwrap_or_else(|| std::path::Path::new(""))
+                .display(),
+            replaying.names().join(", ")
+        ),
+        Some(ReplayPlan::Recording(recording)) => {
+            eprintln!("{}", recording_line(&config, recording));
+            if let (Some(_), Some(threads)) = (&venue.threaded, config.decode_threads) {
+                eprintln!(
+                    "dz-publisher-runtime: the recording is replayed on the inline model, so \
+                         `[ingress] decode_threads = {threads}` is not used"
+                );
+            }
         }
-        _ => venue.sources,
-    };
+        None => {}
+    }
+    // `threaded` is `Some` exactly when the run uses the threaded input model,
+    // and every choice below reads it. `venue.adapter` is then a handle on the
+    // same object, so the tick, the listings and the snapshots below reach it
+    // exactly as they reach an inline adapter.
+    let Driven {
+        inputs,
+        recorded,
+        threaded,
+    } = driven(plan, venue.sources, venue.threaded);
     // Taken before the adapter is, because both are fields of the same value
     // and the adapter is about to be moved out of it.
     let venue_collectors = venue.collectors;
-    // `Some` picks the threaded input model. `venue.adapter` is then a handle on
-    // the same object, so the tick, the listings and the snapshots below reach
-    // it exactly as they reach an inline adapter.
-    let threaded = venue.threaded;
     let adapter = Arc::new(Mutex::new(venue.adapter));
     let message_types = {
         let held = adapter.lock().unwrap_or_else(|held| held.into_inner());
@@ -521,12 +529,13 @@ fn compose_and_run(
     // came up is the case the alert exists for, and a series that appeared on
     // first success would not carry it.
     //
-    // **The list this reads is the substituted one**, so a replay run
+    // **The list this reads is the substituted one**, so a directory replay
     // pre-creates one `connection` value and not one per declared `[[source]]`
     // — every family labelled by `connection` comes up as narrow as the run is.
     // That is the one consequence of the substitution above a venue is likely
     // to plan against without noticing, so `BRINGING-UP-A-FEED.md` states it
-    // beside the offline proof.
+    // beside the offline proof. A recording's inputs carry every declared
+    // name, so its run pre-creates what a live run does.
     let connections: Vec<&'static str> = inputs
         .iter()
         .map(|input| input.connection().as_str())
@@ -600,6 +609,7 @@ fn compose_and_run(
     // The threaded loop sends what it packed at the end of every batch, so its
     // top-of-book packs as depth does; an inline venue keeps one datagram per
     // message. Fixed here, from the venue's variant, before anything is sent.
+    // A recording replays on the inline model, so it keeps the inline rule.
     if threaded.is_some() {
         publisher.borrow_mut().send_live_per_batch();
     }
@@ -696,12 +706,33 @@ fn compose_and_run(
                 )
             })
             .collect();
-        runtime.block_on(async {
-            tokio::select! {
-                exit = crate::inline::publish(&publisher, &adapter, inputs, &clock, &*observer) => exit,
-                () = signalled() => Exit::Signal,
+        match recorded {
+            // The same loop, on recorded time: the drivers read the recording's
+            // clock and the ticks come from its cursor. See `crate::replay`.
+            Some((recorded_clock, mut ticks)) => {
+                let mut ticker = Ticker::new();
+                runtime.block_on(async {
+                    tokio::select! {
+                        exit = crate::inline::publish_with(
+                            &adapter,
+                            inputs,
+                            || SharedSink(&publisher),
+                            &recorded_clock,
+                            &*observer,
+                            &mut ticks,
+                            |tick| ticker.tick(&publisher, &adapter, tick),
+                        ) => exit,
+                        () = signalled() => Exit::Signal,
+                    }
+                })
             }
-        })
+            None => runtime.block_on(async {
+                tokio::select! {
+                    exit = crate::inline::publish(&publisher, &adapter, inputs, &clock, &*observer) => exit,
+                    () = signalled() => Exit::Signal,
+                }
+            }),
+        }
     };
 
     // The drivers are dropped, so nothing more arrives from upstream: the first
@@ -773,6 +804,147 @@ pub fn check_sources(config: &Config, venue: &crate::Venue) -> Result<(), Startu
         });
     }
     Ok(())
+}
+
+/// A recording's clock and ticks, which its run hands the inline loop in place
+/// of the live ones.
+type RecordedTime = (RecordedClock, RecordedTickSource);
+
+/// What an `[adapter.replay]` run replays: a fixture directory, or an upstream
+/// object.
+pub(crate) enum ReplayPlan {
+    /// A directory: one recording, under the primary's connection, exactly as
+    /// before a recording could be replayed.
+    Directory(ReplayInput),
+    /// A regular file: an upstream object, every connection under the
+    /// document's own names.
+    Recording(Recording),
+}
+
+/// The replay `[adapter.replay]` asks for, or `None` when it is off.
+///
+/// **What `path` names decides.** A directory is today's replay, unchanged:
+/// one [`ReplayInput`] named after the primary replaces every input. Anything
+/// else is read as an upstream object, checked against the declared
+/// connections: the enabled `[[source]]` blocks' names, in document order, or
+/// for a document with none, the one transport the venue built.
+/// [`check_sources`] has already held that set equal to the venue's own
+/// inputs, so these are the `ConnectionId`s a live run uses. A path that is
+/// missing or unreadable is the `std::io::Error` from reading it.
+///
+/// # Errors
+///
+/// [`StartupError::ReplayWithoutPath`], [`StartupError::Replay`] for a
+/// directory, and [`StartupError::ReplayRecording`] for an object.
+pub(crate) fn replay_plan(
+    config: &Config,
+    venue: &crate::Venue,
+) -> Result<Option<ReplayPlan>, StartupError> {
+    let replay = &config.adapter.replay;
+    if !replay.enabled {
+        return Ok(None);
+    }
+    let path = replay
+        .path
+        .as_deref()
+        .ok_or(StartupError::ReplayWithoutPath)?;
+    if path.is_dir() {
+        let connection = primary_connection(config, venue);
+        let replaying = crate::ReplayInput::open(connection, path)
+            .map_err(|cause| StartupError::Replay { source: cause })?;
+        return Ok(Some(ReplayPlan::Directory(replaying)));
+    }
+    let declared: Vec<ConnectionId> = if config.sources.is_empty() {
+        venue
+            .sources
+            .iter()
+            .map(|input| input.connection())
+            .collect()
+    } else {
+        config
+            .sources
+            .iter()
+            .map(|block| block.connection)
+            .collect()
+    };
+    let recording =
+        Recording::open(path, &declared).map_err(|cause| StartupError::ReplayRecording {
+            path: path.to_path_buf(),
+            cause,
+        })?;
+    Ok(Some(ReplayPlan::Recording(recording)))
+}
+
+/// The line a recording's run starts with: the object, each connection with
+/// its payload count, and the window.
+fn recording_line(config: &Config, recording: &Recording) -> String {
+    let (first_ns, last_ns) = recording.window();
+    let connections: Vec<String> = recording
+        .connections()
+        .iter()
+        .map(|&connection| {
+            format!(
+                "`{connection}` ({} payloads)",
+                recording.payload_count(connection).unwrap_or(0)
+            )
+        })
+        .collect();
+    format!(
+        "replaying the recording {} on the inline model: {}; window {first_ns}..{last_ns}",
+        config
+            .adapter
+            .replay
+            .path
+            .as_deref()
+            .unwrap_or_else(|| std::path::Path::new(""))
+            .display(),
+        connections.join(", ")
+    )
+}
+
+/// What a run drives: its inputs, the recorded time a recording brings, and
+/// the threaded half of the venue when it runs on the threaded model.
+struct Driven<T> {
+    inputs: Vec<Box<dyn Input>>,
+    recorded: Option<RecordedTime>,
+    threaded: Option<T>,
+}
+
+/// The inputs the replay plan substitutes for the venue's own, and the model
+/// they run on.
+///
+/// **A recording never runs threaded**: the order across worker threads is
+/// the order they reach a queue, which no recording can fix. So its arm drops
+/// the threaded half, and the run reads only what this returns: there is no
+/// second value for the loop's branch to disagree with.
+fn driven<T>(
+    plan: Option<ReplayPlan>,
+    sources: Vec<Box<dyn Input>>,
+    threaded: Option<T>,
+) -> Driven<T> {
+    match plan {
+        Some(ReplayPlan::Directory(replaying)) => Driven {
+            inputs: vec![Box::new(replaying)],
+            recorded: None,
+            threaded,
+        },
+        Some(ReplayPlan::Recording(recording)) => {
+            let (inputs, clock, ticks) = recording.into_parts();
+            Driven {
+                inputs: inputs
+                    .into_iter()
+                    .map(|input| Box::new(input) as Box<dyn Input>)
+                    .collect(),
+                recorded: Some((clock, ticks)),
+                threaded: None,
+            }
+        }
+        None => Driven {
+            inputs: sources,
+            recorded: None,
+            threaded,
+        },
+    }
 }
 
 /// The connection a replay run publishes under.
@@ -1347,6 +1519,53 @@ pub struct Tick {
     /// How long after the tick was due the body starts. Recorded as
     /// `dz_publisher_tick_lateness_seconds`.
     pub late: Duration,
+    /// Whether the body polls the adapter's listings.
+    pub listings: Listings,
+    /// Which clock the body's periodic snapshot rotation reads.
+    pub snapshots: Snapshots,
+}
+
+/// How a tick body polls the adapter's listings.
+///
+/// The poll decides which instruments are admitted, so which payloads emit
+/// and which are dropped. Whoever decides when ticks fall decides this too:
+/// live, the publisher's own clock; in a replay of a recording, recorded time,
+/// so that what is admitted is a property of the recording and not of how
+/// fast the host ran it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Listings {
+    /// When [`Publisher::poll_listings`] calls the poll due: once per
+    /// [`LISTING_POLL`](crate::LISTING_POLL) of the publisher's own clock.
+    /// The live rule, and the inline loop's live ticks'.
+    Gate,
+    /// Now, with [`Publisher::poll_listings_now`], whatever the publisher's
+    /// clock says.
+    Now,
+    /// Not at all: the adapter's `poll_listings` is not called on this tick.
+    Skip,
+}
+
+/// Which clock a tick body's periodic snapshot rotation reads.
+///
+/// The rotation calls [`Adapter::snapshot`], and when it falls decides which
+/// payloads a snapshot comes between. Live, that is the publisher's own clock.
+/// In a replay of a recording it is recorded time, for the reason
+/// [`Listings`] is: on the publisher's clock, where the snapshots fell would be
+/// a property of how fast the host ran the replay.
+///
+/// The recovery snapshots a reset obliged are not paced by a clock at all.
+/// They are taken on whichever tick follows the reset, whatever this says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Snapshots {
+    /// Due on [`Publisher::periodic_snapshot`]'s reading of the publisher's
+    /// own monotonic clock. The live rule, and the inline loop's live ticks'.
+    Clock,
+    /// Due on this reading instead, in nanoseconds: a replay's recorded time.
+    /// Every reading the rotation is handed must come from one timeline, as
+    /// it schedules each snapshot from the last.
+    At(u64),
+    /// Not at all: the rotation is neither read nor advanced on this tick.
+    Skip,
 }
 
 /// One tick body, and what it remembers between ticks.
@@ -1421,7 +1640,16 @@ impl Ticker {
                 .observe_tick_lateness(tick.late.as_secs_f64());
             {
                 let mut held = adapter.lock().unwrap_or_else(|held| held.into_inner());
-                publisher.poll_listings(&mut **held);
+                // Live, on the publisher's own gate. A replay of a recording
+                // states `Now` or `Skip` from recorded time instead: see
+                // `Listings`.
+                match tick.listings {
+                    Listings::Gate => {
+                        publisher.poll_listings(&mut **held);
+                    }
+                    Listings::Now => publisher.poll_listings_now(&mut **held),
+                    Listings::Skip => {}
+                }
                 // A shard name the venue offered that this document has no
                 // channel for. Named here rather than left to the exit report,
                 // because the instruments under it are being declined *now* and
@@ -1504,7 +1732,16 @@ impl Ticker {
                 // A refusal is reported and the rotation has already stepped
                 // past the instrument, so a book that has not bootstrapped
                 // costs one slot of one lap rather than the rotation.
-                if let Some(Err(error)) = publisher.periodic_snapshot(&**held) {
+                //
+                // Live, on the publisher's own clock. A replay of a recording
+                // states recorded time, or skips the rotation on a tick the
+                // host timed: see `Snapshots`.
+                let periodic = match tick.snapshots {
+                    Snapshots::Clock => publisher.periodic_snapshot(&**held),
+                    Snapshots::At(now_ns) => publisher.periodic_snapshot_at(&**held, now_ns),
+                    Snapshots::Skip => None,
+                };
+                if let Some(Err(error)) = periodic {
                     report_snapshot_refusal("a periodic", &error, &publisher);
                 }
             }
@@ -3066,6 +3303,220 @@ mod tests {
             "{error}"
         );
         assert!(error.to_string().contains("decode_threads"), "{error}");
+    }
+
+    /// The document [`document`] states, with three `[[source]]` blocks in the
+    /// order `book`, `trades`, `catalogue`, and `[adapter.replay]` on `path`.
+    fn three_connections_replaying(state_dir: &std::path::Path, path: &std::path::Path) -> Config {
+        let text = document(state_dir).replace("[ingress]\nkind = \"uds\"\n", "[ingress]\n")
+            + &format!(
+                "\n[adapter.replay]\nenabled = true\npath = \"{}\"\n\n\
+                 [[source]]\nname = \"book\"\ningress = \"uds\"\nrole = \"primary\"\n\n\
+                 [[source]]\nname = \"trades\"\ningress = \"uds\"\nrole = \"upstream-partition\"\n\n\
+                 [[source]]\nname = \"catalogue\"\ningress = \"uds\"\nrole = \"upstream-partition\"\n",
+                path.display()
+            );
+        crate::config::Document::parse(&text)
+            .expect("the document is valid")
+            .resolve()
+            .expect("and it resolves")
+    }
+
+    /// A transport that is only a name: `replay_plan` reads the venue's
+    /// inputs for their names and never connects one.
+    struct NameOnly(ConnectionId);
+
+    impl Input for NameOnly {
+        fn connection(&self) -> ConnectionId {
+            self.0
+        }
+
+        fn connect(
+            &mut self,
+            _timeout: Duration,
+        ) -> dz_ingress_core::BoxFuture<'_, Result<(), dz_ingress_core::IngressError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn send<'a>(
+            &'a mut self,
+            _message: dz_ingress_core::UpstreamMessage<'a>,
+        ) -> dz_ingress_core::BoxFuture<'a, Result<(), dz_ingress_core::IngressError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn recv<'a>(
+            &'a mut self,
+            _budget: Option<Duration>,
+        ) -> dz_ingress_core::BoxFuture<
+            'a,
+            Result<dz_ingress_core::Received<'a>, dz_ingress_core::IngressError>,
+        > {
+            Box::pin(async { Err(dz_ingress_core::IngressError::fatal("never connected")) })
+        }
+
+        fn shutdown(&mut self) -> dz_ingress_core::BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    struct Silent;
+
+    impl Adapter for Silent {
+        fn message_types(&self) -> &[&'static str] {
+            &["quote"]
+        }
+
+        fn poll_listings(&mut self, _out: &mut dyn dz_adapter_core::ListingSink) {}
+
+        fn on_payload(
+            &mut self,
+            _payload: &dz_adapter_core::Payload<'_>,
+            _out: &mut dyn dz_adapter_core::EventSink,
+        ) -> Result<(), dz_adapter_core::ParseError> {
+            Ok(())
+        }
+    }
+
+    fn three_transports() -> crate::Venue {
+        crate::Venue::new(
+            Box::new(Silent),
+            ["book", "trades", "catalogue"]
+                .into_iter()
+                .map(|name| Box::new(NameOnly(ConnectionId::new(name))) as Box<dyn Input>)
+                .collect(),
+        )
+    }
+
+    /// An upstream object whose header declares `names`, one message per name,
+    /// each the name's own bytes, written in header order.
+    fn object(dir: &std::path::Path, names: &[&str]) -> PathBuf {
+        use dz_recorder_upstream::{RecvTsKindLabel, UpstreamConnection, UpstreamSegmentWriter};
+        let header: Vec<UpstreamConnection> = names
+            .iter()
+            .map(|name| UpstreamConnection {
+                name: (*name).to_owned(),
+                recv_ts_kind: RecvTsKindLabel::KernelSoftware,
+            })
+            .collect();
+        let mut writer = UpstreamSegmentWriter::open(Vec::new(), &header).expect("a header");
+        for (index, name) in names.iter().enumerate() {
+            let index = u16::try_from(index).expect("few");
+            writer
+                .write_message(
+                    index,
+                    1_700_000_000_000_000_000 + u64::from(index),
+                    name.as_bytes(),
+                )
+                .expect("a message");
+        }
+        let path = dir.join("window.dzus");
+        std::fs::write(&path, writer.finish().expect("flushed")).expect("written");
+        path
+    }
+
+    /// **A recording is replayed under the document's names**, in the
+    /// document's order, whatever order the object's header lists them in.
+    /// Each name gets its own records: `book`'s first payload is `book`'s first
+    /// record, not the first record of the header's first entry.
+    #[test]
+    fn a_recording_is_replayed_under_the_documents_names() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = object(dir.path(), &["catalogue", "book", "trades"]);
+        let config = three_connections_replaying(&state_dir_that_cannot_be_created("plan"), &path);
+        let Some(ReplayPlan::Recording(recording)) =
+            replay_plan(&config, &three_transports()).expect("the object replays")
+        else {
+            panic!("a regular file is a recording");
+        };
+
+        for name in ["book", "trades", "catalogue"] {
+            let first = recording
+                .steps()
+                .find_map(|step| match step {
+                    crate::replay::Step::Payload {
+                        connection,
+                        payload,
+                        ..
+                    } if connection.as_str() == name => Some(recording.payload(payload).to_vec()),
+                    _ => None,
+                })
+                .expect("a payload");
+            assert_eq!(first, name.as_bytes(), "`{name}` replays another's records");
+        }
+        let (inputs, _, _) = recording.into_parts();
+        assert_eq!(
+            inputs
+                .iter()
+                .map(|input| input.connection().as_str())
+                .collect::<Vec<_>>(),
+            ["book", "trades", "catalogue"]
+        );
+    }
+
+    /// A directory is today's replay: one input, named after the primary.
+    #[test]
+    fn a_replay_directory_is_one_input_named_after_the_primary() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        std::fs::write(dir.path().join("1.json"), b"{}").expect("a payload");
+        let config =
+            three_connections_replaying(&state_dir_that_cannot_be_created("dir"), dir.path());
+        match replay_plan(&config, &three_transports()).expect("the directory replays") {
+            Some(ReplayPlan::Directory(input)) => assert_eq!(input.connection().as_str(), "book"),
+            _ => panic!("a directory is the directory replay"),
+        }
+    }
+
+    /// A name in the object's header that the document does not declare is
+    /// refused at startup, naming both sides.
+    #[test]
+    fn a_recorded_name_the_document_does_not_declare_is_refused() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = object(dir.path(), &["catalogue", "book", "fills"]);
+        let config = three_connections_replaying(&state_dir_that_cannot_be_created("names"), &path);
+        let error = match replay_plan(&config, &three_transports()) {
+            Err(error) => error,
+            Ok(_) => panic!("an undeclared name was accepted"),
+        };
+        match &error {
+            StartupError::ReplayRecording {
+                cause: crate::replay::ReplayError::ConnectionsDisagree { recorded, declared },
+                ..
+            } => {
+                assert_eq!(recorded, "book, catalogue, fills");
+                assert_eq!(declared, "book, catalogue, trades");
+            }
+            other => panic!("{other}"),
+        }
+        assert!(error.to_string().contains("window.dzus"), "{error}");
+    }
+
+    /// A threaded venue replays a recording on the inline model, and a
+    /// directory or a live run on its own. `driven` is what the run reads its
+    /// model from, so this is the run's own choice and not a copy of it.
+    #[test]
+    fn a_threaded_venue_under_a_recording_takes_the_inline_branch() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = object(dir.path(), &["catalogue", "book", "trades"]);
+        let config = three_connections_replaying(&state_dir_that_cannot_be_created("model"), &path);
+        let plan = replay_plan(&config, &three_transports()).expect("the object replays");
+        assert!(matches!(plan, Some(ReplayPlan::Recording(_))));
+        let run = driven(plan, Vec::new(), Some("threaded"));
+        assert!(run.threaded.is_none(), "a recording ran on worker threads");
+        assert!(run.recorded.is_some());
+        assert_eq!(run.inputs.len(), 3);
+
+        let live = driven(None, Vec::new(), Some("threaded"));
+        assert_eq!(live.threaded, Some("threaded"));
+        assert!(live.recorded.is_none());
+
+        std::fs::write(dir.path().join("1.json"), b"{}").expect("a payload");
+        let config =
+            three_connections_replaying(&state_dir_that_cannot_be_created("model"), dir.path());
+        let plan = replay_plan(&config, &three_transports()).expect("the directory replays");
+        let directory = driven(plan, Vec::new(), Some("threaded"));
+        assert_eq!(directory.threaded, Some("threaded"));
+        assert!(directory.recorded.is_none());
     }
 
     #[test]

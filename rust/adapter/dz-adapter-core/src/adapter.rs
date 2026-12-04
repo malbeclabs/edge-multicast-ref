@@ -369,8 +369,10 @@ pub trait Adapter: Send {
     /// output. A tick at exactly a payload's stamp comes before that payload,
     /// and ticks continue for [`RECORDED_TICK_TAIL`](crate::RECORDED_TICK_TAIL)
     /// past the last payload, so a unit held at the end is released. An
-    /// `[adapter.replay]` run does not do this yet: it ticks from the host
-    /// clock, as a live run does.
+    /// `[adapter.replay]` run of a recording ticks from its stamps too, from
+    /// the first payload's, with its tail running past the last record,
+    /// connection records included. A directory replay, whose files carry no
+    /// stamps, ticks from the host clock, as a live run does.
     ///
     /// An offline run does not reproduce the live one tick for tick: live, a
     /// tick can fall between a payload's receipt and its read. **An adapter

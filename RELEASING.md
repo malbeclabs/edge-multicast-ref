@@ -62,6 +62,7 @@ Without them the refusal at startup is correct and confusing.
 | `dz-publisher-runtime` | `run()`, the function a venue's `main` calls — or `run_with_version()`, which takes the version the binary answers `--version` with |
 | `dz-ingress-core`, `dz-ingress-websocket` | the transports |
 | `dz-recorder-core`, `-capture`, `-archive`, `-replay`, `-loss`, `-health` | a recorder built out of libraries |
+| `dz-recorder-upstream` | the upstream object format, for a tool that writes or reads one without the archive tier |
 | `dz-recorder-relower` | offline re-lowering, for the analysis tier |
 
 `dz-recorder-e2e` is a test harness, and `dz-recorder` and `dz-recorder-load` are

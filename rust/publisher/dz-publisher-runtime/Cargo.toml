@@ -18,6 +18,10 @@ dz-publisher-egress = { path = "../dz-publisher-egress" }
 dz-publisher-lowering = { path = "../dz-publisher-lowering" }
 dz-publisher-metrics = { path = "../dz-publisher-metrics" }
 dz-publisher-refdata = { path = "../dz-publisher-refdata" }
+# The upstream object layout, for a replay of a recording of several
+# connections. The layout crate and not `dz-recorder-archive`, so a venue's
+# binary does not link `zstd` or `pcap-file` to read one.
+dz-recorder-upstream = { path = "../../recorder/dz-recorder-upstream" }
 # The composition seam: `AdapterRegistry`, `AdapterContext` and `Venue`, and the
 # built-in record adapter the registry resolves. This crate re-exports all of it
 # — the registry as an alias at `StartupError` — so a venue's `main` names
