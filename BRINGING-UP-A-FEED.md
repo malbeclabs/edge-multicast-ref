@@ -822,7 +822,10 @@ role = "comparison"         # connected, driven, counted — for the race
 
   The merged policy is checked per block, and a refusal names the block. A pair
   can be made wrong by one side alone: `reconnect_backoff_initial = "40s"` in a
-  block under `[ingress]`'s default 30 s maximum is refused. A block cannot turn
+  block under `[ingress]`'s default 30 s maximum is refused. `[ingress]` is not
+  checked alone once there are blocks, since no connection then runs it
+  unmerged: that same 40 s may sit in `[ingress]` when every block states a
+  larger maximum. A block cannot turn
   off a guard `[ingress]` sets, since TOML has no null: state a long one, or move
   `idle_timeout` out of `[ingress]` into the blocks that want it.
   `decode_threads` stays in `[ingress]`, because it sizes one pool.

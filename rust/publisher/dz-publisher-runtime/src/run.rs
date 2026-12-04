@@ -687,7 +687,13 @@ fn compose_and_run(
             .map(|input| {
                 let connection = input.connection();
                 let ends = fatal_ends_the_process(&config.sources, connection);
-                (input, ends, config.policy_for(connection))
+                (
+                    input,
+                    ends,
+                    config
+                        .policy_for(connection)
+                        .expect("check_sources matched every input to a block"),
+                )
             })
             .collect();
         runtime.block_on(async {

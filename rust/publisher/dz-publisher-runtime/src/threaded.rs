@@ -879,7 +879,13 @@ pub(crate) fn run<S: StateStore, K: Clock + Clone + 'static>(
         .map(|input| {
             let connection = input.connection();
             let ends = fatal_ends_the_process(&config.sources, connection);
-            (input, ends, config.policy_for(connection))
+            (
+                input,
+                ends,
+                config
+                    .policy_for(connection)
+                    .expect("check_sources matched every input to a block"),
+            )
         })
         .collect();
 

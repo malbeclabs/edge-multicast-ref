@@ -1021,7 +1021,16 @@ pub struct Config {
     /// mutually exclusive by construction: naming a transport in both places is
     /// refused at load.
     pub ingress_kind: Option<Kind>,
-    pub ingress: Policy,
+    /// `[ingress]`'s connection policy, for a document with no `[[source]]`
+    /// block, whose one implicit input runs it.
+    ///
+    /// `None` when the document has blocks. Every input then runs its own
+    /// block's policy, since [`check_sources`](crate::check_sources) refuses
+    /// an input no block names, so `[ingress]` is validated only as merged
+    /// into each block. A pair that only the blocks complete, such as
+    /// `reconnect_backoff_initial = "40s"` in `[ingress]` with every block
+    /// stating `reconnect_backoff_max = "60s"`, is accepted.
+    pub ingress: Option<Policy>,
     /// `[ingress] decode_threads`: the threaded input model's worker count,
     /// when the document states one. See
     /// [`IngressConfig::decode_threads`](dz_ingress_core::IngressConfig::decode_threads).
@@ -1185,7 +1194,7 @@ impl Document {
         let decode_threads = self.ingress.decode_threads;
         let (ingress_kind, ingress) = if self.sources.is_empty() {
             let (kind, policy) = self.ingress.resolve()?;
-            (Some(kind), policy)
+            (Some(kind), Some(policy))
         } else {
             if let Some(document) = self.ingress.kind.clone() {
                 return Err(StartupError::Ingress {
@@ -1195,7 +1204,9 @@ impl Document {
                     },
                 });
             }
-            (None, self.ingress.policy()?)
+            // Not validated alone: no input runs `[ingress]`'s policy unmerged
+            // once blocks exist. Each block's merge is validated below.
+            (None, None)
         };
 
         let (sources, connection_policies) = resolve_sources(self.sources, &self.ingress)?;
@@ -1239,15 +1250,18 @@ impl Document {
 impl Config {
     /// The connection policy the driver for `connection` runs.
     ///
-    /// That block's own, when a `[[source]]` block names it, and `[ingress]`'s
-    /// otherwise: the implicit single input of a document with no blocks, and
-    /// a replay's one input under a name no block carries.
+    /// That block's own, when a `[[source]]` block names it. In a document
+    /// with no blocks, `[ingress]`'s, which the one implicit input runs under
+    /// whatever name the venue gave it. `None` for a name no block carries in
+    /// a document with blocks, which [`check_sources`](crate::check_sources)
+    /// refuses before any driver starts.
     #[must_use]
-    pub fn policy_for(&self, connection: ConnectionId) -> Policy {
+    pub fn policy_for(&self, connection: ConnectionId) -> Option<Policy> {
         self.connection_policies
             .iter()
             .find(|(named, _)| *named == connection)
-            .map_or(self.ingress, |(_, policy)| *policy)
+            .map(|(_, policy)| *policy)
+            .or(self.ingress)
     }
 
     /// The startup lines for a reconnect delay with its jitter turned off,
@@ -1259,8 +1273,8 @@ impl Config {
     /// in force may have been written in the block or inherited.
     #[must_use]
     pub fn lockstep_lines(&self) -> Vec<String> {
-        if self.connection_policies.is_empty() {
-            return self.ingress.backoff.lockstep_line().into_iter().collect();
+        if let Some(ingress) = self.ingress {
+            return ingress.backoff.lockstep_line().into_iter().collect();
         }
         self.connection_policies
             .iter()

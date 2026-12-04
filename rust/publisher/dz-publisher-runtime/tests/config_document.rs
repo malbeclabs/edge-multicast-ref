@@ -2246,20 +2246,21 @@ fn a_block_overrides_ingress_for_its_own_connection_and_no_other() {
         ),
     );
     let config = resolve(&doc).expect("resolvable");
+    // What `[ingress]` did not state is its default.
+    let defaults = dz_ingress_core::IngressConfig::default()
+        .policy()
+        .expect("the defaults are a policy");
 
-    let a = config.policy_for(ConnectionId::new("a"));
+    let a = config.policy_for(ConnectionId::new("a")).expect("a block");
     assert_eq!(a.idle_timeout, Some(Duration::from_secs(60)));
-    assert_eq!(a.connect_timeout, config.ingress.connect_timeout);
+    assert_eq!(a.connect_timeout, defaults.connect_timeout);
 
-    let b = config.policy_for(ConnectionId::new("b"));
+    let b = config.policy_for(ConnectionId::new("b")).expect("a block");
     assert_eq!(b.idle_timeout, Some(Duration::from_secs(15 * 60)));
     assert_eq!(b.connect_timeout, Duration::from_secs(10));
     // What `b` did not state, it inherits.
-    assert_eq!(b.backoff, config.ingress.backoff);
-    assert_eq!(
-        b.rate_limit_per_second,
-        config.ingress.rate_limit_per_second
-    );
+    assert_eq!(b.backoff, defaults.backoff);
+    assert_eq!(b.rate_limit_per_second, defaults.rate_limit_per_second);
 }
 
 #[test]
@@ -2278,9 +2279,10 @@ fn keys_stated_once_in_ingress_reach_every_block() {
     let config = resolve(&doc).expect("resolvable");
 
     for name in ["a", "b"] {
-        let policy = config.policy_for(ConnectionId::new(name));
+        let policy = config.policy_for(ConnectionId::new(name)).expect("a block");
         assert_eq!(policy.connect_timeout, Duration::from_secs(7), "{name}");
-        assert_eq!(policy.backoff, config.ingress.backoff, "{name}");
+        assert_eq!(policy.backoff.initial(), Duration::from_secs(1), "{name}");
+        assert_eq!(policy.backoff.max(), Duration::from_secs(20), "{name}");
         assert_eq!(policy.rate_limit_per_second, 4, "{name}");
         assert_eq!(policy.idle_timeout, Some(Duration::from_secs(90)), "{name}");
     }
@@ -2312,6 +2314,42 @@ fn a_backoff_pair_made_wrong_by_one_blocks_override_is_refused_naming_that_block
     let message = error.to_string();
     assert!(message.contains("`slow`"), "{message}");
     assert!(message.contains("reconnect_backoff_initial"), "{message}");
+}
+
+#[test]
+fn an_ingress_pair_that_every_block_completes_is_accepted() {
+    // Wrong in `[ingress]` alone, 40 s under the 30 s default maximum, and
+    // right in every block, which states a 60 s maximum. No input runs
+    // `[ingress]`'s policy unmerged once blocks exist, so the merges are what
+    // is validated.
+    let doc = with_blocks(
+        "reconnect_backoff_initial = \"40s\"\n",
+        &format!(
+            "{}{}",
+            block("a", "primary", "reconnect_backoff_max = \"60s\"\n"),
+            block("b", "comparison", "reconnect_backoff_max = \"60s\"\n")
+        ),
+    );
+    let config = resolve(&doc).expect("every merged policy is valid");
+
+    assert!(config.ingress.is_none());
+    for name in ["a", "b"] {
+        let policy = config.policy_for(ConnectionId::new(name)).expect("a block");
+        assert_eq!(policy.backoff.initial(), Duration::from_secs(40), "{name}");
+        assert_eq!(policy.backoff.max(), Duration::from_secs(60), "{name}");
+    }
+    // A name no block carries has no policy: `check_sources` refuses such an
+    // input before any driver starts.
+    assert!(config.policy_for(ConnectionId::new("c")).is_none());
+
+    // Without blocks, `[ingress]` is the policy, and the same pair is refused.
+    let alone = Doc::valid()
+        .ingress("[ingress]\nkind = \"uds\"\nreconnect_backoff_initial = \"40s\"\n".to_owned());
+    let error = resolve(&alone).expect_err("an inverted pair");
+    assert!(
+        error.to_string().contains("reconnect_backoff_initial"),
+        "{error}"
+    );
 }
 
 #[test]
