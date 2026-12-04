@@ -10,7 +10,8 @@ use dz_recorder_core::{RecvTsKind, SinkError};
 use dz_recorder_upstream::{
     RecvTsKindLabel, UpstreamConnection, UpstreamFormatError, UpstreamMessage,
     UpstreamObjectReader, UpstreamRecord, UpstreamSegmentWriter, MAX_UPSTREAM_MESSAGE_BYTES,
-    OLDEST_UPSTREAM_FORMAT_VERSION, UPSTREAM_FORMAT_VERSION, UPSTREAM_MAGIC,
+    MAX_UPSTREAM_MESSAGE_BYTES_V1, OLDEST_UPSTREAM_FORMAT_VERSION, UPSTREAM_FORMAT_VERSION,
+    UPSTREAM_MAGIC,
 };
 
 const KEY: &str = "feed=top-of-book/env=test/site=site-1/recorder=recorder-1/\
@@ -65,12 +66,14 @@ fn read_all(object: &[u8]) -> Result<Vec<Read>, UpstreamFormatError> {
 /// more records* would end the object at the first heartbeat a venue sends with
 /// an empty body, and report every message after it as never having arrived.
 ///
-/// The largest admitted message is in here because the bound is the one number
-/// in this format that a reader and a writer can disagree about while both
-/// still work on ordinary traffic.
+/// A 9 MiB message is in here because the bound is the one number in this
+/// format that a reader and a writer can disagree about while both still work
+/// on ordinary traffic, and 9 MiB is over version 1's bound and under version
+/// 2's. A message at version 2's own bound is a gigabyte, so the check at that
+/// bound is tested on the check itself, in the crate.
 #[test]
 fn an_object_round_trips_every_message_it_was_given() {
-    let largest = vec![0xA5u8; MAX_UPSTREAM_MESSAGE_BYTES as usize];
+    let largest = vec![0xA5u8; NINE_MIB];
     let object = write(&[
         (0, 1_700_000_000_000_000_001, b"{\"t\":\"quote\"}".to_vec()),
         // A message of no bytes at all: an empty upstream message on a session,
@@ -202,21 +205,51 @@ fn a_reader_that_refused_does_not_resume_mid_object() {
     );
 }
 
-/// A message over the bound is refused by the writer, so no object holds one.
+/// Over version 1's bound and under version 2's.
+const NINE_MIB: usize = 9 << 20;
+
+/// **A version 1 record over version 1's bound is refused on read**, naming
+/// that bound, though version 2 admits the length. A version 1 writer never
+/// wrote one, so a version 1 record that states one is damage. The body is
+/// all there, so a reader applying version 2's bound would read it.
 #[test]
-fn a_message_over_the_bound_is_refused_by_the_writer() {
-    let mut writer = UpstreamSegmentWriter::open(Vec::new(), &connections()).expect("the header");
-    let over = vec![0u8; MAX_UPSTREAM_MESSAGE_BYTES as usize + 1];
-    let refused = writer
-        .write_message(0, 1, &over)
-        .expect_err("a message over the bound is not writable");
+fn a_version_1_record_over_its_bound_is_refused() {
+    assert!(NINE_MIB as u32 > MAX_UPSTREAM_MESSAGE_BYTES_V1);
+    assert!((NINE_MIB as u32) < MAX_UPSTREAM_MESSAGE_BYTES);
+    let mut object = Vec::new();
+    object.extend_from_slice(&UPSTREAM_MAGIC);
+    object.extend_from_slice(&1u16.to_le_bytes());
+    object.extend_from_slice(&1u16.to_le_bytes());
+    object.extend_from_slice(&7u16.to_le_bytes());
+    object.push(RecvTsKindLabel::KernelSoftware.as_byte());
+    object.extend_from_slice(b"mktdata");
+    // Version 1's record header: connection, stamp, length. No kind byte.
+    object.extend_from_slice(&0u16.to_le_bytes());
+    object.extend_from_slice(&1_700_000_000_000_000_000u64.to_le_bytes());
+    object.extend_from_slice(&(NINE_MIB as u32).to_le_bytes());
+    object.resize(object.len() + NINE_MIB, 0xA5);
+
+    let error = read_all(&object).expect_err("a version 1 record over its bound was read");
+    match &error {
+        UpstreamFormatError::MessageTooLarge {
+            object_key,
+            messages_read,
+            len,
+            bound,
+        } => {
+            assert_eq!(object_key, KEY);
+            assert_eq!(*messages_read, 0);
+            assert_eq!(*len as usize, NINE_MIB);
+            assert_eq!(*bound, MAX_UPSTREAM_MESSAGE_BYTES_V1);
+        }
+        other => panic!("refused for another reason: {other:?}"),
+    }
     assert!(
-        refused
+        error
             .to_string()
-            .contains(&MAX_UPSTREAM_MESSAGE_BYTES.to_string()),
-        "the refusal states the bound: {refused}"
+            .contains(&MAX_UPSTREAM_MESSAGE_BYTES_V1.to_string()),
+        "the refusal states version 1's bound: {error}"
     );
-    assert_eq!(writer.message_count(), 0);
 }
 
 /// A connection the segment never declared cannot be written against.

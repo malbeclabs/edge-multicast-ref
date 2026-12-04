@@ -78,15 +78,49 @@ pub const UPSTREAM_FORMAT_VERSION: u16 = 2;
 /// those are the evidence for the windows they cover, so they stay readable.
 pub const OLDEST_UPSTREAM_FORMAT_VERSION: u16 = 1;
 
-/// The largest message the format admits, at 8 MiB.
+/// The largest message the format admits, at 1 GiB: version 2's bound, and
+/// the one every writer checks against.
 ///
 /// A bound and not a convenience. The length prefix is read out of a file that
 /// may be damaged, and an unbounded length is an allocation an attacker — or a
-/// half-written segment — chooses. Eight mebibytes is above the largest thing a
-/// venue's own transport delivers in one piece: a full book response over a
-/// polled transport is the big case, and it is measured in hundreds of
-/// kilobytes.
-pub const MAX_UPSTREAM_MESSAGE_BYTES: u32 = 8 << 20;
+/// half-written segment — chooses. The reader grows its buffer as the body
+/// arrives rather than to the stated length, so a damaged prefix over a short
+/// body costs what the body holds.
+///
+/// **It is at least the most a transport hands over in one piece.** A
+/// file-tail line is one payload, and `dz-ingress-filetail` accepts a
+/// `max_line_bytes` up to its `MOST_MAX_LINE_BYTES`, 1 GiB. Below that, a
+/// recorder would refuse a line the publisher it records delivered, and the
+/// recording would have a hole where the live run had a payload. Neither crate
+/// depends on the other, so each pins the number with a test that names the
+/// other.
+pub const MAX_UPSTREAM_MESSAGE_BYTES: u32 = 1 << 30;
+
+/// The largest message a version 1 object admits, at 8 MiB.
+///
+/// Version 1's bound, kept on read: a version 1 writer refused anything
+/// larger, so a version 1 record stating a larger length is damage and not a
+/// message.
+pub const MAX_UPSTREAM_MESSAGE_BYTES_V1: u32 = 8 << 20;
+
+/// The largest message an object of format `version` admits.
+///
+/// [`MAX_UPSTREAM_MESSAGE_BYTES_V1`] for version 1, and
+/// [`MAX_UPSTREAM_MESSAGE_BYTES`] for every later one.
+#[must_use]
+pub const fn max_upstream_message_bytes(version: u16) -> u32 {
+    if version <= 1 {
+        MAX_UPSTREAM_MESSAGE_BYTES_V1
+    } else {
+        MAX_UPSTREAM_MESSAGE_BYTES
+    }
+}
+
+/// Whether an object of format `version` admits a message of `len` bytes. The
+/// one length check, for the writer and the reader both.
+const fn admits(version: u16, len: u32) -> bool {
+    len <= max_upstream_message_bytes(version)
+}
 
 /// The most connections one object may declare.
 ///
@@ -193,14 +227,18 @@ pub enum UpstreamFormatError {
         got: u64,
     },
 
+    /// A message longer than the object's format version admits.
+    ///
+    /// `bound` is that version's: [`max_upstream_message_bytes`].
     #[error(
         "{object_key} declares a {len}-byte message after {messages_read} messages, \
-         over the {MAX_UPSTREAM_MESSAGE_BYTES}-byte bound"
+         over its format version's {bound}-byte bound"
     )]
     MessageTooLarge {
         object_key: String,
         messages_read: u64,
         len: u32,
+        bound: u32,
     },
 
     #[error(
@@ -442,7 +480,7 @@ impl<W: Write> UpstreamSegmentWriter<W> {
             )));
         }
         let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-        if len > MAX_UPSTREAM_MESSAGE_BYTES {
+        if !admits(UPSTREAM_FORMAT_VERSION, len) {
             return Err(SinkError::Encode(format!(
                 "a {} byte message, over the {MAX_UPSTREAM_MESSAGE_BYTES} byte bound",
                 bytes.len()
@@ -925,19 +963,24 @@ impl<R: Read> UpstreamObjectReader<R> {
                     .try_into()
                     .expect("range width matches the target array"),
             );
-            if len > MAX_UPSTREAM_MESSAGE_BYTES {
+            if !admits(self.format_version, len) {
                 return Err(UpstreamFormatError::MessageTooLarge {
                     object_key: self.object_key.clone(),
                     messages_read: self.messages_read,
                     len,
+                    bound: max_upstream_message_bytes(self.format_version),
                 });
             }
             let index = self.declared(index)?;
+            // Grown as the body arrives, not sized to `len` up front: at a
+            // 1 GiB bound, a damaged prefix over a short body would otherwise
+            // allocate the gigabyte before the truncation is found.
             self.buffer.clear();
-            self.buffer.resize(len as usize, 0);
-            let got =
-                read_some(&mut self.inner, &mut self.buffer).map_err(|cause| self.io(cause))?;
-            if got < self.buffer.len() {
+            let got = (&mut self.inner)
+                .take(u64::from(len))
+                .read_to_end(&mut self.buffer)
+                .map_err(|cause| self.io(cause))?;
+            if got < len as usize {
                 return Err(UpstreamFormatError::Truncated {
                     object_key: self.object_key.clone(),
                     what: "a message body",
@@ -1033,4 +1076,30 @@ fn read_exact<R: Read>(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{admits, MAX_UPSTREAM_MESSAGE_BYTES, MAX_UPSTREAM_MESSAGE_BYTES_V1};
+
+    /// **The length check, at each version's bound and one past it.** Tested
+    /// on the check and not through a message, because a message at the
+    /// version 2 bound is a gigabyte.
+    #[test]
+    fn each_version_admits_its_bound_and_refuses_one_byte_more() {
+        assert!(admits(1, MAX_UPSTREAM_MESSAGE_BYTES_V1));
+        assert!(!admits(1, MAX_UPSTREAM_MESSAGE_BYTES_V1 + 1));
+        assert!(admits(2, MAX_UPSTREAM_MESSAGE_BYTES));
+        assert!(!admits(2, MAX_UPSTREAM_MESSAGE_BYTES + 1));
+    }
+
+    /// **The bound is 1 GiB**, the most `max_line_bytes` a file-tail block may
+    /// state (`dz_ingress_filetail::MOST_MAX_LINE_BYTES`). Pinned here and
+    /// there, because neither crate depends on the other: lowering this one
+    /// alone would let a recorder refuse a line its publisher delivered.
+    #[test]
+    fn the_bound_is_the_most_a_file_tail_line_may_be() {
+        assert_eq!(MAX_UPSTREAM_MESSAGE_BYTES, 1 << 30);
+        assert_eq!(MAX_UPSTREAM_MESSAGE_BYTES_V1, 8 << 20);
+    }
 }

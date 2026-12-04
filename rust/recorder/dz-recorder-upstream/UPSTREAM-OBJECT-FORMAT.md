@@ -209,11 +209,15 @@ is most likely to lose: a reader that read a zero length as *no more records*
 would end the object at the first empty keep-alive a venue sends, and report
 every message after it as never having arrived.
 
-**The length is bounded at 8 MiB.** The prefix is read out of a file that may be
-damaged, and an unbounded length is an allocation that a half-written segment
-gets to choose. Eight mebibytes is above the largest thing a venue's own
-transport delivers in one piece — a full book response over a polled transport
-is the big case, and it is measured in hundreds of kilobytes.
+**The length is bounded at 1 GiB in version 2, and at 8 MiB in version 1.**
+The prefix is read out of a file that may be damaged, and an unbounded length is
+an allocation that a half-written segment gets to choose. The reader grows its
+buffer as the body arrives, so a damaged prefix over a short body costs only what
+the body holds. Version 2's bound is the most a file-tail line may be
+(`dz-ingress-filetail`'s `MOST_MAX_LINE_BYTES`): a line is one payload, and a
+bound below it would let a recorder refuse a payload the publisher it records
+delivered. A version 1 writer refused anything over 8 MiB, so a version 1 record
+stating more is refused on read as damage.
 
 ### The end of an object
 

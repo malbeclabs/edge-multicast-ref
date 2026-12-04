@@ -21,6 +21,12 @@ pub const DEFAULT_MAX_LINE_BYTES: u64 = 64 * 1024 * 1024;
 /// The most `max_line_bytes` accepts: 1 GiB. Past that the number is a slip,
 /// such as a byte count typed where a kilobyte count was meant, and honoring
 /// it would let one line take a gigabyte of memory per buffer.
+///
+/// A line is one payload, and a recorder writes each payload into an upstream
+/// object, whose bound is `dz_recorder_upstream::MAX_UPSTREAM_MESSAGE_BYTES`,
+/// also 1 GiB. Raising this past that bound would let a publisher deliver a
+/// line its recorder refuses. Neither crate depends on the other, so each pins
+/// the number with a test that names the other.
 pub const MOST_MAX_LINE_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// The shortest `jump_after` accepts. Below a second a value is a unit slip,
