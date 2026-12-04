@@ -59,6 +59,7 @@ use dz_edge_core::{PortRole, MAX_DATAGRAM_SIZE};
 use dz_edge_mbo::MarketByOrder;
 use dz_edge_mbp::MarketByPrice;
 use dz_edge_order_intent::OrderIntent;
+use dz_edge_perp_stats::PerpStatsFeed;
 use dz_edge_tob::TopOfBook;
 use dz_ingress_core::Input;
 use dz_publisher_egress::{
@@ -1146,6 +1147,7 @@ pub fn compose_feeds(
         let mut top_of_book = None;
         let mut depth: Option<DepthPipeline> = None;
         let mut order_intent = None;
+        let mut perp_stats = None;
         for feed in feeds.iter().filter(|feed| feed.shard == *shard) {
             // A second depth block is refused before its ports open and its era
             // begins, so the refusal leaves nothing half-composed behind. No
@@ -1212,18 +1214,21 @@ pub fn compose_feeds(
                         opened,
                     ));
                 }
-                // Resolved by the document and not yet composed: a shard has
-                // no perp-stats slot until `ShardFeeds` holds one.
+                // Its own slot, alone on its shard, with its own era:
+                // `perp-stats.era`, or one per shard. A restart is a new era
+                // on both ports, and its next poll is a full pass.
                 FeedSpec::PerpStats => {
-                    return Err(StartupError::UnsupportedFeedSpec {
-                        spec: feed.spec.as_str().to_owned(),
-                        supported: "top-of-book, market-by-price, market-by-order, order-intent"
-                            .to_owned(),
-                    });
+                    perp_stats = Some(FeedPipeline::new(
+                        feed,
+                        Arc::clone(metrics),
+                        eras.begin_era::<PerpStatsFeed>(feed.shard.era_shard())?,
+                        opened,
+                    ));
                 }
             }
         }
-        let Some(shard_feeds) = ShardFeeds::new(top_of_book, depth, order_intent) else {
+        let Some(shard_feeds) = ShardFeeds::new(top_of_book, depth, order_intent, perp_stats)
+        else {
             // Refused rather than skipped, because skipping would shift every
             // later shard's index one off the registry's and publish a shard's
             // instruments under another channel instance's sequence series.

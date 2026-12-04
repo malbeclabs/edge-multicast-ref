@@ -225,7 +225,8 @@ pub struct FeedPipeline<F: EmittedFeed> {
     last_mktdata_ns: Option<u64>,
     /// Whether live messages are packed rather than sent one per datagram.
     ///
-    /// Always for both depth feeds. For top-of-book only once
+    /// Always for both depth feeds, order-intent and perp-stats. For
+    /// top-of-book only once
     /// [`pack_live`](Self::pack_live) is called, which the runtime does for a
     /// threaded venue, whose loop sends what is packed at the end of every
     /// batch. An inline venue's top-of-book keeps one datagram per message.
@@ -434,7 +435,10 @@ impl<F: EmittedFeed> FeedPipeline<F> {
             last_mktdata_ns: None,
             packs_live: matches!(
                 F::SPEC,
-                FeedSpec::MarketByPrice | FeedSpec::MarketByOrder | FeedSpec::OrderIntent
+                FeedSpec::MarketByPrice
+                    | FeedSpec::MarketByOrder
+                    | FeedSpec::OrderIntent
+                    | FeedSpec::PerpStats
             ),
             live_packed: false,
             live_since_ns: None,

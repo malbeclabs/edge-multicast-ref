@@ -40,7 +40,7 @@ use dz_edge_core::{Datagram, PortRole, ResetCount};
 use dz_edge_mbo::{MarketByOrder, MAGIC_MBO};
 use dz_edge_mbp::{MarketByPrice, MAGIC_MBP};
 use dz_edge_order_intent::{OrderIntent, MAGIC_ORDER_INTENT};
-use dz_edge_perp_stats::MAGIC_PERP_STATS;
+use dz_edge_perp_stats::{PerpStatsFeed, MAGIC_PERP_STATS};
 use dz_edge_tob::{TopOfBook, MAGIC_TOB};
 use dz_publisher_egress::{DatagramSink, EgressEndpoint, FailureScope, SinkError, Tee};
 use dz_publisher_lowering::SourceId;
@@ -452,6 +452,9 @@ pub struct Harness {
     /// The order-intent feed's recorders on the first shard, when this
     /// publisher emits it.
     pub intent: Option<FeedRecorders>,
+    /// The perp-stats feed's recorders on the first shard, when this
+    /// publisher emits it.
+    pub perp_stats: Option<FeedRecorders>,
     /// Every shard's recorders, in the order the send paths are indexed.
     ///
     /// What a test asserting *and no other shard's* reads: an emptiness across
@@ -467,6 +470,7 @@ pub struct ShardRecorders {
     pub mbp: Option<FeedRecorders>,
     pub mbo: Option<FeedRecorders>,
     pub intent: Option<FeedRecorders>,
+    pub perp_stats: Option<FeedRecorders>,
 }
 
 /// What one feed's port roles recorded, and the switches that break them.
@@ -1182,6 +1186,7 @@ fn harness_built(
                 mbp: of(FeedSpec::MarketByPrice),
                 mbo: of(FeedSpec::MarketByOrder),
                 intent: of(FeedSpec::OrderIntent),
+                perp_stats: of(FeedSpec::PerpStats),
             });
         }
     }
@@ -1190,6 +1195,7 @@ fn harness_built(
         let mut market_by_price = None;
         let mut market_by_order = None;
         let mut order_intent = None;
+        let mut perp_stats = None;
         for feed in configured.iter().filter(|feed| &feed.shard == shard) {
             match feed.spec {
                 FeedSpec::TopOfBook => {
@@ -1224,13 +1230,21 @@ fn harness_built(
                         MAGIC_ORDER_INTENT,
                     ));
                 }
-                FeedSpec::PerpStats => panic!("a shard has no perp-stats slot yet"),
+                FeedSpec::PerpStats => {
+                    perp_stats = Some(pipeline::<PerpStatsFeed>(
+                        feed,
+                        &metrics,
+                        PERP_STATS_ERA + restarts,
+                        MAGIC_PERP_STATS,
+                    ));
+                }
             }
         }
         let (top_of_book, tob) = split(top_of_book);
         let (market_by_price, mbp) = split(market_by_price);
         let (market_by_order, mbo) = split(market_by_order);
         let (order_intent, intent) = split(order_intent);
+        let (perp_stats, perp_stats_recorders) = split(perp_stats);
         // One depth feed per shard, as the load refuses otherwise.
         let depth = match (market_by_price, market_by_order) {
             (Some(pipeline), None) => Some(DepthPipeline::MarketByPrice(pipeline)),
@@ -1240,7 +1254,7 @@ fn harness_built(
         };
         feeds
             .push(
-                ShardFeeds::new(top_of_book, depth, order_intent)
+                ShardFeeds::new(top_of_book, depth, order_intent, perp_stats)
                     .expect("a shard in the list has at least one block"),
             )
             .expect("the stated blocks compose");
@@ -1249,6 +1263,7 @@ fn harness_built(
             mbp,
             mbo,
             intent,
+            perp_stats: perp_stats_recorders,
         });
     }
 
@@ -1305,13 +1320,14 @@ fn harness_built(
         identity.idle_guard,
     );
 
-    let (tob, mbp, mbo, intent) = {
+    let (tob, mbp, mbo, intent, perp_stats) = {
         let first = recorded.first().expect("at least one shard");
         (
             first.tob.clone(),
             first.mbp.clone(),
             first.mbo.clone(),
             first.intent.clone(),
+            first.perp_stats.clone(),
         )
     };
     Harness {
@@ -1322,6 +1338,7 @@ fn harness_built(
         mbp,
         mbo,
         intent,
+        perp_stats,
         shards: recorded,
     }
 }
@@ -2565,4 +2582,214 @@ pub struct NoEvents;
 impl dz_adapter_core::EventSink for NoEvents {
     fn upstream_message(&mut self, _message_type: &'static str) {}
     fn event(&mut self, _event: dz_adapter_core::Event<'_>) {}
+}
+
+// ---------------------------------------------------------------------------
+// Perp-stats
+// ---------------------------------------------------------------------------
+
+/// [`spec`], stated as a perpetual: the one asset class a perp-stats shard
+/// admits. The same exponents, -2 and -3, so a test transcribes a scaled
+/// price or quantity as the mantissa it stated.
+#[must_use]
+pub fn perpetual(symbol: &str) -> InstrumentSpec<'_> {
+    InstrumentSpec {
+        asset_class: AssetClass::PerpetualFuture,
+        ..spec(symbol)
+    }
+}
+
+/// The day's notional every perpetual states, in the quote currency: two
+/// decimals, so it converts exactly at the fixed exponent of `-2`.
+pub const PERP_STATS_NOTIONAL: &str = "987654321.01";
+/// The three rates every perpetual states, as a venue sends them: decimal
+/// text, dimensionless, two of them negative so a sign error cannot hide.
+pub const PERP_STATS_FUNDING: &str = "0.0000125";
+pub const PERP_STATS_PREDICTED_FUNDING: &str = "-0.00000625";
+pub const PERP_STATS_PREMIUM: &str = "-0.00031";
+/// How far past the fetch the next funding falls: one hour.
+pub const PERP_STATS_NEXT_FUNDING_NS: u64 = 3_600_000_000_000;
+
+/// What the `index`th perpetual of [`PerpStatsAdapter`] states in a poll
+/// fetched at `fetched_ts_ns`, when the response states it.
+///
+/// Prices and quantities are fixed-point at the instrument's own exponents,
+/// so each wire value is the mantissa written here. The day's notional and
+/// the rates are text at no exponent of the instrument's: the lowering
+/// scales them at the spec's fixed exponents. Every third perpetual lacks its
+/// impact prices and its predicted funding, so each pass carries absent
+/// values beside stated ones.
+#[must_use]
+pub fn perp_stats_stated(index: usize, fetched_ts_ns: u64) -> dz_adapter_core::PerpStats<'static> {
+    let step = i64::try_from(index).expect("a small index") * 100;
+    let unit = u64::try_from(index).expect("a small index");
+    let mut stats = dz_adapter_core::PerpStats::fetched_at(fetched_ts_ns);
+    stats.funding_interval_hours = std::num::NonZeroU8::new(1);
+    stats.mark_px = Some(Scalar::fixed(100_025 + step, -2));
+    stats.oracle_px = Some(Scalar::fixed(100_010 + step, -2));
+    stats.mid_px = Some(Scalar::fixed(100_000 + step, -2));
+    stats.prev_day_px = Some(Scalar::fixed(98_000 + step, -2));
+    stats.open_interest = Some(Scalar::fixed(
+        i64::try_from(1_234_567 + unit).expect("fits"),
+        -3,
+    ));
+    stats.day_base_volume = Some(Scalar::fixed(
+        i64::try_from(7_654_321 + unit).expect("fits"),
+        -3,
+    ));
+    stats.day_notional_volume = Some(Scalar::text(PERP_STATS_NOTIONAL));
+    stats.funding = Some(Scalar::text(PERP_STATS_FUNDING));
+    stats.premium = Some(Scalar::text(PERP_STATS_PREMIUM));
+    stats.next_funding_ts_ns =
+        std::num::NonZeroU64::new(fetched_ts_ns.saturating_add(PERP_STATS_NEXT_FUNDING_NS));
+    if index % 3 != 2 {
+        stats.impact_bid_px = Some(Scalar::fixed(99_900 + step, -2));
+        stats.impact_ask_px = Some(Scalar::fixed(100_100 + step, -2));
+        stats.predicted_funding = Some(Scalar::text(PERP_STATS_PREDICTED_FUNDING));
+    }
+    stats
+}
+
+/// A venue whose poll answers one perpetual statistics response: each
+/// payload is one poll, and it emits one `Event::PerpStats` per perpetual
+/// the runtime admitted, in listing order, every one stamped with the
+/// payload's `recv_ts_ns` as its fetch time.
+///
+/// A perpetual is stated as [`perp_stats_stated`] unless a line of the
+/// payload says otherwise:
+///
+/// - `omit <i>`: the response leaves the `i`th perpetual out. It is still
+///   emitted, with every value unavailable, so the pass stays whole.
+/// - `notional <i> <text>`: the `i`th perpetual states this day's notional.
+///
+/// It offers its symbols as perpetuals unless built with
+/// [`PerpStatsAdapter::with_spot`], which offers the named ones as spot.
+pub struct PerpStatsAdapter {
+    symbols: Vec<String>,
+    spot: Vec<String>,
+    handles: Vec<InstrumentRef>,
+    declined: usize,
+}
+
+impl PerpStatsAdapter {
+    #[must_use]
+    pub fn new(symbols: &[&str]) -> Self {
+        Self {
+            symbols: symbols.iter().map(|s| (*s).to_owned()).collect(),
+            spot: Vec::new(),
+            handles: Vec::new(),
+            declined: 0,
+        }
+    }
+
+    /// Offer each of `symbols`, too, as a spot instrument.
+    #[must_use]
+    pub fn with_spot(mut self, symbols: &[&str]) -> Self {
+        self.spot = symbols.iter().map(|s| (*s).to_owned()).collect();
+        self
+    }
+
+    /// Offer one more perpetual from the next listing poll on.
+    pub fn list_another(&mut self, symbol: &str) {
+        self.symbols.push(symbol.to_owned());
+    }
+
+    /// Every perpetual the runtime admitted, in listing order.
+    #[must_use]
+    pub fn handles(&self) -> &[InstrumentRef] {
+        &self.handles
+    }
+
+    /// How many offers the runtime declined on the last listing poll.
+    #[must_use]
+    pub const fn declined(&self) -> usize {
+        self.declined
+    }
+
+    /// One poll fetched at `fetched_ts_ns`, as the driver hands it over.
+    ///
+    /// # Panics
+    ///
+    /// On a script this adapter cannot read.
+    pub fn poll(&mut self, script: &str, fetched_ts_ns: u64, out: &mut dyn EventSink) {
+        Adapter::on_payload(
+            self,
+            &Payload {
+                bytes: script.as_bytes(),
+                recv_ts_ns: fetched_ts_ns,
+                connection: dz_adapter_core::ConnectionId::new("upstream"),
+            },
+            out,
+        )
+        .expect("the script parses");
+    }
+}
+
+impl Adapter for PerpStatsAdapter {
+    fn message_types(&self) -> &[&'static str] {
+        &["perp_stats"]
+    }
+
+    fn poll_listings(&mut self, out: &mut dyn ListingSink) {
+        self.handles.clear();
+        self.declined = 0;
+        for symbol in &self.symbols {
+            match out.list(&perpetual(symbol)) {
+                Some(handle) => self.handles.push(handle),
+                None => self.declined += 1,
+            }
+        }
+        for symbol in &self.spot {
+            if out.list(&spec(symbol)).is_none() {
+                self.declined += 1;
+            }
+        }
+    }
+
+    fn on_payload(
+        &mut self,
+        payload: &Payload<'_>,
+        out: &mut dyn EventSink,
+    ) -> Result<(), ParseError> {
+        let text = std::str::from_utf8(payload.bytes)
+            .map_err(|_| ParseError::malformed("the payload is not text"))?;
+        let mut omitted: Vec<usize> = Vec::new();
+        let mut notionals: Vec<(usize, &str)> = Vec::new();
+        for line in text.lines() {
+            let mut words = line.split_whitespace();
+            let index = |word: Option<&str>| {
+                word.and_then(|word| word.parse::<usize>().ok())
+                    .ok_or_else(|| ParseError::malformed("a statement is missing an index"))
+            };
+            match words.next() {
+                Some("omit") => omitted.push(index(words.next())?),
+                Some("notional") => {
+                    let at = index(words.next())?;
+                    let value = words
+                        .next()
+                        .ok_or_else(|| ParseError::malformed("a notional with no value"))?;
+                    notionals.push((at, value));
+                }
+                Some(_) => return Err(ParseError::malformed("an unknown statement")),
+                None => {}
+            }
+        }
+        out.upstream_message("perp_stats");
+        for (index, instrument) in self.handles.iter().copied().enumerate() {
+            let stats = if omitted.contains(&index) {
+                dz_adapter_core::PerpStats::fetched_at(payload.recv_ts_ns)
+            } else {
+                let mut stats = perp_stats_stated(index, payload.recv_ts_ns);
+                if let Some((_, value)) = notionals.iter().find(|(at, _)| *at == index) {
+                    stats.day_notional_volume = Some(Scalar::text(value));
+                }
+                stats
+            };
+            out.event(dz_adapter_core::Event::PerpStats {
+                instrument,
+                stats: &stats,
+            });
+        }
+        Ok(())
+    }
 }
