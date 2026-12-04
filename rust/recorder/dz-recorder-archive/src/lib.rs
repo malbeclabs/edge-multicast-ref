@@ -25,9 +25,10 @@ pub use staging::{SegmentObject, StagingWatermark};
 pub use upstream::{
     max_upstream_message_bytes, publish as publish_upstream_object, upstream_object_extension,
     PublishedUpstreamObject, RecvTsKindLabel, UpstreamConnection, UpstreamFormatError,
-    UpstreamManifest, UpstreamMessage, UpstreamObjectReader, UpstreamSegmentWriter,
+    UpstreamManifest, UpstreamMessage, UpstreamObjectReader, UpstreamRecord, UpstreamSegmentWriter,
     MAX_UPSTREAM_CONNECTIONS, MAX_UPSTREAM_MESSAGE_BYTES, MAX_UPSTREAM_MESSAGE_BYTES_V1,
-    UPSTREAM_FORMAT_VERSION, UPSTREAM_MAGIC, UPSTREAM_OBJECT_EXTENSION,
+    OLDEST_UPSTREAM_FORMAT_VERSION, UPSTREAM_FORMAT_VERSION, UPSTREAM_MAGIC,
+    UPSTREAM_OBJECT_EXTENSION,
 };
 pub use writer::{
     role_index, CaptureDropScope, LinkHeaders, RoleJoin, SegmentStats, SegmentWriter,

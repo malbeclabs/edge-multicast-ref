@@ -47,9 +47,10 @@ use crate::object_key::object_key;
 
 pub use dz_recorder_upstream::{
     max_upstream_message_bytes, RecvTsKindLabel, UpstreamConnection, UpstreamFormatError,
-    UpstreamMessage, UpstreamObjectReader, UpstreamSegmentWriter, MAX_UPSTREAM_CONNECTIONS,
-    MAX_UPSTREAM_MESSAGE_BYTES, MAX_UPSTREAM_MESSAGE_BYTES_V1, UPSTREAM_FORMAT_VERSION,
-    UPSTREAM_MAGIC, UPSTREAM_OBJECT_EXTENSION,
+    UpstreamMessage, UpstreamObjectReader, UpstreamRecord, UpstreamSegmentWriter,
+    MAX_UPSTREAM_CONNECTIONS, MAX_UPSTREAM_MESSAGE_BYTES, MAX_UPSTREAM_MESSAGE_BYTES_V1,
+    OLDEST_UPSTREAM_FORMAT_VERSION, UPSTREAM_FORMAT_VERSION, UPSTREAM_MAGIC,
+    UPSTREAM_OBJECT_EXTENSION,
 };
 
 /// The extension of the object that lands, compression included.

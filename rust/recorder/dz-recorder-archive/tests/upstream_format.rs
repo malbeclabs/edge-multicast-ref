@@ -8,8 +8,8 @@
 
 use dz_recorder_archive::upstream::{
     publish, upstream_object_extension, UpstreamConnection, UpstreamFormatError, UpstreamManifest,
-    UpstreamObjectReader, UpstreamSegmentWriter, UPSTREAM_FORMAT_VERSION,
-    UPSTREAM_OBJECT_EXTENSION,
+    UpstreamObjectReader, UpstreamRecord, UpstreamSegmentWriter, OLDEST_UPSTREAM_FORMAT_VERSION,
+    UPSTREAM_FORMAT_VERSION, UPSTREAM_OBJECT_EXTENSION,
 };
 use dz_recorder_archive::{Compression, RotationPolicy};
 use dz_recorder_core::{RecvTsKind, SinkError};
@@ -95,6 +95,41 @@ fn the_object_extension_is_not_the_pcapng_one() {
             compression.extension()
         );
     }
+}
+
+/// **`next_record` can be matched through this crate alone.** The layout moved
+/// to `dz-recorder-upstream`, and this module re-exports it so a path through
+/// `dz_recorder_archive::upstream` names what it always did. A reader that
+/// calls `next_record` has to match `UpstreamRecord` and may check a version
+/// against `OLDEST_UPSTREAM_FORMAT_VERSION`; without either here it would need
+/// the layout crate as a second dependency.
+#[test]
+fn next_record_is_matched_through_the_archive_facade() {
+    let mut writer =
+        UpstreamSegmentWriter::open(Vec::new(), &connections()).expect("the header is writable");
+    writer
+        .write_connected(0, 10)
+        .expect("the record is writable");
+    writer
+        .write_message(0, 11, b"quote")
+        .expect("the message is writable");
+    let object = writer.finish().expect("the segment flushes");
+
+    let mut reader = UpstreamObjectReader::open(KEY, &object[..]).expect("a readable header");
+    // A reader that accepts every version from the oldest on accepts this one.
+    assert!((OLDEST_UPSTREAM_FORMAT_VERSION..=UPSTREAM_FORMAT_VERSION)
+        .contains(&reader.format_version()));
+    let mut kinds = Vec::new();
+    while let Some(record) = reader.next_record().expect("a readable record") {
+        kinds.push(match record {
+            UpstreamRecord::Connected { connection, .. } => format!("connected {connection}"),
+            UpstreamRecord::Disconnected { connection, .. } => {
+                format!("disconnected {connection}")
+            }
+            UpstreamRecord::Message(message) => format!("message {}", message.connection),
+        });
+    }
+    assert_eq!(kinds, ["connected mktdata", "message mktdata"]);
 }
 
 /// Rotation is the datagram archive's own rule, and this writer keeps the number
