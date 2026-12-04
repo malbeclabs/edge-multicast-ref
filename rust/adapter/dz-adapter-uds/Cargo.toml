@@ -16,6 +16,7 @@ thiserror = { workspace = true }
 # *with respect to the lowering*, which needs the lowering to say.
 dz-edge-core = { path = "../../codec/dz-edge-core" }
 dz-edge-mbp = { path = "../../codec/dz-edge-mbp" }
+dz-edge-perp-stats = { path = "../../codec/dz-edge-perp-stats" }
 dz-edge-tob = { path = "../../codec/dz-edge-tob" }
 dz-publisher-lowering = { path = "../../publisher/dz-publisher-lowering" }
 # The `write_records` example writes an upstream object with `--object`. The
