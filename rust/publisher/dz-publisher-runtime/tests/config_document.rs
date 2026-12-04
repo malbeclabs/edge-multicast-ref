@@ -363,6 +363,61 @@ fn a_market_by_order_block_resolves_with_three_ports_and_is_refused_without_its_
     );
 }
 
+/// A shard carries at most one depth feed, and the refusal names the shard
+/// and both specifications. Top-of-book beside market-by-order resolves.
+///
+/// **The revert:** count only market-by-price blocks per shard. The first
+/// document resolves.
+#[test]
+fn a_shard_naming_both_depth_feeds_is_refused_by_name() {
+    // The order block on ports and a `Channel ID` of its own, so nothing but
+    // the shard rule is in its way.
+    let order_block = Doc::order_feed_block()
+        .replace(
+            &format!("channel_id = {DEPTH_CHANNEL_ID}"),
+            "channel_id = 7",
+        )
+        .replace(
+            &format!("mktdata_port = {}", harness::DEPTH_MKTDATA_PORT),
+            "mktdata_port = 30041",
+        )
+        .replace(
+            &format!("refdata_port = {}", harness::DEPTH_REFDATA_PORT),
+            "refdata_port = 30042",
+        )
+        .replace(
+            &format!("snapshot_port = {}", harness::DEPTH_SNAPSHOT_PORT),
+            "snapshot_port = 30043",
+        );
+    let resolve = |blocks: String| {
+        Document::parse(&Doc::valid().feed(blocks).render())
+            .expect("parses")
+            .resolve()
+    };
+
+    let error = resolve(format!("{}\n{order_block}", Doc::depth_feed_block())).unwrap_err();
+    let message = error.to_string();
+    assert!(
+        matches!(
+            &error,
+            StartupError::TwoDepthFeedsOnOneShard {
+                shard,
+                first: "market-by-price",
+                second: "market-by-order",
+            } if shard == "default"
+        ),
+        "{error}"
+    );
+    for named in ["default", "market-by-price", "market-by-order"] {
+        assert!(message.contains(named), "{message}");
+    }
+
+    let config = resolve(format!("{}\n{order_block}", Doc::valid().feed))
+        .expect("top-of-book and one depth feed on one shard");
+    let specs: Vec<FeedSpec> = config.feeds.iter().map(|feed| feed.spec).collect();
+    assert_eq!(specs, [FeedSpec::TopOfBook, FeedSpec::MarketByOrder]);
+}
+
 #[test]
 fn a_depth_feed_with_no_snapshot_port_is_refused() {
     // Refused rather than run without one. A subscriber that lost a datagram
