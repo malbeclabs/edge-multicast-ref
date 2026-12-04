@@ -1606,6 +1606,12 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             if let Some(pipeline) = shard.order_intent_mut() {
                 let _ = pipeline.send_manifest(&manifest, now_mono, now_unix);
             }
+            // Perp-stats' next pass counts against this manifest's
+            // `Instrument Count`, so a listing between two polls must reach
+            // its subscribers before the pass that includes it.
+            if let Some(pipeline) = shard.perp_stats_mut() {
+                let _ = pipeline.send_manifest(&manifest, now_mono, now_unix);
+            }
         }
     }
 
