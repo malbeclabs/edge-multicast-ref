@@ -10,11 +10,14 @@ import (
 	"github.com/malbeclabs/edge-multicast-ref/go/internal/golden"
 )
 
-// The golden vectors are the cross-language contract. Four of the five below
-// were transcribed by hand from the field tables in edge-feed-spec rather than
-// captured from an encoder, and the fifth, snapshot-end-v3.bin, is written by
-// the Rust market-by-price codec. The Rust crates assert the same field values
-// against all of them, and this side reads them with this parser's own decoder.
+// The golden vectors are the cross-language contract. This parser reads twelve
+// of them. Four of the five shared ones were transcribed by hand from the field
+// tables in edge-feed-spec rather than captured from an encoder, and the fifth,
+// snapshot-end-v3.bin, is written by the Rust market-by-price codec. The seven
+// market-by-order vectors were written field by field from this feed's tables
+// by dz-edge-mbo's generator, which never calls an encoder. The Rust crates
+// assert the same field values against all of them, and this side reads them
+// with this parser's own decoder.
 //
 // That is what makes them worth having. Two implementations tested only against
 // themselves agree with themselves — including when both are wrong in the same
@@ -25,20 +28,25 @@ import (
 // assertion over decoded values. The InstrumentDefinition vectors carry
 // asset_class and market_model both as 1, and contract_value, expiry_ns,
 // settle_type and price_bound all as 0, so a decoder exchanging either pair
-// passes. Separating them means changing a vector, which is a wire change.
+// passes. Separating them means changing a vector, which is a wire change. The
+// seven market-by-order vectors give every field within a message a distinct
+// value, so none of them has this limit.
 //
-// Five of the vectors bind this parser. Trade, InstrumentDefinition and
-// ManifestSummary are byte-identical across the family, so this decoder has to
-// read the same bytes the top-of-book one does, and SnapshotEnd is too: the
-// same 16-byte body under type id 0x22 here and in market-by-price. The
-// manifest tags it `"feed": "market-by-price"` because that is the feed whose
-// encoder wrote the bytes, not because this parser may read them differently.
+// Trade, InstrumentDefinition and ManifestSummary are byte-identical across the
+// family, so this decoder has to read the same bytes the top-of-book one does.
+// SnapshotEnd, BatchBoundary and InstrumentReset are byte-identical between this
+// feed and market-by-price, so go/marketbyprice-parser reads those three files
+// too. The manifest tags snapshot-end-v3.bin `"feed": "market-by-price"`
+// because that is the feed whose encoder wrote the bytes, not because this
+// parser may read them differently.
 //
-// The remaining depth vectors are outside that set, each for its own reason.
-// SnapshotBegin carries Total Orders and a 32-byte body here against
-// market-by-price's Total Levels, Depth Bound and 36. SnapshotLevel is 0x42,
-// where this feed sends SnapshotOrder at 0x21. LevelUpdate and BookClear have
-// no market-by-order message at all.
+// The remaining eleven are outside that set, each for its own reason.
+// snapshot-begin-v3.bin carries Total Levels and Depth Bound in a 36-byte body
+// against this feed's Total Orders and 32; this feed's own layout is
+// snapshot-begin-market-by-order-v3.bin. SnapshotLevel is 0x42, where this feed
+// sends SnapshotOrder at 0x21. LevelUpdate, BookClear and the five lowered
+// vectors have no market-by-order message at all, Quote is top-of-book's, and
+// this feed reserves StrikeInterval's 0x09.
 //
 // The expected values are the `fields` block of testdata/golden/manifest.json,
 // which is where an implementation in any language reads them from, and the
@@ -50,11 +58,18 @@ import (
 // puts on a value still in wire units, or the `_ns` the wire structs drop
 // because they hold a time.Time:
 //
-//	trade_price         -> TradePriceRaw        tick_size -> TickSizeRaw
-//	trade_qty           -> TradeQtyRaw          lot_size  -> LotSizeRaw
-//	cumulative_volume   -> CumulativeVolumeRaw
-//	source_timestamp_ns -> SourceTimestamp      expiry_ns -> Expiry
-//	timestamp_ns        -> Timestamp
+//	trade_price         -> TradePriceRaw        tick_size          -> TickSizeRaw
+//	trade_qty           -> TradeQtyRaw          lot_size           -> LotSizeRaw
+//	cumulative_volume   -> CumulativeVolumeRaw  price_raw          -> PriceRaw
+//	source_timestamp_ns -> SourceTimestamp      qty_raw            -> QtyRaw
+//	timestamp_ns        -> Timestamp            exec_price_raw     -> ExecPriceRaw
+//	expiry_ns           -> Expiry               exec_qty_raw       -> ExecQtyRaw
+//	batch_time_ns       -> BatchTime            enter_timestamp_ns -> EnterTimestamp
+//	aggressor           -> AggressorSide
+//
+// aggressor is the one row that is not a spelling difference: the Rust codec
+// names the field for its type, Aggressor, and this decoder for the wire's
+// "Aggressor Side".
 //
 // Every other field is the manifest's name in Go's capitalisation, and every
 // time.Time is compared as the nanoseconds the manifest states.
@@ -79,8 +94,10 @@ func goldenBytes(t *testing.T, name string) []byte {
 //
 // wantFlags is the on-wire Flags field, recorded as flags_on_wire in the
 // manifest. Bit 0 marks a message travelling the `snapshot` port, so it is 0 on
-// the Trade, which arrives on `mktdata`, and on the InstrumentDefinition and
-// ManifestSummary, which arrive on `refdata`, and set on the SnapshotEnd. The
+// the Trade, the three order deltas, the BatchBoundary and the InstrumentReset,
+// which arrive on `mktdata`, and on the InstrumentDefinition and
+// ManifestSummary, which arrive on `refdata`, and set on the SnapshotBegin,
+// SnapshotOrder and SnapshotEnd. The
 // value is asserted rather than assumed because it is the one part of these
 // bytes the encoder does not decide — the builder stamps it at push, from the
 // port.
@@ -147,10 +164,10 @@ type goldenVector struct {
 }
 
 // goldenVectors is every vector this parser reads: the four the family shares,
-// and snapshot-end-v3.bin, whose bytes this feed and market-by-price both send.
-// The ten it does not are market-by-price's, whose depth and lowered messages
-// this decoder has different layouts for; go/marketbyprice-parser reads those,
-// and its own manifest test is what holds the corpus to having no vector nobody
+// snapshot-end-v3.bin, whose bytes this feed and market-by-price both send, and
+// the seven market-by-order vectors. The eleven it does not are read by
+// go/marketbyprice-parser or go/topofbook-parser, and the market-by-price
+// parser's manifest test is what holds the corpus to having no vector nobody
 // reads.
 func goldenVectors() []goldenVector {
 	return []goldenVector{
@@ -233,6 +250,128 @@ func goldenVectors() []goldenVector {
 				}, nil
 			},
 		},
+		{
+			file: "order-add-v3.bin", typeID: msgTypeOrderAdd, size: 52, flags: 0, schema: mboSchemaVersionV3,
+			rows: func(t *testing.T, body []byte) ([]goldenField, []goldenText) {
+				a, err := ParseOrderAdd(body)
+				if err != nil {
+					t.Fatalf("ParseOrderAdd: %v", err)
+				}
+				return []goldenField{
+					{Name: "instrument_id", Got: int64(a.InstrumentID), Want: 1},
+					{Name: "source_id", Got: int64(a.SourceID), Want: 2},
+					{Name: "side", Got: int64(a.Side), Want: 1},
+					{Name: "order_flags", Got: int64(a.OrderFlags), Want: 9},
+					{Name: "per_instrument_seq", Got: int64(a.PerInstrumentSeq), Want: 4244},
+					{Name: "order_id", Got: int64(a.OrderID), Want: 5000000001},
+					{Name: "enter_timestamp_ns", Got: a.EnterTimestamp.UnixNano(), Want: 1700000000000000006},
+					{Name: "price_raw", Got: a.PriceRaw, Want: 10000500},
+					{Name: "qty_raw", Got: int64(a.QtyRaw), Want: 7250},
+				}, nil
+			},
+		},
+		{
+			file: "order-cancel-v3.bin", typeID: msgTypeOrderCancel, size: 32, flags: 0, schema: mboSchemaVersionV3,
+			rows: func(t *testing.T, body []byte) ([]goldenField, []goldenText) {
+				c, err := ParseOrderCancel(body)
+				if err != nil {
+					t.Fatalf("ParseOrderCancel: %v", err)
+				}
+				return []goldenField{
+					{Name: "instrument_id", Got: int64(c.InstrumentID), Want: 1},
+					{Name: "source_id", Got: int64(c.SourceID), Want: 2},
+					{Name: "reason", Got: int64(c.Reason), Want: 3},
+					{Name: "per_instrument_seq", Got: int64(c.PerInstrumentSeq), Want: 4245},
+					{Name: "order_id", Got: int64(c.OrderID), Want: 5000000002},
+					{Name: "timestamp_ns", Got: c.Timestamp.UnixNano(), Want: 1700000000000000007},
+				}, nil
+			},
+		},
+		{
+			file: "order-execute-v3.bin", typeID: msgTypeOrderExecute, size: 56, flags: 0, schema: mboSchemaVersionV3,
+			rows: func(t *testing.T, body []byte) ([]goldenField, []goldenText) {
+				x, err := ParseOrderExecute(body)
+				if err != nil {
+					t.Fatalf("ParseOrderExecute: %v", err)
+				}
+				return []goldenField{
+					{Name: "instrument_id", Got: int64(x.InstrumentID), Want: 1},
+					{Name: "source_id", Got: int64(x.SourceID), Want: 2},
+					{Name: "aggressor", Got: int64(x.AggressorSide), Want: 2},
+					{Name: "exec_flags", Got: int64(x.ExecFlags), Want: 3},
+					{Name: "per_instrument_seq", Got: int64(x.PerInstrumentSeq), Want: 4246},
+					{Name: "order_id", Got: int64(x.OrderID), Want: 5000000001},
+					// trade-v3.bin's Trade ID: this is one fill of that trade.
+					{Name: "trade_id", Got: int64(x.TradeID), Want: 987654321},
+					{Name: "timestamp_ns", Got: x.Timestamp.UnixNano(), Want: 1700000000000000008},
+					{Name: "exec_price_raw", Got: x.ExecPriceRaw, Want: 10000000},
+					{Name: "exec_qty_raw", Got: int64(x.ExecQtyRaw), Want: 500},
+				}, nil
+			},
+		},
+		{
+			file: "batch-boundary-v3.bin", typeID: msgTypeBatchBoundary, size: 16, flags: 0, schema: mboSchemaVersionV3,
+			rows: func(t *testing.T, body []byte) ([]goldenField, []goldenText) {
+				b, err := ParseBatchBoundary(body)
+				if err != nil {
+					t.Fatalf("ParseBatchBoundary: %v", err)
+				}
+				return []goldenField{
+					{Name: "batch_id", Got: int64(b.BatchID), Want: 123456},
+					{Name: "batch_time_ns", Got: b.BatchTime.UnixNano(), Want: 1700000000000000009},
+				}, nil
+			},
+		},
+		{
+			file: "instrument-reset-v3.bin", typeID: msgTypeInstrumentReset, size: 28, flags: 0, schema: mboSchemaVersionV3,
+			rows: func(t *testing.T, body []byte) ([]goldenField, []goldenText) {
+				r, err := ParseInstrumentReset(body)
+				if err != nil {
+					t.Fatalf("ParseInstrumentReset: %v", err)
+				}
+				return []goldenField{
+					{Name: "instrument_id", Got: int64(r.InstrumentID), Want: 1},
+					{Name: "reason", Got: int64(r.Reason), Want: 3},
+					{Name: "new_anchor_seq", Got: int64(r.NewAnchorSeq), Want: 918273700},
+					{Name: "timestamp_ns", Got: r.Timestamp.UnixNano(), Want: 1700000000000000010},
+				}, nil
+			},
+		},
+		{
+			file: "snapshot-begin-market-by-order-v3.bin", typeID: msgTypeSnapshotBegin, size: 36, flags: flagSnapshot, schema: mboSchemaVersionV3,
+			rows: func(t *testing.T, body []byte) ([]goldenField, []goldenText) {
+				b, err := ParseSnapshotBegin(body)
+				if err != nil {
+					t.Fatalf("ParseSnapshotBegin: %v", err)
+				}
+				return []goldenField{
+					{Name: "instrument_id", Got: int64(b.InstrumentID), Want: 1},
+					{Name: "anchor_seq", Got: int64(b.AnchorSeq), Want: 918273645},
+					{Name: "total_orders", Got: int64(b.TotalOrders), Want: 2},
+					{Name: "snapshot_id", Got: int64(b.SnapshotID), Want: 78},
+					{Name: "last_instrument_seq", Got: int64(b.LastInstrumentSeq), Want: 4243},
+					{Name: "timestamp_ns", Got: b.Timestamp.UnixNano(), Want: 1700000000000000011},
+				}, nil
+			},
+		},
+		{
+			file: "snapshot-order-v3.bin", typeID: msgTypeSnapshotOrder, size: 44, flags: flagSnapshot, schema: mboSchemaVersionV3,
+			rows: func(t *testing.T, body []byte) ([]goldenField, []goldenText) {
+				o, err := ParseSnapshotOrder(body)
+				if err != nil {
+					t.Fatalf("ParseSnapshotOrder: %v", err)
+				}
+				return []goldenField{
+					{Name: "snapshot_id", Got: int64(o.SnapshotID), Want: 78},
+					{Name: "order_id", Got: int64(o.OrderID), Want: 5000000003},
+					{Name: "side", Got: int64(o.Side), Want: 0},
+					{Name: "order_flags", Got: int64(o.OrderFlags), Want: 20},
+					{Name: "enter_timestamp_ns", Got: o.EnterTimestamp.UnixNano(), Want: 1700000000000000012},
+					{Name: "price_raw", Got: o.PriceRaw, Want: 9999500},
+					{Name: "qty_raw", Got: int64(o.QtyRaw), Want: 12500},
+				}, nil
+			},
+		},
 	}
 }
 
@@ -307,6 +446,22 @@ func TestGoldenInstrumentDefinitionV1(t *testing.T) {
 func TestGoldenManifestSummary(t *testing.T) { runGoldenVector(t, "manifest-summary-v3.bin") }
 
 func TestGoldenSnapshotEnd(t *testing.T) { runGoldenVector(t, "snapshot-end-v3.bin") }
+
+func TestGoldenOrderAdd(t *testing.T) { runGoldenVector(t, "order-add-v3.bin") }
+
+func TestGoldenOrderCancel(t *testing.T) { runGoldenVector(t, "order-cancel-v3.bin") }
+
+func TestGoldenOrderExecute(t *testing.T) { runGoldenVector(t, "order-execute-v3.bin") }
+
+func TestGoldenBatchBoundary(t *testing.T) { runGoldenVector(t, "batch-boundary-v3.bin") }
+
+func TestGoldenInstrumentReset(t *testing.T) { runGoldenVector(t, "instrument-reset-v3.bin") }
+
+func TestGoldenSnapshotBeginMarketByOrder(t *testing.T) {
+	runGoldenVector(t, "snapshot-begin-market-by-order-v3.bin")
+}
+
+func TestGoldenSnapshotOrder(t *testing.T) { runGoldenVector(t, "snapshot-order-v3.bin") }
 
 // ---------------------------------------------------------------------------
 // The manifest, made load-bearing
