@@ -1,0 +1,408 @@
+//! Order events, lowered onto the market-by-order feed.
+//!
+//! A subscriber's order book exists only because it applied every add, cancel
+//! and execution in order, and `Per-Instrument Seq` is how it knows it did.
+//! So most of what is pinned here is about that number: which messages take
+//! one, that a refusal takes none, and that nothing else moves it.
+
+use dz_adapter_core::{
+    Aggressor, CancelReason, ExecFlags, InstrumentRef, OrderFlags, Scalar, Side,
+};
+use dz_edge_core::fixed_point::ScaleError;
+use dz_edge_core::AppMessage;
+use dz_edge_mbo::{OrderAdd, OrderCancel, OrderExecute};
+use dz_publisher_lowering::{Instrument, InstrumentTable, LoweringError, OrderLowering, SourceId};
+
+fn source_id() -> SourceId {
+    SourceId::new(7).expect("7 is an assigned production id")
+}
+
+/// One instrument, `41`, at price exponent -2 and quantity exponent 0.
+fn table() -> InstrumentTable {
+    let mut instruments = InstrumentTable::new();
+    instruments.admit(Instrument {
+        instrument_id: 41,
+        source_id: source_id(),
+        price_exponent: -2,
+        qty_exponent: 0,
+        quoted_per_contract: None,
+    });
+    instruments
+}
+
+fn handle() -> InstrumentRef {
+    InstrumentRef::from_admission(0)
+}
+
+fn add(
+    lowering: &mut OrderLowering,
+    instruments: &InstrumentTable,
+    instrument: InstrumentRef,
+    px: &str,
+) -> Result<OrderAdd, LoweringError> {
+    lowering.lower_add(
+        instruments,
+        instrument,
+        1_700,
+        9_001,
+        Side::Bid,
+        Scalar::text(px),
+        Scalar::text("3"),
+        OrderFlags::NONE,
+    )
+}
+
+fn cancel(
+    lowering: &mut OrderLowering,
+    instruments: &InstrumentTable,
+    instrument: InstrumentRef,
+) -> Result<OrderCancel, LoweringError> {
+    lowering.lower_cancel(instruments, instrument, 1_701, 9_001, CancelReason::Unknown)
+}
+
+fn execute(
+    lowering: &mut OrderLowering,
+    instruments: &InstrumentTable,
+    instrument: InstrumentRef,
+    qty: &str,
+) -> Result<OrderExecute, LoweringError> {
+    lowering.lower_execute(
+        instruments,
+        instrument,
+        1_702,
+        9_001,
+        Scalar::text("100.25"),
+        Scalar::text(qty),
+        Aggressor::Unknown,
+        None,
+        ExecFlags::NONE,
+    )
+}
+
+/// Encode and decode through the codec, so an assertion reads what a
+/// subscriber reads rather than the struct the lowering built.
+fn round_trip<M: AppMessage>(
+    message: &M,
+    decode: fn(&[u8]) -> Result<M, dz_edge_core::DecodeError>,
+) -> (Vec<u8>, M) {
+    let mut bytes = vec![0u8; M::SIZE];
+    message.encode_into(&mut bytes);
+    let decoded = decode(&bytes).expect("the lowering's bytes decode");
+    (bytes, decoded)
+}
+
+#[test]
+fn a_refused_order_event_spends_no_number() {
+    let instruments = table();
+    let mut lowering = OrderLowering::new();
+
+    let first = add(&mut lowering, &instruments, handle(), "100.25").expect("exact at -2");
+    assert_eq!(first.per_instrument_seq, 1);
+
+    let refused = add(&mut lowering, &instruments, handle(), "100.255")
+        .expect_err("three decimals at exponent -2");
+    assert!(
+        matches!(refused, LoweringError::Scale { field: "price", .. }),
+        "{refused:?}"
+    );
+    assert_eq!(refused.reason(), "too_precise");
+
+    let second = cancel(&mut lowering, &instruments, handle()).expect("lowers");
+    assert_eq!(
+        second.per_instrument_seq, 2,
+        "the refused add must not have taken a number"
+    );
+
+    let refused =
+        execute(&mut lowering, &instruments, handle(), "-1").expect_err("a negative quantity");
+    assert!(
+        matches!(
+            refused,
+            LoweringError::Scale {
+                field: "exec_qty",
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(refused.reason(), "malformed");
+
+    let third = execute(&mut lowering, &instruments, handle(), "1").expect("lowers");
+    assert_eq!(
+        third.per_instrument_seq, 3,
+        "the refused execution must not have taken a number"
+    );
+}
+
+#[test]
+fn every_flag_and_reason_reaches_its_bit_and_no_other() {
+    let instruments = table();
+    let mut lowering = OrderLowering::new();
+
+    let none = OrderFlags::NONE;
+    for (flags, bit) in [
+        (
+            OrderFlags {
+                post_only: true,
+                ..none
+            },
+            0,
+        ),
+        (
+            OrderFlags {
+                reduce_only: true,
+                ..none
+            },
+            1,
+        ),
+        (
+            OrderFlags {
+                hidden: true,
+                ..none
+            },
+            2,
+        ),
+        (OrderFlags { stop: true, ..none }, 3),
+        (
+            OrderFlags {
+                twap_child: true,
+                ..none
+            },
+            4,
+        ),
+    ] {
+        let lowered = lowering
+            .lower_add(
+                &instruments,
+                handle(),
+                1,
+                1,
+                Side::Ask,
+                Scalar::text("1"),
+                Scalar::text("1"),
+                flags,
+            )
+            .expect("lowers");
+        let (_, decoded) = round_trip(&lowered, OrderAdd::decode);
+        assert_eq!(decoded.order_flags.get(), 1 << bit, "{flags:?}");
+        assert_eq!(decoded.order_flags.reserved_bits(), 0, "{flags:?}");
+        assert_eq!(decoded.defect(), None, "{flags:?}");
+    }
+
+    let none = ExecFlags::NONE;
+    for (flags, bit) in [
+        (
+            ExecFlags {
+                full_fill: true,
+                ..none
+            },
+            0,
+        ),
+        (
+            ExecFlags {
+                self_match: true,
+                ..none
+            },
+            1,
+        ),
+    ] {
+        let lowered = lowering
+            .lower_execute(
+                &instruments,
+                handle(),
+                1,
+                1,
+                Scalar::text("1"),
+                Scalar::text("1"),
+                Aggressor::Buy,
+                Some(5),
+                flags,
+            )
+            .expect("lowers");
+        let (_, decoded) = round_trip(&lowered, OrderExecute::decode);
+        assert_eq!(decoded.exec_flags.get(), 1 << bit, "{flags:?}");
+        assert_eq!(decoded.exec_flags.reserved_bits(), 0, "{flags:?}");
+        assert_eq!(decoded.defect(), None, "{flags:?}");
+    }
+
+    // The table's values, transcribed from `market-by-order/spec.md`'s Reason
+    // table rather than read from the codec's constants, so a mapping and a
+    // constant that agree with each other and not with the wire fail here.
+    for (reason, byte) in [
+        (CancelReason::Unknown, 0),
+        (CancelReason::UserCancel, 1),
+        (CancelReason::VenueExpire, 2),
+        (CancelReason::SelfTrade, 3),
+        (CancelReason::Margin, 4),
+        (CancelReason::RiskLimit, 5),
+        (CancelReason::SiblingFilled, 6),
+        (CancelReason::Other, 255),
+    ] {
+        let lowered = lowering
+            .lower_cancel(&instruments, handle(), 1, 1, reason)
+            .expect("lowers");
+        let (_, decoded) = round_trip(&lowered, OrderCancel::decode);
+        assert_eq!(decoded.reason.get(), byte, "{reason:?}");
+        assert_eq!(decoded.defect(), None, "{reason:?}");
+    }
+
+    for (side, byte) in [(Side::Bid, 0), (Side::Ask, 1)] {
+        let lowered = lowering
+            .lower_add(
+                &instruments,
+                handle(),
+                1,
+                1,
+                side,
+                Scalar::text("1"),
+                Scalar::text("1"),
+                OrderFlags::NONE,
+            )
+            .expect("lowers");
+        let (_, decoded) = round_trip(&lowered, OrderAdd::decode);
+        assert_eq!(decoded.side.get(), byte, "{side:?}");
+    }
+
+    for (aggressor, byte) in [
+        (Aggressor::Unknown, 0),
+        (Aggressor::Buy, 1),
+        (Aggressor::Sell, 2),
+    ] {
+        let lowered = lowering
+            .lower_execute(
+                &instruments,
+                handle(),
+                1,
+                1,
+                Scalar::text("1"),
+                Scalar::text("1"),
+                aggressor,
+                None,
+                ExecFlags::NONE,
+            )
+            .expect("lowers");
+        let (_, decoded) = round_trip(&lowered, OrderExecute::decode);
+        assert_eq!(decoded.aggressor.get(), byte, "{aggressor:?}");
+        assert_eq!(
+            decoded.trade_id,
+            OrderExecute::UNGROUPED,
+            "no trade id is 0"
+        );
+    }
+}
+
+#[test]
+fn order_messages_carry_their_instruments_source_id() {
+    // Two instruments on two matching engines, behind one lowering. Each
+    // message reads the `Source ID` off the instrument it names; none is bound
+    // to the lowering.
+    let mut instruments = InstrumentTable::new();
+    let first = instruments.admit(Instrument {
+        instrument_id: 41,
+        source_id: SourceId::new(32_768).expect("a private id"),
+        price_exponent: -2,
+        qty_exponent: 0,
+        quoted_per_contract: None,
+    });
+    let second = instruments.admit(Instrument {
+        instrument_id: 42,
+        source_id: SourceId::new(32_769).expect("a private id"),
+        price_exponent: -2,
+        qty_exponent: 0,
+        quoted_per_contract: None,
+    });
+    let mut lowering = OrderLowering::new();
+
+    for (instrument, instrument_id, source_id) in [(first, 41, 32_768), (second, 42, 32_769)] {
+        let added = add(&mut lowering, &instruments, instrument, "1.00").expect("lowers");
+        let cancelled = cancel(&mut lowering, &instruments, instrument).expect("lowers");
+        let executed = execute(&mut lowering, &instruments, instrument, "1").expect("lowers");
+        assert_eq!(
+            (added.instrument_id, added.source_id),
+            (instrument_id, source_id)
+        );
+        assert_eq!(
+            (cancelled.instrument_id, cancelled.source_id),
+            (instrument_id, source_id)
+        );
+        assert_eq!(
+            (executed.instrument_id, executed.source_id),
+            (instrument_id, source_id)
+        );
+    }
+}
+
+#[test]
+fn an_order_event_for_an_unheld_handle_is_unknown_and_spends_nothing() {
+    let instruments = table();
+    let mut lowering = OrderLowering::new();
+    let forged = InstrumentRef::from_admission(9_999);
+
+    assert_eq!(
+        add(&mut lowering, &instruments, forged, "1.00"),
+        Err(LoweringError::UnknownInstrument)
+    );
+    assert_eq!(
+        cancel(&mut lowering, &instruments, forged),
+        Err(LoweringError::UnknownInstrument)
+    );
+    assert_eq!(
+        execute(&mut lowering, &instruments, forged, "1"),
+        Err(LoweringError::UnknownInstrument)
+    );
+    assert_eq!(
+        lowering.sequence_mut().last(forged),
+        0,
+        "a refused event for a handle nobody admitted must not grow its series"
+    );
+
+    // And the admitted instrument's series starts at 1, untouched.
+    let added = add(&mut lowering, &instruments, handle(), "1.00").expect("lowers");
+    assert_eq!(added.per_instrument_seq, 1);
+}
+
+#[test]
+fn a_refusal_names_its_field_and_reason_for_each_scaled_field() {
+    // The four scaled fields of the order messages, each refused alone, so the
+    // counter's `reason` and the log line's field are both what the operator
+    // needs.
+    let instruments = table();
+    let mut lowering = OrderLowering::new();
+
+    let qty = lowering
+        .lower_add(
+            &instruments,
+            handle(),
+            1,
+            1,
+            Side::Bid,
+            Scalar::text("1"),
+            Scalar::text("1.5"),
+            OrderFlags::NONE,
+        )
+        .expect_err("a fractional quantity at exponent 0");
+    assert_eq!(qty.field(), Some("qty"));
+    assert_eq!(qty.reason(), "too_precise");
+
+    let exec_price = lowering
+        .lower_execute(
+            &instruments,
+            handle(),
+            1,
+            1,
+            Scalar::text("not a number"),
+            Scalar::text("1"),
+            Aggressor::Buy,
+            None,
+            ExecFlags::NONE,
+        )
+        .expect_err("not a decimal");
+    assert_eq!(exec_price.field(), Some("exec_price"));
+    assert!(matches!(
+        exec_price,
+        LoweringError::Scale {
+            source: ScaleError::Malformed,
+            ..
+        }
+    ));
+}
