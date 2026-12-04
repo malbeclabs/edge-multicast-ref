@@ -79,6 +79,32 @@ impl PerInstrumentSeq {
         *slot
     }
 
+    /// The next number for this instrument, or `None` once the series has
+    /// stated `u32::MAX` in this era.
+    ///
+    /// For a feed that must refuse a delta rather than repeat a number. A
+    /// repeated number is read by every subscriber as a duplicate, so each
+    /// delta after the last number would be discarded and the subscriber's
+    /// book would silently stop moving. `None` takes nothing and changes
+    /// nothing, so every later call returns `None` too until
+    /// [`end_era`](Self::end_era).
+    pub fn try_stamp(&mut self, instrument: InstrumentRef) -> Option<u32> {
+        let slot = self.slot(instrument);
+        *slot = slot.checked_add(1)?;
+        Some(*slot)
+    }
+
+    /// Set the last number stamped for this instrument, so the next is one
+    /// more.
+    ///
+    /// For a test that has to reach the end of a series, which no test can
+    /// do by stamping 2^32 times. Nothing in the publisher calls it: the
+    /// series starts at an era and only [`stamp`](Self::stamp),
+    /// [`try_stamp`](Self::try_stamp) and [`end_era`](Self::end_era) move it.
+    pub fn set_last(&mut self, instrument: InstrumentRef, last: u32) {
+        *self.slot(instrument) = last;
+    }
+
     /// The last number stamped for this instrument, or `0` for none in this
     /// era.
     ///
