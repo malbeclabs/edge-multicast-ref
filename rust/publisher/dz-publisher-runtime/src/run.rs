@@ -1118,6 +1118,15 @@ pub fn compose_feeds(
                         opened,
                     ));
                 }
+                // Resolved by the document and not yet composed: the shard's
+                // depth slot holds market-by-price only until `ShardFeeds`
+                // holds either depth feed.
+                FeedSpec::MarketByOrder => {
+                    return Err(StartupError::UnsupportedFeedSpec {
+                        spec: feed.spec.as_str().to_owned(),
+                        supported: "top-of-book, market-by-price".to_owned(),
+                    });
+                }
             }
         }
         let Some(shard_feeds) = ShardFeeds::new(top_of_book, market_by_price) else {

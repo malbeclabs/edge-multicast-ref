@@ -625,7 +625,7 @@ pub fn harness_two_shards_with_rotation(cycle: Duration) -> Harness {
                 snapshot_cycle: Some(cycle),
                 ..feed
             },
-            FeedSpec::TopOfBook => feed,
+            FeedSpec::TopOfBook | FeedSpec::MarketByOrder => feed,
         })
         .collect();
     harness_inner(&configured, false)
@@ -868,6 +868,7 @@ fn harness_inner(configured: &[Feed], break_writes: bool) -> Harness {
                         feed, &metrics, MBP_ERA, MAGIC_MBP,
                     ));
                 }
+                FeedSpec::MarketByOrder => panic!("no harness composes market-by-order yet"),
             }
         }
         let (top_of_book, tob) = split(top_of_book);
@@ -1246,6 +1247,25 @@ impl Doc {
              mktdata_port = {DEPTH_MKTDATA_PORT}\n\
              refdata_port = {DEPTH_REFDATA_PORT}\n\
              snapshot_port = {DEPTH_SNAPSHOT_PORT}\n"
+        )
+    }
+
+    /// A market-by-order block on the depth block's ports, with a snapshot
+    /// cycle: the three ports and the cycle are the depth feed's, and no key
+    /// is new.
+    #[must_use]
+    pub fn order_feed_block() -> String {
+        format!(
+            "[[feed]]\n\
+             spec = \"market-by-order\"\n\
+             enabled = true\n\
+             channel_id = {DEPTH_CHANNEL_ID}\n\
+             source_id = {SOURCE_ID}\n\
+             multicast_group = \"{GROUP}\"\n\
+             mktdata_port = {DEPTH_MKTDATA_PORT}\n\
+             refdata_port = {DEPTH_REFDATA_PORT}\n\
+             snapshot_port = {DEPTH_SNAPSHOT_PORT}\n\
+             snapshot_cycle = \"15s\"\n"
         )
     }
 

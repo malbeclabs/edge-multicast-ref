@@ -24,9 +24,10 @@ dz-adapter-uds = { path = "../../adapter/dz-adapter-uds" }
 
 # `FeedSpec`, whose tokens are the codec crates' own `Feed::NAME` constants and
 # whose port roles are the codec's own, rather than literals that could drift
-# from the crates that define the feeds. Each of the three is `thiserror` and,
-# for the two feeds, `dz-edge-core`.
+# from the crates that define the feeds. Each of the four is `thiserror` and,
+# for the three feeds, `dz-edge-core`.
 dz-edge-core = { path = "../../codec/dz-edge-core" }
+dz-edge-mbo = { path = "../../codec/dz-edge-mbo" }
 dz-edge-mbp = { path = "../../codec/dz-edge-mbp" }
 dz-edge-tob = { path = "../../codec/dz-edge-tob" }
 
