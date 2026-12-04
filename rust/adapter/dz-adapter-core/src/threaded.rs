@@ -40,7 +40,8 @@
 //!
 //! # Only quotes and trades, and no text
 //!
-//! [`DecodedSink::push`] carries [`Event::Quote`] and [`Event::Trade`]. A
+//! [`DecodedSink::push`] carries [`Event::Quote`] and [`Event::Trade`], a
+//! trade's liquidation with it, as one event. A
 //! [`Event::Level`] or [`Event::Clear`] is a delta, and two connections' deltas
 //! reordered on a queue corrupt a book while every per-connection check passes,
 //! which no first-copy floor can prevent. A [`Scalar::Text`] is the expensive
@@ -332,8 +333,12 @@ pub struct Decoded {
 /// [`ParseError::Schema`] for an [`Event::Level`] or an [`Event::Clear`]: a
 /// delta, and two connections' deltas reordered on a queue corrupt a book with
 /// every per-connection check passing. And for a [`Scalar::Text`] anywhere in a
-/// quote or a trade: the decode stage exists to parse the decimal, and a text
-/// scalar is that work handed back to the loop.
+/// quote or a trade, a liquidation's mark price included: the decode stage
+/// exists to parse the decimal, and a text scalar is that work handed back to
+/// the loop.
+///
+/// A trade's liquidation crosses with it. The two are one event, deduped once
+/// under the trade's key, so a queue can never deliver one without the other.
 pub fn carried(event: &Event<'_>) -> Result<InstrumentRef, ParseError> {
     fn text(scalar: Scalar<'_>) -> bool {
         matches!(scalar, Scalar::Text(_))
@@ -364,9 +369,11 @@ pub fn carried(event: &Event<'_>) -> Result<InstrumentRef, ParseError> {
             px,
             qty,
             cumulative_volume,
+            liquidation,
             ..
         } => {
-            if text(px) || text(qty) || cumulative_volume.is_some_and(text) {
+            let mark_text = liquidation.is_some_and(|l| l.mark_px.is_some_and(text));
+            if text(px) || text(qty) || cumulative_volume.is_some_and(text) || mark_text {
                 Err(TEXT)
             } else {
                 Ok(instrument)
