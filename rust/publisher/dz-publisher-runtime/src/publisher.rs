@@ -100,8 +100,8 @@ use dz_edge_refdata::ManifestSummary;
 use dz_edge_tob::TopOfBook;
 use dz_publisher_egress::EgressError;
 use dz_publisher_lowering::{
-    lower_batch_boundary, DepthLowering, Lowering, LoweringError, OrderLowering, OrderSnapshot,
-    Snapshot, SourceId,
+    lower_batch_boundary, DepthLowering, Lowering, LoweringError, OrderLowering,
+    OrderLoweringError, OrderSnapshot, Snapshot, SourceId,
 };
 use dz_publisher_metrics::{
     EgressMessageType, EventKind, LoweringRefusalReason, PublisherMetrics, RecoveryOutcome,
@@ -200,6 +200,9 @@ pub struct ShardFeeds {
     name: String,
     top_of_book: Option<FeedPipeline<TopOfBook>>,
     depth: Option<DepthPipeline>,
+    /// The depth feed has ended for the rest of the process. See
+    /// [`end_depth`](Self::end_depth).
+    depth_ended: bool,
 }
 
 impl ShardFeeds {
@@ -225,7 +228,32 @@ impl ShardFeeds {
             name,
             top_of_book,
             depth,
+            depth_ended: false,
         })
+    }
+
+    /// End this shard's depth feed: from now on nothing is sent on any of its
+    /// port roles, the teardown's manifest and `EndOfSession` included.
+    ///
+    /// For a channel whose state cannot go on in this era, where any further
+    /// datagram would be a statement about a book subscribers can no longer
+    /// follow. The process ends at the next tick through the consistency
+    /// guard, and the restart begins a new era. See
+    /// [`crate::Inconsistency::SequenceExhausted`].
+    ///
+    /// Every send path is reached through [`depth_mut`](Self::depth_mut),
+    /// which answers `None` from here on, so no caller has to remember the
+    /// flag. The read-only accessors still answer, because the shard's
+    /// identity and its transmitters' states are still true.
+    pub fn end_depth(&mut self) {
+        self.depth_ended = true;
+    }
+
+    /// Whether this shard's depth feed has ended. See
+    /// [`end_depth`](Self::end_depth).
+    #[must_use]
+    pub const fn depth_ended(&self) -> bool {
+        self.depth_ended
     }
 
     /// The shard these send paths carry.
@@ -256,8 +284,12 @@ impl ShardFeeds {
         self.depth.as_ref()
     }
 
-    /// This shard's depth send path, to send on.
+    /// This shard's depth send path, to send on. `None` once the depth feed
+    /// has [ended](Self::end_depth).
     pub const fn depth_mut(&mut self) -> Option<&mut DepthPipeline> {
+        if self.depth_ended {
+            return None;
+        }
         self.depth.as_mut()
     }
 
@@ -273,7 +305,7 @@ impl ShardFeeds {
 
     /// This shard's market-by-price send path, to send on.
     pub const fn market_by_price_mut(&mut self) -> Option<&mut FeedPipeline<MarketByPrice>> {
-        match &mut self.depth {
+        match self.depth_mut() {
             Some(depth) => depth.market_by_price_mut(),
             None => None,
         }
@@ -291,7 +323,7 @@ impl ShardFeeds {
 
     /// This shard's market-by-order send path, to send on.
     pub const fn market_by_order_mut(&mut self) -> Option<&mut FeedPipeline<MarketByOrder>> {
-        match &mut self.depth {
+        match self.depth_mut() {
             Some(depth) => depth.market_by_order_mut(),
             None => None,
         }
@@ -535,6 +567,13 @@ impl Feeds {
     /// One shard's depth send path, to send on.
     pub fn depth_on_mut(&mut self, shard: usize) -> Option<&mut DepthPipeline> {
         self.shard_mut(shard).and_then(ShardFeeds::depth_mut)
+    }
+
+    /// Whether the depth feed of the shard at an index has ended. See
+    /// [`ShardFeeds::end_depth`].
+    #[must_use]
+    pub fn depth_ended(&self, shard: usize) -> bool {
+        self.shard(shard).is_some_and(ShardFeeds::depth_ended)
     }
 
     /// Whether any shard carries a top-of-book feed.
@@ -2072,20 +2111,28 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// market-by-price feed. As [`top_of_book_carries`](Self::top_of_book_carries).
     fn market_by_price_carries(&self, shard: Option<usize>) -> bool {
         self.feeds.carries_market_by_price()
-            && shard.is_none_or(|shard| self.feeds.market_by_price_on(shard).is_some())
+            && shard.is_none_or(|shard| {
+                self.feeds.market_by_price_on(shard).is_some() && !self.feeds.depth_ended(shard)
+            })
     }
 
     /// Whether an instrument on this shard has a depth feed of either kind.
-    /// As [`top_of_book_carries`](Self::top_of_book_carries).
+    /// As [`top_of_book_carries`](Self::top_of_book_carries), and a depth
+    /// feed that has [ended](ShardFeeds::end_depth) carries nothing.
     fn depth_carries(&self, shard: Option<usize>) -> bool {
-        self.feeds.carries_depth() && shard.is_none_or(|shard| self.feeds.depth_on(shard).is_some())
+        self.feeds.carries_depth()
+            && shard.is_none_or(|shard| {
+                self.feeds.depth_on(shard).is_some() && !self.feeds.depth_ended(shard)
+            })
     }
 
     /// Whether a message for an instrument on this shard reaches a
     /// market-by-order feed. As [`top_of_book_carries`](Self::top_of_book_carries).
     fn market_by_order_carries(&self, shard: Option<usize>) -> bool {
         self.feeds.carries_market_by_order()
-            && shard.is_none_or(|shard| self.feeds.market_by_order_on(shard).is_some())
+            && shard.is_none_or(|shard| {
+                self.feeds.market_by_order_on(shard).is_some() && !self.feeds.depth_ended(shard)
+            })
     }
 
     /// The shard an order event leaves by, or `None` when it is counted and
@@ -2111,22 +2158,26 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     }
 
     /// Send one lowered order message on its shard's market-by-order feed, or
-    /// count its refusal.
+    /// count its refusal, or end the channel when its series has run out.
     ///
     /// One body for the three order branches, which differ only in the
     /// message and the send it takes.
     fn send_order<M>(
         &mut self,
         shard: Option<usize>,
-        lowered: Result<M, LoweringError>,
+        lowered: Result<M, OrderLoweringError>,
         arrival: Option<Arrival>,
         message_type: EgressMessageType,
         send: impl FnOnce(&mut FeedPipeline<MarketByOrder>, &M) -> Result<(), EgressError>,
     ) {
         let message = match lowered {
             Ok(message) => message,
-            Err(error) => {
+            Err(OrderLoweringError::Refused(error)) => {
                 self.refusals.record(error, &self.metrics);
+                return;
+            }
+            Err(OrderLoweringError::SequenceExhausted { instrument_id }) => {
+                self.sequence_exhausted(shard, instrument_id);
                 return;
             }
         };
@@ -2142,6 +2193,44 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             pipeline.packed_arrival(arrival);
         }
         self.settle_live(shard);
+    }
+
+    /// An order delta found its instrument's `Per-Instrument Seq` at
+    /// `u32::MAX`: the channel ends here, and the process at the next tick.
+    ///
+    /// Not a refusal to count and move past. Every later delta for the
+    /// instrument would meet the same end, so its book on every subscriber
+    /// would stop while the channel went on, and a reset cannot help: the
+    /// recovery snapshot states the series where it is. Only a new era
+    /// restarts it, and the era is the process. So the finding goes to the
+    /// consistency guard, as [`Inconsistency::BookLost`] does, and the shard's
+    /// depth feed sends nothing more from here, its teardown included.
+    ///
+    /// What was packed before the refused delta is true and leaves first: it
+    /// is what subscribers were owed before the series ran out.
+    fn sequence_exhausted(&mut self, shard: Option<usize>, instrument_id: u32) {
+        // The lowering resolved the instrument before it looked at the
+        // series, so the handle is on a shard.
+        let Some(shard) = shard else {
+            return;
+        };
+        let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
+        let now_unix = self.clock.unix_ns();
+        if let Some(pipeline) = self.feeds.depth_on_mut(shard) {
+            let _ = pipeline.flush_mktdata(now_mono, now_unix);
+        }
+        self.settle_live(Some(shard));
+        let channel_id = self
+            .feeds
+            .depth_on(shard)
+            .map_or(0, DepthPipeline::channel_id);
+        if let Some(feeds) = self.feeds.shard_mut(shard) {
+            feeds.end_depth();
+        }
+        self.consistency.found(Inconsistency::SequenceExhausted {
+            channel_id,
+            instrument_id,
+        });
     }
 
     /// Forward the reference-data owner's counts to the registry, as deltas.
