@@ -191,8 +191,10 @@ enum Step {
 /// stood at the live edge is not: each connect restarts the stall clock, so
 /// a backoff of any length resumes at the cursor. The open files, what their
 /// buffers hold, the files in grace and the watches are the connection's,
-/// and go in [`shutdown`](Input::shutdown); the buffers keep their
-/// allocation.
+/// and go in [`shutdown`](Input::shutdown). The buffers keep an
+/// allocation of up to 1 MiB each; one grown for a longer line shrinks back
+/// to that, so one long line does not pin memory for the life of the
+/// process.
 pub struct FileTailInput {
     connection: ConnectionId,
     pattern: PathPattern,
@@ -224,7 +226,7 @@ pub struct FileTailInput {
     current_buf: LineBuffer,
     /// The files rotated away from and still in their grace, oldest first.
     graced: VecDeque<Graced>,
-    /// The buffers of graced files since closed, cleared, for the next
+    /// The buffers of graced files since closed, released, for the next
     /// rotation. A buffer is allocated the first time a rotation needs one
     /// and reused after, so a steady rotation allocates nothing.
     spare: Vec<LineBuffer>,
@@ -651,8 +653,22 @@ impl FileTailInput {
             self.max_line_bytes
         );
         let error = self.end(detail);
-        if which == Which::Current {
-            self.restart = Some(Restart::SkipLine);
+        // The bytes held are dropped and the buffer released, so a line that
+        // grew it does not keep the growth. The read position moves back to
+        // the line's start, so the cursor stays where `end` saved it and the
+        // shutdown saves the same position again.
+        match which {
+            Which::Graced(index) => {
+                if let Some(graced) = self.graced.get_mut(index) {
+                    drop_held(&mut graced.file, &mut graced.buf);
+                }
+            }
+            Which::Current => {
+                if let Some(current) = self.current.as_mut() {
+                    drop_held(current, &mut self.current_buf);
+                }
+                self.restart = Some(Restart::SkipLine);
+            }
         }
         error
     }
@@ -784,7 +800,7 @@ impl FileTailInput {
                     if let Some(file) = old {
                         self.stats.abandoned(file.unread(&buf));
                     }
-                    buf.clear();
+                    buf.release();
                     self.spare.push(buf);
                 }
             }
@@ -815,11 +831,11 @@ impl FileTailInput {
     }
 
     /// Closes one graced file: what it held unread is abandoned, and its
-    /// buffer, cleared, goes back to the spares.
+    /// buffer, released, goes back to the spares.
     fn close_graced(&mut self, index: usize) {
         if let Some(mut graced) = self.graced.remove(index) {
             self.stats.abandoned(graced.file.unread(&graced.buf));
-            graced.buf.clear();
+            graced.buf.release();
             self.spare.push(graced.buf);
         }
     }
@@ -1101,7 +1117,7 @@ impl Input for FileTailInput {
             self.save_position();
             self.close_all_graced();
             self.current = None;
-            self.current_buf.clear();
+            self.current_buf.release();
             self.pending.clear();
             self.wake = None;
             self.since_yield_bytes = 0;
@@ -1168,6 +1184,13 @@ fn read_into(
     file.read_pos += n as u64;
     stats.bytes_read(n as u64);
     Ok(n)
+}
+
+/// Drops what `buf` holds for `file` and releases it, with the read position
+/// moved back to the cursor so the cursor does not move.
+fn drop_held(file: &mut OpenFile, buf: &mut LineBuffer) {
+    file.read_pos = file.cursor(buf);
+    buf.release();
 }
 
 /// Whether `file` was last written within `grace_ns` of `wall_ns`, by its

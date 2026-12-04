@@ -9,7 +9,8 @@
 use std::ops::Range;
 
 /// The buffer a series starts with: 1 MiB, allocated at the first read and
-/// kept across reconnects.
+/// kept across reconnects. A buffer grown past it for a longer line shrinks
+/// back to it when [released](LineBuffer::release).
 pub(crate) const INITIAL_BUFFER: usize = 1024 * 1024;
 
 /// A partial line grew past `max_line_bytes` with no `\n`, or a whole line
@@ -122,8 +123,9 @@ impl LineBuffer {
     ///
     /// The partial line moves to the front first. When too little room is
     /// left behind it, the buffer doubles, up to `max_line` plus
-    /// `read_chunk`: growth is the only allocation after the first read, and
-    /// it happens a bounded number of times.
+    /// `read_chunk`. Growth and the shrink in [`release`](Self::release) are
+    /// the only allocations after the first read, and both happen only
+    /// around a line longer than [`INITIAL_BUFFER`].
     ///
     /// # Errors
     ///
@@ -189,9 +191,32 @@ impl LineBuffer {
         self.skip = false;
     }
 
+    /// Drops what is held, as [`clear`](Self::clear) does, and shrinks a
+    /// buffer grown past [`INITIAL_BUFFER`] back to it: for a file that
+    /// closes, and for a line dropped as oversize.
+    ///
+    /// Growth for one long line could otherwise pin up to `max_line` plus a
+    /// read, 64 MiB at the default and 1 GiB at the most, for the life of the
+    /// process. A buffer at or below [`INITIAL_BUFFER`] keeps its
+    /// allocation, so a steady rotation still allocates nothing.
+    pub(crate) fn release(&mut self) {
+        self.clear();
+        if self.buf.capacity() > INITIAL_BUFFER {
+            self.buf.truncate(INITIAL_BUFFER);
+            self.buf.shrink_to(INITIAL_BUFFER);
+        }
+    }
+
     #[cfg(test)]
     fn capacity(&self) -> usize {
         self.buf.len()
+    }
+
+    /// What the allocation holds, which [`capacity`](Self::capacity), the
+    /// length the reads may fill, can be less than.
+    #[cfg(test)]
+    fn allocated(&self) -> usize {
+        self.buf.capacity()
     }
 }
 
@@ -315,6 +340,36 @@ mod tests {
         );
         buffer.skip_to_next_line();
         assert_eq!(lines(&mut buffer), vec![b"next".to_vec()]);
+    }
+
+    #[test]
+    fn a_grown_buffer_shrinks_back_when_released() {
+        // One 4 MiB line would otherwise keep its 4 MiB for as long as the
+        // process runs, in each of up to five buffers per connection.
+        let mut buffer = LineBuffer::new(64 * 1024 * 1024);
+        feed(&mut buffer, &vec![b'x'; 4 * 1024 * 1024], 1);
+        assert!(lines(&mut buffer).is_empty());
+        assert!(buffer.allocated() > INITIAL_BUFFER, "grown for the line");
+        buffer.release();
+        assert_eq!(buffer.allocated(), INITIAL_BUFFER);
+        assert_eq!(buffer.capacity(), INITIAL_BUFFER);
+        assert_eq!(buffer.partial_len(), 0, "the partial line is dropped");
+        feed(&mut buffer, b"next\n", 2);
+        assert_eq!(lines(&mut buffer), vec![b"next".to_vec()]);
+    }
+
+    #[test]
+    fn an_ungrown_buffer_keeps_its_allocation_when_released() {
+        // The spares a rotation reuses are released buffers. Freeing and
+        // allocating them again would make every rotation allocate.
+        let mut buffer = LineBuffer::new(64 * 1024 * 1024);
+        feed(&mut buffer, b"a\npartial", 1);
+        assert_eq!(lines(&mut buffer), vec![b"a".to_vec()]);
+        let before = buffer.bytes().as_ptr();
+        buffer.release();
+        assert_eq!(buffer.allocated(), INITIAL_BUFFER);
+        assert_eq!(buffer.bytes().as_ptr(), before, "the same allocation");
+        assert_eq!(buffer.partial_len(), 0);
     }
 
     #[test]
