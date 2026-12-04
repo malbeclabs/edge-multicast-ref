@@ -321,3 +321,74 @@ fn the_loopback_example_publishes_both_feeds_from_one_adapter() {
         [0x20, 0x21, 0x22]
     );
 }
+
+/// An order delta past its instrument's last `Per-Instrument Seq` ends the
+/// market-by-order channel at once and the process at the next tick, through
+/// the consistency guard. Nothing more leaves on that channel, on any port
+/// role, its teardown included. Top-of-book on the same shard goes on until
+/// the teardown, which is its own channel.
+///
+/// **The revert:** count the exhausted delta as a lowering refusal and carry
+/// on. The tick returns `None`, and the trade and the boundary after it go
+/// out on the order feed.
+#[test]
+fn an_exhausted_order_sequence_ends_the_channel_and_the_process() {
+    use dz_publisher_runtime::{Exit, Inconsistency};
+
+    let mut h = harness_with_orders();
+    let mut adapter = FakeAdapter::new(&["A-B"]);
+    h.publisher.poll_listings(&mut adapter);
+    let instrument = adapter.handles()[0];
+    h.publisher
+        .order_lowering_mut()
+        .sequence_mut()
+        .set_last(instrument, u32::MAX - 1);
+
+    h.publisher.arrive(order_add(instrument, 101, 1));
+    let mbo = h.mbo.clone().expect("a market-by-order feed");
+    let tob = h.tob.clone().expect("a top-of-book feed");
+    let refdata_before = mbo.refdata.len();
+
+    h.publisher.event(order_add(instrument, 102, 2));
+    h.publisher.event(order_cancel(instrument, 101, 3));
+    h.publisher.event(liquidating_trade(instrument));
+    h.publisher.batch_boundary(None, 6);
+    h.publisher.drained();
+    let exit = h.publisher.tick().expect("the guard ends the process");
+
+    let messages = mbo.mktdata.messages();
+    let last = OrderAdd::decode(&messages[0].1).expect("composed");
+    assert_eq!((last.order_id, last.per_instrument_seq), (101, u32::MAX));
+    assert_eq!(
+        exit,
+        Exit::ConsistencyGuard(Inconsistency::SequenceExhausted {
+            channel_id: harness::depth_feed().channel_id,
+            instrument_id: last.instrument_id,
+        })
+    );
+
+    let _ = h.publisher.shut_down(exit);
+    assert_eq!(
+        mbo.mktdata.type_ids(),
+        [TYPE_ORDER_ADD],
+        "a message left the order feed's mktdata after its series ran out"
+    );
+    assert_eq!(
+        mbo.refdata.len(),
+        refdata_before,
+        "a datagram left the order feed's refdata after its series ran out"
+    );
+    assert!(mbo
+        .snapshot
+        .as_ref()
+        .expect("a snapshot port")
+        .type_ids()
+        .is_empty());
+    let tob_type_ids = tob.mktdata.type_ids();
+    assert!(tob_type_ids.contains(&TYPE_TRADE), "{tob_type_ids:?}");
+    assert_eq!(
+        tob_type_ids.last(),
+        Some(&0x06),
+        "top-of-book is its own channel and ends at the teardown"
+    );
+}

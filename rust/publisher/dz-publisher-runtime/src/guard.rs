@@ -314,6 +314,18 @@ pub enum Inconsistency {
     /// begins the new era on every port of every feed. It ends every shard of
     /// the process, not only the one whose book was lost.
     BookLost { reason: Desync },
+
+    /// An instrument's `Per-Instrument Seq` on a market-by-order channel has
+    /// reached `u32::MAX`, and its next order delta had no number to take.
+    ///
+    /// The lowering refuses the delta rather than repeat the number, because
+    /// a subscriber discards a repeated number as a duplicate. So the book
+    /// cannot go on in this era, and nothing short of a new era fixes it: a
+    /// reset and a recovery snapshot keep the series where it is. The channel
+    /// sends nothing more, its teardown included, so no delta for any other
+    /// instrument follows the one that was refused. The supervisor's restart
+    /// begins the new era, as for [`Self::BookLost`].
+    SequenceExhausted { channel_id: u8, instrument_id: u32 },
 }
 
 impl std::fmt::Display for Inconsistency {
@@ -344,6 +356,15 @@ impl std::fmt::Display for Inconsistency {
                      begins a new era"
                 )
             }
+            Self::SequenceExhausted {
+                channel_id,
+                instrument_id,
+            } => write!(
+                f,
+                "instrument {instrument_id} on market-by-order channel {channel_id} has used \
+                 every Per-Instrument Seq in this era; the channel ends so the restart begins a \
+                 new era"
+            ),
         }
     }
 }
