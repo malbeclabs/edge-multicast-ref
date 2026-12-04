@@ -223,6 +223,11 @@ impl Adapter for UdsAdapter {
                 // its stack. An account-wide one names no instrument and is
                 // never a record this runtime did not admit.
                 Ok(Some(Record::Intent(intent))) => out.event(Event::Intent(&intent)),
+                // Lent the same way.
+                Ok(Some(Record::PerpStats { instrument, stats })) => out.event(Event::PerpStats {
+                    instrument,
+                    stats: &stats,
+                }),
                 // Channel-wide: it names no instrument, so it is never a
                 // record this runtime did not admit.
                 Ok(Some(Record::BatchBoundary {

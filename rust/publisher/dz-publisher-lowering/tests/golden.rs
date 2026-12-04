@@ -1073,3 +1073,90 @@ fn a_pulled_order_snapshot_lowers_to_the_canonical_snapshot_vectors() {
         seventy_seventh.end
     );
 }
+
+// ---------------------------------------------------------------------------
+// Perp-stats, against the codec's own vectors
+// ---------------------------------------------------------------------------
+//
+// The codec's two perp-stats vectors were transcribed from the spec's table,
+// with values chosen to read, at this file's exponents, as a venue would state
+// them. So the lowering reproduces them from events at those exponents. The
+// prices and quantities scale at `-4` and `-2`; the three rates and the
+// notional at the exponents the spec fixes, `-12` and `-2`, whatever the
+// instrument's.
+
+use core::num::{NonZeroU64, NonZeroU8};
+
+use dz_publisher_lowering::lower_perp_stats;
+
+/// `perp-stats-v3.bin` as a venue states it.
+fn perp_stats_as_stated() -> dz_adapter_core::PerpStats<'static> {
+    let mut stats = dz_adapter_core::PerpStats::fetched_at(1_700_000_000_000_000_013);
+    stats.funding_interval_hours = NonZeroU8::new(1);
+    stats.mark_px = Some(Scalar::text("1000.025"));
+    stats.oracle_px = Some(Scalar::text("1000.01"));
+    stats.mid_px = Some(Scalar::text("1000.00"));
+    stats.prev_day_px = Some(Scalar::text("980.00"));
+    stats.impact_bid_px = Some(Scalar::text("999.90"));
+    stats.impact_ask_px = Some(Scalar::text("1000.10"));
+    stats.open_interest = Some(Scalar::text("12345.67"));
+    stats.day_base_volume = Some(Scalar::text("76543.21"));
+    stats.day_notional_volume = Some(Scalar::text("987654321.01"));
+    stats.funding = Some(Scalar::text("0.0000125"));
+    stats.predicted_funding = Some(Scalar::text("-0.00000625"));
+    stats.premium = Some(Scalar::text("-0.00031"));
+    stats.next_funding_ts_ns = NonZeroU64::new(1_700_003_600_000_000_000);
+    stats
+}
+
+#[test]
+fn perp_stats_lowers_to_the_golden_vector() {
+    let lowered = lower_perp_stats(
+        &table(),
+        dz_adapter_core::InstrumentRef::from_admission(0),
+        &perp_stats_as_stated(),
+    )
+    .expect("the instrument is held");
+    assert!(
+        lowered.refused.is_empty(),
+        "every value is exact at its exponent: {:?}",
+        lowered.refused
+    );
+
+    let mut bytes = [0u8; dz_edge_perp_stats::PerpStats::SIZE];
+    lowered.message.encode_into(&mut bytes);
+    assert_eq!(
+        bytes.as_slice(),
+        golden("perp-stats-v3.bin").as_slice(),
+        "the lowering no longer reproduces the cross-language vector"
+    );
+    assert_eq!(
+        dz_edge_perp_stats::PerpStats::decode(&bytes).expect("the canonical bytes decode"),
+        lowered.message
+    );
+}
+
+#[test]
+fn every_absent_value_lowers_to_the_unavailable_vector() {
+    // Only the identity and the fetch time are stated. Each `None` is the
+    // wire's `0`, and nothing is refused, because nothing was stated.
+    let lowered = lower_perp_stats(
+        &table(),
+        dz_adapter_core::InstrumentRef::from_admission(0),
+        &dz_adapter_core::PerpStats::fetched_at(1_700_000_000_000_000_014),
+    )
+    .expect("the instrument is held");
+    assert!(lowered.refused.is_empty(), "{:?}", lowered.refused);
+
+    let mut bytes = [0u8; dz_edge_perp_stats::PerpStats::SIZE];
+    lowered.message.encode_into(&mut bytes);
+    assert_eq!(
+        bytes.as_slice(),
+        golden("perp-stats-unavailable-v3.bin").as_slice(),
+        "the lowering no longer reproduces the cross-language vector"
+    );
+    assert_eq!(
+        dz_edge_perp_stats::PerpStats::decode(&bytes).expect("the canonical bytes decode"),
+        lowered.message
+    );
+}
