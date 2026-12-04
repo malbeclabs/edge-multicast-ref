@@ -16,12 +16,25 @@ use crate::seq::PerInstrumentSeq;
 
 /// The market-by-order feed's lowering, and the sequence it stamps.
 ///
+/// # The sequence, and why it is not the depth feed's
+///
+/// `OrderAdd`, `OrderCancel` and `OrderExecute` share one `Per-Instrument
+/// Seq` per instrument: dense from 1 in the era, one more per message. No
+/// other message takes a number. A trade, a liquidation, a batch boundary and
+/// a reset carry no such field. A snapshot reads the series and never writes
+/// it, and a reset leaves it as it is, so the recovery snapshot's `Last
+/// Instrument Seq` is the number the next order message follows.
+///
 /// A type of its own rather than more methods on
 /// [`DepthLowering`](crate::DepthLowering), because the counter is the state
-/// and the two feeds must not share one. A shard that published both depth
-/// feeds would stamp both from one counter, and every number one feed took
-/// would be a gap on the other. The runtime refuses that shard at load today,
-/// and this lowering does not depend on it.
+/// and the two feeds must not share one. The wire mints the series per channel
+/// instance, and a shard that published both depth feeds from one counter
+/// would put a gap on one feed for every number the other took. The runtime
+/// refuses that shard at load today, and this lowering does not depend on it.
+///
+/// Both lowerings index their series by `InstrumentRef`, which one instrument
+/// table mints for the whole process, so one `OrderLowering` serves every
+/// shard as one `DepthLowering` does.
 ///
 /// The instrument table arrives per call rather than being held, for the
 /// reason [`DepthLowering`](crate::DepthLowering) gives: rebuilding the

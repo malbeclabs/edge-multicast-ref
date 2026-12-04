@@ -33,8 +33,18 @@ use dz_adapter_core::InstrumentRef;
 /// monotonic within the era is what makes "at or below what I applied" mean
 /// *duplicate* and "more than one above" mean *gap*, unambiguously.
 ///
-/// `LevelUpdate` and `BookClear` share one series, because both mutate the book
-/// and their relative order is significant.
+/// # Which messages share a series
+///
+/// On market by price, `LevelUpdate` and `BookClear` share one series,
+/// because both mutate the book and their relative order is significant. On
+/// market by order, `OrderAdd`, `OrderCancel` and `OrderExecute` share one, for
+/// the same reason. Nothing else takes a number: not `Trade`, `Liquidation`,
+/// `BatchBoundary`, `InstrumentReset` or a snapshot.
+///
+/// The two feeds' series are two values of this type, one in each lowering,
+/// and never one. The wire mints the field per channel instance and
+/// instrument, so a number one feed took would be a gap on the other, read by
+/// every subscriber as loss.
 #[derive(Debug, Clone, Default)]
 pub struct PerInstrumentSeq {
     /// The last value stamped for each instrument, indexed by handle. Zero
