@@ -158,47 +158,60 @@ mod linux {
 
     /// Reads every queued event when the descriptor is readable, marking a
     /// rescan due for anything but a write. `Ready` when anything was read.
+    ///
+    /// `Pending` only from `poll_read_ready`, which is what registers the
+    /// task's waker. A readiness with nothing behind it, an epoll report for
+    /// events an earlier call already read, is cleared and readiness polled
+    /// again: returning `Pending` straight after it would leave no waker on
+    /// the descriptor, and a write then would wait for the next timer.
     pub(super) fn poll_events(
         inotify: &AsyncFd<Watcher>,
         events: &mut [u8; 4096],
         rescan_due: &mut bool,
         cx: &mut Context<'_>,
     ) -> Poll<()> {
-        let mut guard = match inotify.poll_read_ready(cx) {
-            Poll::Ready(Ok(guard)) => guard,
-            Poll::Ready(Err(_)) => {
-                // The descriptor is unusable as a wake. The rescan still runs
-                // on the clock, so fall back to it rather than spin.
-                *rescan_due = true;
-                return Poll::Pending;
-            }
-            Poll::Pending => return Poll::Pending,
-        };
-        let mut read_any = false;
         loop {
-            let read = guard.try_io(|watcher| {
-                nix::unistd::read(watcher.get_ref().0.as_fd(), &mut events[..])
-                    .map_err(io::Error::from)
-            });
-            match read {
-                Ok(Ok(0)) | Err(_) => break,
-                Ok(Ok(n)) => {
-                    read_any = true;
-                    if any_but_writes(&events[..n]) {
+            let mut guard = match inotify.poll_read_ready(cx) {
+                Poll::Ready(Ok(guard)) => guard,
+                Poll::Ready(Err(_)) => {
+                    // The descriptor is unusable as a wake. The rescan still
+                    // runs on the clock, so fall back to it rather than spin.
+                    *rescan_due = true;
+                    return Poll::Pending;
+                }
+                Poll::Pending => return Poll::Pending,
+            };
+            let mut read_any = false;
+            loop {
+                let read = guard.try_io(|watcher| {
+                    nix::unistd::read(watcher.get_ref().0.as_fd(), &mut events[..])
+                        .map_err(io::Error::from)
+                });
+                match read {
+                    // `WouldBlock`: `try_io` has cleared the readiness.
+                    Err(_) => break,
+                    // Not something inotify returns; cleared so the next
+                    // poll waits rather than spins.
+                    Ok(Ok(0)) => {
+                        guard.clear_ready();
+                        break;
+                    }
+                    Ok(Ok(n)) => {
+                        read_any = true;
+                        if any_but_writes(&events[..n]) {
+                            *rescan_due = true;
+                        }
+                    }
+                    Ok(Err(_)) => {
+                        read_any = true;
                         *rescan_due = true;
+                        break;
                     }
                 }
-                Ok(Err(_)) => {
-                    read_any = true;
-                    *rescan_due = true;
-                    break;
-                }
             }
-        }
-        if read_any {
-            Poll::Ready(())
-        } else {
-            Poll::Pending
+            if read_any {
+                return Poll::Ready(());
+            }
         }
     }
 
@@ -225,7 +238,91 @@ mod linux {
 
     #[cfg(test)]
     mod tests {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::task::{Wake, Waker};
+        use std::time::Duration;
+
         use super::*;
+
+        /// The task's waker, remembering whether it was woken through here.
+        struct Forward {
+            woken: AtomicBool,
+            task: Waker,
+        }
+
+        impl Wake for Forward {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.woken.store(true, Ordering::SeqCst);
+                self.task.wake_by_ref();
+            }
+        }
+
+        #[test]
+        fn a_readiness_with_nothing_behind_it_leaves_the_waker_registered() {
+            // An epoll report for events an earlier call already read: the
+            // first read finds nothing. Returning `Pending` then, with no
+            // waker on the descriptor, left the next write unseen until a
+            // timer fired.
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .enable_time()
+                .build()
+                .expect("a runtime");
+            runtime.block_on(async {
+                let dir = tempfile::tempdir().expect("a temporary directory");
+                let inotify = instance().expect("an inotify instance");
+                watch(inotify.get_ref(), dir.path()).expect("a watch");
+                std::fs::write(dir.path().join("a"), b"x").expect("written");
+
+                // Ready, and the readiness kept; then the events read behind
+                // its back, so the next read finds nothing.
+                drop(inotify.readable().await.expect("readable"));
+                let mut drained = [0u8; 4096];
+                let n = nix::unistd::read(inotify.get_ref().0.as_fd(), &mut drained)
+                    .expect("the events");
+                assert!(n > 0);
+
+                // The descriptor is polled with a waker that says whether it
+                // was woken. The timeout's timer wakes the task too, and a
+                // poll then finds the write, so only the waker tells an
+                // inotify wake from a timer one.
+                let mut events = Box::new([0u8; 4096]);
+                let mut rescan_due = false;
+                let mut forward: Option<Arc<Forward>> = None;
+                let read = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    std::future::poll_fn(|cx| {
+                        let first = forward.is_none();
+                        let forward = forward.get_or_insert_with(|| {
+                            Arc::new(Forward {
+                                woken: AtomicBool::new(false),
+                                task: cx.waker().clone(),
+                            })
+                        });
+                        let waker = Waker::from(Arc::clone(forward));
+                        let mut inner = Context::from_waker(&waker);
+                        let polled =
+                            poll_events(&inotify, &mut events, &mut rescan_due, &mut inner);
+                        if first {
+                            assert!(polled.is_pending(), "nothing to read yet");
+                            std::fs::write(dir.path().join("b"), b"y").expect("written");
+                        }
+                        polled
+                    }),
+                )
+                .await;
+                assert!(read.is_ok(), "the write was never read");
+                assert!(
+                    forward.is_some_and(|forward| forward.woken.load(Ordering::SeqCst)),
+                    "the write after the empty read did not wake the waker it was polled with"
+                );
+            });
+        }
 
         fn event(mask: u32, name: &[u8]) -> Vec<u8> {
             let mut bytes = Vec::new();
