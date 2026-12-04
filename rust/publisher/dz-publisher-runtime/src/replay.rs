@@ -60,7 +60,9 @@
 //! `BRINGING-UP-A-FEED.md` states both shapes for a venue planning an offline
 //! proof, the exit code a spent recording produces included.
 
+use std::fs::File;
 use std::future::Future;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -491,22 +493,41 @@ pub struct Recording {
 impl Recording {
     /// Read and check an upstream object against the declared connections.
     ///
-    /// The whole file is read at once: a window is what one segment holds,
-    /// and the replay checks the whole window before its first step.
+    /// The whole window is read before the first step, because the replay
+    /// checks all of it first. It is read as a stream: only each payload's
+    /// bytes are kept, so a window costs its payloads once and not the object
+    /// twice.
     ///
     /// # Errors
     ///
-    /// [`ReplayError`]: the file cannot be read or is compressed, it is not an
-    /// upstream object, or it fails a check [`from_records`](Self::from_records)
-    /// makes.
+    /// [`ReplayError`]: the path is not a regular file, the file cannot be
+    /// read or is compressed, it is not an upstream object, or it fails a
+    /// check [`from_records`](Self::from_records) makes.
     pub fn open(path: &Path, declared: &[ConnectionId]) -> Result<Self, ReplayError> {
-        let bytes = std::fs::read(path).map_err(|cause| ReplayError::Read { cause })?;
-        if bytes.starts_with(&ZSTD_MAGIC) {
+        let read = |cause| ReplayError::Read { cause };
+        // Before the open: opening a FIFO waits for a writer, and a character
+        // device such as `/dev/zero` never ends.
+        if !std::fs::metadata(path).map_err(read)?.is_file() {
+            return Err(read(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            )));
+        }
+        let mut file = BufReader::new(File::open(path).map_err(read)?);
+        // The first four bytes tell a zstd frame from an object, and are then
+        // handed back to the reader ahead of the rest.
+        let mut magic = Vec::with_capacity(ZSTD_MAGIC.len());
+        (&mut file)
+            .take(ZSTD_MAGIC.len() as u64)
+            .read_to_end(&mut magic)
+            .map_err(read)?;
+        if magic == ZSTD_MAGIC {
             return Err(ReplayError::Compressed);
         }
         let format = |cause| ReplayError::Format { cause };
         let mut reader =
-            UpstreamObjectReader::open(path.display().to_string(), &bytes[..]).map_err(format)?;
+            UpstreamObjectReader::open(path.display().to_string(), magic.as_slice().chain(file))
+                .map_err(format)?;
         let mut builder = Builder::new(reader.connections(), declared)?;
         while let Some(record) = reader.next_record().map_err(format)? {
             builder.push(record)?;
@@ -2058,6 +2079,34 @@ mod recording_tests {
         };
         assert!(matches!(error, ReplayError::Compressed), "{error:?}");
         assert!(error.to_string().contains("`zstd -d`"), "{error}");
+    }
+
+    /// **A path that is not a regular file is refused before it is opened.**
+    /// A FIFO would hold startup until a writer came, and a character device
+    /// such as `/dev/zero` would be read until memory ran out.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_not_a_regular_file_is_refused_unread() {
+        let error = match Recording::open(std::path::Path::new("/dev/null"), &[A]) {
+            Ok(_) => panic!("a character device was accepted"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, ReplayError::Read { .. }), "{error:?}");
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+    }
+
+    /// A file shorter than the zstd magic is read as an object, and refused
+    /// as not one.
+    #[test]
+    fn a_file_shorter_than_the_magic_is_not_an_object() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("window.dzus");
+        std::fs::write(&path, [0x28, 0xB5]).expect("written");
+        let error = match Recording::open(&path, &[A]) {
+            Ok(_) => panic!("two bytes were accepted"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, ReplayError::Format { .. }), "{error:?}");
     }
 
     /// An object on disk gives the steps its records give in memory, and a
