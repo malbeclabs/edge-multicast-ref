@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use dz_adapter_core::threaded::Inline;
 use dz_adapter_core::{
-    Adapter, Aggressor, ClaimTable, ConnectionId, DecodedSink, Decoder, Event, EventSink,
-    InstrumentRef, ListingSink, Order, ParseError, Payload, Scalar, SideUpdate, ThreadedAdapter,
+    ActionEntry, ActionTag, Adapter, Aggressor, ClaimTable, ConnectionId, DecodedSink, Decoder,
+    Event, EventSink, Grouping, InstrumentRef, Intent, IntentKind, ListingSink, Order, OrderTerms,
+    OrderType, ParseError, Payload, Scalar, Side, SideUpdate, ThreadedAdapter, TimeInForce,
     TradeFlags,
 };
 use dz_edge_core::PortRole;
@@ -24,8 +25,9 @@ use dz_publisher_runtime::{MetricsObserver, SystemClock};
 use dz_venue_composition::SharedThreadedAdapter;
 
 /// Messages separated by spaces: `q:<instrument>:<update id>` a quote under
-/// `Supersedes`, claimed before anything else is read, and `t:<instrument>:<trade
-/// id>` a trade under `Identity`.
+/// `Supersedes`, claimed before anything else is read, `t:<instrument>:<trade
+/// id>` a trade under `Identity`, and `i:<instrument>:<action tag>` an order
+/// intent, pushed owned under `Order::None` with no claim.
 #[derive(Default)]
 struct Fixture {
     inline: Option<Inline>,
@@ -52,6 +54,33 @@ fn quote(index: u32, update: u64) -> Event<'static> {
         // The venue's counter is the claim's key, as it is for a venue that
         // claims on the counter it publishes.
         venue_update_id: Some(update),
+    }
+}
+
+/// A limit bid on `index` tagged `tag`, with fixed scalars at the harness's
+/// exponents, so a test can tell intents apart by their tag.
+fn intent(index: u32, tag: u64) -> Intent<'static> {
+    Intent {
+        source_ts_ns: 0,
+        action_tag: ActionTag::Primary(tag),
+        nonce: tag,
+        signer: None,
+        vault: None,
+        kind: IntentKind::New {
+            instrument: InstrumentRef::from_admission(index),
+            entry: ActionEntry::SINGLE,
+            terms: OrderTerms {
+                side: Some(Side::Bid),
+                order_type: OrderType::Limit {
+                    px: Scalar::fixed(10_025, -2),
+                },
+                tif: TimeInForce::Gtc,
+                grouping: Grouping::NotApplicable,
+                reduce_only: false,
+                qty: Scalar::fixed(2_500, -3),
+            },
+            client_order_id: None,
+        },
     }
 }
 
@@ -125,6 +154,7 @@ impl Decoder for FixtureDecoder {
                     out.push(quote(index, key), Order::Supersedes(key));
                 }
                 "t" => out.push(trade(index, key), Order::Identity(key)),
+                "i" => out.push_intent(intent(index, key), Order::None),
                 _ => return Err(ParseError::schema("kind")),
             }
         }
@@ -242,6 +272,11 @@ impl Input for Script {
 #[derive(Default)]
 struct Applied {
     events: Vec<Event<'static>>,
+    /// Each intent's action tag, in order.
+    intents: Vec<u64>,
+    /// Events and intents together, in the order applied: `('q', key)`,
+    /// `('t', trade id)` or `('i', action tag)`.
+    sequence: Vec<(char, u64)>,
     upstream: usize,
     flushes: usize,
 }
@@ -252,6 +287,12 @@ impl EventSink for Applied {
     }
 
     fn event(&mut self, event: Event<'_>) {
+        if let Event::Intent(intent) = event {
+            let tag = intent.action_tag.get();
+            self.intents.push(tag);
+            self.sequence.push(('i', tag));
+            return;
+        }
         // The fixture's events borrow nothing, so they are rebuilt owned.
         let owned = match event {
             Event::Quote {
@@ -270,6 +311,8 @@ impl EventSink for Applied {
             } => trade(instrument.index(), id),
             other => panic!("the fixture emits no {other:?}"),
         };
+        let (_, kind, key) = key(&owned);
+        self.sequence.push((kind, key));
         self.events.push(owned);
     }
 
@@ -1002,5 +1045,66 @@ fn a_claim_lost_to_a_newer_generation_is_counted() {
     assert_eq!(
         bench.rendered("dz_publisher_ingress_claims_lost_to_newer_generation_total"),
         1.0
+    );
+}
+
+#[test]
+fn an_intent_pushed_twice_is_published_twice() {
+    // The runtime holds no dedupe for an intent: the adapter claims each
+    // action in its decoder. A decoder that pushes one twice has both
+    // published, and nothing is counted as a duplicate.
+    let bench = Bench::new();
+    let (script, progress) = Script::new("a", &["i:1:5 i:1:5"]);
+    let out = run_to_the_end(&bench, vec![script], vec![progress]);
+    assert_eq!(out.intents, [5, 5]);
+    assert_eq!(bench.rendered("dz_publisher_ingress_duplicates_total"), 0.0);
+}
+
+#[test]
+fn the_queue_wait_is_observed_once_per_dequeued_intent() {
+    // Five intents and two events in four payloads: an intent is an item
+    // taken off the queue like an event, and its wait is observed the same
+    // way.
+    let bench = Bench::new();
+    let payloads = ["i:1:1 i:1:2", "q:1:1", "i:2:3", "i:1:4 t:1:1 i:1:5"];
+    let (script, progress) = Script::new("a", &payloads);
+    let out = run_to_the_end(&bench, vec![script], vec![progress]);
+    assert_eq!(out.intents, [1, 2, 3, 4, 5]);
+    assert_eq!(out.events.len(), 2);
+    assert_eq!(
+        bench.rendered("dz_publisher_ingress_queue_wait_seconds_count"),
+        7.0
+    );
+}
+
+#[test]
+fn shutdown_publishes_held_intents_after_queued_ones() {
+    // A queue of four and six intents: four queued, the rest held on the
+    // connection behind them. Shutdown publishes every one, the held ones
+    // last, rather than drop what never reached the queue.
+    let bench = Bench::new();
+    let payloads = ["i:1:1", "i:1:2", "i:1:3", "i:1:4", "i:1:5 i:1:6"];
+    let (script, progress) = Script::new("a", &payloads);
+    let (mut connections, mut drain) = bench.spawn(vec![script], 4);
+    let mut out = Applied::default();
+    bench.publisher_loop.block_on(async {
+        until("four queued and the fifth payload read", || {
+            drain.queued() == 4 && progress.delivered.load(Ordering::SeqCst) == 5
+        })
+        .await;
+        let held = connections.stop().await;
+        assert_eq!(held.len(), 2, "two intents waited behind the full queue");
+        assert_eq!(
+            drain
+                .finish(held, &bench.adapter, &mut out, threaded::DRAIN_DEADLINE)
+                .await,
+            0,
+            "the drain reported everything published"
+        );
+    });
+    assert_eq!(
+        out.intents,
+        [1, 2, 3, 4, 5, 6],
+        "an intent held on the connection was lost"
     );
 }

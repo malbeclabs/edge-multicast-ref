@@ -30,10 +30,23 @@
 //! flushes once per batch. The tick runs between batches, so it is not starved
 //! by a connection that stays ready.
 //!
+//! # Order intents share the queue, and skip the dedupe
+//!
+//! A decoder pushes an order intent owned, with
+//! [`DecodedSink::push_intent`], and it waits on the same queue as the events,
+//! behind what its connection pushed before it. So one connection's intents
+//! and events reach the loop in push order, and across connections in the
+//! order they reach the queue. The loop calls
+//! [`ThreadedAdapter::on_decoded_intent`] for each, under its payload's stamp,
+//! with no dedupe: the runtime holds no key, window or claim table for an
+//! intent. The adapter claims each action in its decoder, before the
+//! expensive part, and reports a lost claim with [`DecodedSink::duplicate`].
+//! An intent counts toward a batch's [`BATCH`] as an event does.
+//!
 //! # Backpressure, never a drop
 //!
-//! A full queue makes the connection wait: the events its payload produced are
-//! held, and the next receive does not start until they are queued. The
+//! A full queue makes the connection wait: the events and intents its payload
+//! produced are held, and the next receive does not start until they are queued. The
 //! connection stops reading, the transport pushes back, and a venue that gives
 //! up on a slow reader is a reconnect with a reason. Nothing is dropped on a
 //! full queue.
@@ -43,7 +56,8 @@
 //! A payload's receive stamp is taken where it always is, on the connection, so
 //! `venue_to_recv` excludes the queue and `recv_to_send` includes it.
 //! `dz_publisher_ingress_queue_wait_seconds` is the part the queue accounts
-//! for: from that stamp to the moment the loop takes the event off the queue.
+//! for: from that stamp to the moment the loop takes the event or the intent
+//! off the queue.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -57,8 +71,8 @@ use std::time::Duration;
 
 use dz_adapter_core::threaded::{carried, carried_intent, Admission, Dedupe};
 use dz_adapter_core::{
-    Adapter, AdapterError, ConnectionId, Decoded, DecodedSink, Decoder, DepthBound, Desync,
-    DisconnectReason, Event, EventSink, InstrumentRef, Intent, ListingSink, Order,
+    Adapter, AdapterError, ConnectionId, Decoded, DecodedIntent, DecodedSink, Decoder, DepthBound,
+    Desync, DisconnectReason, Event, EventSink, InstrumentRef, Intent, ListingSink, Order,
     OrderSnapshotSink, ParseError, Payload, SnapshotSink, ThreadedAdapter, UpstreamSink,
     VenueTimestampKind,
 };
@@ -124,6 +138,31 @@ fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// One item on the queue: a decoded event, or a decoded order intent.
+///
+/// One queue for both, so a connection's events and intents stay in the order
+/// its decoder pushed them. Private: [`Held`] and [`Drain`] carry it, and
+/// neither exposes it.
+#[derive(Debug)]
+enum Queued {
+    /// Through the loop stage of the dedupe, then
+    /// [`ThreadedAdapter::on_decoded`].
+    Event(Decoded),
+    /// Straight to [`ThreadedAdapter::on_decoded_intent`]: the runtime holds
+    /// no dedupe for an intent.
+    Intent(DecodedIntent),
+}
+
+impl Queued {
+    /// The receive stamp of the payload it was decoded from.
+    fn recv_ts_ns(&self) -> u64 {
+        match self {
+            Self::Event(decoded) => decoded.recv_ts_ns,
+            Self::Intent(decoded) => decoded.recv_ts_ns,
+        }
+    }
+}
+
 /// One connection's way onto the queue.
 ///
 /// The events a payload produced are offered without waiting; whatever the
@@ -133,12 +172,12 @@ fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// are on this connection's task, so it is never contended.
 #[derive(Clone)]
 struct Outbox {
-    queue: mpsc::Sender<Decoded>,
-    held: Arc<Mutex<VecDeque<Decoded>>>,
+    queue: mpsc::Sender<Queued>,
+    held: Arc<Mutex<VecDeque<Queued>>>,
 }
 
 impl Outbox {
-    fn push(&self, decoded: Decoded) {
+    fn push(&self, decoded: Queued) {
         let mut held = lock(&self.held);
         if !held.is_empty() {
             // Behind what is already waiting, so one connection's events stay
@@ -358,23 +397,30 @@ impl<O: IngressObserver> DecodedSink for ConnectionSink<'_, O> {
             self.refused.get_or_insert(error);
             return;
         }
-        self.outbox.push(Decoded {
+        self.outbox.push(Queued::Event(Decoded {
             event,
             order,
             connection: self.connection,
             recv_ts_ns: self.recv_ts_ns,
-        });
+        }));
     }
 
-    /// Refused whole, as `push` refused an intent before: the queue carries
-    /// none yet.
+    /// Behind this connection's events on the same queue, so the two kinds
+    /// keep the order the decoder pushed them. No claim and no key: the
+    /// runtime holds no dedupe for an intent.
     fn push_intent(&mut self, intent: Intent<'static>, order: Order) {
-        let refusal = carried_intent(&intent, order)
-            .err()
-            .unwrap_or(ParseError::schema(
-                "the threaded runtime carries no order intent yet",
-            ));
-        self.refused.get_or_insert(refusal);
+        // Refused here, as `push` refuses, so the parse error is counted
+        // against the payload that produced it.
+        if let Err(error) = carried_intent(&intent, order) {
+            self.refused.get_or_insert(error);
+            return;
+        }
+        self.outbox.push(Queued::Intent(DecodedIntent {
+            intent,
+            order,
+            connection: self.connection,
+            recv_ts_ns: self.recv_ts_ns,
+        }));
     }
 
     /// The connection stage's duplicates, counted where they are found.
@@ -409,7 +455,8 @@ impl EventSink for QueueSink {
     /// events only.
     fn batch_boundary(&mut self, _batch_id: Option<u64>, _batch_ts_ns: u64) {}
 
-    /// The stamp travels with each event, in [`Decoded::recv_ts_ns`].
+    /// The stamp travels with each event, in [`Decoded::recv_ts_ns`], and
+    /// with each intent, in [`DecodedIntent::recv_ts_ns`].
     fn payload_scope(&mut self, _recv_ts_ns: Option<u64>) {}
 
     /// The loop flushes once per batch instead.
@@ -456,7 +503,7 @@ pub struct Connections {
     /// Each connection's held events, shared with its task so that they
     /// outlive it: stopping a connection must not destroy what it decoded and
     /// could not yet queue.
-    held: Vec<Arc<Mutex<VecDeque<Decoded>>>>,
+    held: Vec<Arc<Mutex<VecDeque<Queued>>>>,
 }
 
 /// What the connections had decoded and could not queue when they stopped,
@@ -467,11 +514,11 @@ pub struct Connections {
 /// only once the queue is full, so its queued events come first.
 #[derive(Debug, Default)]
 pub struct Held {
-    per_connection: Vec<VecDeque<Decoded>>,
+    per_connection: Vec<VecDeque<Queued>>,
 }
 
 impl Held {
-    /// How many events are held, across every connection.
+    /// How many events and intents are held, across every connection.
     #[must_use]
     pub fn len(&self) -> usize {
         self.per_connection.iter().map(VecDeque::len).sum()
@@ -533,8 +580,8 @@ impl Connections {
 
 /// The loop's half: the queue, and the dedupe's loop stage.
 pub struct Drain {
-    queue: mpsc::Receiver<Decoded>,
-    batch: Vec<Decoded>,
+    queue: mpsc::Receiver<Queued>,
+    batch: Vec<Queued>,
     dedupe: Dedupe,
     upstream: Arc<AtomicU64>,
     seen_upstream: u64,
@@ -562,8 +609,8 @@ impl Drain {
             // Saturating, because a wall clock stepped backwards is not a
             // negative wait.
             let now_ns = self.clock.wall_ns();
-            for decoded in &self.batch[self.batch.len() - taken..] {
-                let waited = now_ns.saturating_sub(decoded.recv_ts_ns);
+            for queued in &self.batch[self.batch.len() - taken..] {
+                let waited = now_ns.saturating_sub(queued.recv_ts_ns());
                 // A nanosecond count as seconds, exact far past any wait.
                 #[allow(clippy::cast_precision_loss)]
                 ingress.observe_queue_wait(waited as f64 / 1_000_000_000.0);
@@ -600,6 +647,11 @@ impl Drain {
     /// `Identity` key only once inside its window. Each survivor reaches
     /// [`ThreadedAdapter::on_decoded`] under its own payload's receive stamp,
     /// with the shared adapter locked once for the batch.
+    ///
+    /// An intent skips the dedupe and reaches
+    /// [`ThreadedAdapter::on_decoded_intent`] the same way, in its place in
+    /// the batch. Its dedupe is the adapter's, in the decoder, so a copy the
+    /// decoder did not drop is published.
     pub fn apply(&mut self, adapter: &SharedThreadedAdapter, out: &mut dyn EventSink) {
         self.upstream(out);
         if self.batch.is_empty() {
@@ -607,32 +659,37 @@ impl Drain {
         }
         let mut held = lock(adapter);
         let mut scope = None;
-        for decoded in self.batch.drain(..) {
-            // Checked again only to name the instrument: a refused event never
-            // reached the queue.
-            let Ok(instrument) = carried(&decoded.event) else {
-                continue;
-            };
-            match self.dedupe.judge(instrument, decoded.order) {
-                Admission::Applied => {}
-                Admission::Late => {
-                    self.metrics.ingress().late_identity();
+        for queued in self.batch.drain(..) {
+            if let Queued::Event(decoded) = &queued {
+                // Checked again only to name the instrument: a refused event
+                // never reached the queue.
+                let Ok(instrument) = carried(&decoded.event) else {
                     continue;
-                }
-                _ => {
-                    self.metrics.ingress().duplicate();
-                    continue;
+                };
+                match self.dedupe.judge(instrument, decoded.order) {
+                    Admission::Applied => {}
+                    Admission::Late => {
+                        self.metrics.ingress().late_identity();
+                        continue;
+                    }
+                    _ => {
+                        self.metrics.ingress().duplicate();
+                        continue;
+                    }
                 }
             }
-            if scope != Some(decoded.recv_ts_ns) {
-                scope = Some(decoded.recv_ts_ns);
+            if scope != Some(queued.recv_ts_ns()) {
+                scope = Some(queued.recv_ts_ns());
                 out.payload_scope(scope);
             }
             let mut applied = Applied {
                 out: &mut *out,
                 rescoped: false,
             };
-            held.on_decoded(&decoded, &mut applied);
+            match &queued {
+                Queued::Event(decoded) => held.on_decoded(decoded, &mut applied),
+                Queued::Intent(decoded) => held.on_decoded_intent(decoded, &mut applied),
+            }
             // The adapter scoped what it emitted to another payload, such as
             // an event it held from an earlier one: this one's stamp goes
             // back, so the next event is not measured from that payload.
@@ -1095,7 +1152,7 @@ mod tests {
         }
     }
 
-    fn drain_with(events: usize) -> (Drain, mpsc::Sender<Decoded>) {
+    fn drain_with(events: usize) -> (Drain, mpsc::Sender<Queued>) {
         let metrics = Arc::new(PublisherMetrics::new(&PublisherMetricsConfig {
             venue: "test-venue",
             source_ids: &[41],
@@ -1107,7 +1164,7 @@ mod tests {
         let (queue, receiver) = mpsc::channel(events.max(1));
         for n in 0..events {
             queue
-                .try_send(Decoded {
+                .try_send(Queued::Event(Decoded {
                     event: Event::Quote {
                         instrument: InstrumentRef::from_admission(0),
                         source_ts_ns: 0,
@@ -1122,7 +1179,7 @@ mod tests {
                     order: Order::None,
                     connection: ConnectionId::new("a"),
                     recv_ts_ns: 0,
-                })
+                }))
                 .expect("room for every event");
         }
         let drain = Drain {
