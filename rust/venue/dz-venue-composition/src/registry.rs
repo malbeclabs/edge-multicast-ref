@@ -331,6 +331,12 @@ impl Adapter for ThreadedAsInline {
         self.held().on_disconnected(conn, reason);
     }
 
+    /// The forward that matters: for a threaded venue this handle is what the
+    /// runtime's tick reaches, so a default here would stop the venue's ticks.
+    fn on_tick(&mut self, now_ns: u64, out: &mut dyn EventSink) {
+        self.held().on_tick(now_ns, out);
+    }
+
     fn on_payload(
         &mut self,
         payload: &Payload<'_>,

@@ -78,7 +78,8 @@ use crate::guard::{Exit, Inconsistency};
 use crate::observer::MetricsObserver;
 use crate::publisher::Publisher;
 use crate::run::{
-    fatal_ends_the_process, poll_first_fatal_run_to_give_up, signalled, SharedSink, Ticker, TICK,
+    fatal_ends_the_process, poll_first_fatal_run_to_give_up, signalled, SharedSink, Tick, Ticker,
+    TICK,
 };
 
 /// How many decoded events may wait between the connections and the loop.
@@ -287,6 +288,12 @@ impl<O: IngressObserver + Send + Sync> Adapter for ConnectionAdapter<O> {
 
     fn on_disconnected(&mut self, conn: ConnectionId, reason: DisconnectReason) {
         self.held().on_disconnected(conn, reason);
+    }
+
+    /// Written out for the rule, and never called: the runtime never ticks a
+    /// connection. It ticks the shared box, on the publisher loop.
+    fn on_tick(&mut self, now_ns: u64, out: &mut dyn EventSink) {
+        self.held().on_tick(now_ns, out);
     }
 
     /// The decode, on this connection's task, with no lock taken.
@@ -870,7 +877,14 @@ pub(crate) fn run<S: StateStore, K: Clock + Clone + 'static>(
                 clock,
                 |drain| {
                     drain.upstream(&mut SharedSink(publisher));
-                    ticker.tick(publisher, adapter)
+                    let now_ns = publisher.borrow().unix_ns();
+                    ticker.tick(
+                        publisher,
+                        adapter,
+                        Tick {
+                            now_ns: Some(now_ns),
+                        },
+                    )
                 },
                 |drain| drain.apply(shared, &mut SharedSink(publisher)),
             );

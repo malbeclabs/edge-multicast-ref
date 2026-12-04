@@ -86,7 +86,12 @@ use crate::{AdapterContext, AdapterRegistry};
 /// [`rotation::schedule_share`](crate::rotation::schedule_share) needs it to say
 /// whether the configured cycles can all be met. See `crate::rotation`'s note on
 /// the ceiling.
-pub const TICK: Duration = Duration::from_millis(10);
+///
+/// Defined from [`dz_adapter_core::TICK_INTERVAL`], because the tick is also
+/// when [`Adapter::on_tick`] is called and that rate is part of the adapter's
+/// contract. The re-lowering links the adapter crate and not this one, so the
+/// value lives there.
+pub const TICK: Duration = dz_adapter_core::TICK_INTERVAL;
 
 /// The most datagrams one definition tick may emit.
 ///
@@ -1411,17 +1416,46 @@ async fn tick_loop<S: StateStore, K: Clock + Clone>(
     let mut ticker = Ticker::new();
     loop {
         clock.sleep(TICK).await;
-        if let Some(exit) = ticker.tick(publisher, adapter) {
+        let now_ns = publisher.borrow().unix_ns();
+        if let Some(exit) = ticker.tick(
+            publisher,
+            adapter,
+            Tick {
+                now_ns: Some(now_ns),
+            },
+        ) {
             return exit;
         }
     }
 }
 
+/// What one tick body is handed: everything a caller decides about the tick,
+/// so that [`Ticker::tick`] is the one way into the body.
+///
+/// The fields are public so a caller states every one of them where it builds
+/// the tick, and a test states them too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tick {
+    /// The time to hand [`Adapter::on_tick`]: the wall clock in nanoseconds
+    /// since the Unix epoch, the timeline a payload's receive stamp is on.
+    /// [`Ticker::tick`] makes it non-decreasing before the hook sees it.
+    ///
+    /// `None` runs the body without calling the hook. No live loop passes it:
+    /// both hand the publisher's own clock. It is reserved for a replay's
+    /// `RecordedTickSource`, whose ticks after the recording's last step are
+    /// timed by the host clock. The adapter must not see that time, which
+    /// would make the run's output depend on how fast it ran.
+    pub now_ns: Option<u64>,
+}
+
 /// One tick body, and what it remembers between ticks.
 ///
 /// Its own type so that both input models run the same one: the inline model
-/// from [`tick_loop`], the threaded one between batches.
-pub(crate) struct Ticker {
+/// from [`tick_loop`], the threaded one between batches. Public so a test can
+/// drive one tick body against a harness publisher, as
+/// [`Drain`](crate::threaded::Drain) is.
+#[derive(Default)]
+pub struct Ticker {
     /// A fan-out member is named the first time it is seen to be gone and
     /// never again: the drop is permanent by construction, so a line per tick
     /// would be a line per tick forever. The exit report names the whole set
@@ -1437,28 +1471,42 @@ pub(crate) struct Ticker {
     /// states: the mismatch declines every keyed offer on every poll, so a
     /// line per decline would be a line per instrument per poll.
     undeclared_venue_keys: u64,
+    /// The `now_ns` the last [`Adapter::on_tick`] was handed. The next is never
+    /// less: a wall clock stepped backwards would otherwise hold every unit an
+    /// adapter keeps until the clock passed its deadline a second time, and an
+    /// adapter comparing two readings would see time run backwards.
+    last_tick_ns: u64,
 }
 
 impl Ticker {
-    pub(crate) fn new() -> Self {
+    /// A tick body that has not run yet.
+    #[must_use]
+    pub fn new() -> Self {
         Self {
             named_dropped: Vec::new(),
             routes: HashMap::new(),
             undeclared_venue_keys: 0,
+            last_tick_ns: 0,
         }
     }
 
-    /// Poll listings, serve what is owed, and tick once. `Some` when a guard
-    /// fired.
-    pub(crate) fn tick<S: StateStore, K: Clock + Clone>(
+    /// Poll listings, call the adapter's time hook when `tick` carries a time,
+    /// serve what is owed, and tick once. `Some` when a guard fired.
+    ///
+    /// The only way into the tick body. The hook is handed the larger of
+    /// `tick.now_ns` and the last time it was handed: that clamp lives here and
+    /// nowhere else, so no caller can hand the adapter a time that goes back.
+    pub fn tick<S: StateStore, K: Clock + Clone>(
         &mut self,
         publisher: &RefCell<Publisher<S, K>>,
         adapter: &Arc<Mutex<Box<dyn Adapter>>>,
+        tick: Tick,
     ) -> Option<Exit> {
         let Self {
             named_dropped,
             routes,
             undeclared_venue_keys,
+            last_tick_ns,
         } = self;
         // One synchronous critical section, and nothing awaited inside it. See
         // the module note: a borrow held across an await here is a panic rather
@@ -1499,6 +1547,25 @@ impl Ticker {
                 // taken, zero, or below the floor. Once per symbol, as above.
                 for declined in publisher.take_unavailable_ids() {
                     eprintln!("{}", unavailable_id_line(&declined));
+                }
+                // The adapter's time hook. After the poll, so an instrument
+                // admitted on this tick can be released into; before the
+                // recovery snapshots, so a `desynchronised` said here gets its
+                // snapshot on this tick, captured after its reset. What it
+                // packs leaves in `publisher.tick()` below.
+                //
+                // The caller's time, made non-decreasing: see `last_tick_ns`.
+                // A tick with no time runs the rest of the body and leaves
+                // the hook, and the time it last saw, alone.
+                if let Some(now_ns) = tick.now_ns {
+                    let now_ns = now_ns.max(*last_tick_ns);
+                    *last_tick_ns = now_ns;
+                    let mut sink = TickSink::new(&mut *publisher);
+                    held.on_tick(now_ns, &mut sink);
+                    // A scope the adapter opened to attribute a held event
+                    // ends with the hook, so nothing after it is measured from
+                    // that payload.
+                    sink.close_scope();
                 }
                 // The recovery snapshots an `InstrumentReset` obliged. Drained
                 // here rather than inside the adapter's own callback because
@@ -1676,6 +1743,65 @@ impl<S: StateStore, K: Clock + Clone> EventSink for SharedSink<'_, S, K> {
     }
 }
 
+/// The event sink [`Adapter::on_tick`] writes into: the publisher's own, less
+/// what a tick is not.
+///
+/// A tick is not an upstream message, so `upstream_message` and
+/// `upstream_identity` are dropped. Forwarded, `upstream_message` would feed
+/// the idle guard's upstream half, and a hook that named a message on every
+/// tick with nothing to publish would make the guard read *upstream in,
+/// nothing out* on a quiet market and end a healthy process. `drained` is
+/// dropped because the tick body flushes anyway.
+///
+/// Every method is written out, for the reason [`SharedSink`]'s are: a method
+/// added to `EventSink` has to be decided here, not inherited.
+struct TickSink<'a, E: EventSink + ?Sized> {
+    out: &'a mut E,
+    /// Whether the adapter left a payload scope open, so the tick body can
+    /// close it once the hook returns.
+    scope_open: bool,
+}
+
+impl<'a, E: EventSink + ?Sized> TickSink<'a, E> {
+    fn new(out: &'a mut E) -> Self {
+        Self {
+            out,
+            scope_open: false,
+        }
+    }
+
+    /// Close a scope the adapter opened and did not close.
+    fn close_scope(&mut self) {
+        if self.scope_open {
+            self.out.payload_scope(None);
+            self.scope_open = false;
+        }
+    }
+}
+
+impl<E: EventSink + ?Sized> EventSink for TickSink<'_, E> {
+    fn upstream_message(&mut self, _message_type: &'static str) {}
+
+    fn upstream_identity(&mut self, _sid: Option<u64>, _seq: Option<u64>) {}
+
+    fn event(&mut self, event: Event<'_>) {
+        self.out.event(event);
+    }
+
+    /// Taken, so an event held from an earlier payload is measured from that
+    /// payload's receipt rather than from the tick.
+    fn payload_scope(&mut self, recv_ts_ns: Option<u64>) {
+        self.scope_open = recv_ts_ns.is_some();
+        self.out.payload_scope(recv_ts_ns);
+    }
+
+    fn drained(&mut self) {}
+
+    fn desynchronised(&mut self, instrument: InstrumentRef, reason: Desync) {
+        self.out.desynchronised(instrument, reason);
+    }
+}
+
 /// The adapter, reachable from both the driver and the tick.
 ///
 /// # Why this exists
@@ -1760,6 +1886,13 @@ impl Adapter for SharedAdapter {
 
     fn on_disconnected(&mut self, conn: ConnectionId, reason: DisconnectReason) {
         self.held().on_disconnected(conn, reason);
+    }
+
+    /// Written out for the rule, and never called: the runtime ticks the
+    /// shared box, not this delegate. A delegate that inherited the default
+    /// would silently stop the venue's ticks the day something did tick it.
+    fn on_tick(&mut self, now_ns: u64, out: &mut dyn EventSink) {
+        self.held().on_tick(now_ns, out);
     }
 
     fn on_payload(
@@ -2471,6 +2604,124 @@ mod tests {
             wrote.0,
             vec!["subscribe:A-B".to_owned()],
             "what the venue's adapter queued has to reach the queue the driver flushes"
+        );
+    }
+
+    /// An adapter that keeps every tick time it is handed, where the test that
+    /// ticks it through a wrapper can read them.
+    struct Ticked(Arc<Mutex<Vec<u64>>>);
+
+    impl Adapter for Ticked {
+        fn message_types(&self) -> &[&'static str] {
+            &["A-B"]
+        }
+
+        fn poll_listings(&mut self, _out: &mut dyn ListingSink) {}
+
+        fn on_tick(&mut self, now_ns: u64, out: &mut dyn EventSink) {
+            self.0.lock().expect("uncontended").push(now_ns);
+            out.upstream_message("A-B");
+        }
+
+        fn on_payload(
+            &mut self,
+            _payload: &Payload<'_>,
+            _out: &mut dyn EventSink,
+        ) -> Result<(), ParseError> {
+            Ok(())
+        }
+    }
+
+    /// Keeps the message types an adapter named, so a forwarded sink can be
+    /// told from a dropped one.
+    #[derive(Default)]
+    struct Named(Vec<&'static str>);
+
+    impl EventSink for Named {
+        fn upstream_message(&mut self, message_type: &'static str) {
+            self.0.push(message_type);
+        }
+
+        fn event(&mut self, _event: Event<'_>) {}
+    }
+
+    /// The delegate forwards the tick, with its time and its sink.
+    ///
+    /// The runtime ticks the shared box and never this delegate, so nothing
+    /// else would notice a delegate that inherited the default. It is written
+    /// out for the rule every forwarder here follows, and this holds it.
+    #[test]
+    fn the_delegate_forwards_the_tick() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let inner: Arc<Mutex<Box<dyn Adapter>>> =
+            Arc::new(Mutex::new(Box::new(Ticked(Arc::clone(&seen)))));
+        let mut shared = SharedAdapter::new(inner, vec!["A-B"]);
+        let mut named = Named::default();
+
+        shared.on_tick(7, &mut named);
+
+        assert_eq!(*seen.lock().expect("uncontended"), [7]);
+        assert_eq!(
+            named.0,
+            ["A-B"],
+            "the venue's adapter wrote into the sink it was handed"
+        );
+    }
+
+    /// Every call a sink was handed, in order.
+    #[derive(Default)]
+    struct Calls(Vec<String>);
+
+    impl EventSink for Calls {
+        fn upstream_message(&mut self, message_type: &'static str) {
+            self.0.push(format!("upstream_message {message_type}"));
+        }
+
+        fn upstream_identity(&mut self, sid: Option<u64>, seq: Option<u64>) {
+            self.0.push(format!("upstream_identity {sid:?} {seq:?}"));
+        }
+
+        fn event(&mut self, _event: Event<'_>) {
+            self.0.push("event".to_owned());
+        }
+
+        fn payload_scope(&mut self, recv_ts_ns: Option<u64>) {
+            self.0.push(format!("payload_scope {recv_ts_ns:?}"));
+        }
+
+        fn drained(&mut self) {
+            self.0.push("drained".to_owned());
+        }
+    }
+
+    /// What the hook's sink passes on, and the scope it closes.
+    ///
+    /// A tick is not an upstream message and does not drain an input, so those
+    /// calls stop here. A scope the hook opened to attribute a held event is
+    /// closed once, so nothing after the hook is measured from that payload.
+    #[test]
+    fn a_tick_sink_closes_the_scope_the_hook_left_open_and_drops_what_a_tick_is_not() {
+        let mut calls = Calls::default();
+        let mut sink = TickSink::new(&mut calls);
+        sink.upstream_message("A-B");
+        sink.upstream_identity(Some(1), Some(2));
+        sink.drained();
+        sink.payload_scope(Some(42));
+        sink.close_scope();
+        // Closed already, so a second close says nothing.
+        sink.close_scope();
+
+        assert_eq!(calls.0, ["payload_scope Some(42)", "payload_scope None"]);
+
+        let mut calls = Calls::default();
+        let mut sink = TickSink::new(&mut calls);
+        sink.payload_scope(Some(42));
+        sink.payload_scope(None);
+        sink.close_scope();
+        assert_eq!(
+            calls.0,
+            ["payload_scope Some(42)", "payload_scope None"],
+            "a scope the hook closed itself is not closed twice"
         );
     }
 

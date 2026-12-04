@@ -163,6 +163,19 @@ pub trait EventSink {
     /// state this once around the call and be right for every event the adapter
     /// emits, including none.
     ///
+    /// # Except to attribute an event it held
+    ///
+    /// An adapter that releases an event it held from an earlier payload may
+    /// state that payload's stamp here before emitting it, from
+    /// [`ThreadedAdapter::on_decoded`](crate::ThreadedAdapter::on_decoded) or
+    /// from [`Adapter::on_tick`](crate::Adapter::on_tick). Otherwise the hold
+    /// is measured as venue-to-receive latency, or, from a tick, the event is
+    /// attributable to nothing. When the call returns, the runtime restores
+    /// its own scope after `on_decoded` and closes this one after `on_tick`, so
+    /// the adapter has nothing to undo. That is the whole of what
+    /// an adapter may do with this; inside `on_payload` the driver's scope is
+    /// already the right one.
+    ///
     /// # Defaulted, and what a default costs
     ///
     /// Ignoring this is a sink that cannot attribute an event to a payload, and

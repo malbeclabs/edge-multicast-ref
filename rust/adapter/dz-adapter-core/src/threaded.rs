@@ -221,6 +221,14 @@ pub trait ThreadedAdapter: Adapter {
 /// here too: no blocking, no I/O, no allocation per payload, and a pure function
 /// of the payload, the decoder's own state and read-mostly shared state — a
 /// [`ClaimTable`] is the shared state it is meant to read.
+///
+/// # A decoder is never ticked
+///
+/// [`Adapter::on_tick`] reaches the loop half, never a decoder. So a decoder
+/// that held rows across payloads, waiting for time to close them, would wait
+/// for ever on a quiet connection. A unit of work that ends by time is held in
+/// the loop half, fed by [`ThreadedAdapter::on_decoded`], and closed in
+/// `on_tick`.
 pub trait Decoder: Send {
     /// One upstream payload in; zero or more owned events out.
     ///

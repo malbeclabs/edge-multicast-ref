@@ -87,6 +87,7 @@ One type implementing `dz_adapter_core::Adapter`:
 | `poll_upstream` | whatever is still outstanding on a connection that is already open — optional, and what a venue needs when its instrument set changes without a reconnect |
 | `on_payload` | one upstream payload, mapped onto normalized events |
 | `on_disconnected` | the session ended, and why |
+| `on_tick` | time has passed: release any unit of work whose deadline has come. Optional, and called every 10 ms |
 | `snapshot` | the book it holds for one instrument, and how deep that book goes — depth feeds only |
 
 Three rules that are easy to get wrong and expensive to get wrong:
@@ -115,6 +116,39 @@ Three rules that are easy to get wrong and expensive to get wrong:
   it returns `Complete`, and an empty book is legitimately complete. There is no
   default, because the value a default would pick is the strongest claim on the
   feed.
+
+**A unit of work that ends by time is closed in `on_tick`.** Some venues write
+a block of events across several files, and a block is complete either when a
+later one appears or when a grace period ends with nothing more written. The
+first case is a payload. The second is `on_tick(now_ns, out)`, which the runtime
+calls on every tick, every `dz_adapter_core::TICK_INTERVAL` (10 ms), whether a
+payload arrived or not. `now_ns` is the wall clock, the same timeline as
+`Payload::recv_ts_ns`, so hold a deadline and release the unit once `now_ns`
+reaches it. Compute the deadline as `recv_ts_ns + grace`, and clamp it to the
+last `now_ns` the hook was handed, plus the grace, only when the stamp sits
+more than a step threshold below that `now_ns`. Pick the threshold well above
+`TICK_INTERVAL` plus the longest a payload waits to be read; one second suits a
+loop that keeps up. That case is a backward step of the host clock: the runtime
+never lets `now_ns` go back, but it does not clamp receive stamps, so without
+the clamp a unit opened after the step would close on the next tick. Do not
+clamp on every payload. Live, a tick can fall while a payload waits on a queue
+or in a buffer, and offline it cannot, so a clamp on every payload groups rows
+into units differently in the two runs. A step shorter than the threshold is
+not corrected and closes a unit up to the step's length early. The hook may
+emit events, say
+`desynchronised`, and scope a released event to the payload that opened it with
+`payload_scope`. It may not list, block, sleep or do I/O, and an
+`upstream_message` it names is dropped, because a tick is not an upstream
+message. It runs 100 times a second, so it should cost next to nothing when no
+unit is due. A threaded adapter holds the unit in its loop half, fed by
+`on_decoded`: a decoder is never ticked.
+
+**Close a unit on payload stamps too.** At the top of `on_payload`, release
+every unit whose deadline is at or before `payload.recv_ts_ns`. Then a busy
+market closes units from stamps alone, the same way live and offline unless a
+backward step was clamped, and the tick only matters when nothing arrives. Live, a tick can fall between a
+payload's receipt and its read; offline it cannot, so an adapter that closes
+units only on ticks can differ between the two runs.
 
 Keep the adapter's own book state machine and reuse the venue's existing decoder
 if it has one. An adapter that folds the book a second way is validating itself.
@@ -370,6 +404,15 @@ For the single upstream source the mechanism was built for, that bounds nothing:
 the recorded bytes drive the whole of `run()` — the config document, the
 registry, the adapter, the lowering, the sockets and the teardown — which is the
 strongest offline proof this runtime offers.
+
+**A replay ticks `on_tick` from the host clock, as a live run does.** The
+replaying input stamps payloads with the time it read them, so an adapter that
+closes units by time can give a different output on each replay. The
+deterministic offline proof for such an adapter is the recorder's re-lowering,
+which ticks from the recorded receive stamps: a tick at exactly a payload's
+stamp comes before that payload, and ticks continue for one second
+(`dz_adapter_core::RECORDED_TICK_TAIL`) after the last payload, so one recording
+always gives one output.
 
 **A replay that reaches the end of its recording exits non-zero**, so the exit
 code is not the thing to gate on. The payloads run out, the driver reads that as
