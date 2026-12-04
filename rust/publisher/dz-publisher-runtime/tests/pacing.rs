@@ -341,3 +341,121 @@ fn a_capture_on_a_busy_channel_ends_the_snapshot_in_flight_first() {
     assert_eq!(datagrams.len(), DEEP_DATAGRAMS + PER_TICK);
     assert_eq!(datagrams[DEEP_DATAGRAMS][0], TYPE_SNAPSHOT_BEGIN);
 }
+
+/// One datagram's sequence number and its messages, as `(type_id, bytes)`.
+type Numbered = (u64, Vec<(u8, Vec<u8>)>);
+
+/// Each mktdata datagram's sequence number and its messages, decoded as a
+/// subscriber decodes them.
+fn mktdata_datagrams(recorder: &Recorder) -> Vec<Numbered> {
+    let magic = <dz_edge_mbo::MarketByOrder as dz_edge_core::Feed>::MAGIC;
+    recorder
+        .datagrams()
+        .iter()
+        .map(|bytes| {
+            let datagram = dz_edge_core::Datagram::decode(bytes, magic).expect("composed");
+            let messages = datagram
+                .messages()
+                .map(|message| (message.type_id, message.bytes.to_vec()))
+                .collect();
+            (datagram.header().sequence_number, messages)
+        })
+        .collect()
+}
+
+/// A deep book is captured, and on every tick of its 47 an add and a cancel
+/// for the same instrument go out on mktdata. The begin and the end keep the
+/// anchor the capture read, the last mktdata datagram before it; every
+/// interleaved delta's datagram is above it; and a book built from the
+/// snapshot plus the deltas above the anchor is the adapter's book at the
+/// end.
+///
+/// **The revert:** re-read the anchor when the end is sent. The end's anchor
+/// moves past the interleaved deltas, and the book rebuilt from it misses
+/// them.
+#[test]
+fn a_paced_snapshot_keeps_its_anchor_while_deltas_interleave() {
+    let mut h = harness(order_feed());
+    let mut adapter = book_of(&["A-B"], DEEP);
+    h.publisher.poll_listings(&mut adapter);
+    let instrument = adapter.handles()[0];
+
+    // Two of the book's orders, sent before the capture: below the anchor.
+    h.publisher.arrive(order_add(instrument, 1, 1));
+    h.publisher.arrive(order_add(instrument, 2, 2));
+    let last_before = h.mktdata().headers().last().expect("two adds").0;
+    let captured = h
+        .publisher
+        .snapshot(&adapter, instrument)
+        .expect("the adapter holds a book");
+    assert_eq!(captured.anchor_seq, last_before);
+    assert_eq!(captured.last_instrument_seq, 2);
+
+    // What the venue does while the snapshot is in flight: the adapter's
+    // book at the end is the captured one with these applied.
+    let mut added = Vec::new();
+    let mut cancelled = Vec::new();
+    let mut ticks = 1;
+    while h.snapshot().messages().last().map(|(t, _)| *t) != Some(TYPE_SNAPSHOT_END) {
+        let k = ticks as u64;
+        h.publisher
+            .arrive(order_add(instrument, 20_000 + k, 10 + k));
+        h.publisher
+            .arrive(harness::order_cancel(instrument, 100 + k, 10 + k));
+        added.push(20_000 + k);
+        cancelled.push(100 + k);
+        h.clock.advance(TICK);
+        assert!(h.publisher.pace_snapshots().is_empty());
+        assert!(h.publisher.tick().is_none());
+        ticks += 1;
+        assert!(ticks < 100, "the snapshot never ended");
+    }
+    assert_eq!(ticks, 47, "the snapshot left over 47 ticks");
+
+    let messages = h.snapshot().messages();
+    let begin = SnapshotBegin::decode(&messages[0].1).expect("composed");
+    let end = SnapshotEnd::decode(&messages.last().expect("the end").1).expect("composed");
+    assert_eq!(begin.anchor_seq, captured.anchor_seq);
+    assert_eq!(end.anchor_seq, begin.anchor_seq, "the anchor moved");
+
+    // A subscriber's recovery: the snapshot, then the deltas in datagrams
+    // above its anchor, resuming at `Last Instrument Seq` plus one.
+    let mut book: std::collections::BTreeSet<u64> = messages
+        .iter()
+        .filter(|(type_id, _)| *type_id == TYPE_SNAPSHOT_ORDER)
+        .map(|(_, bytes)| SnapshotOrder::decode(bytes).expect("composed").order_id)
+        .collect();
+    let mut next_seq = begin.last_instrument_seq + 1;
+    let datagrams = mktdata_datagrams(h.mktdata());
+    let interleaved = &datagrams[2..];
+    assert!(!interleaved.is_empty());
+    for (sequence, delta) in interleaved {
+        assert!(
+            *sequence > end.anchor_seq,
+            "an interleaved delta's datagram {sequence} is not above the anchor {}",
+            end.anchor_seq
+        );
+        for (type_id, bytes) in delta {
+            match *type_id {
+                0x10 => {
+                    let add = dz_edge_mbo::OrderAdd::decode(bytes).expect("composed");
+                    assert_eq!(add.per_instrument_seq, next_seq);
+                    book.insert(add.order_id);
+                }
+                0x11 => {
+                    let cancel = dz_edge_mbo::OrderCancel::decode(bytes).expect("composed");
+                    assert_eq!(cancel.per_instrument_seq, next_seq);
+                    assert!(book.remove(&cancel.order_id), "{}", cancel.order_id);
+                }
+                other => panic!("an unexpected message {other:#04x} on mktdata"),
+            }
+            next_seq += 1;
+        }
+    }
+    let mut expected: std::collections::BTreeSet<u64> = (1..=DEEP).collect();
+    expected.extend(&added);
+    for id in &cancelled {
+        expected.remove(id);
+    }
+    assert_eq!(book, expected);
+}
