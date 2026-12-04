@@ -198,6 +198,50 @@ fn files_are_followed_in_key_order_and_never_in_name_order() {
 }
 
 #[test]
+fn a_late_line_in_a_graced_file_is_read_while_the_current_file_keeps_the_reader_busy() {
+    // Only a wake cleared a graced file's end, and a reader kept busy by the
+    // newer file never waits. The old file was then never read again, and
+    // closed when its grace ran out with the late line in it.
+    let series = Series::new();
+    series.append("20261203/14", b"a1\n");
+    let clock = TestClock::new();
+    let mut harness = Harness::new();
+    let mut input = series.input(&clock, "start = \"beginning\"");
+    connect(&mut harness, &mut input).expect("connects");
+    assert_eq!(next_line(&mut harness, &mut input), "a1");
+
+    // 500 KB of backlog, so the reader reads it without ever finding the
+    // newer file's end, while the clock passes the 5 s grace.
+    let backlog: Vec<String> = (0..5_000).map(|n| format!("b{n:098}")).collect();
+    series.append(
+        "20261203/15",
+        format!("{}\n", backlog.join("\n")).as_bytes(),
+    );
+    assert_eq!(next_line(&mut harness, &mut input), backlog[0]);
+    series.append("20261203/14", b"a2\n");
+
+    let mut late = None;
+    let mut rest = Vec::new();
+    for n in 0..5_000 {
+        clock.advance(Duration::from_millis(2));
+        let line = next_line(&mut harness, &mut input);
+        if line == "a2" {
+            late = Some(n);
+        } else {
+            rest.push(line);
+        }
+        if rest.len() == backlog.len() - 1 && late.is_some() {
+            break;
+        }
+    }
+    assert_eq!(rest, backlog[1..], "the newer file's lines, in order");
+    assert!(late.is_some(), "the late line in 14 was never delivered");
+    let counts = input.stats().read();
+    assert_eq!(counts.late_lines, 1);
+    assert_eq!(counts.abandoned_bytes, 0);
+}
+
+#[test]
 fn a_line_added_to_the_old_file_after_its_grace_is_abandoned() {
     let series = Series::new();
     series.append("20261203/14", b"a\n");
@@ -223,7 +267,10 @@ fn a_line_added_to_the_old_file_after_its_grace_is_abandoned() {
     assert_eq!(counts.late_lines, 0);
     assert_eq!(counts.abandoned_bytes, 0, "closed with nothing unread");
 
-    // Abandoned bytes are counted when the file closes holding them.
+    // Abandoned bytes are counted when the file closes holding them. A
+    // partial line written during the grace is read, which moves the
+    // deadline, and held; the file closes holding it once it has then been
+    // quiet for a whole grace.
     let series = Series::new();
     series.append("20261203/14", b"a\n");
     let mut input = series.input(&clock, "start = \"beginning\"\nrotation_grace = \"2s\"");
@@ -232,6 +279,12 @@ fn a_line_added_to_the_old_file_after_its_grace_is_abandoned() {
     series.append("20261203/15", b"b\n");
     assert_eq!(next_line(&mut harness, &mut input), "b");
     series.append("20261203/14", b"unfinished");
+    clock.advance(Duration::from_secs(3));
+    assert_eq!(
+        common::recv(&mut harness, &mut input, None).ok(),
+        Some(Got::Liveness)
+    );
+    assert_eq!(input.stats().read().abandoned_bytes, 0, "read and held");
     clock.advance(Duration::from_secs(3));
     assert_eq!(
         common::recv(&mut harness, &mut input, None).ok(),

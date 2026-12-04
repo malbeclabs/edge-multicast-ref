@@ -116,7 +116,8 @@ struct OpenFile {
     /// The next byte to read.
     read_pos: u64,
     /// The last read returned nothing. Cleared on every wake, so a file is
-    /// read again only once something may have changed.
+    /// read again only once something may have changed, and for a file in
+    /// grace after every read of the current file that brings bytes in.
     at_end: bool,
 }
 
@@ -149,8 +150,9 @@ struct Graced {
 impl Graced {
     /// Its last read found nothing, and it has been quiet for its whole
     /// grace: whatever the writer adds to it now is never read. A file not
-    /// yet read since the last wake is not quiet, because the bytes a wake
-    /// reported may be the ones that keep it open.
+    /// yet read since the last wake, or since the current file last brought
+    /// bytes in, is not quiet, because the bytes the writer added since may
+    /// be the ones that keep it open.
     fn quiet(&self, now: u64) -> bool {
         self.file.at_end && now >= self.deadline_ns
     }
@@ -691,6 +693,14 @@ impl FileTailInput {
             }
             Ok((n, short)) => {
                 self.since_yield_bytes += n as u64;
+                // The files in grace are read again before the next read of
+                // this one. A reader kept busy by the current file never
+                // waits, so no wake would clear their ends, and a line the
+                // writer finished late in one would be abandoned when its
+                // grace ran out.
+                for graced in &mut self.graced {
+                    graced.file.at_end = false;
+                }
                 Ok(if short { Step::ReadToEnd } else { Step::Read })
             }
             Err(ReadFailed::Oversize) => Err(self.oversize(Which::Current)),
