@@ -1615,6 +1615,10 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
             (None, IdAllocation::Sequential) => self.next_id,
             (None, IdAllocation::Derived) => derive_instrument_id(&symbol),
             (None, IdAllocation::DerivedKey) => derive_instrument_id_from_key(key),
+            // Nothing is minted under `"stated"`, and an offer that states
+            // no ID has nothing to admit under. Admission of a stated ID
+            // comes with the sink method that carries one.
+            (None, IdAllocation::Stated) => return Err(Refusal::IdSpaceExhausted),
         };
         if instrument_id == 0 && !derived {
             return Err(Refusal::IdSpaceExhausted);
@@ -1643,7 +1647,9 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
                         .next_id
                         .checked_add(1)
                         .ok_or(Refusal::IdSpaceExhausted)?,
-                    IdAllocation::Derived | IdAllocation::DerivedKey => self.next_id,
+                    IdAllocation::Derived | IdAllocation::DerivedKey | IdAllocation::Stated => {
+                        self.next_id
+                    }
                 };
                 // Persisted before it is admitted, and a failure to persist
                 // admits nothing: an `Instrument ID` published from memory and
