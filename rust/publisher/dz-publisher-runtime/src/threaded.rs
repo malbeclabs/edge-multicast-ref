@@ -395,6 +395,9 @@ impl EventSink for QueueSink {
 
     /// Unreachable: a decoder has no way to say it.
     fn desynchronised(&mut self, _instrument: InstrumentRef, _reason: Desync) {}
+
+    /// Unreachable: a decoder has no way to say it.
+    fn book_lost(&mut self, _reason: Desync) {}
 }
 
 /// One connection task's result, as a future the loop can poll beside the
@@ -709,6 +712,10 @@ impl EventSink for Applied<'_> {
 
     fn desynchronised(&mut self, instrument: InstrumentRef, reason: Desync) {
         self.out.desynchronised(instrument, reason);
+    }
+
+    fn book_lost(&mut self, reason: Desync) {
+        self.out.book_lost(reason);
     }
 }
 
@@ -1179,6 +1186,34 @@ mod tests {
         }
     }
 
+    /// Finds its whole book gone on the first decoded event, and says so.
+    struct LosesItsBook;
+    impl Adapter for LosesItsBook {
+        fn message_types(&self) -> &[&'static str] {
+            &[]
+        }
+        fn poll_listings(&mut self, _out: &mut dyn ListingSink) {}
+        fn on_payload(
+            &mut self,
+            _payload: &Payload<'_>,
+            _out: &mut dyn EventSink,
+        ) -> Result<(), ParseError> {
+            Ok(())
+        }
+    }
+    impl ThreadedAdapter for LosesItsBook {
+        fn decoder(
+            &self,
+            _conn: ConnectionId,
+            _claims: dz_adapter_core::ClaimTable,
+        ) -> Box<dyn Decoder> {
+            unreachable!("no connection runs here")
+        }
+        fn on_decoded(&mut self, _decoded: &Decoded, out: &mut dyn EventSink) {
+            out.book_lost(Desync::VenueResync);
+        }
+    }
+
     /// Every event and boundary that reaches it, in order.
     #[derive(Default)]
     struct Calls(Vec<String>);
@@ -1190,6 +1225,9 @@ mod tests {
         fn batch_boundary(&mut self, batch_id: Option<u64>, batch_ts_ns: u64) {
             self.0
                 .push(format!("batch_boundary {batch_id:?} {batch_ts_ns}"));
+        }
+        fn book_lost(&mut self, reason: Desync) {
+            self.0.push(format!("book_lost {reason:?}"));
         }
     }
 
@@ -1212,6 +1250,13 @@ mod tests {
             apply_one(Box::new(ClosesABatch)),
             ["event", "batch_boundary Some(3) 4"]
         );
+    }
+
+    #[test]
+    fn on_decoded_may_state_a_lost_book() {
+        // The loop half holds the book, so it is where a threaded venue finds
+        // the whole of it gone. The runtime ends the session on it.
+        assert_eq!(apply_one(Box::new(LosesItsBook)), ["book_lost VenueResync"]);
     }
 
     #[test]

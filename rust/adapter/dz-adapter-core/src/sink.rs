@@ -287,6 +287,32 @@ pub trait EventSink {
     fn desynchronised(&mut self, instrument: InstrumentRef, reason: Desync) {
         let _ = (instrument, reason);
     }
+
+    /// This adapter no longer trusts any of its book: every instrument on
+    /// every shard.
+    ///
+    /// [`desynchronised`](Self::desynchronised) names one instrument, and an
+    /// adapter whose whole book is gone has no instrument to name. Nor may it
+    /// answer with one reset per instrument: the wire forbids that for a
+    /// channel-wide loss, because a subscriber cannot tell a burst of resets
+    /// from many independent ones.
+    ///
+    /// What happens next is the runtime's, as it is for `desynchronised`. It
+    /// ends the session, and the restart begins a new era, in which every
+    /// subscriber discards what it held and starts from the next snapshot. No
+    /// shard is named because the answer is the same for every shard of the
+    /// process. `reason` is there so the exit report says why, with the same
+    /// three readings as `desynchronised`.
+    ///
+    /// # Defaulted, and what a default costs
+    ///
+    /// Defaulted for the reason `desynchronised` is: a sink that merely records
+    /// events has nothing to do with it. A runtime that transmits must
+    /// implement it, and a sink that forwards to another must forward it, or a
+    /// subscriber goes on applying deltas to a book the venue has given up on.
+    fn book_lost(&mut self, reason: Desync) {
+        let _ = reason;
+    }
 }
 
 /// The shard an instrument is admitted to when nothing names one.

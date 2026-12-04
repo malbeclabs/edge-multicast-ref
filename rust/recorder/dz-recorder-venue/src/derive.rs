@@ -722,6 +722,13 @@ impl EventSink for Fold {
         self.desync_count += 1;
     }
 
+    /// Written out, and does nothing. A lost book ends the publisher's
+    /// session, and the recording shows that as the end of the feed and a new
+    /// era after it. No row here can say more without guessing which
+    /// instruments the venue meant, and a count beside `desync_count` would
+    /// put two meanings in one column.
+    fn book_lost(&mut self, _reason: Desync) {}
+
     fn event(&mut self, event: Event<'_>) {
         if self.in_payload.is_none() {
             // Attributable to no payload: a runtime's own tick, or a sink
