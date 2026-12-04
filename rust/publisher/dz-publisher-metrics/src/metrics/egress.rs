@@ -3,7 +3,10 @@ use std::collections::HashMap;
 use dz_edge_core::PortRole;
 use prometheus::{GaugeVec, HistogramVec, IntCounterVec, IntGaugeVec, Registry};
 
-use crate::buckets::{messages_per_datagram_buckets, QUOTES_PER_DATAGRAM, TRADES_PER_DATAGRAM};
+use crate::buckets::{
+    messages_per_datagram_buckets, ORDER_CANCELS_PER_DATAGRAM, ORDER_EXECUTES_PER_DATAGRAM,
+    QUOTES_PER_DATAGRAM, SNAPSHOT_ORDERS_PER_DATAGRAM, TRADES_PER_DATAGRAM,
+};
 use crate::labels::{channel_id_label, EgressErrorReason, EgressMessageType, SourceIdLabels};
 use crate::opts::{histogram_opts, opts};
 use crate::ChannelLabels;
@@ -189,13 +192,18 @@ impl EgressMetrics {
                      datagram is not observed. A full mktdata datagram holds \
                      {QUOTES_PER_DATAGRAM} quotes or {TRADES_PER_DATAGRAM} trades: \
                      le={QUOTES_PER_DATAGRAM} less le={q_less} is a full one of quotes, \
-                     le={TRADES_PER_DATAGRAM} less le={t_less} a full one of trades. A \
-                     proposed addition to the normative set, not yet in the governing \
+                     le={TRADES_PER_DATAGRAM} less le={t_less} a full one of trades. On \
+                     market-by-order, a full mktdata datagram holds {ORDER_CANCELS_PER_DATAGRAM} \
+                     order cancels or {ORDER_EXECUTES_PER_DATAGRAM} order executes, each with a \
+                     bound of its own and one below it, and order adds as many as trades; a full \
+                     snapshot datagram holds {SNAPSHOT_ORDERS_PER_DATAGRAM} snapshot orders, \
+                     le={SNAPSHOT_ORDERS_PER_DATAGRAM} less le={s_less}. A proposed addition to the normative set, not yet in the governing \
                      playbook: messages over datagrams gives only the mean, and only a \
                      distribution separates a feed that fills its datagrams from one that sends \
                      most of them nearly empty.",
                     q_less = QUOTES_PER_DATAGRAM - 1,
                     t_less = TRADES_PER_DATAGRAM - 1,
+                    s_less = SNAPSHOT_ORDERS_PER_DATAGRAM - 1,
                 ),
                 labels,
                 &messages_per_datagram_buckets(),

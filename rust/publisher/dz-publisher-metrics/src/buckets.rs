@@ -52,17 +52,46 @@ pub const TRADES_PER_DATAGRAM: usize = (dz_edge_core::MAX_DATAGRAM_SIZE
     - dz_edge_core::DATAGRAM_HEADER_SIZE)
     / <dz_edge_tob::Trade as dz_edge_core::AppMessage>::SIZE;
 
+/// Market-by-order `SnapshotOrder`s in a full datagram, as for
+/// [`QUOTES_PER_DATAGRAM`]. Every datagram of a deep order snapshot but its
+/// first and last holds this many.
+pub const SNAPSHOT_ORDERS_PER_DATAGRAM: usize = (dz_edge_core::MAX_DATAGRAM_SIZE
+    - dz_edge_core::DATAGRAM_HEADER_SIZE)
+    / <dz_edge_mbo::SnapshotOrder as dz_edge_core::AppMessage>::SIZE;
+
+/// Market-by-order `OrderCancel`s in a full datagram, as for
+/// [`QUOTES_PER_DATAGRAM`]. The smallest order delta, so the most of them a
+/// mktdata datagram can hold.
+pub const ORDER_CANCELS_PER_DATAGRAM: usize = (dz_edge_core::MAX_DATAGRAM_SIZE
+    - dz_edge_core::DATAGRAM_HEADER_SIZE)
+    / <dz_edge_mbo::OrderCancel as dz_edge_core::AppMessage>::SIZE;
+
+/// Market-by-order `OrderExecute`s in a full datagram, as for
+/// [`QUOTES_PER_DATAGRAM`]. One more than a datagram of quotes holds, so it
+/// needs a bound of its own. An `OrderAdd` is a `Trade`'s size, and
+/// [`TRADES_PER_DATAGRAM`] already bounds it.
+pub const ORDER_EXECUTES_PER_DATAGRAM: usize = (dz_edge_core::MAX_DATAGRAM_SIZE
+    - dz_edge_core::DATAGRAM_HEADER_SIZE)
+    / <dz_edge_mbo::OrderExecute as dz_edge_core::AppMessage>::SIZE;
+
 /// Buckets for `dz_publisher_egress_messages_per_datagram`.
 ///
 /// A coarse ladder, and then each capacity and one below it as a bound of its
 /// own: a full datagram of quotes is `le=Q` less `le=Q-1`, and a full one of
 /// trades `le=T` less `le=T-1`, so a full datagram can be told from a nearly
-/// full one. Sorted and deduplicated, because two capacities may land next to
-/// each other.
+/// full one. The order feed adds its snapshot orders, its cancels and its
+/// executes. Sorted and deduplicated, because two capacities may land next to
+/// each other, or on one another, as an `OrderAdd`'s does on a `Trade`'s.
 #[must_use]
 pub fn messages_per_datagram_buckets() -> Vec<f64> {
     let mut buckets = vec![1.0, 2.0, 4.0, 8.0, 12.0, 16.0];
-    for capacity in [QUOTES_PER_DATAGRAM, TRADES_PER_DATAGRAM] {
+    for capacity in [
+        QUOTES_PER_DATAGRAM,
+        TRADES_PER_DATAGRAM,
+        SNAPSHOT_ORDERS_PER_DATAGRAM,
+        ORDER_CANCELS_PER_DATAGRAM,
+        ORDER_EXECUTES_PER_DATAGRAM,
+    ] {
         // Message counts, exact in an `f64`.
         #[allow(clippy::cast_precision_loss)]
         buckets.extend([(capacity - 1) as f64, capacity as f64]);

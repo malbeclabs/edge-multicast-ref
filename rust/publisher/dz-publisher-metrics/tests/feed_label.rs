@@ -139,6 +139,59 @@ fn the_heartbeat_and_last_published_gauges_are_per_pair_and_the_manifest_per_id(
     }
 }
 
+/// A market-by-order channel is labelled with its codec's `Feed::NAME`, as the
+/// other two are, and its sequence series is pre-created on each of its three
+/// roles before anything is sent. No code names the feed here: the label is
+/// whatever the configuration passes, and this holds that a third value takes
+/// the same path.
+///
+/// **The revert:** pre-create the per-channel series only for `top-of-book`
+/// and `market-by-price`, and the market-by-order channel has none.
+#[test]
+fn a_market_by_order_channel_precreates_its_three_roles() {
+    use dz_edge_core::Feed;
+    let market_by_order = dz_edge_mbo::MarketByOrder::NAME;
+    assert_eq!(market_by_order, "market-by-order");
+
+    let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
+        venue: "test-venue",
+        source_ids: &[1],
+        port_roles: &[PortRole::Mktdata, PortRole::Refdata, PortRole::Snapshot],
+        connections: &[],
+        channels: &labelled(&[(TOP_OF_BOOK, 1), (market_by_order, 1)]),
+        ingress_message_types: &[],
+    });
+    let rendered = metrics.render();
+    let all = samples(&rendered);
+    let roles: BTreeSet<&str> = of(&all, "dz_publisher_egress_sequence_current")
+        .into_iter()
+        .filter(|s| s.labels["feed"] == market_by_order && s.labels["channel_id"] == "1")
+        .inspect(|s| assert_eq!(s.value, 0.0, "{:?}", s.labels))
+        .map(|s| s.labels["port_role"].as_str())
+        .collect();
+    assert_eq!(
+        roles,
+        BTreeSet::from(["mktdata", "refdata", "snapshot"]),
+        "{rendered}"
+    );
+
+    // And the two feeds on one Channel ID stay two series on each role.
+    metrics
+        .egress()
+        .set_sequence(1, PortRole::Snapshot, market_by_order, 1, 9);
+    let rendered = metrics.render();
+    let all = samples(&rendered);
+    let on_snapshot: BTreeMap<&str, f64> = of(&all, "dz_publisher_egress_sequence_current")
+        .into_iter()
+        .filter(|s| s.labels["port_role"] == "snapshot" && s.labels["channel_id"] == "1")
+        .map(|s| (s.labels["feed"].as_str(), s.value))
+        .collect();
+    assert_eq!(
+        on_snapshot,
+        BTreeMap::from([(TOP_OF_BOOK, 0.0), (market_by_order, 9.0)])
+    );
+}
+
 // ------------------------------------------------- the README's two rules
 
 /// The README's PromQL blocks, in order.
