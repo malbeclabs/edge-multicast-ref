@@ -513,6 +513,7 @@ pub fn feed() -> Feed {
         snapshot_port: None,
         // No snapshot port role, so no rotation to configure.
         snapshot_cycle: None,
+        snapshot_rate: None,
         heartbeat_interval: Duration::from_secs(1),
         definition_cycle: Duration::from_secs(30),
         manifest_cadence: Duration::from_secs(1),
@@ -539,6 +540,9 @@ pub fn depth_feed() -> Feed {
         // cycle running underneath them would put datagrams on the snapshot
         // port that no test sent. `depth_feed_with_rotation` is the opt-in.
         snapshot_cycle: None,
+        // The default rate, 800 datagrams a second: every snapshot a test
+        // here pulls is small enough to leave in the call that captured it.
+        snapshot_rate: None,
         heartbeat_interval: Duration::from_secs(1),
         definition_cycle: Duration::from_secs(30),
         manifest_cadence: Duration::from_secs(1),
