@@ -373,8 +373,24 @@ fn tick<A: Adapter + ?Sized>(
         event_index: resume.event_index,
         out,
     };
-    adapter.on_tick(now_ns, &mut sink);
+    adapter.on_tick(now_ns, &mut TickCollector(&mut sink));
     resume.event_index = sink.event_index;
+}
+
+/// The sink a tick writes into: the tick's events are kept like a payload's,
+/// and an upstream message it names is dropped.
+///
+/// No payload arrived, so nothing upstream was recognised, and
+/// [`ReLowered::upstream_messages`] counts only messages inside payloads. The
+/// live runtime's tick sink drops them for the same reason.
+struct TickCollector<'s, 'a>(&'s mut Collector<'a>);
+
+impl EventSink for TickCollector<'_, '_> {
+    fn upstream_message(&mut self, _message_type: &'static str) {}
+
+    fn event(&mut self, event: Event<'_>) {
+        self.0.event(event);
+    }
 }
 
 /// The detail string off a parse error, which is `&'static str` inside the error

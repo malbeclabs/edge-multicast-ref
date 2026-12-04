@@ -114,6 +114,8 @@ impl Adapter for ReleasesLater {
     }
 
     fn on_tick(&mut self, now_ns: u64, out: &mut dyn EventSink) {
+        // Named on every tick, so a test can show a tick counts none.
+        out.upstream_message("tick");
         if let Some((source_ts_ns, deadline_ns)) = self.held {
             if now_ns >= deadline_ns {
                 self.held = None;
@@ -197,4 +199,12 @@ fn a_tick_at_exactly_a_payloads_stamp_comes_before_it() {
     // that releases it falls at exactly that stamp and comes first.
     let relowered = relowered(&[("hold 10 11", T0), ("quote 20", T0 + GRACE_NS)]);
     assert_eq!(quotes(&relowered), [(10, 0, 0), (11, 0, 1), (20, 1, 0)]);
+}
+
+#[test]
+fn a_tick_counts_no_upstream_message() {
+    // Every tick names a message, and the one-second tail alone holds a
+    // hundred ticks. Only the two payloads' messages count.
+    let relowered = relowered(&[("hold 10 11", T0), ("quote 20", T0 + 2 * SECOND)]);
+    assert_eq!(relowered.upstream_messages(), 2);
 }
