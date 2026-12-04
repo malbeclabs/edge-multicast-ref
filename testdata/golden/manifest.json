@@ -222,6 +222,141 @@
       "note": "Flags bit 0 is set because this message travels the snapshot port. The builder stamps it at push, after the body is encoded, so a vector taken from the encoder alone would carry 0 and every subscriber would count it as a snapshot-flag mismatch."
     },
     {
+      "file": "order-add-v3.bin",
+      "message": "OrderAdd",
+      "type_id": "0x10",
+      "size": 52,
+      "schema_version": 3,
+      "feed": "market-by-order",
+      "spec_revision": "edge-feed-spec 79b2ed8f45b98394fc599fb79708edf40f9adf48 (2026-12-01); market-by-order 3.4.0",
+      "note": "Transcribed from the specification's field table, not captured from an encoder. side 1 is ask; order_flags 9 is post-only and stop. Bytes 48 to 51 are reserved and zero.",
+      "fields": {
+        "instrument_id": 1,
+        "source_id": 2,
+        "side": 1,
+        "order_flags": 9,
+        "per_instrument_seq": 4244,
+        "order_id": 5000000001,
+        "enter_timestamp_ns": 1700000000000000006,
+        "price_raw": 10000500,
+        "qty_raw": 7250
+      },
+      "flags_on_wire": 0
+    },
+    {
+      "file": "order-cancel-v3.bin",
+      "message": "OrderCancel",
+      "type_id": "0x11",
+      "size": 32,
+      "schema_version": 3,
+      "feed": "market-by-order",
+      "spec_revision": "edge-feed-spec 79b2ed8f45b98394fc599fb79708edf40f9adf48 (2026-12-01); market-by-order 3.4.0",
+      "note": "Transcribed from the specification's field table. reason 3 is self-trade. Byte 11 is reserved and zero.",
+      "fields": {
+        "instrument_id": 1,
+        "source_id": 2,
+        "reason": 3,
+        "per_instrument_seq": 4245,
+        "order_id": 5000000002,
+        "timestamp_ns": 1700000000000000007
+      },
+      "flags_on_wire": 0
+    },
+    {
+      "file": "order-execute-v3.bin",
+      "message": "OrderExecute",
+      "type_id": "0x12",
+      "size": 56,
+      "schema_version": 3,
+      "feed": "market-by-order",
+      "spec_revision": "edge-feed-spec 79b2ed8f45b98394fc599fb79708edf40f9adf48 (2026-12-01); market-by-order 3.4.0",
+      "note": "Transcribed from the specification's field table. aggressor 2 is sell; exec_flags 3 is full-fill and self-match. trade_id, instrument_id and source_id are trade-v3.bin's, so the two describe one trade and one of its fills, against the order order-add-v3.bin adds.",
+      "fields": {
+        "instrument_id": 1,
+        "source_id": 2,
+        "aggressor": 2,
+        "exec_flags": 3,
+        "per_instrument_seq": 4246,
+        "order_id": 5000000001,
+        "trade_id": 987654321,
+        "timestamp_ns": 1700000000000000008,
+        "exec_price_raw": 10000000,
+        "exec_qty_raw": 500
+      },
+      "flags_on_wire": 0
+    },
+    {
+      "file": "batch-boundary-v3.bin",
+      "message": "BatchBoundary",
+      "type_id": "0x13",
+      "size": 16,
+      "schema_version": 3,
+      "feed": "market-by-order",
+      "spec_revision": "edge-feed-spec 79b2ed8f45b98394fc599fb79708edf40f9adf48 (2026-12-01); market-by-order 3.4.0",
+      "note": "Transcribed from the specification's field table. Byte-identical in market-by-price, whose parser reads this file too.",
+      "fields": {
+        "batch_id": 123456,
+        "batch_time_ns": 1700000000000000009
+      },
+      "flags_on_wire": 0
+    },
+    {
+      "file": "instrument-reset-v3.bin",
+      "message": "InstrumentReset",
+      "type_id": "0x14",
+      "size": 28,
+      "schema_version": 3,
+      "feed": "market-by-order",
+      "spec_revision": "edge-feed-spec 79b2ed8f45b98394fc599fb79708edf40f9adf48 (2026-12-01); market-by-order 3.4.0",
+      "note": "Transcribed from the specification's field table. reason 3 is upstream gap. Bytes 9 to 11 are reserved and zero. Byte-identical in market-by-price, whose parser reads this file too.",
+      "fields": {
+        "instrument_id": 1,
+        "reason": 3,
+        "new_anchor_seq": 918273700,
+        "timestamp_ns": 1700000000000000010
+      },
+      "flags_on_wire": 0
+    },
+    {
+      "file": "snapshot-begin-market-by-order-v3.bin",
+      "message": "SnapshotBegin",
+      "type_id": "0x20",
+      "size": 36,
+      "schema_version": 3,
+      "feed": "market-by-order",
+      "spec_revision": "edge-feed-spec 79b2ed8f45b98394fc599fb79708edf40f9adf48 (2026-12-01); market-by-order 3.4.0",
+      "note": "Transcribed from the specification's field table. Market-by-order's 36-byte layout; snapshot-begin-v3.bin is market-by-price's 40-byte one under the same Type ID. Flags bit 0 is set because this message travels the snapshot port. The generator writes it from the port the specification's table gives the message, as the builder stamps it at push.",
+      "fields": {
+        "instrument_id": 1,
+        "anchor_seq": 918273645,
+        "total_orders": 2,
+        "snapshot_id": 78,
+        "last_instrument_seq": 4243,
+        "timestamp_ns": 1700000000000000011
+      },
+      "flags_on_wire": 1
+    },
+    {
+      "file": "snapshot-order-v3.bin",
+      "message": "SnapshotOrder",
+      "type_id": "0x21",
+      "size": 44,
+      "schema_version": 3,
+      "feed": "market-by-order",
+      "spec_revision": "edge-feed-spec 79b2ed8f45b98394fc599fb79708edf40f9adf48 (2026-12-01); market-by-order 3.4.0",
+      "note": "Transcribed from the specification's field table. side 0 is bid; order_flags 20 is hidden and TWAP child. Bytes 18 and 19 are reserved and zero. Flags bit 0 is set because this message travels the snapshot port. The generator writes it from the port the specification's table gives the message, as the builder stamps it at push.",
+      "fields": {
+        "snapshot_id": 78,
+        "order_id": 5000000003,
+        "side": 0,
+        "order_flags": 20,
+        "enter_timestamp_ns": 1700000000000000012,
+        "price_raw": 9999500,
+        "qty_raw": 12500
+      },
+      "flags_on_wire": 1
+    },
+    {
       "file": "level-update-from-event-v3.bin",
       "message": "LevelUpdate",
       "type_id": "0x40",
