@@ -2158,12 +2158,34 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     }
 
     /// Send one lowered order message on its shard's market-by-order feed, or
-    /// count its refusal, or end the channel when its series has run out.
+    /// count its refusal and reset its instrument, or end the channel when
+    /// its series has run out.
     ///
     /// One body for the three order branches, which differ only in the
     /// message and the send it takes.
+    ///
+    /// # A refused order delta resets its instrument
+    ///
+    /// The adapter applied the event to its own book, and subscribers never
+    /// see it. A refused execution leaves an order they already hold at its
+    /// old quantity, 10 where the adapter holds 6, and a refused add or
+    /// cancel leaves an order missing or left behind. No number was spent,
+    /// so no subscriber sees a gap, and the book would stay wrong until the
+    /// order next changes, or for good. So the refusal is announced as
+    /// [`desynchronised`](EventSink::desynchronised) is: one
+    /// `InstrumentReset`, the hold, and the recovery snapshot, which reads
+    /// the adapter's book with the refused event in it.
+    ///
+    /// One reset for any number of refusals: while the instrument is held
+    /// its events are dropped before the lowering, so nothing is refused
+    /// again until the recovery has left. A recovery that refuses is retried
+    /// at the same anchor, as for any reset.
+    ///
+    /// A handle on no shard is not reset: it names no instrument this
+    /// publisher announced, so subscribers hold no book for it to correct.
     fn send_order<M>(
         &mut self,
+        instrument: InstrumentRef,
         shard: Option<usize>,
         lowered: Result<M, OrderLoweringError>,
         arrival: Option<Arrival>,
@@ -2174,6 +2196,9 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             Ok(message) => message,
             Err(OrderLoweringError::Refused(error)) => {
                 self.refusals.record(error, &self.metrics);
+                if shard.is_some() {
+                    EventSink::desynchronised(self, instrument, Desync::Unspecified);
+                }
                 return;
             }
             Err(OrderLoweringError::SequenceExhausted { instrument_id }) => {
@@ -3369,6 +3394,7 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
                 );
                 let arrival = self.arrival(source_ts_ns, kind);
                 self.send_order(
+                    instrument,
                     shard,
                     lowered,
                     arrival,
@@ -3395,6 +3421,7 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
                 );
                 let arrival = self.arrival(source_ts_ns, kind);
                 self.send_order(
+                    instrument,
                     shard,
                     lowered,
                     arrival,
@@ -3429,6 +3456,7 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
                 );
                 let arrival = self.arrival(source_ts_ns, kind);
                 self.send_order(
+                    instrument,
                     shard,
                     lowered,
                     arrival,
