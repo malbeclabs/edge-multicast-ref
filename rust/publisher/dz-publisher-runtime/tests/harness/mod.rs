@@ -260,6 +260,23 @@ impl Recorder {
         self.messages().into_iter().map(|(id, _)| id).collect()
     }
 
+    /// The type ids of each datagram's messages, one list per datagram, so a
+    /// test can say which messages shared a datagram.
+    #[must_use]
+    pub fn datagram_type_ids(&self) -> Vec<Vec<u8>> {
+        self.datagrams
+            .borrow()
+            .iter()
+            .map(|datagram| {
+                Datagram::decode(datagram, self.magic)
+                    .expect("composed")
+                    .messages()
+                    .map(|message| message.type_id)
+                    .collect()
+            })
+            .collect()
+    }
+
     /// The `(sequence_number, reset_count)` of each datagram, in order.
     #[must_use]
     pub fn headers(&self) -> Vec<(u64, u8)> {
@@ -531,6 +548,45 @@ pub fn depth_feed_with_rotation(cycle: Duration) -> Feed {
         snapshot_cycle: Some(cycle),
         ..depth_feed()
     }
+}
+
+/// The market-by-order `[[feed]]`, on the depth block's `Channel ID` and
+/// ports: a shard carries one depth feed, so the two never meet in one
+/// harness.
+#[must_use]
+pub fn order_feed() -> Feed {
+    Feed {
+        spec: FeedSpec::MarketByOrder,
+        ..depth_feed()
+    }
+}
+
+/// The market-by-order `[[feed]]` with a snapshot rotation configured.
+#[must_use]
+pub fn order_feed_with_rotation(cycle: Duration) -> Feed {
+    Feed {
+        snapshot_cycle: Some(cycle),
+        ..order_feed()
+    }
+}
+
+/// Top-of-book and market-by-order from one adapter on one shard.
+#[must_use]
+pub fn harness_with_orders() -> Harness {
+    harness_inner(&[feed(), order_feed()], false)
+}
+
+/// Two shards: top-of-book and market-by-price on the first, top-of-book
+/// and market-by-order on the second.
+///
+/// No document resolves this, because every shard carries the same
+/// specifications. It is stated as structs because what it is for is the
+/// channel-wide rules, which hold whichever depth feed a shard carries.
+#[must_use]
+pub fn harness_mixed_depth() -> Harness {
+    let mut feeds = two_shard_feeds();
+    feeds[3].spec = FeedSpec::MarketByOrder;
+    harness_inner(&feeds, false)
 }
 
 /// A publisher emitting the stated feed and nothing else.
@@ -1013,6 +1069,10 @@ pub struct FakeAdapter {
     /// snapshot. `Complete` by default because the fake writes its whole book;
     /// `with_depth_bound` states a bound instead.
     depth: dz_adapter_core::DepthBound,
+    /// The resting orders this adapter writes when the runtime pulls an order
+    /// snapshot, as `(order_id, side, px, qty)`. `None` refuses as a book that
+    /// has not bootstrapped; `Some` of nothing is an empty book.
+    orders: Option<Vec<(u64, dz_adapter_core::Side, String, String)>>,
 }
 
 impl FakeAdapter {
@@ -1026,6 +1086,7 @@ impl FakeAdapter {
             withdrawing: Vec::new(),
             book: Vec::new(),
             depth: dz_adapter_core::DepthBound::Complete,
+            orders: None,
         }
     }
 
@@ -1056,6 +1117,21 @@ impl FakeAdapter {
             .iter()
             .map(|(side, px, qty)| (*side, (*px).to_owned(), (*qty).to_owned()))
             .collect();
+        self
+    }
+
+    /// Give this adapter resting orders, so the runtime has an order book to
+    /// pull.
+    #[must_use]
+    pub fn with_orders(mut self, orders: &[(u64, dz_adapter_core::Side, &str, &str)]) -> Self {
+        self.orders = Some(
+            orders
+                .iter()
+                .map(|(order_id, side, px, qty)| {
+                    (*order_id, *side, (*px).to_owned(), (*qty).to_owned())
+                })
+                .collect(),
+        );
         self
     }
 
@@ -1137,6 +1213,29 @@ impl Adapter for FakeAdapter {
             out.level(*side, Scalar::text(px), Scalar::text(qty), None);
         }
         Ok(self.depth)
+    }
+
+    fn snapshot_orders(
+        &self,
+        _instrument: InstrumentRef,
+        out: &mut dyn dz_adapter_core::OrderSnapshotSink,
+    ) -> Result<(), dz_adapter_core::AdapterError> {
+        let Some(orders) = &self.orders else {
+            return Err(dz_adapter_core::AdapterError::NotReady {
+                detail: "the order book has not bootstrapped",
+            });
+        };
+        for (order_id, side, px, qty) in orders {
+            out.order(dz_adapter_core::RestingOrder {
+                order_id: *order_id,
+                side: *side,
+                px: Scalar::text(px),
+                qty: Scalar::text(qty),
+                flags: dz_adapter_core::OrderFlags::NONE,
+                enter_ts_ns: 0,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -1366,6 +1465,60 @@ pub fn trade(instrument: InstrumentRef, source_ts_ns: u64) -> dz_adapter_core::E
         cumulative_volume: None,
         flags: TradeFlags::NONE,
         liquidation: None,
+    }
+}
+
+/// An order resting on the bid at `"100.25"` for `"2.500"`, which scale to
+/// `10_025` and `2_500` at the harness instrument's exponents.
+#[must_use]
+pub fn order_add(
+    instrument: InstrumentRef,
+    order_id: u64,
+    source_ts_ns: u64,
+) -> dz_adapter_core::Event<'static> {
+    dz_adapter_core::Event::OrderAdd {
+        instrument,
+        source_ts_ns,
+        order_id,
+        side: dz_adapter_core::Side::Bid,
+        px: Scalar::text("100.25"),
+        qty: Scalar::text("2.500"),
+        flags: dz_adapter_core::OrderFlags::NONE,
+    }
+}
+
+/// The venue cancelled an order at its owner's request.
+#[must_use]
+pub fn order_cancel(
+    instrument: InstrumentRef,
+    order_id: u64,
+    source_ts_ns: u64,
+) -> dz_adapter_core::Event<'static> {
+    dz_adapter_core::Event::OrderCancel {
+        instrument,
+        source_ts_ns,
+        order_id,
+        reason: dz_adapter_core::CancelReason::UserCancel,
+    }
+}
+
+/// A sell aggressor took `"0.500"` of an order at `"100.25"`, in trade
+/// `987_654`, the id [`trade`] states.
+#[must_use]
+pub fn order_execute(
+    instrument: InstrumentRef,
+    order_id: u64,
+    source_ts_ns: u64,
+) -> dz_adapter_core::Event<'static> {
+    dz_adapter_core::Event::OrderExecute {
+        instrument,
+        source_ts_ns,
+        order_id,
+        px: Scalar::text("100.25"),
+        qty: Scalar::text("0.500"),
+        aggressor: dz_adapter_core::Aggressor::Sell,
+        trade_id: Some(987_654),
+        flags: dz_adapter_core::ExecFlags::NONE,
     }
 }
 

@@ -80,7 +80,10 @@ use dz_edge_mbo::MarketByOrder;
 use dz_edge_mbp::MarketByPrice;
 use dz_edge_refdata::ManifestSummary;
 use dz_edge_tob::TopOfBook;
-use dz_publisher_lowering::{DepthLowering, Lowering, LoweringError, Snapshot, SourceId};
+use dz_publisher_egress::EgressError;
+use dz_publisher_lowering::{
+    DepthLowering, Lowering, LoweringError, OrderLowering, Snapshot, SourceId,
+};
 use dz_publisher_metrics::{
     EgressMessageType, EventKind, LoweringRefusalReason, PublisherMetrics, RefdataLoadErrorReason,
     TimestampKind,
@@ -846,6 +849,10 @@ pub struct Publisher<S: StateStore, K: Clock + Clone> {
     /// `Per-Instrument Seq`. Rebuilding it mid-era restarts a sequence a
     /// subscriber reads as a channel reset.
     depth: DepthLowering,
+    /// The market-by-order lowering, with its own `Per-Instrument Seq`, held
+    /// and never rebuilt for the same reason. One serves every shard: its
+    /// series is keyed by handle, and one table mints every handle.
+    orders: OrderLowering,
     feeds: Feeds,
     idle: IdleGuard,
     consistency: ConsistencyGuard,
@@ -976,6 +983,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             clock,
             lowering: Lowering::new(),
             depth: DepthLowering::new(),
+            orders: OrderLowering::new(),
             feeds,
             idle: IdleGuard::new(idle_guard),
             consistency: ConsistencyGuard::new(),
@@ -1811,6 +1819,13 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         &mut self.depth
     }
 
+    /// The market-by-order lowering, which carries that feed's own
+    /// `Per-Instrument Seq`. Exposed for the reason
+    /// [`depth_lowering_mut`](Self::depth_lowering_mut) is.
+    pub fn order_lowering_mut(&mut self) -> &mut OrderLowering {
+        &mut self.orders
+    }
+
     /// Which shard's send paths carry an instrument's messages.
     ///
     /// Resolved once per event, beside the instrument lookup the lowering
@@ -1850,6 +1865,64 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     fn market_by_price_carries(&self, shard: Option<usize>) -> bool {
         self.feeds.carries_market_by_price()
             && shard.is_none_or(|shard| self.feeds.market_by_price_on(shard).is_some())
+    }
+
+    /// Whether a message for an instrument on this shard reaches a
+    /// market-by-order feed. As [`top_of_book_carries`](Self::top_of_book_carries).
+    fn market_by_order_carries(&self, shard: Option<usize>) -> bool {
+        self.feeds.carries_market_by_order()
+            && shard.is_none_or(|shard| self.feeds.market_by_order_on(shard).is_some())
+    }
+
+    /// The shard an order event leaves by, or `None` when it is counted and
+    /// dropped instead.
+    ///
+    /// **Asked before the lowering**, which stamps `Per-Instrument Seq`: a
+    /// number spent on a message no feed carries is a gap every subscriber
+    /// reads as loss. `Some(None)` is a handle the published set does not
+    /// hold, left for the lowering to refuse as an unknown instrument, as the
+    /// depth branches do.
+    fn order_route(&mut self, instrument: InstrumentRef) -> Option<Option<usize>> {
+        let shard = self.shard_of(instrument);
+        if !self.market_by_order_carries(shard) {
+            self.unroutable += 1;
+            return None;
+        }
+        Some(shard)
+    }
+
+    /// Send one lowered order message on its shard's market-by-order feed, or
+    /// count its refusal.
+    ///
+    /// One body for the three order branches, which differ only in the
+    /// message and the send it takes.
+    fn send_order<M>(
+        &mut self,
+        shard: Option<usize>,
+        lowered: Result<M, LoweringError>,
+        arrival: Option<Arrival>,
+        message_type: EgressMessageType,
+        send: impl FnOnce(&mut FeedPipeline<MarketByOrder>, &M) -> Result<(), EgressError>,
+    ) {
+        let message = match lowered {
+            Ok(message) => message,
+            Err(error) => {
+                self.refusals.record(error, &self.metrics);
+                return;
+            }
+        };
+        // Resolved before the send, not unwrapped inside it, for the reason
+        // the `Level` branch gives.
+        let Some(pipeline) = shard.and_then(|shard| self.feeds.market_by_order_on_mut(shard))
+        else {
+            self.unroutable += 1;
+            return;
+        };
+        let sent = timed(&self.metrics, message_type, || send(pipeline, &message));
+        if let (Ok(()), Some(arrival)) = (sent, arrival) {
+            pipeline.packed_arrival(arrival);
+        }
+        self.settle_live(shard);
     }
 
     /// Forward the reference-data owner's counts to the registry, as deltas.
@@ -2883,10 +2956,103 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
                 }
             }
 
-            // The order events, whose branches arrive with market-by-order as
-            // a runtime feed (#262), and any variant a later boundary release
-            // adds. Counted and dropped without being lowered, for the same
-            // reason the depth branches check first.
+            // The order events, on the shard's market-by-order feed and no
+            // other. Each is routed before it is lowered, as a level is.
+            Event::OrderAdd {
+                instrument,
+                source_ts_ns,
+                order_id,
+                side,
+                px,
+                qty,
+                flags,
+            } => {
+                let Some(shard) = self.order_route(instrument) else {
+                    return;
+                };
+                let lowered = self.orders.lower_add(
+                    self.refdata.instruments(),
+                    instrument,
+                    source_ts_ns,
+                    order_id,
+                    side,
+                    px,
+                    qty,
+                    flags,
+                );
+                let arrival = self.arrival(source_ts_ns, kind);
+                self.send_order(
+                    shard,
+                    lowered,
+                    arrival,
+                    EgressMessageType::OrderAdd,
+                    |pipeline, add| pipeline.send_order_add(add, now_mono, now_unix),
+                );
+            }
+
+            Event::OrderCancel {
+                instrument,
+                source_ts_ns,
+                order_id,
+                reason,
+            } => {
+                let Some(shard) = self.order_route(instrument) else {
+                    return;
+                };
+                let lowered = self.orders.lower_cancel(
+                    self.refdata.instruments(),
+                    instrument,
+                    source_ts_ns,
+                    order_id,
+                    reason,
+                );
+                let arrival = self.arrival(source_ts_ns, kind);
+                self.send_order(
+                    shard,
+                    lowered,
+                    arrival,
+                    EgressMessageType::OrderCancel,
+                    |pipeline, cancel| pipeline.send_order_cancel(cancel, now_mono, now_unix),
+                );
+            }
+
+            Event::OrderExecute {
+                instrument,
+                source_ts_ns,
+                order_id,
+                px,
+                qty,
+                aggressor,
+                trade_id,
+                flags,
+            } => {
+                let Some(shard) = self.order_route(instrument) else {
+                    return;
+                };
+                let lowered = self.orders.lower_execute(
+                    self.refdata.instruments(),
+                    instrument,
+                    source_ts_ns,
+                    order_id,
+                    px,
+                    qty,
+                    aggressor,
+                    trade_id,
+                    flags,
+                );
+                let arrival = self.arrival(source_ts_ns, kind);
+                self.send_order(
+                    shard,
+                    lowered,
+                    arrival,
+                    EgressMessageType::OrderExecute,
+                    |pipeline, execute| pipeline.send_order_execute(execute, now_mono, now_unix),
+                );
+            }
+
+            // A variant a later boundary release adds. Counted and dropped
+            // without being lowered, for the same reason the depth branches
+            // check first.
             _ => self.unroutable += 1,
         }
     }
