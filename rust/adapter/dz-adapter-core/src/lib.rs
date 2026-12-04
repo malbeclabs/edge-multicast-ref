@@ -97,6 +97,18 @@
 //! [`DEFAULT_SHARD`] with nothing said anywhere; that is the trade, and
 //! `RELEASING.md`'s rule is that the tag message names the break.
 //!
+//! # What breaks an implementor: `Event::Trade`'s `liquidation`
+//!
+//! [`Event::Trade`] gained a field, `liquidation: Option<Liquidation>`, so
+//! every venue that builds a trade adds `liquidation: None`, and every
+//! destructure of one without `..` names it. That is a compile break for every
+//! venue that emits trades, outside this workspace too. A new variant would
+//! have been additive, and every consumer that had not learned it would have
+//! sent a liquidation trade to its `_` branch: the publisher counts it
+//! unroutable, so the trade would vanish from the tape in any build that had
+//! not caught up. A compile error is the better failure. `venue_update_id` on
+//! [`Event::Quote`] is the precedent, and the tag message names the break.
+//!
 //! # A second input model: [`threaded`]
 //!
 //! [`Adapter::on_payload`] runs on the publisher's own loop, one payload at a
@@ -125,7 +137,10 @@ pub mod timestamp;
 pub use adapter::Adapter;
 pub use depth::DepthBound;
 pub use error::{AdapterError, ParseError};
-pub use event::{Aggressor, ClearScope, Desync, Event, Presence, Side, SideUpdate, TradeFlags};
+pub use event::{
+    Aggressor, ClearScope, Desync, Event, LiquidatedSide, Liquidation, LiquidationMethod, Presence,
+    Side, SideUpdate, TradeFlags,
+};
 pub use instrument::{
     AssetClass, InstrumentRef, InstrumentSpec, MarketModel, PriceBound, SettleType,
 };

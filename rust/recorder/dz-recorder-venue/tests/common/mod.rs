@@ -410,6 +410,7 @@ impl FixtureAdapter {
                     trade_id: None,
                     cumulative_volume: None,
                     flags: dz_adapter_core::TradeFlags::NONE,
+                    liquidation: None,
                 });
             }
             // The one op that closes the payload scope the derivation opened

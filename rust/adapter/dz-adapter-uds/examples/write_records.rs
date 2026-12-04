@@ -147,6 +147,7 @@ fn main() -> std::io::Result<()> {
                 sweep: true,
                 ..TradeFlags::NONE
             },
+            liquidation: None,
         },
         Event::Quote {
             instrument,

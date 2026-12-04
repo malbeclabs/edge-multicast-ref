@@ -2406,6 +2406,10 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
                 trade_id,
                 cumulative_volume,
                 flags,
+                // Bound and sent nowhere yet. The liquidation's lowering and
+                // the pair on the send path arrive with the trade branch that
+                // lowers it, in this pull request (#259).
+                liquidation: _,
             } => {
                 let shard = self.shard_of(instrument);
                 let lowered = lowering.lower_trade(

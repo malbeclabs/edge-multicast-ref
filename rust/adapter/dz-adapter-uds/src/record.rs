@@ -362,6 +362,7 @@ pub fn decode<'a>(
             trade_id: r.optional_u64()?,
             cumulative_volume: r.optional_scalar()?,
             flags: r.trade_flags()?,
+            liquidation: None,
         },
         KIND_LEVEL => Event::Level {
             instrument,

@@ -125,6 +125,10 @@ impl EventSink for Lowered {
                 trade_id,
                 cumulative_volume,
                 flags,
+                // No record kind carries a liquidation yet, so every trade
+                // here has none. The kind and its lowering follow in this pull
+                // request (#259).
+                liquidation: _,
             } => {
                 let t = lowering
                     .lower_trade(
@@ -272,6 +276,7 @@ fn every_event_variant_survives_the_encoding_intact() {
                 sweep: true,
                 cross: true,
             },
+            liquidation: None,
         },
         // Every sentinel of the same variant, because the absent cases are a
         // different path through the encoding.
@@ -284,6 +289,7 @@ fn every_event_variant_survives_the_encoding_intact() {
             trade_id: None,
             cumulative_volume: None,
             flags: TradeFlags::NONE,
+            liquidation: None,
         },
         Event::Level {
             instrument: handle(),

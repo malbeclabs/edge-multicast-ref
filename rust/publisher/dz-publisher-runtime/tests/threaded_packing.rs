@@ -87,6 +87,7 @@ impl Decoder for PackingDecoder {
                     trade_id: Some(value),
                     cumulative_volume: None,
                     flags: TradeFlags::NONE,
+                    liquidation: None,
                 },
                 Order::Identity(value),
             ),
@@ -510,6 +511,7 @@ fn a_trade_is_measured_once_whichever_feeds_its_shard_carries() {
             trade_id: Some(1),
             cumulative_volume: None,
             flags: TradeFlags::NONE,
+            liquidation: None,
         });
         h.publisher.payload_scope(None);
         h.publisher.drained();
@@ -553,6 +555,7 @@ fn a_trade_is_measured_on_depth_while_the_top_of_book_route_is_down() {
         trade_id: Some(1),
         cumulative_volume: None,
         flags: TradeFlags::NONE,
+        liquidation: None,
     });
     h.publisher.payload_scope(None);
     h.publisher.drained();
@@ -588,6 +591,7 @@ fn mixed_batch_across_a_route_change(first: bool, last: bool) -> (u64, u64) {
         trade_id: Some(id),
         cumulative_volume: None,
         flags: TradeFlags::NONE,
+        liquidation: None,
     };
     let quote = |cents: i64| Event::Quote {
         instrument,
@@ -668,6 +672,7 @@ fn a_trade_top_of_book_lost_to_a_full_buffer_is_measured_only_where_it_left() {
             trade_id: Some(1),
             cumulative_volume: None,
             flags: TradeFlags::NONE,
+            liquidation: None,
         });
         h.publisher.payload_scope(None);
         h.publisher.drained();
@@ -708,6 +713,7 @@ fn a_hold_timer_does_not_split_a_threaded_batch() {
         trade_id: Some(id),
         cumulative_volume: None,
         flags: TradeFlags::NONE,
+        liquidation: None,
     };
     h.publisher.payload_scope(Some(1));
     h.publisher.event(trade(1));
@@ -763,6 +769,7 @@ fn a_packed_trade_is_byte_for_byte_the_depth_feeds_trade() {
         trade_id: Some(77),
         cumulative_volume: None,
         flags: TradeFlags::NONE,
+        liquidation: None,
     });
     h.publisher.payload_scope(None);
     h.publisher.drained();

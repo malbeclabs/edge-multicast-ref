@@ -24,8 +24,8 @@
 //! See `tests/dependencies.rs`.
 
 use dz_adapter_core::{
-    Aggressor, AssetClass, ClearScope, MarketModel, Presence, PriceBound, Scalar, SettleType, Side,
-    TradeFlags,
+    Aggressor, AssetClass, ClearScope, LiquidatedSide, LiquidationMethod, MarketModel, Presence,
+    PriceBound, Scalar, SettleType, Side, TradeFlags,
 };
 
 #[test]
@@ -143,6 +143,56 @@ fn the_three_trade_qualifiers_are_the_three_wire_bits() {
         cross: true,
     };
     assert_ne!(all, TradeFlags::NONE);
+}
+
+#[test]
+fn liquidation_method_and_flags_match_the_top_of_book_table() {
+    use dz_edge_tob::{LiquidationFlags, LiquidationMethod as Wire};
+
+    // `Method` is not dense: market 0, backstop 1, and unknown at 0xFF, the
+    // wire's absent value. So the table is held both ways: each variant to its
+    // byte, and the codec's `ALL` to exactly these three bytes.
+    let table = [
+        (LiquidationMethod::Market, Wire::MARKET.get()),
+        (LiquidationMethod::Backstop, Wire::BACKSTOP.get()),
+        (LiquidationMethod::Unknown, Wire::UNKNOWN.get()),
+    ];
+    for (variant, byte) in table {
+        let transcribed = match variant {
+            LiquidationMethod::Market => 0,
+            LiquidationMethod::Backstop => 1,
+            LiquidationMethod::Unknown => 0xFF,
+        };
+        assert_eq!(byte, transcribed, "{variant:?}");
+    }
+    let mut all: Vec<u8> = Wire::ALL.iter().map(|m| m.get()).collect();
+    all.sort_unstable();
+    assert_eq!(
+        all,
+        [0, 1, 0xFF],
+        "the codec's method table has moved: this crate has fallen behind it"
+    );
+
+    // The two flag fields: the liquidated side is bit 0 and ADL is bit 1, one
+    // bit each, not overlapping.
+    let short = LiquidationFlags::new(dz_edge_tob::LiquidatedSide::Short, false).get();
+    let adl = LiquidationFlags::new(dz_edge_tob::LiquidatedSide::Long, true).get();
+    assert_eq!(short, 0b01, "Short is bit 0");
+    assert_eq!(adl, 0b10, "ADL is bit 1");
+    assert_eq!(
+        LiquidationFlags::new(dz_edge_tob::LiquidatedSide::Long, false).get(),
+        0,
+        "Long without ADL sets no bit"
+    );
+
+    // And the side this crate states has exactly the two values the bit has.
+    for side in [LiquidatedSide::Long, LiquidatedSide::Short] {
+        let bit = match side {
+            LiquidatedSide::Long => 0,
+            LiquidatedSide::Short => short,
+        };
+        assert!(bit <= 1, "{side:?} is one bit");
+    }
 }
 
 #[test]
