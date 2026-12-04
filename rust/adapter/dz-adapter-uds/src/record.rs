@@ -42,9 +42,17 @@
 //! # Except the batch boundary, which names none
 //!
 //! A batch boundary closes everything emitted since the one before, on every
-//! instrument, so its record carries no symbol: its body follows the kind
-//! directly. That is why [`decode`] reads the kind before anything else, and
-//! returns a [`Record`] rather than an [`Event`].
+//! instrument, so it has no symbol to name. Its record still carries one, empty,
+//! in the place every other record carries its symbol. That keeps the envelope
+//! every reader already deployed walks: version, kind, symbol. Such a reader
+//! reads the symbol before it looks at the kind, so a boundary record with no
+//! symbol would have it take the batch ID's bytes as a symbol length, report
+//! the record truncated, and fail the whole payload, losing every record after
+//! it. With the empty symbol it resolves `""` to no instrument and skips the
+//! record, as it skips any record for an instrument it did not admit.
+//!
+//! [`decode`] returns a [`Record`] rather than an [`Event`], because a boundary
+//! is not an event, and it never resolves the boundary's empty symbol.
 
 use dz_adapter_core::{
     Aggressor, CancelReason, ClearScope, Event, ExecFlags, InstrumentRef, LiquidatedSide,
@@ -146,12 +154,17 @@ const KIND_ORDER_EXECUTE: u8 = 9;
 /// The end of an atomic batch.
 ///
 /// ```text
+/// str     symbol        always empty
 /// opt     batch ID      presence tag, then a u64
 /// u64     batch time
 /// ```
 ///
-/// **No symbol.** A boundary spans every instrument, so there is none to
-/// name, and a reader dispatches on the kind before it reads one.
+/// **An empty symbol.** A boundary spans every instrument, so there is none to
+/// name, but the field stays where every other kind carries it. A version-1
+/// reader that predates this kind reads the symbol before the kind, resolves
+/// `""` to no instrument and skips the record. Without the field it would read
+/// the batch ID as a symbol length and fail the payload as truncated. A
+/// non-empty symbol here is malformed.
 const KIND_BATCH_BOUNDARY: u8 = 10;
 
 /// The width of a liquidated account.
@@ -517,11 +530,11 @@ pub fn record_len(bytes: &[u8]) -> Option<usize> {
 /// symbol and only the reader knows what it admitted it as. `Ok(None)` is a
 /// record for an instrument this reader holds no handle for, which is ordinary
 /// — a source may offer more than a runtime's selection policy admits. A batch
-/// boundary names no instrument, so it is never `None`.
+/// boundary names no instrument, so it is never `None`: its symbol is empty
+/// and is not resolved.
 ///
-/// The kind is read before the symbol, because a boundary record has none.
-/// So a kind this reader does not know is reported as `Kind` whatever follows
-/// it: the reader cannot know whether a symbol does.
+/// The kind is read before the symbol, so a kind this reader does not know is
+/// reported as `Kind` whatever follows it.
 ///
 /// # Errors
 ///
@@ -544,10 +557,20 @@ pub fn decode<'a>(
     }
     let kind = r.u8()?;
     let record = match kind {
-        KIND_BATCH_BOUNDARY => Record::BatchBoundary {
-            batch_id: r.optional_u64()?,
-            batch_ts_ns: r.u64()?,
-        },
+        KIND_BATCH_BOUNDARY => {
+            // The empty symbol that keeps the envelope an older reader walks.
+            // Anything in it is a writer that thinks a boundary belongs to an
+            // instrument, which this encoding has no way to state.
+            if !r.str()?.is_empty() {
+                return Err(RecordError::Malformed {
+                    detail: "a batch boundary names a symbol",
+                });
+            }
+            Record::BatchBoundary {
+                batch_id: r.optional_u64()?,
+                batch_ts_ns: r.u64()?,
+            }
+        }
         KIND_QUOTE
         | KIND_QUOTE_UPDATE_ID
         | KIND_TRADE
@@ -928,8 +951,10 @@ impl RecordWriter {
 
     /// Encode a batch boundary, appending the whole record to `out`.
     ///
-    /// No symbol: a boundary closes everything emitted since the one before,
-    /// on every instrument. What
+    /// The symbol is empty: a boundary closes everything emitted since the one
+    /// before, on every instrument. It is written at all so that a reader
+    /// that predates this kind skips the record rather than failing the
+    /// payload. What
     /// [`EventSink::batch_boundary`](dz_adapter_core::EventSink::batch_boundary)
     /// states, written down for a reader on the other side.
     pub fn write_batch_boundary(
@@ -941,6 +966,7 @@ impl RecordWriter {
         self.body.clear();
         self.body.push(VERSION);
         self.body.push(KIND_BATCH_BOUNDARY);
+        self.str("");
         self.optional_u64(batch_id);
         self.body.extend_from_slice(&batch_ts_ns.to_le_bytes());
         self.finish(out);
