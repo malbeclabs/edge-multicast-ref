@@ -106,6 +106,7 @@ use dz_edge_core::fixed_point::ScaleError;
 use dz_edge_mbo::MarketByOrder;
 use dz_edge_mbp::MarketByPrice;
 use dz_edge_order_intent::OrderIntent;
+use dz_edge_perp_stats::PerpStatsFeed;
 use dz_edge_refdata::ManifestSummary;
 use dz_edge_tob::TopOfBook;
 use dz_publisher_egress::EgressError;
@@ -201,6 +202,15 @@ pub const MAX_LIVE_HOLD: std::time::Duration = std::time::Duration::from_millis(
 /// shard's reference data, which every feed of a shard shares, and its own
 /// ports, era and channel egress are its own. Every method that walks a
 /// shard's send paths walks it too.
+///
+/// # Perp-stats, a fourth slot
+///
+/// Perp-stats is a slot of its own for the same reason. Unlike order-intent it
+/// never shares the shard: the load refuses a shard that names it beside any
+/// other feed ([`crate::StartupError::PerpStatsNotAlone`]), because the
+/// shard's admission is perpetuals only. So a shard with this slot filled has
+/// the other three empty. Every method that walks a shard's send paths walks
+/// it too.
 pub struct ShardFeeds {
     /// The shard these send paths carry, as the reference-data owner keys its
     /// published sets on.
@@ -214,6 +224,7 @@ pub struct ShardFeeds {
     top_of_book: Option<FeedPipeline<TopOfBook>>,
     depth: Option<DepthPipeline>,
     order_intent: Option<FeedPipeline<OrderIntent>>,
+    perp_stats: Option<FeedPipeline<PerpStatsFeed>>,
     /// The depth feed has ended for the rest of the process. See
     /// [`end_depth`](Self::end_depth).
     depth_ended: bool,
@@ -222,7 +233,7 @@ pub struct ShardFeeds {
 impl ShardFeeds {
     /// One shard's send paths, from the blocks that composed for it.
     ///
-    /// `None` when none of the three composed, which no resolved document
+    /// `None` when none of the four composed, which no resolved document
     /// produces: the shard set is the distinct shards *of the enabled blocks*,
     /// so a shard with neither is a shard nothing named. It is returned rather
     /// than asserted because the caller has somewhere honest to put it — see
@@ -233,18 +244,21 @@ impl ShardFeeds {
         top_of_book: Option<FeedPipeline<TopOfBook>>,
         depth: Option<DepthPipeline>,
         order_intent: Option<FeedPipeline<OrderIntent>>,
+        perp_stats: Option<FeedPipeline<PerpStatsFeed>>,
     ) -> Option<Self> {
         let name = top_of_book
             .as_ref()
             .map(FeedPipeline::shard)
             .or_else(|| depth.as_ref().map(DepthPipeline::shard))
-            .or_else(|| order_intent.as_ref().map(FeedPipeline::shard))?
+            .or_else(|| order_intent.as_ref().map(FeedPipeline::shard))
+            .or_else(|| perp_stats.as_ref().map(FeedPipeline::shard))?
             .to_owned();
         Some(Self {
             name,
             top_of_book,
             depth,
             order_intent,
+            perp_stats,
             depth_ended: false,
         })
     }
@@ -360,6 +374,18 @@ impl ShardFeeds {
         self.order_intent.as_mut()
     }
 
+    /// This shard's perp-stats send path, or `None` if it carries no
+    /// perp-stats block.
+    #[must_use]
+    pub const fn perp_stats(&self) -> Option<&FeedPipeline<PerpStatsFeed>> {
+        self.perp_stats.as_ref()
+    }
+
+    /// This shard's perp-stats send path, to send on.
+    pub const fn perp_stats_mut(&mut self) -> Option<&mut FeedPipeline<PerpStatsFeed>> {
+        self.perp_stats.as_mut()
+    }
+
     /// The `Source ID` this shard stamps, read off a send path as
     /// [`name`](Self::name) is.
     ///
@@ -371,6 +397,7 @@ impl ShardFeeds {
             .map(FeedPipeline::source_id)
             .or_else(|| self.depth().map(DepthPipeline::source_id))
             .or_else(|| self.order_intent().map(FeedPipeline::source_id))
+            .or_else(|| self.perp_stats().map(FeedPipeline::source_id))
             .expect("a shard has a send path; see `new`")
     }
 
@@ -385,6 +412,7 @@ impl ShardFeeds {
             .into_iter()
             .chain(self.depth().map(DepthPipeline::channel_id))
             .chain(self.order_intent().map(FeedPipeline::channel_id))
+            .chain(self.perp_stats().map(FeedPipeline::channel_id))
     }
 
     /// A dropped fan-out member whose failure darkens this shard, on any of
@@ -395,6 +423,7 @@ impl ShardFeeds {
             .and_then(FeedPipeline::dark_transmitter)
             .or_else(|| self.depth().and_then(DepthPipeline::dark_transmitter))
             .or_else(|| self.order_intent().and_then(FeedPipeline::dark_transmitter))
+            .or_else(|| self.perp_stats().and_then(FeedPipeline::dark_transmitter))
     }
 
     /// Every fan-out member of this shard, on any of its feeds and any port
@@ -409,6 +438,9 @@ impl ShardFeeds {
             dropped.extend(pipeline.dropped_sinks());
         }
         if let Some(pipeline) = self.order_intent() {
+            dropped.extend(pipeline.dropped_sinks());
+        }
+        if let Some(pipeline) = self.perp_stats() {
             dropped.extend(pipeline.dropped_sinks());
         }
         dropped
@@ -426,6 +458,9 @@ impl ShardFeeds {
             states.extend(pipeline.route_states());
         }
         if let Some(pipeline) = self.order_intent() {
+            states.extend(pipeline.route_states());
+        }
+        if let Some(pipeline) = self.perp_stats() {
             states.extend(pipeline.route_states());
         }
         states
@@ -454,6 +489,9 @@ impl ShardFeeds {
             dispatch!(depth, pipeline => tick_pipeline(pipeline, owed, manifest, now_mono_ns, now_unix_ns));
         }
         if let Some(pipeline) = self.order_intent_mut() {
+            tick_pipeline(pipeline, owed, manifest, now_mono_ns, now_unix_ns);
+        }
+        if let Some(pipeline) = self.perp_stats_mut() {
             tick_pipeline(pipeline, owed, manifest, now_mono_ns, now_unix_ns);
         }
     }
@@ -486,7 +524,7 @@ mod shard_feeds_tests {
     /// what `StartupError::ShardWithNoFeed` exists for.
     #[test]
     fn a_shard_with_no_feed_is_not_a_shard() {
-        assert!(ShardFeeds::new(None, None, None).is_none());
+        assert!(ShardFeeds::new(None, None, None, None).is_none());
     }
 
     /// A shard whose only block is order-intent is a shard, and its name and
@@ -539,7 +577,8 @@ mod shard_feeds_tests {
             },
         );
 
-        let feeds = ShardFeeds::new(None, None, Some(intent)).expect("an intent feed is a feed");
+        let feeds =
+            ShardFeeds::new(None, None, Some(intent), None).expect("an intent feed is a feed");
         assert_eq!(feeds.name(), "intents");
         assert_eq!(feeds.source_id(), source_id);
         assert_eq!(feeds.channel_ids().collect::<Vec<_>>(), [0]);
@@ -692,6 +731,18 @@ impl Feeds {
     /// One shard's order-intent send path, to send on.
     pub fn order_intent_on_mut(&mut self, shard: usize) -> Option<&mut FeedPipeline<OrderIntent>> {
         self.shard_mut(shard).and_then(ShardFeeds::order_intent_mut)
+    }
+
+    /// One shard's perp-stats send path, or `None` if this publisher carries
+    /// no perp-stats feed for it.
+    #[must_use]
+    pub fn perp_stats_on(&self, shard: usize) -> Option<&FeedPipeline<PerpStatsFeed>> {
+        self.shard(shard).and_then(ShardFeeds::perp_stats)
+    }
+
+    /// One shard's perp-stats send path, to send on.
+    pub fn perp_stats_on_mut(&mut self, shard: usize) -> Option<&mut FeedPipeline<PerpStatsFeed>> {
+        self.shard_mut(shard).and_then(ShardFeeds::perp_stats_mut)
     }
 
     /// Whether the depth feed of the shard at an index has ended. See
@@ -2217,6 +2268,9 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             if let Some(pipeline) = shard.order_intent_mut() {
                 let _ = pipeline.send_manifest(&manifest, now_mono, now_unix);
             }
+            if let Some(pipeline) = shard.perp_stats_mut() {
+                let _ = pipeline.send_manifest(&manifest, now_mono, now_unix);
+            }
         }
         steps.push(TeardownStep::FinalManifestSent);
 
@@ -2243,6 +2297,11 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             if let Some(pipeline) = shard.order_intent_mut() {
                 let _ = pipeline.send_end_of_session(now_mono, now_unix);
             }
+            // Perp-stats carries `0x06`, so its session ends as a book
+            // feed's does.
+            if let Some(pipeline) = shard.perp_stats_mut() {
+                let _ = pipeline.send_end_of_session(now_mono, now_unix);
+            }
         }
         steps.push(TeardownStep::EndOfSessionSent);
 
@@ -2254,6 +2313,9 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
                 let _ = pipeline.flush(now_unix);
             }
             if let Some(pipeline) = shard.order_intent_mut() {
+                let _ = pipeline.flush(now_unix);
+            }
+            if let Some(pipeline) = shard.perp_stats_mut() {
                 let _ = pipeline.flush(now_unix);
             }
         }
@@ -2882,8 +2944,8 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
 
     /// Send every packed live datagram.
     ///
-    /// The depth feed and the order-intent feed on every shard, and
-    /// top-of-book where it packs, which is under the threaded model only: an
+    /// The depth feed, the order-intent feed and the perp-stats feed on every
+    /// shard, and top-of-book where it packs, which is under the threaded model only: an
     /// inline venue's top-of-book sent each message as it came and has
     /// nothing open here.
     fn flush_live(&mut self) {
@@ -2899,6 +2961,9 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
                 }
             }
             if let Some(pipeline) = self.feeds.order_intent_on_mut(shard) {
+                let _ = pipeline.flush_mktdata(now_mono, now_unix);
+            }
+            if let Some(pipeline) = self.feeds.perp_stats_on_mut(shard) {
                 let _ = pipeline.flush_mktdata(now_mono, now_unix);
             }
             self.settle_live(Some(shard));
@@ -2936,7 +3001,12 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
                     .order_intent_on(shard)
                     .and_then(FeedPipeline::live_held_since),
             );
-            if depth || intent {
+            let perp_stats = expired(
+                self.feeds
+                    .perp_stats_on(shard)
+                    .and_then(FeedPipeline::live_held_since),
+            );
+            if depth || intent || perp_stats {
                 let now_unix = self.clock.unix_ns();
                 if depth {
                     if let Some(pipeline) = self.feeds.depth_on_mut(shard) {
@@ -2945,6 +3015,11 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
                 }
                 if intent {
                     if let Some(pipeline) = self.feeds.order_intent_on_mut(shard) {
+                        let _ = pipeline.flush_mktdata(now_mono, now_unix);
+                    }
+                }
+                if perp_stats {
+                    if let Some(pipeline) = self.feeds.perp_stats_on_mut(shard) {
                         let _ = pipeline.flush_mktdata(now_mono, now_unix);
                     }
                 }
@@ -2984,6 +3059,12 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             .feeds
             .order_intent_on_mut(shard)
             .and_then(|pipeline| settle(pipeline, metrics, timestamp_kind));
+        // Nor is a perp-stats message, and it records no arrival: settling
+        // reports only that its datagram left.
+        let perp_stats = self
+            .feeds
+            .perp_stats_on_mut(shard)
+            .and_then(|pipeline| settle(pipeline, metrics, timestamp_kind));
         // A trade on both feeds is measured on top-of-book where that copy
         // left, and on depth where it did not, each decided by its own
         // datagram. A fallback whose top-of-book copy is still packed waits.
@@ -2999,7 +3080,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
                 false
             });
         for (source_id, feed, channel_id, reached_wire, sent_mono_ns, sent_unix_ns) in
-            [depth, top, intent].into_iter().flatten()
+            [depth, top, intent, perp_stats].into_iter().flatten()
         {
             self.published(
                 source_id,
