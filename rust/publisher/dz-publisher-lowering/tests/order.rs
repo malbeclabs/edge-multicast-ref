@@ -7,7 +7,7 @@
 
 use dz_adapter_core::{
     Aggressor, CancelReason, Desync, ExecFlags, InstrumentRef, LiquidatedSide, Liquidation,
-    LiquidationMethod, OrderFlags, Scalar, Side, TradeFlags,
+    LiquidationMethod, OrderFlags, Presence, Scalar, Side, TradeFlags,
 };
 use dz_edge_core::fixed_point::ScaleError;
 use dz_edge_core::{
@@ -513,4 +513,41 @@ fn a_batch_id_is_the_block_number_truncated() {
 
     // An ID that fits is carried as it is.
     assert_eq!(lower_batch_boundary(123_456, 1).batch_id, 123_456);
+}
+
+#[test]
+fn the_order_sequence_is_not_the_depth_sequence() {
+    // One table and one instrument behind both depth lowerings. Each feed's
+    // series is dense on its own: a number one took is not a gap on the other.
+    let instruments = table();
+    let mut depth = DepthLowering::new();
+    let mut orders = OrderLowering::new();
+
+    let level = |depth: &mut DepthLowering| {
+        depth
+            .lower_level(
+                &instruments,
+                handle(),
+                1,
+                Side::Bid,
+                Scalar::text("100.25"),
+                Scalar::text("3"),
+                None,
+                Presence::Unknown,
+            )
+            .expect("lowers")
+            .per_instrument_seq
+    };
+
+    let first_level = level(&mut depth);
+    let added = add(&mut orders, &instruments, handle(), "100.25").expect("lowers");
+    let second_level = level(&mut depth);
+    let cancelled = cancel(&mut orders, &instruments, handle()).expect("lowers");
+
+    assert_eq!((first_level, second_level), (1, 2), "the levels' series");
+    assert_eq!(
+        (added.per_instrument_seq, cancelled.per_instrument_seq),
+        (1, 2),
+        "the order messages' series"
+    );
 }
