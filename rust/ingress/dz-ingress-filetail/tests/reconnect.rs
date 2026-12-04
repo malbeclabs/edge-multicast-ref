@@ -153,6 +153,45 @@ fn a_line_longer_than_the_maximum_ends_the_connection_and_the_next_connect_resum
 }
 
 #[test]
+fn an_oversize_lines_newline_after_the_reconnect_still_ends_it() {
+    // The writer is still writing the long line when the connection ends.
+    // The next connect cannot see where that line ends, so it passes over
+    // bytes until the `\n` arrives, however late. Starting fresh at the
+    // cursor would refuse the same line again, and every reconnect after.
+    let series = Series::new();
+    series.append("20261203/14", &[b'x'; 2_000]);
+    let clock = TestClock::new();
+    let mut harness = Harness::new();
+    let mut input = series.input(&clock, "start = \"beginning\"\nmax_line_bytes = 1024");
+    connect(&mut harness, &mut input).expect("connects");
+    match recv(&mut harness, &mut input, None) {
+        Err(IngressError::Ended {
+            reason: DisconnectReason::RemoteClose,
+            detail,
+        }) => assert!(detail.contains("max_line_bytes (1024)"), "{detail}"),
+        other => panic!("expected the connection to end, got {other:?}"),
+    }
+    shutdown(&mut harness, &mut input);
+
+    connect(&mut harness, &mut input).expect("reconnects");
+    assert_eq!(
+        recv(&mut harness, &mut input, Some(Duration::ZERO)).ok(),
+        Some(Got::Idle),
+        "the line's first 2,000 bytes are passed over, and nothing else is there yet"
+    );
+    assert_eq!(
+        input.stats().read().bytes_read,
+        4_000,
+        "bytes passed over are read, and counted"
+    );
+    let mut rest = vec![b'x'; 500];
+    rest.extend_from_slice(b"\nnext\n");
+    series.append("20261203/14", &rest);
+    assert_eq!(next_line(&mut harness, &mut input), "next");
+    assert_eq!(input.stats().read().oversize_lines, 1);
+}
+
+#[test]
 fn jump_after_off_reads_an_hour_long_backlog_to_the_end() {
     let series = Series::new();
     series.append("20261203/14", &lines_of(100, 50, 'a'));

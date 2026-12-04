@@ -99,6 +99,40 @@ fn a_long_line_yields_every_mebibyte_while_it_is_assembled() {
 }
 
 #[test]
+fn a_line_passed_over_yields_every_mebibyte_and_counts_in_bytes_read() {
+    // Attached one byte into a 3 MiB line, the reader passes over the rest
+    // of it without holding it. Those reads deliver nothing, so they must
+    // count against the yield as a line being assembled does, and in
+    // `bytes_read`, or a discard would hold the task for as long as the line
+    // is and read bytes no counter shows.
+    let series = Series::new();
+    let mut bytes = vec![b'x'; 3 * 1024 * 1024];
+    bytes.extend_from_slice(b"\nnext\n");
+    series.append("20261203/14", &bytes);
+    let clock = TestClock::new();
+    let mut harness = Harness::new();
+    let mut input = series.input(
+        &clock,
+        &format!(
+            "start = \"offset\"\nstart_file = \"{}\"\nstart_byte = 1",
+            series.file("20261203/14").display()
+        ),
+    );
+    connect(&mut harness, &mut input).expect("connects");
+
+    assert_eq!(
+        recv(&mut harness, &mut input, None).ok(),
+        Some(Got::line("next"))
+    );
+    assert!(
+        harness.yields >= 4,
+        "{} pending polls before the line",
+        harness.yields
+    );
+    assert_eq!(input.stats().read().bytes_read, bytes.len() as u64 - 1);
+}
+
+#[test]
 fn a_run_of_empty_lines_counts_against_the_yield() {
     // Empty lines deliver nothing, so counting only payloads would pass over
     // any number of them in one turn.
