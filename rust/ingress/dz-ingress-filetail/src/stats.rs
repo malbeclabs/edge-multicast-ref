@@ -43,7 +43,7 @@ pub struct FileTailCounts {
     pub lines: u64,
     /// Moves to the next file in key order.
     pub rotations: u64,
-    /// Lines read from the previous file during its grace.
+    /// Lines read from a file rotated away from, during its grace.
     pub late_lines: u64,
     /// Bytes left unread in a file closed at the end of its grace, at the end
     /// of a stopped series, or by a reconnect during a grace.

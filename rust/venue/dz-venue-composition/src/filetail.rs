@@ -140,7 +140,7 @@ const SERIES: [Series; 11] = [
     },
     Series {
         name: "dz_ingress_filetail_late_lines_total",
-        help: "Lines read from the previous file during its grace.",
+        help: "Lines read from a file rotated away from, during its grace.",
         gauge: false,
         read: |c| c.late_lines,
     },

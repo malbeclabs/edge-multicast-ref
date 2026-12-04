@@ -6,7 +6,8 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dz_ingress_core::{BoxFuture, Clock, Input, Received};
+use dz_adapter_core::DisconnectReason;
+use dz_ingress_core::{BoxFuture, Clock, IngressError, Input, Received};
 
 use common::{connect, next_line, shutdown, Got, Harness, Series, TestClock};
 
@@ -46,6 +47,71 @@ fn late_lines_in_the_previous_file_are_delivered_during_the_grace() {
     assert_eq!(counts.late_lines, 1);
     assert_eq!(counts.rotations, 1);
     assert_eq!(counts.lines, 3);
+}
+
+#[test]
+fn a_line_finished_late_in_a_file_two_rotations_back_is_delivered() {
+    // A writer can rotate twice inside one grace. Closing the older file at
+    // the second rotation would lose a line the writer finishes in it late,
+    // with nothing but a counter to say so.
+    let series = Series::new();
+    series.append("20261203/14", b"a\n");
+    let clock = TestClock::new();
+    let mut harness = Harness::new();
+    let mut input = series.input(&clock, "start = \"beginning\"\nrotation_grace = \"30s\"");
+    connect(&mut harness, &mut input).expect("connects");
+    assert_eq!(next_line(&mut harness, &mut input), "a");
+    series.append("20261203/15", b"b\n");
+    assert_eq!(next_line(&mut harness, &mut input), "b");
+    series.append("20261203/16", b"c\n");
+    assert_eq!(next_line(&mut harness, &mut input), "c");
+
+    // Written newest file first, read oldest file first.
+    series.append("20261203/15", b"late in 15\n");
+    series.append("20261203/14", b"late in 14\n");
+    assert_eq!(next_line(&mut harness, &mut input), "late in 14");
+    assert_eq!(next_line(&mut harness, &mut input), "late in 15");
+    let counts = input.stats().read();
+    assert_eq!(counts.rotations, 2);
+    assert_eq!(counts.late_lines, 2);
+}
+
+#[test]
+fn one_more_file_in_grace_than_the_cap_ends_the_connection() {
+    // Six files read inside one grace: the fifth rotation would put a fifth
+    // file in grace. Closing the oldest early could lose a line silently, so
+    // the connection ends and the adapter is told.
+    assert_eq!(dz_ingress_filetail::MAX_FILES_IN_GRACE, 4);
+    let series = Series::new();
+    for hour in 14..=19 {
+        series.append(
+            &format!("20261203/{hour}"),
+            format!("hour {hour}\n").as_bytes(),
+        );
+    }
+    let clock = TestClock::new();
+    let mut harness = Harness::new();
+    let mut input = series.input(&clock, &from_start_of(&series, "20261203/14", ""));
+    connect(&mut harness, &mut input).expect("connects");
+    for hour in 14..=18 {
+        assert_eq!(next_line(&mut harness, &mut input), format!("hour {hour}"));
+    }
+    match common::recv(&mut harness, &mut input, None) {
+        Err(IngressError::Ended {
+            reason: DisconnectReason::RemoteClose,
+            detail,
+        }) => {
+            assert!(detail.contains("5 files"), "{detail}");
+            assert!(detail.contains("rotation_grace (5s)"), "{detail}");
+        }
+        other => panic!("expected the connection to end, got {other:?}"),
+    }
+    assert_eq!(input.stats().read().rotations, 4);
+
+    // The next connect resumes at the cursor, with no file in grace.
+    shutdown(&mut harness, &mut input);
+    connect(&mut harness, &mut input).expect("reconnects");
+    assert_eq!(next_line(&mut harness, &mut input), "hour 19");
 }
 
 #[test]

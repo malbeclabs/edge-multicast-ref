@@ -829,8 +829,9 @@ role = "comparison"         # connected, driven, counted — for the race
   file for `jump_after`: the connection ends, and the next connect attaches at
   the live edge. The adapter sees `on_disconnected` then `on_connected`, and
   the lines between are not delivered. Any other break, a truncated or
-  replaced file or a line past `max_line_bytes`, also ends the connection, so
-  an adapter applying deltas never reads across a gap.
+  replaced file, a line past `max_line_bytes`, or a writer that rotates so
+  often that a fifth old file would be in its grace at once, also ends the
+  connection, so an adapter applying deltas never reads across a gap.
 
   The transport's own series carry `connection`, and the venue registry adds
   `venue` and `source_id`: `dz_ingress_filetail_lines_total`,

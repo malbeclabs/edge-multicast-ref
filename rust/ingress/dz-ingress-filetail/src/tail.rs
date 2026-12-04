@@ -55,6 +55,16 @@ pub const YIELD_AFTER_BYTES: u64 = 1024 * 1024;
 /// [`YIELD_AFTER_BYTES`].
 pub const YIELD_AFTER_LINES: u64 = 1024;
 
+/// The most files rotated away from that are read at once, each through its
+/// own grace.
+///
+/// A writer can rotate again before the old file's grace ends, and closing
+/// the older file then would lose a line the writer finishes in it late. So
+/// each file rotated away from keeps its own grace and its own buffer. The
+/// cap bounds the open files and the buffers: a rotation that would put one
+/// more file in grace ends the connection, and the adapter is told.
+pub const MAX_FILES_IN_GRACE: usize = 4;
+
 /// A read slower than this is counted in `slow_reads`.
 const SLOW_READ_NS: u64 = 1_000_000;
 
@@ -112,19 +122,33 @@ impl OpenFile {
     }
 }
 
-/// The file the writer rotated away from, still read during its grace.
+/// A file the writer rotated away from, still read during its grace.
 #[derive(Debug)]
-struct Previous {
+struct Graced {
     file: OpenFile,
+    /// Its own buffer, the one it had while current, so a partial line
+    /// survives the switch and arrives whole if the writer finishes it.
+    buf: LineBuffer,
     /// When it closes, on [`Clock::steady_ns`]. Every read that yields bytes
     /// moves it out by `rotation_grace`.
     deadline_ns: u64,
 }
 
+impl Graced {
+    /// Its last read found nothing, and it has been quiet for its whole
+    /// grace: whatever the writer adds to it now is never read. A file not
+    /// yet read since the last wake is not quiet, because the bytes a wake
+    /// reported may be the ones that keep it open.
+    fn quiet(&self, now: u64) -> bool {
+        self.file.at_end && now >= self.deadline_ns
+    }
+}
+
 /// Which file a line came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Which {
-    Previous,
+    /// The file at this index of the files in grace.
+    Graced(usize),
     Current,
 }
 
@@ -152,8 +176,9 @@ enum Step {
 ///
 /// The cursor and its file's identity, and the restart flag a previous
 /// ending left. Those are the series' position. The open files, what their
-/// buffers hold, the previous file and the watches are the connection's, and
-/// go in [`shutdown`](Input::shutdown); the buffers keep their allocation.
+/// buffers hold, the files in grace and the watches are the connection's,
+/// and go in [`shutdown`](Input::shutdown); the buffers keep their
+/// allocation.
 pub struct FileTailInput {
     connection: ConnectionId,
     pattern: PathPattern,
@@ -178,8 +203,14 @@ pub struct FileTailInput {
 
     current: Option<OpenFile>,
     current_buf: LineBuffer,
-    previous: Option<Previous>,
-    previous_buf: LineBuffer,
+    /// The files rotated away from and still in their grace, oldest first.
+    graced: VecDeque<Graced>,
+    /// The buffers of graced files since closed, cleared, for the next
+    /// rotation. A buffer is allocated the first time a rotation needs one
+    /// and reused after, so a steady rotation allocates nothing.
+    spare: Vec<LineBuffer>,
+    /// `max_line_bytes`, for a buffer the spares cannot supply.
+    max_line: usize,
     /// The newer files the last rescan found, in key order: the next one
     /// becomes current when the current file is read to its end.
     pending: VecDeque<Found>,
@@ -230,8 +261,9 @@ impl FileTailInput {
             spent: false,
             current: None,
             current_buf: LineBuffer::new(max_line),
-            previous: None,
-            previous_buf: LineBuffer::new(max_line),
+            graced: VecDeque::with_capacity(MAX_FILES_IN_GRACE),
+            spare: Vec::with_capacity(MAX_FILES_IN_GRACE),
+            max_line,
             pending: VecDeque::new(),
             wake: None,
             next_rescan_ns: 0,
@@ -461,20 +493,20 @@ impl FileTailInput {
         IngressError::ended(DisconnectReason::RemoteClose, detail)
     }
 
-    /// One pass: the previous file's next whole line, then the current
-    /// file's, then one read from whichever is not at its end, previous
-    /// first.
+    /// One pass: the next whole line of each file in grace, oldest first,
+    /// then the current file's, then one read from the first file not at its
+    /// end, in the same order.
     ///
-    /// Previous first, so a line the writer finished late in the old file
+    /// Graced files first, so a line the writer finished late in an old file
     /// arrives as soon as it is read and not behind every line of the new
     /// one.
     fn step(&mut self) -> Result<Step, IngressError> {
-        if self.previous.is_some() {
-            match self.previous_buf.next_line() {
-                Ok(Next::Line(line)) => return Ok(Step::Line(Which::Previous, line)),
+        for index in 0..self.graced.len() {
+            match self.graced[index].buf.next_line() {
+                Ok(Next::Line(line)) => return Ok(Step::Line(Which::Graced(index), line)),
                 Ok(Next::Passed) => return Ok(Step::Passed),
                 Ok(Next::Partial) => {}
-                Err(Oversize) => return Err(self.oversize(Which::Previous)),
+                Err(Oversize) => return Err(self.oversize(Which::Graced(index))),
             }
         }
         match self.current_buf.next_line() {
@@ -483,37 +515,26 @@ impl FileTailInput {
             Ok(Next::Partial) => {}
             Err(Oversize) => return Err(self.oversize(Which::Current)),
         }
-        if self.previous.as_ref().is_some_and(|previous| {
-            previous.file.at_end && self.clock.steady_ns() >= previous.deadline_ns
-        }) {
-            // Its last read found nothing, and it has been quiet for its whole
-            // grace: whatever the writer adds to it now is never read. A file
-            // not yet read since the last wake is read first, because the
-            // bytes a wake reported may be the ones that keep it open.
-            self.close_previous();
-        }
-        if let Some(previous) = self.previous.as_mut() {
-            if !previous.file.at_end {
-                match read_into(
-                    &self.clock,
-                    &self.stats,
-                    &mut previous.file,
-                    &mut self.previous_buf,
-                ) {
-                    Ok(0) => previous.file.at_end = true,
-                    Ok(n) => {
-                        self.since_yield_bytes += n as u64;
-                        previous.deadline_ns = self
-                            .clock
-                            .steady_ns()
-                            .saturating_add(self.rotation_grace_ns);
-                        return Ok(Step::Read);
-                    }
-                    Err(ReadFailed::Oversize) => return Err(self.oversize(Which::Previous)),
-                    Err(ReadFailed::Io(error)) => {
-                        let detail = format!("{}: {error}", previous.file.path.display());
-                        return Err(self.end(detail));
-                    }
+        self.close_quiet(self.clock.steady_ns());
+        for index in 0..self.graced.len() {
+            let graced = &mut self.graced[index];
+            if graced.file.at_end {
+                continue;
+            }
+            match read_into(&self.clock, &self.stats, &mut graced.file, &mut graced.buf) {
+                Ok(0) => graced.file.at_end = true,
+                Ok(n) => {
+                    self.since_yield_bytes += n as u64;
+                    graced.deadline_ns = self
+                        .clock
+                        .steady_ns()
+                        .saturating_add(self.rotation_grace_ns);
+                    return Ok(Step::Read);
+                }
+                Err(ReadFailed::Oversize) => return Err(self.oversize(Which::Graced(index))),
+                Err(ReadFailed::Io(error)) => {
+                    let detail = format!("{}: {error}", graced.file.path.display());
+                    return Err(self.end(detail));
                 }
             }
         }
@@ -546,13 +567,16 @@ impl FileTailInput {
     /// connection ends, the adapter is told, and the next connect resumes
     /// after that line.
     ///
-    /// In the previous file the line is abandoned with the rest of that file,
-    /// and the next connect resumes at the current file's cursor: the
-    /// previous file is the connection's, not the series' position.
+    /// In a graced file the line is abandoned with the rest of that file,
+    /// and the next connect resumes at the current file's cursor: a graced
+    /// file is the connection's, not the series' position.
     fn oversize(&mut self, which: Which) -> IngressError {
         self.stats.oversize_line();
         let (file, buf) = match which {
-            Which::Previous => (self.previous.as_ref().map(|p| &p.file), &self.previous_buf),
+            Which::Graced(index) => match self.graced.get(index) {
+                Some(graced) => (Some(&graced.file), &graced.buf),
+                None => (None, &self.current_buf),
+            },
             Which::Current => (self.current.as_ref(), &self.current_buf),
         };
         let (path, byte) = file.map_or((String::new(), 0), |file| {
@@ -604,8 +628,8 @@ impl FileTailInput {
         if let Some(current) = self.current.as_ref() {
             lag = lag.saturating_add(current.unread(&self.current_buf));
         }
-        if let Some(previous) = self.previous.as_ref() {
-            lag = lag.saturating_add(previous.file.unread(&self.previous_buf));
+        for graced in &self.graced {
+            lag = lag.saturating_add(graced.file.unread(&graced.buf));
         }
         self.stats.lag(lag, found.len() as u64);
         self.pending = found.into();
@@ -613,16 +637,39 @@ impl FileTailInput {
     }
 
     /// Moves to the next file found newer, when there is one: it becomes
-    /// current at byte 0 and the old one becomes the previous file, in its
-    /// grace. A previous file still in its grace is closed first.
-    fn rotate(&mut self, now: u64) -> bool {
+    /// current at byte 0 and the old one joins the files in grace, with its
+    /// buffer. Graced files quiet for their whole grace are closed first.
+    ///
+    /// # Errors
+    ///
+    /// `Ended` when [`MAX_FILES_IN_GRACE`] files are still in grace: one more
+    /// would be past the cap, and closing the oldest early could lose a line
+    /// without the adapter being told. The next connect resumes at the
+    /// cursor, with no file in grace.
+    fn rotate(&mut self, now: u64) -> Result<bool, IngressError> {
         while let Some(next) = self.pending.pop_front() {
             // Gone since the walk listed it: the next rescan says what is
             // there now.
             let Ok((found, file)) = open_path(&next.path, next.key) else {
                 continue;
             };
-            self.close_previous();
+            self.close_quiet(now);
+            if self.graced.len() >= MAX_FILES_IN_GRACE {
+                let detail = format!(
+                    "{} files were rotated away from within rotation_grace ({:?}), and at most \
+                     {MAX_FILES_IN_GRACE} are read through their grace at once, so lines the \
+                     writer adds late to the oldest may be lost; the next connect resumes at the \
+                     cursor. A writer that rotates this often needs a shorter rotation_grace",
+                    MAX_FILES_IN_GRACE + 1,
+                    Duration::from_nanos(self.rotation_grace_ns)
+                );
+                return Err(self.end(detail));
+            }
+            let fresh = self
+                .spare
+                .pop()
+                .unwrap_or_else(|| LineBuffer::new(self.max_line));
+            let mut buf = std::mem::replace(&mut self.current_buf, fresh);
             let old = self.current.replace(OpenFile {
                 file,
                 path: found.path,
@@ -631,28 +678,51 @@ impl FileTailInput {
                 read_pos: 0,
                 at_end: false,
             });
-            // Each file keeps its own buffer, so the old file's partial line
-            // survives the switch and arrives whole if the writer finishes it.
-            std::mem::swap(&mut self.current_buf, &mut self.previous_buf);
-            self.current_buf.clear();
-            self.previous = old.map(|file| Previous {
-                file,
-                deadline_ns: now.saturating_add(self.rotation_grace_ns),
-            });
+            match old {
+                Some(file) => self.graced.push_back(Graced {
+                    file,
+                    buf,
+                    deadline_ns: now.saturating_add(self.rotation_grace_ns),
+                }),
+                None => {
+                    buf.clear();
+                    self.spare.push(buf);
+                }
+            }
             self.stats.rotation();
             self.save_position();
-            return true;
+            return Ok(true);
         }
-        false
+        Ok(false)
     }
 
-    /// Closes the previous file: what it held unread is abandoned.
-    fn close_previous(&mut self) {
-        if let Some(previous) = self.previous.take() {
-            self.stats
-                .abandoned(previous.file.unread(&self.previous_buf));
+    /// Closes the graced files quiet for their whole grace.
+    fn close_quiet(&mut self, now: u64) {
+        let mut index = 0;
+        while index < self.graced.len() {
+            if self.graced[index].quiet(now) {
+                self.close_graced(index);
+            } else {
+                index += 1;
+            }
         }
-        self.previous_buf.clear();
+    }
+
+    /// Closes every graced file, as a connection ends.
+    fn close_all_graced(&mut self) {
+        while !self.graced.is_empty() {
+            self.close_graced(0);
+        }
+    }
+
+    /// Closes one graced file: what it held unread is abandoned, and its
+    /// buffer, cleared, goes back to the spares.
+    fn close_graced(&mut self, index: usize) {
+        if let Some(mut graced) = self.graced.remove(index) {
+            self.stats.abandoned(graced.file.unread(&graced.buf));
+            graced.buf.clear();
+            self.spare.push(graced.buf);
+        }
     }
 
     /// The checks at the end of the current file, by `fstat`: a file shorter
@@ -708,7 +778,7 @@ impl FileTailInput {
     fn stop(&mut self) -> IngressError {
         self.spent = true;
         self.stats.abandoned(self.current_buf.partial_len() as u64);
-        self.close_previous();
+        self.close_all_graced();
         let file = self
             .current
             .as_ref()
@@ -723,8 +793,8 @@ impl FileTailInput {
         if let Some(current) = self.current.as_mut() {
             current.at_end = false;
         }
-        if let Some(previous) = self.previous.as_mut() {
-            previous.file.at_end = false;
+        for graced in &mut self.graced {
+            graced.file.at_end = false;
         }
     }
 
@@ -855,9 +925,9 @@ impl Input for FileTailInput {
                         self.stats.line();
                         self.liveness_from_ns = clock.steady_ns();
                         let buf = match which {
-                            Which::Previous => {
+                            Which::Graced(index) => {
                                 self.stats.late_line();
-                                &self.previous_buf
+                                &self.graced[index].buf
                             }
                             Which::Current => &self.current_buf,
                         };
@@ -879,11 +949,11 @@ impl Input for FileTailInput {
                 if self.pending.is_empty() && self.rescan_due(now) {
                     self.rescan(now)?;
                 }
-                if self.rotate(now) {
+                if self.rotate(now)? {
                     continue;
                 }
                 if self.check_current(now)? {
-                    self.rotate(now);
+                    self.rotate(now)?;
                     continue;
                 }
                 // The live edge: no newer file known, and every open file read
@@ -892,13 +962,7 @@ impl Input for FileTailInput {
                 if self.at_end == AtEnd::Stop {
                     return Err(self.stop());
                 }
-                if self
-                    .previous
-                    .as_ref()
-                    .is_some_and(|previous| now >= previous.deadline_ns)
-                {
-                    self.close_previous();
-                }
+                self.close_quiet(now);
 
                 if deadline_ns.is_some_and(|deadline| now >= deadline) {
                     return Ok(Received::Idle);
@@ -910,16 +974,12 @@ impl Input for FileTailInput {
                     self.liveness_from_ns = now;
                     return Ok(Received::Liveness);
                 }
-                let wake_ns = [
-                    Some(liveness_ns),
-                    deadline_ns,
-                    Some(self.next_rescan_ns),
-                    self.previous.as_ref().map(|previous| previous.deadline_ns),
-                ]
-                .into_iter()
-                .flatten()
-                .min()
-                .unwrap_or(now);
+                let wake_ns = [Some(liveness_ns), deadline_ns, Some(self.next_rescan_ns)]
+                    .into_iter()
+                    .flatten()
+                    .chain(self.graced.iter().map(|graced| graced.deadline_ns))
+                    .min()
+                    .unwrap_or(now);
                 let wait = Duration::from_nanos(wake_ns.saturating_sub(now));
                 match self.wake.as_mut() {
                     Some(wake) => wake.wait(clock.as_ref(), wait).await,
@@ -934,11 +994,11 @@ impl Input for FileTailInput {
     }
 
     /// Closes the files and the watches. The position stays, for the next
-    /// connect; what the previous file held unread is abandoned.
+    /// connect; what the files in grace held unread is abandoned.
     fn shutdown(&mut self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             self.save_position();
-            self.close_previous();
+            self.close_all_graced();
             self.current = None;
             self.current_buf.clear();
             self.pending.clear();

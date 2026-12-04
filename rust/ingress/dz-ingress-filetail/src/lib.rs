@@ -22,9 +22,11 @@
 //! The one exception is the **grace**. A writer can finish a line in the old
 //! file after it opens the next one, so the old file is read until it has
 //! been quiet for `rotation_grace`, and such a late line arrives after lines
-//! of the new file that were read first. Any other discontinuity ends the
-//! connection: a jump past a backlog, a truncated or replaced file, a line
-//! longer than `max_line_bytes`. `on_disconnected` is the only way to tell an
+//! of the new file that were read first. A writer that rotates again
+//! within the grace leaves several old files in grace at once, each read
+//! until it is quiet, up to [`MAX_FILES_IN_GRACE`]. Any other discontinuity
+//! ends the connection: a jump past a backlog, a truncated or replaced file,
+//! a line longer than `max_line_bytes`, one more file in grace than the cap. `on_disconnected` is the only way to tell an
 //! adapter applying deltas that its state may no longer match, and skipping
 //! silently inside one connection would leave a book wrong with only a counter
 //! to say so.
@@ -78,6 +80,6 @@ pub use config::{AtEnd, ConfigError, FileTailConfig, JumpAfter, Start};
 pub use pattern::{FileKey, Found, PartialKey, PathPattern};
 pub use stats::{FileTailCounts, FileTailStats};
 pub use tail::{
-    FileTailInput, LIVENESS_INTERVAL, READ_CHUNK, RESCAN_INTERVAL, YIELD_AFTER_BYTES,
-    YIELD_AFTER_LINES,
+    FileTailInput, LIVENESS_INTERVAL, MAX_FILES_IN_GRACE, READ_CHUNK, RESCAN_INTERVAL,
+    YIELD_AFTER_BYTES, YIELD_AFTER_LINES,
 };
