@@ -774,6 +774,99 @@ fn derived_key() -> RegistryConfig {
     )
 }
 
+/// CRC-32/ISO-HDLC's table, built here rather than borrowed, so the forged
+/// key below does not lean on the code under test.
+fn crc32_table() -> [u32; 256] {
+    core::array::from_fn(|index| {
+        let mut crc = index as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+        crc
+    })
+}
+
+/// A printable key whose CRC-32 is `0xFFFFFFFF`, the reserved "no
+/// instrument".
+///
+/// CRC-32 is invertible over four appended bytes. After them the register
+/// holds nothing of what came before, only the four table entries the bytes
+/// selected, so the entries that reach a chosen register can be found by
+/// walking back from it, and each byte is then whatever selects its entry
+/// from the register in front of it. A final value of `0xFFFFFFFF` is a
+/// register of 0. Prefixes are tried until the four bytes are printable ASCII.
+fn key_deriving_u32_max() -> String {
+    let table = crc32_table();
+    for n in 0u32.. {
+        let prefix = format!("NO-INSTRUMENT-{n}-");
+        let mut register = 0xFFFF_FFFFu32;
+        for &byte in prefix.as_bytes() {
+            register = (register >> 8) ^ table[((register ^ u32::from(byte)) & 0xFF) as usize];
+        }
+        // Walk back from a register of 0: each step's entry is the one whose
+        // top byte matches the register's.
+        let mut indexes = [0u8; 4];
+        let mut wanted = 0u32;
+        for slot in indexes.iter_mut().rev() {
+            let index = (0..=255u8)
+                .find(|&i| table[usize::from(i)] >> 24 == wanted >> 24)
+                .expect("the top bytes of the table are a permutation");
+            *slot = index;
+            wanted = (wanted ^ table[usize::from(index)]) << 8;
+        }
+        let mut forged = [0u8; 4];
+        for (byte, index) in forged.iter_mut().zip(indexes) {
+            *byte = (register as u8) ^ index;
+            register = (register >> 8) ^ table[usize::from(index)];
+        }
+        assert_eq!(register, 0, "the forged bytes reach a register of 0");
+        if forged.iter().all(|byte| (0x21..=0x7E).contains(byte)) {
+            let tail = core::str::from_utf8(&forged).expect("printable ASCII");
+            return format!("{prefix}{tail}");
+        }
+    }
+    unreachable!("about one prefix in fifty forges four printable bytes")
+}
+
+#[test]
+fn a_derived_id_of_u32_max_is_declined() {
+    // Order-intent reserves 0xFFFFFFFF for an account-wide message. An
+    // instrument holding it would have its intents read as account-wide, and
+    // one published set serves every feed of a shard, so it is declined on
+    // every feed.
+    let key = key_deriving_u32_max();
+    assert_eq!(derive_instrument_id_from_key(key.as_bytes()), u32::MAX);
+    assert_eq!(derive_instrument_id(&symbol_of(&key)), u32::MAX);
+
+    for allocation in [IdAllocation::DerivedKey, IdAllocation::Derived] {
+        let store = MemoryStore::new();
+        let mut registry = opened(
+            store.clone(),
+            config(Identity::VenueKey, VenueKeys::Symbol, allocation),
+        );
+        let (appends, stores) = (store.appends(), store.stores());
+        assert_eq!(
+            registry.offer("default", &spec(&key, None)),
+            Err(Refusal::IdUnavailable),
+            "{allocation:?}"
+        );
+        assert_eq!(
+            (store.appends(), store.stores()),
+            (appends, stores),
+            "{allocation:?}: nothing is persisted for a declined offer"
+        );
+        let declined = registry.take_unavailable_ids();
+        assert_eq!(declined.len(), 1, "{allocation:?}");
+        assert_eq!(declined[0].instrument_id, u32::MAX);
+        assert_eq!(declined[0].holder, None, "no instrument holds it");
+        assert!(declined[0].below_floor, "closed whatever the order");
+    }
+}
+
 #[test]
 fn under_derived_key_two_keys_on_one_symbol_derive_two_ids() {
     let long = ticker("KXDERIVE-", 64);

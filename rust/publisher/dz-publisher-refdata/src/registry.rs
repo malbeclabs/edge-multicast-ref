@@ -146,14 +146,14 @@ pub struct UnavailableId {
     /// The ID it derives or states.
     pub instrument_id: u32,
     /// The symbol the record holds under that ID. `None` when no symbol does:
-    /// the ID is `0`, or below the floor and never issued. One below the floor
-    /// that a seeded symbol holds names it.
+    /// the ID is `0` or `u32::MAX`, or below the floor and never issued. One
+    /// below the floor that a seeded symbol holds names it.
     pub holder: Option<[u8; SYMBOL_LEN]>,
-    /// Whether the ID is below the floor, `0` included. Such an ID is closed to
-    /// every publisher started from the same seed, so the decline does not
-    /// depend on the order anything was admitted in. One at or above it is
-    /// held, and a publisher that admitted the two symbols in the other order
-    /// holds it under this one instead. Always false under
+    /// Whether the ID is below the floor, `0` and `u32::MAX` included. Such an
+    /// ID is closed to every publisher started from the same seed, so the
+    /// decline does not depend on the order anything was admitted in. One at
+    /// or above it is held, and a publisher that admitted the two symbols in
+    /// the other order holds it under this one instead. Always false under
     /// [`IdAllocation::Stated`], which has no floor and takes 0 as an ID.
     pub below_floor: bool,
 }
@@ -1837,9 +1837,12 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
             }
         }
         // Declined, never moved: see `Refusal::IdUnavailable`. `next_id` is the
-        // floor here, and nothing below it is derived into.
+        // floor here, and nothing below it is derived into. `u32::MAX` is
+        // order-intent's "no instrument", and one published set serves every
+        // feed of a shard, so no feed's instrument may hold it.
         if derived
             && (instrument_id == 0
+                || instrument_id == u32::MAX
                 || instrument_id < self.next_id
                 || self.in_use.contains_key(&instrument_id))
         {
@@ -2220,7 +2223,9 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
             holder,
             // No floor under `"stated"`, where 0 is an ID like any other.
             below_floor: self.config.id_allocation != IdAllocation::Stated
-                && (instrument_id == 0 || instrument_id < self.next_id),
+                && (instrument_id == 0
+                    || instrument_id == u32::MAX
+                    || instrument_id < self.next_id),
         });
     }
 

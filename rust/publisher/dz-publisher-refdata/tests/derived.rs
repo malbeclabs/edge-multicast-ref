@@ -430,6 +430,16 @@ fn a_derivation_below_the_floor_is_declined() {
 }
 
 #[test]
+fn a_sequential_registry_never_mints_u32_max() {
+    // Order-intent reserves 0xFFFFFFFF. A sequential registry cannot reach
+    // it: minting `u32::MAX` would leave no next ID, so it is refused first.
+    let store = seeded(format!("dz-refdata-state 2 {SOURCE_ID} {} 0\n", u32::MAX).as_bytes());
+    let mut host = opened(store, IdAllocation::Sequential);
+    assert_eq!(id_of(&mut host, "N-1"), None);
+    assert_eq!(host.last_refusal(), Some(Refusal::IdSpaceExhausted));
+}
+
+#[test]
 fn a_derivation_below_the_floor_that_a_seeded_symbol_holds_names_it() {
     // A seeded symbol whose sequential ID is the newcomer's derivation, under a
     // floor past it. The holder is named, and the decline is marked below the
