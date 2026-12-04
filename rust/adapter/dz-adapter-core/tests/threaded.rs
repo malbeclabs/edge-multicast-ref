@@ -6,8 +6,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use dz_adapter_core::threaded::{
-    self, carried, carried_intent, Admission, ClaimTable, Decoded, DecodedSink, Decoder, Dedupe,
-    Inline, Order, ThreadedAdapter, IDENTITY_WINDOW, MAX_TRACKED_INSTRUMENTS,
+    self, carried, carried_intent, Admission, ClaimTable, Decoded, DecodedIntent, DecodedSink,
+    Decoder, Dedupe, Inline, Order, ThreadedAdapter, IDENTITY_WINDOW, MAX_TRACKED_INSTRUMENTS,
 };
 use dz_adapter_core::{
     ActionEntry, ActionTag, Adapter, Aggressor, CancelReason, CancelSchedule, ClearScope,
@@ -395,11 +395,16 @@ fn an_account_wide_intent_is_carried() {
 /// `q` a quote under `Supersedes`, `t` a trade under `Identity`, `L` a trade
 /// that was a liquidation under `Identity`, `n` a trade with no order, `l` a
 /// level (refused), `x` a quote with a text price (refused). A `q` is claimed
-/// before its price is read.
+/// before its price is read. `i` is an order intent with `<key>` as its action
+/// tag, pushed owned under `Order::None`; `I` one with a text price
+/// (refused), and `k` one under `Order::Identity` (refused).
 pub struct Fixture {
     inline: Option<Inline>,
     /// Quotes `on_decoded` saw, so an override is observable.
     decoded: usize,
+    /// Each intent `on_decoded_intent` saw: its connection, its payload's
+    /// stamp and its action tag.
+    intents: Vec<(ConnectionId, u64, u64)>,
     /// Suppress a quote whose bid equals the last one forwarded.
     suppress_unchanged: bool,
     last_bid: Option<Event<'static>>,
@@ -410,6 +415,7 @@ impl Fixture {
         Self {
             inline: None,
             decoded: 0,
+            intents: Vec::new(),
             suppress_unchanged,
             last_bid: None,
         }
@@ -478,6 +484,14 @@ impl Decoder for FixtureDecoder {
                     },
                     Order::None,
                 ),
+                "i" => {
+                    let px = field(&mut fields)? as i64;
+                    out.push_intent(intent_new(index, px, key), Order::None);
+                }
+                "I" => {
+                    out.push_intent(intent_new_at(index, Scalar::text("1.00"), key), Order::None)
+                }
+                "k" => out.push_intent(intent_new(index, 100, key), Order::Identity(key)),
                 "x" => out.push(
                     Event::Quote {
                         instrument: instrument(index),
@@ -513,6 +527,15 @@ impl ThreadedAdapter for Fixture {
             self.last_bid = Some(decoded.event);
         }
         out.event(decoded.event);
+    }
+
+    fn on_decoded_intent(&mut self, decoded: &DecodedIntent, out: &mut dyn EventSink) {
+        self.intents.push((
+            decoded.connection,
+            decoded.recv_ts_ns,
+            decoded.intent.action_tag.get(),
+        ));
+        out.event(Event::Intent(&decoded.intent));
     }
 }
 
@@ -552,11 +575,80 @@ impl EventSink for Recorded {
 }
 
 fn payload<'a>(bytes: &'a str, connection: &'static str) -> Payload<'a> {
+    payload_at(bytes, connection, 1)
+}
+
+fn payload_at<'a>(bytes: &'a str, connection: &'static str, recv_ts_ns: u64) -> Payload<'a> {
     Payload {
         bytes: bytes.as_bytes(),
-        recv_ts_ns: 1,
+        recv_ts_ns,
         connection: ConnectionId::new(connection),
     }
+}
+
+fn intent_event(intent: Intent<'static>) -> String {
+    format!("{:?}", Event::Intent(&intent))
+}
+
+#[test]
+fn the_inline_helper_applies_intents_through_on_decoded_intent_in_push_order() {
+    // A quote, two intents and a trade from one payload: the sink sees them in
+    // the order the decoder pushed the two kinds, and every intent went
+    // through `on_decoded_intent`, the loop's code path, with its payload's
+    // connection and stamp.
+    let mut adapter = Fixture::new(false);
+    let mut out = Recorded::default();
+    adapter
+        .on_payload(
+            &payload_at("q:1:1:100 i:1:5:100 i:2:6:101 t:1:7:100", "b", 42),
+            &mut out,
+        )
+        .expect("parses");
+    assert_eq!(
+        out.events,
+        vec![
+            format!("{:?}", quote(1, 100)),
+            intent_event(intent_new(1, 100, 5)),
+            intent_event(intent_new(2, 101, 6)),
+            format!("{:?}", trade(1, 100, 7)),
+        ]
+    );
+    assert_eq!(
+        adapter.intents,
+        [
+            (ConnectionId::new("b"), 42, 5),
+            (ConnectionId::new("b"), 42, 6)
+        ]
+    );
+}
+
+#[test]
+fn a_refused_intent_fails_the_payload_and_spares_its_neighbours() {
+    // A text price and an identity order are each refused, as `push` refuses a
+    // level: the payload is a parse error, and the intents beside them still
+    // apply.
+    let mut adapter = Fixture::new(false);
+    let mut out = Recorded::default();
+    let result = adapter.on_payload(
+        &payload("i:1:5:100 I:1:6:0 k:1:7:0 i:1:8:100", "a"),
+        &mut out,
+    );
+    assert!(
+        matches!(result, Err(ParseError::Schema { .. })),
+        "{result:?}"
+    );
+    assert_eq!(
+        out.events,
+        vec![
+            intent_event(intent_new(1, 100, 5)),
+            intent_event(intent_new(1, 100, 8)),
+        ]
+    );
+    assert_eq!(
+        adapter.intents.len(),
+        2,
+        "a refused intent reached the loop"
+    );
 }
 
 #[test]

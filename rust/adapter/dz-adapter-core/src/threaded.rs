@@ -61,7 +61,8 @@
 //! # A threaded adapter is also an inline one
 //!
 //! [`on_payload`] runs a decode and then `on_decoded` in place, through the
-//! same [`Dedupe`], and [`Inline`] keeps a decoder per connection for it. An
+//! same [`Dedupe`], and `on_decoded_intent` for each intent, with no dedupe,
+//! as the loop calls it. [`Inline`] keeps a decoder per connection for it. An
 //! implementation's [`Adapter::on_payload`] calls it, so the recorder's
 //! re-lowering, a test and a single-connection deployment drive the same code
 //! serially and replay stays a diff:
@@ -945,8 +946,9 @@ impl Dedupe {
 /// The inline model for a [`ThreadedAdapter`]: `decoder` runs, every event it
 /// pushes goes through `dedupe` — the same loop stage the threaded runtime
 /// applies — and each survivor reaches [`ThreadedAdapter::on_decoded`] with
-/// `out`. Fed the same payloads in the same order, it emits what the threaded
-/// path emits.
+/// `out`. Every intent it pushes reaches [`ThreadedAdapter::on_decoded_intent`]
+/// with no dedupe, as on the loop, in push order among the events. Fed the
+/// same payloads in the same order, it emits what the threaded path emits.
 ///
 /// A duplicate is dropped here and not counted: [`EventSink`] has no method
 /// for one. The threaded runtime counts both stages.
@@ -954,8 +956,8 @@ impl Dedupe {
 /// # Errors
 ///
 /// The decoder's [`ParseError`]; or, when it pushed an event [`carried`]
-/// refuses, the first such refusal. Events pushed before or after a refused one
-/// are still applied.
+/// refuses or an intent [`carried_intent`] refuses, the first such refusal.
+/// What was pushed before or after a refused one is still applied.
 pub fn on_payload<A: ThreadedAdapter + ?Sized>(
     adapter: &mut A,
     decoder: &mut dyn Decoder,
@@ -1009,15 +1011,21 @@ impl<A: ThreadedAdapter + ?Sized> DecodedSink for InPlace<'_, A> {
         }
     }
 
-    /// Refused whole, as `push` refused an intent before: the inline helper
-    /// applies none yet.
+    /// The loop's code path, serially: the rule the runtime applies at the
+    /// connection, then [`ThreadedAdapter::on_decoded_intent`] with no dedupe,
+    /// in push order among the payload's events.
     fn push_intent(&mut self, intent: Intent<'static>, order: Order) {
-        let refusal = carried_intent(&intent, order)
-            .err()
-            .unwrap_or(ParseError::schema(
-                "the inline helper applies no order intent yet",
-            ));
-        self.refused.get_or_insert(refusal);
+        if let Err(error) = carried_intent(&intent, order) {
+            self.refused.get_or_insert(error);
+            return;
+        }
+        let decoded = DecodedIntent {
+            intent,
+            order,
+            connection: self.connection,
+            recv_ts_ns: self.recv_ts_ns,
+        };
+        self.adapter.on_decoded_intent(&decoded, self.out);
     }
 
     fn duplicate(&mut self) {}
@@ -1029,6 +1037,12 @@ impl<A: ThreadedAdapter + ?Sized> DecodedSink for InPlace<'_, A> {
 /// A connection's decoder is built from [`ThreadedAdapter::decoder`] on that
 /// connection's first payload and kept, as the runtime keeps it. See the module
 /// documentation for how an `on_payload` holds one.
+///
+/// So a venue composed inline and the same venue composed threaded run one
+/// decoder, and a replay, which runs inline, decodes intents as live does. A
+/// shared table a venue's `decoder` hands each decoder, such as the one it
+/// dedupes intents against, is shared here too: a replay of several
+/// connections dedupes as live does.
 #[derive(Default)]
 pub struct Inline {
     claims: ClaimTable,
