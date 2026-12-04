@@ -432,6 +432,66 @@ fn an_idle_order_intent_channel_heartbeats_on_mktdata_only() {
     );
 }
 
+/// A listing that arrives between two polls reaches the order-intent refdata
+/// as a manifest stating the new `Instrument Count` before the first intent
+/// that names it leaves on mktdata. The cadence here is 5 s, so only the
+/// manifest sent with the poll's advance can be ahead of the intent.
+///
+/// **The revert:** skip the order-intent pipeline in
+/// `send_advanced_manifests`. The last manifest ahead of the intent still
+/// states one instrument.
+#[test]
+fn a_listings_manifest_reaches_order_intent_refdata_before_its_first_intent() {
+    let mut h = harness::harness(dz_publisher_runtime::Feed {
+        manifest_cadence: Duration::from_secs(5),
+        ..harness::order_intent_feed()
+    });
+    let mut seed = FakeAdapter::new(&["A-B"]);
+    assert!(h.publisher.poll_listings(&mut seed));
+    let _ = h.publisher.tick();
+
+    h.clock.advance(Duration::from_secs(1));
+    let mut listed = FakeAdapter::new(&["A-B", "A-C"]);
+    assert!(h.publisher.poll_listings(&mut listed));
+    let intent = harness::order_new(listed.handles()[1], 1_000, 1);
+    h.publisher.event(Event::Intent(&intent));
+    h.publisher.drained();
+
+    let recorders = h.intent.as_ref().expect("intent");
+    let intent_sent = recorders
+        .mktdata
+        .datagram_type_ids()
+        .iter()
+        .zip(recorders.mktdata.sent_order())
+        .find(|(type_ids, _)| type_ids.contains(&0x30))
+        .map(|(_, sent)| sent)
+        .expect("the intent left");
+    let stated_ahead: Vec<u32> = recorders
+        .refdata
+        .datagrams()
+        .iter()
+        .zip(recorders.refdata.sent_order())
+        .filter(|(_, sent)| *sent < intent_sent)
+        .flat_map(|(datagram, _)| {
+            Datagram::decode(datagram, MAGIC_ORDER_INTENT)
+                .expect("composed")
+                .messages()
+                .filter(|message| message.type_id == 0x07)
+                .map(|message| {
+                    dz_edge_refdata::ManifestSummary::decode(message.bytes)
+                        .expect("composed")
+                        .instrument_count
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(
+        stated_ahead.last(),
+        Some(&2),
+        "the last manifest ahead of the intent: {stated_ahead:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // No `EndOfSession`
 // ---------------------------------------------------------------------------
