@@ -22,8 +22,9 @@
 //!
 //! Without the tool, the suite still holds what needs none: each port role's
 //! series is dense, a paced snapshot keeps to its rate and its anchor splits
-//! the deltas where its `Last Instrument Seq` does, and a restart starts
-//! every series again.
+//! the deltas where its `Last Instrument Seq` does, a restart starts every
+//! series again, and every recorder crate reads the recording to the end,
+//! counting what it does not decode.
 
 #![forbid(unsafe_code)]
 
@@ -59,11 +60,13 @@ const CYCLE: Duration = Duration::from_secs(3);
 /// The connection every payload arrives on.
 const UPSTREAM: ConnectionId = ConnectionId::new("upstream");
 
+const TYPE_TRADE: u8 = 0x04;
 const TYPE_ORDER_ADD: u8 = 0x10;
 const TYPE_ORDER_CANCEL: u8 = 0x11;
 const TYPE_ORDER_EXECUTE: u8 = 0x12;
 const TYPE_BATCH_BOUNDARY: u8 = 0x13;
 const TYPE_SNAPSHOT_BEGIN: u8 = 0x20;
+const TYPE_SNAPSHOT_ORDER: u8 = 0x21;
 const TYPE_SNAPSHOT_END: u8 = 0x22;
 
 /// One port role of the feed: where the runtime sends it and what it sent.
@@ -150,11 +153,12 @@ impl FeedCapture {
 /// What a recorder host joined to the feed's three port roles kept.
 struct Recording {
     sent: Vec<OwnedDatagram>,
+    /// Every payload the venue was handed, with its receive stamp: what an
+    /// upstream recorder beside the publisher would have archived.
+    payloads: Vec<(String, u64)>,
 }
 
 impl Recording {
-    // For the rule set, behind `conformance`.
-    #[cfg_attr(not(feature = "conformance"), allow(dead_code))]
     fn joins() -> Vec<RoleJoin> {
         [
             (PortRole::Mktdata, harness::DEPTH_MKTDATA_PORT),
@@ -172,8 +176,6 @@ impl Recording {
         .collect()
     }
 
-    // For the rule set, behind `conformance`.
-    #[cfg_attr(not(feature = "conformance"), allow(dead_code))]
     fn archive(&self) -> Recorded {
         record_joined_as(Self::joins(), MarketByOrder::NAME, |writer| {
             for dg in &self.sent {
@@ -247,6 +249,7 @@ struct Session {
     adapter: Arc<Mutex<Box<dyn Adapter>>>,
     ticker: Ticker,
     capture: FeedCapture,
+    payloads: Vec<(String, u64)>,
     recv_ts_ns: u64,
 }
 
@@ -278,6 +281,7 @@ impl Session {
             adapter: Arc::new(Mutex::new(Box::new(adapter))),
             ticker: Ticker::new(),
             capture,
+            payloads: Vec::new(),
             recv_ts_ns: 0,
         };
         session.drain();
@@ -344,6 +348,7 @@ impl Session {
                 .unwrap_or_else(|e| panic!("the venue refused its own payload {text:?}: {e}"));
             dz_adapter_core::EventSink::drained(&mut *publisher);
         }
+        self.payloads.push((text.to_owned(), recv_ts_ns));
         self.drain();
     }
 
@@ -351,6 +356,7 @@ impl Session {
     fn recording(self) -> Recording {
         Recording {
             sent: self.capture.sent,
+            payloads: self.payloads,
         }
     }
 }
@@ -429,8 +435,6 @@ fn adds_executes_and_cancels() -> Recording {
 }
 
 /// The same, each round closed by a batch boundary the runtime numbers.
-// For the rule set, behind `conformance`.
-#[cfg_attr(not(feature = "conformance"), allow(dead_code))]
 fn batched() -> Recording {
     let books = OrderBooks::new();
     let mut session = Session::start(0, &books, 0);
@@ -584,6 +588,7 @@ fn restart() -> (Recording, usize) {
 
     let mut both = first;
     both.sent.extend(second.sent);
+    both.payloads.extend(second.payloads);
     (both, split)
 }
 
@@ -720,12 +725,142 @@ fn a_restart_starts_every_series_again() {
 
     let second_era = Recording {
         sent: second.to_vec(),
+        payloads: Vec::new(),
     };
     assert_eq!(second_era.batch_ids().first(), Some(&1));
     assert_eq!(
         recording.batch_ids().len(),
         2 * (ROUNDS as usize) + 1,
         "every round's boundary in both eras, and the cancels'"
+    );
+}
+
+/// Every recorder crate reads the order feed's recording to the end and
+/// counts what it does not decode: the wire walk counts each order message,
+/// batch boundary and snapshot order as an unknown type and each 36-byte
+/// `SnapshotBegin` as undecodable; the re-lowering of the venue's payloads
+/// counts each order event as not lowerable; the venue derivation counts
+/// the events and writes no book row from them; and the market data
+/// derivation writes rows only for the trades and the snapshot ends it
+/// decoded. Nothing panics.
+///
+/// **The revert:** replace the re-lowering's counting wildcard with
+/// `unreachable!()`. The first order event panics it.
+#[test]
+fn order_events_are_counted_not_lowerable_and_order_messages_unknown() {
+    let recording = batched();
+    let archive = recording.archive();
+    let order_messages = [TYPE_ORDER_ADD, TYPE_ORDER_CANCEL, TYPE_ORDER_EXECUTE]
+        .iter()
+        .map(|type_id| recording.count(PortRole::Mktdata, *type_id))
+        .sum::<u64>();
+    let trades = recording.count(PortRole::Mktdata, TYPE_TRADE);
+    let begins = recording.count(PortRole::Snapshot, TYPE_SNAPSHOT_BEGIN);
+    let ends = recording.count(PortRole::Snapshot, TYPE_SNAPSHOT_END);
+    assert!(order_messages > 0 && trades > 0 && begins > 0);
+
+    // The wire walk.
+    let mut source = dz_recorder_replay::ArchiveSource::open(&archive.object).expect("opens");
+    let mut capture = dz_recorder_relower::WireCapture::new();
+    capture
+        .absorb(&mut source, MAGIC_MBO)
+        .expect("the archive is whole");
+    let skipped = capture.skipped();
+    assert_eq!(
+        skipped.unknown_type,
+        order_messages
+            + recording.count(PortRole::Mktdata, TYPE_BATCH_BOUNDARY)
+            + recording.count(PortRole::Snapshot, TYPE_SNAPSHOT_ORDER),
+        "{skipped:?}"
+    );
+    assert_eq!(skipped.undecodable, begins, "{skipped:?}");
+    assert_eq!(skipped.foreign_magic, 0, "{skipped:?}");
+
+    // The re-lowering, over the venue's own payloads and a venue that starts
+    // with empty books, as the publisher's did.
+    let mut payloads = dz_recorder_relower::PayloadLog::new();
+    for (text, recv_ts_ns) in &recording.payloads {
+        payloads.push(text.as_bytes(), *recv_ts_ns, UPSTREAM);
+    }
+    let mut venue = FakeAdapter::new(&SYMBOLS).with_order_books(&OrderBooks::new());
+    let re_lowered = dz_recorder_relower::relower(
+        &mut venue,
+        &mut payloads,
+        capture.refdata(),
+        capture.source_id().expect("the definitions state one"),
+        &[dz_adapter_core::DEFAULT_SHARD],
+    )
+    .expect("the payloads are whole");
+    assert_eq!(re_lowered.events(), order_messages + trades);
+    assert_eq!(re_lowered.events_not_lowerable(), order_messages);
+    assert!(
+        re_lowered.refusals().is_empty(),
+        "{:?}",
+        re_lowered.refusals()
+    );
+
+    // The venue derivation, over the same payloads as an upstream recorder
+    // archived them.
+    let mut writer = dz_recorder_upstream::UpstreamSegmentWriter::open(
+        Vec::new(),
+        &[dz_recorder_upstream::UpstreamConnection::new(
+            UPSTREAM.as_str(),
+            RecvTsKind::KernelSoftware,
+        )],
+    )
+    .expect("the header is writable");
+    for (text, recv_ts_ns) in &recording.payloads {
+        writer
+            .write_message(0, *recv_ts_ns, text.as_bytes())
+            .expect("the message is writable");
+    }
+    let mut object = dz_recorder_venue::ArchivedVenueObject::open(
+        dz_recorder_venue::VenueObjectId {
+            object_key: "order-feed.dzus".to_owned(),
+            object_sha256: "0".repeat(64),
+            observation: "observation".to_owned(),
+            env: "test".to_owned(),
+            feed: MarketByOrder::NAME.to_owned(),
+            connections: vec![UPSTREAM],
+        },
+        std::io::Cursor::new(writer.finish().expect("the segment flushes")),
+    )
+    .expect("the object is readable");
+    let mut venue = FakeAdapter::new(&SYMBOLS).with_order_books(&OrderBooks::new());
+    let mut rows = dz_recorder_venue::rows::CollectingSink::new();
+    let derived = dz_recorder_venue::derive_venue_object(&mut venue, &mut object, &mut rows)
+        .expect("the object derives");
+    assert_eq!(derived.event_count, order_messages + trades);
+    assert_eq!(derived.book_top_count, 0);
+    assert!(rows.book_tops().is_empty());
+
+    // The market data derivation, over the archive.
+    let mut source = dz_recorder_replay::ArchiveSource::open(&archive.object).expect("opens");
+    let identity = common::identity();
+    let derived = dz_recorder_events::derive_events(
+        &mut source,
+        &dz_recorder_events::EventInput {
+            identity: &identity,
+            feed: MarketByOrder::NAME,
+            object_key: "object",
+            object_sha256: "sha",
+            segment_seq: 0,
+            magic: MAGIC_MBO,
+            persist_snapshot_levels: true,
+            derivation: dz_recorder_rows::Derivation::Archive,
+            observation: "observation",
+        },
+    )
+    .expect("the archive is whole");
+    let kinds: Vec<dz_recorder_rows::MessageTypeLabel> =
+        derived.event.iter().map(|row| row.message_type).collect();
+    let of = |kind| kinds.iter().filter(|k| **k == kind).count() as u64;
+    assert_eq!(of(dz_recorder_rows::MessageTypeLabel::Trade), trades);
+    assert_eq!(of(dz_recorder_rows::MessageTypeLabel::SnapshotEnd), ends);
+    assert_eq!(
+        kinds.len() as u64,
+        trades + ends,
+        "a row from bytes nothing decoded"
     );
 }
 
