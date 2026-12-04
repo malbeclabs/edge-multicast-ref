@@ -256,7 +256,8 @@ Further tests:
 Further tests:
 - `an_account_wide_record_is_never_unresolved`: with a resolver that returns `None` for every symbol, a kind 15 record decodes to `Some(Record::Intent(..))` and the resolver is never called; a kind 11 record decodes to `None`; a kind 15 record naming a symbol is `Malformed`. Mutation: resolve kind 15's symbol as the others do.
 - `an_old_reader_skips_every_intent_record` (`tests/a_version_one_reader.rs`): the frozen version-1 reader, over a payload of kinds 11 to 15 followed by a quote, skips the five and reads the quote. Mutation: write kind 15 with no symbol. The old reader reports the record truncated and loses the quote.
-- `a_present_all_zero_signer_is_malformed`, `an_entry_index_at_its_count_is_malformed`, `a_set_schedule_at_zero_is_malformed`. Mutation: accept a present zero signer as `None`.
+- `a_present_all_zero_signer_is_malformed`, `an_entry_index_at_its_count_is_malformed`. Mutation: accept a present zero signer as `None`.
+- `a_schedule_at_zero_reads_as_the_clear`: kind 15 has no set tag, and `0` clears, as on the wire, so a record whose fires-at is 0 decodes as `CancelSchedule::Clear`. A set at 0 has no encoding, since `NonZeroU64` keeps it out of the boundary. Mutation: decode a zero fires-at as a set at `NonZeroU64::MIN`.
 - `the_uds_adapter_emits_each_intent_record` (`tests/`): five records reach a collecting sink as five `Event::Intent`s equal to the written ones. Mutation: drop the `Record::Intent` branch in `on_payload`.
 - `tests/lossless_through_the_lowering.rs` gains intents: each record decoded and lowered with `lower_intent` equals the message lowered from the original event. Mutation: write `TimeInForce` codes off by one.
 
@@ -378,7 +379,7 @@ Further tests:
 - [ ] `pipeline.rs`: `packs_live` true for `OrderIntent`; `send_intent(&IntentMessage, now_mono_ns, send_ts_ns)`, one `live_mktdata` call per message type with its label.
 - [ ] `publisher.rs`: `flush_live`, `flush_expired_live` and `settle_live` include each shard's order-intent pipeline.
 
-**Test** (`tests/order_intent.rs`, `intents_pack_up_to_the_mtu_and_leave_when_the_input_drains`): one payload yields 20 `OrderNew` intents. Before `drained`, nothing has left. After it, mktdata holds 3 datagrams of 9, 9 and 2 messages, in emission order.
+**Test** (`tests/order_intent.rs`, `intents_pack_up_to_the_mtu_and_leave_when_the_input_drains`): one payload yields 20 `OrderNew` intents. Before `drained`, mktdata holds 2 datagrams of 9 messages, sent when the tenth and the nineteenth did not fit (`pipeline.rs:1330-1339`), and the last 2 wait. After it, mktdata holds 3 datagrams of 9, 9 and 2 messages, in emission order.
 
 **Mutation:** leave `OrderIntent` out of `packs_live`. 20 datagrams leave before `drained`.
 

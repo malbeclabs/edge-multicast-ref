@@ -192,7 +192,7 @@ The code does not wait on any of these. Each says what this design does meanwhil
 4. **An action whose entries span channels.** `Batch Count` is the whole action's, and an index gap with full count means a withheld entry (`order-intent/spec.md:212`), so a subscriber of one channel reads the other channel's entries as withheld. The design keeps the adapter's index and count.
 5. **A `Channel ID` other than 0.** "`0` in v1" and "a single channel (ID 0)" (`order-intent/spec.md:69`, `:93`) against a sharded deployment keyed on `(Channel ID, Instrument ID)` (`:205`). The design refuses a non-zero one.
 6. **Bits 0 to 2, 6 and 7 on the cancel types.** The rule zeroes "any flag bit that does not apply to a message type" with one example (`order-intent/spec.md:247`). Reduce-only and the trigger roles describe an order, and a cancel carries none (`:291`). The design treats them as not applying.
-7. **Bit 3 clear with an all-zero `Signer`.** "An all-zero signer is never a real account" (`order-intent/spec.md:210`). Is setting bit 3 then a MUST? The codec refuses the pairing.
+7. **Bit 3 clear with an all-zero `Signer`.** "An all-zero signer is never a real account" (`order-intent/spec.md:210`). Is setting bit 3 then a MUST? The codec refuses the pairing, and its `signer()` reads such a `Signer` as none.
 8. **`Price` for `Order Type` 0.** A zero price is stated only for a trigger-market order with no price (`order-intent/spec.md:275`). The boundary lets an unknown order type state none, published as 0.
 9. **A cancel that names no instrument.** Only `ScheduleCancel` is account-wide (`order-intent/spec.md:205`). An adapter withholds a cancel by order ID that names none.
 10. **`0xFFFFFFFF` beyond order-intent.** It is reserved there only (`order-intent/spec.md:205`). The design declines it as a derived ID on every feed, because one published set serves every feed of a shard.
@@ -278,13 +278,13 @@ Offsets from `spec.md:259-280`, `:286-300`, `:306-320`, `:326-349` and `:355-369
 
 | Accessor | On | Reads |
 |---|---|---|
-| `signer() -> Option<[u8; 20]>` | all five | `None` when `Event Flags` bit 3 is set (`:210`) |
+| `signer() -> Option<[u8; 20]>` | all five | `None` when `Event Flags` bit 3 is set, and when `Signer` is all zero whatever bit 3 says: an all-zero signer is never a real account (`:210`) |
 | `vault() -> Option<[u8; 20]>` | all five | `None` when bit 4 is clear (`:211`) |
 | `client_order_id() -> Option<[u8; 16]>` | `OrderNew` | `None` when bit 7 is clear (`:278`) |
 | `new_client_order_id() -> Option<[u8; 16]>` | `OrderModify` | `None` when bit 7 is clear (`:347`) |
 | `target() -> ModifyTarget` | `OrderModify` | `ClientOrderId(..)` when bit 6 is set, else `OrderId(..)` (`:342-343`) |
 | `trigger_price_raw() -> Option<i64>` | `OrderNew`, `OrderModify` | `None` unless `Order Type` is trigger-market or trigger-limit (`:276`, `:345`) |
-| `trigger_role() -> TriggerRole` | `OrderNew`, `OrderModify` | bit 1 take-profit, bit 2 stop-loss; both set reads as unspecified (`:239`) |
+| `trigger_role() -> TriggerRole` | `OrderNew`, `OrderModify` | `Unspecified` unless `Order Type` is trigger-market or trigger-limit, whatever bits 1 and 2 say. On a trigger type, bit 1 take-profit, bit 2 stop-loss; both set reads as unspecified (`:239`) |
 | `fires_at_ms() -> Option<NonZeroU64>` | `ScheduleCancel` | `None` when `Trigger Time` is 0, the clear (`:367`) |
 
 The two reader types are plain enums, since every case is a reading and none is a byte a decoder must keep: `TriggerRole { Unspecified, TakeProfit, StopLoss }` and `ModifyTarget { OrderId(u64), ClientOrderId([u8; 16]) }`.
