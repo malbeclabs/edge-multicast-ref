@@ -490,6 +490,9 @@ pub fn carried(event: &Event<'_>) -> Result<InstrumentRef, ParseError> {
         Event::Intent(_) => Err(ParseError::schema(
             "an order intent is pushed owned, with `push_intent`",
         )),
+        Event::PerpStats { .. } => Err(ParseError::schema(
+            "the threaded model carries no perp-stats: a polled feed is read inline",
+        )),
     }
 }
 
