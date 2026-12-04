@@ -962,4 +962,4 @@ Further tests: one per remaining scenario. The batch scenario's mutation is a fa
 
 ### Review fixes
 
-- [ ] A scenario with an `InstrumentReset` during a paced snapshot is judged clean, because the runtime finishes the snapshot before the reset (Part 3, Decision 10's table).
+- [x] A scenario with an `InstrumentReset` during a paced snapshot is judged clean, because the runtime finishes the snapshot before the reset (Part 3, Decision 10's table).
