@@ -200,6 +200,20 @@ pub enum StartupError {
     )]
     ZeroSnapshotBudget,
 
+    /// An `order-intent` block on a `Channel ID` other than 0.
+    ///
+    /// The order-intent specification uses one channel, ID 0, in this version,
+    /// and tells a subscriber that the channel component of an instrument's
+    /// key is constant. A non-zero ID is something such a subscriber may not
+    /// handle. A process with several shards of the feed gives each its own
+    /// `Source ID`, each on `Channel ID` 0 with ports of its own.
+    #[error(
+        "the `[[feed]]` block for `order-intent` on shard `{shard}` states \
+         `channel_id = {channel_id}`. This version of the order-intent \
+         specification uses one channel, ID 0: state `channel_id = 0`."
+    )]
+    OrderIntentChannelNotZero { shard: String, channel_id: u8 },
+
     /// Two enabled feeds stating different values for a key the publisher holds
     /// once.
     ///

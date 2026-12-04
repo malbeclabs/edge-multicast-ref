@@ -493,6 +493,133 @@ fn an_order_intent_block_resolves_with_two_ports_and_refuses_every_snapshot_key(
     );
 }
 
+/// An order-intent block off `Channel ID` 0 is refused, naming the shard and
+/// the ID. On 0 it resolves, and a top-of-book block on 1 beside it still
+/// does: the rule is order-intent's alone.
+///
+/// **The revert:** check `channel_id` against 0 for every specification. The
+/// top-of-book block on 1 is refused.
+#[test]
+fn an_order_intent_block_off_channel_zero_is_refused_by_name() {
+    let resolve = |blocks: String| {
+        Document::parse(&Doc::valid().feed(blocks).render())
+            .expect("parses")
+            .resolve()
+    };
+    let off_zero = Doc::order_intent_block().replace(
+        &format!("channel_id = {}", harness::INTENT_CHANNEL_ID),
+        "channel_id = 1",
+    );
+    let error = resolve(off_zero).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            StartupError::OrderIntentChannelNotZero { shard, channel_id: 1 } if shard == "default"
+        ),
+        "{error}"
+    );
+    let message = error.to_string();
+    for named in [
+        "order-intent",
+        "default",
+        "channel_id = 1",
+        "channel_id = 0",
+    ] {
+        assert!(message.contains(named), "{message}");
+    }
+
+    let top_of_book_on_one = Doc::valid()
+        .feed
+        .replace(&format!("channel_id = {CHANNEL_ID}"), "channel_id = 1");
+    let config = resolve(format!(
+        "{top_of_book_on_one}\n{}",
+        Doc::order_intent_block()
+    ))
+    .expect("order-intent on 0 beside top-of-book on 1");
+    let channels: Vec<(FeedSpec, u8)> = config
+        .feeds
+        .iter()
+        .map(|feed| (feed.spec, feed.channel_id))
+        .collect();
+    assert_eq!(
+        channels,
+        [(FeedSpec::TopOfBook, 1), (FeedSpec::OrderIntent, 0)]
+    );
+}
+
+/// Two shards each carrying order-intent on `Channel ID` 0 need two `Source
+/// ID`s: under one, the second shard's claim on the ID is refused; under two,
+/// with ports of their own, they resolve. So a process with one `Source ID`
+/// carries order-intent on one shard.
+///
+/// The refusal is `DuplicateChannelId`, rule 1 of `check_channel_claim`, and
+/// not rule 2's `ChannelIdOnTwoShards`: the two claims are one specification
+/// under one `Source ID`, and rule 1 is checked first. Both name the two
+/// shards.
+///
+/// **The revert:** drop the `source_id` comparison from `check_channel_claim`.
+/// The second document is refused too.
+#[test]
+fn two_shards_carry_order_intent_only_under_two_source_ids() {
+    let block = |shard: &str, source_id: u16, mktdata: u16, refdata: u16| {
+        format!(
+            "[[feed]]\n\
+             spec = \"order-intent\"\n\
+             enabled = true\n\
+             shard = \"{shard}\"\n\
+             channel_id = 0\n\
+             source_id = {source_id}\n\
+             multicast_group = \"{GROUP}\"\n\
+             mktdata_port = {mktdata}\n\
+             refdata_port = {refdata}\n"
+        )
+    };
+    let resolve = |blocks: String| {
+        Document::parse(&Doc::valid().feed(blocks).render())
+            .expect("parses")
+            .resolve()
+    };
+
+    let one_source_id = format!(
+        "{}\n{}",
+        block(harness::SHARD_A, SOURCE_ID, 30051, 30052),
+        block(harness::SHARD_B, SOURCE_ID, 30061, 30062)
+    );
+    let error = resolve(one_source_id).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            StartupError::DuplicateChannelId {
+                channel_id: 0,
+                source_id: SOURCE_ID,
+                first_shard,
+                second_shard,
+                ..
+            } if first_shard == harness::SHARD_A && second_shard == harness::SHARD_B
+        ),
+        "{error}"
+    );
+
+    let two_source_ids = format!(
+        "{}\n{}",
+        block(harness::SHARD_A, harness::ENGINE_A_SOURCE_ID, 30051, 30052),
+        block(harness::SHARD_B, harness::ENGINE_B_SOURCE_ID, 30061, 30062)
+    );
+    let config = resolve(two_source_ids).expect("two engines, each on Channel ID 0");
+    let claims: Vec<(&str, u16, u8)> = config
+        .feeds
+        .iter()
+        .map(|feed| (feed.shard.as_str(), feed.source_id.get(), feed.channel_id))
+        .collect();
+    assert_eq!(
+        claims,
+        [
+            (harness::SHARD_A, harness::ENGINE_A_SOURCE_ID, 0),
+            (harness::SHARD_B, harness::ENGINE_B_SOURCE_ID, 0),
+        ]
+    );
+}
+
 /// Order-intent is not a depth feed: one shard with top-of-book,
 /// market-by-order and order-intent resolves, and the one-depth-feed rule does
 /// not count it.
