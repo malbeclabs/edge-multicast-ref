@@ -302,6 +302,122 @@ fn a_depth_feed_resolves_with_the_three_port_roles_it_operates() {
     );
 }
 
+/// A market-by-order block resolves with its three ports and its cycle, and
+/// the snapshot port rules apply to it as they do to market-by-price.
+///
+/// **The revert:** `has_snapshot_port` false for `MarketByOrder`. The first
+/// document is refused as `SnapshotPortNotCarried`.
+#[test]
+fn a_market_by_order_block_resolves_with_three_ports_and_is_refused_without_its_snapshot_port() {
+    let resolve = |block: String| {
+        Document::parse(&Doc::valid().feed(block).render())
+            .expect("parses")
+            .resolve()
+    };
+
+    let config = resolve(Doc::order_feed_block()).expect("three ports and a cycle");
+    let feed = &config.feeds[0];
+    assert_eq!(feed.spec, FeedSpec::MarketByOrder);
+    assert_eq!(feed.spec.as_str(), "market-by-order");
+    assert_eq!(feed.snapshot_port, Some(harness::DEPTH_SNAPSHOT_PORT));
+    assert_eq!(feed.snapshot_cycle, Some(Duration::from_secs(15)));
+    assert_eq!(
+        config.port_roles(),
+        [PortRole::Mktdata, PortRole::Refdata, PortRole::Snapshot]
+    );
+
+    let without_snapshot_port = Doc::order_feed_block()
+        .lines()
+        .filter(|line| !line.starts_with("snapshot_port") && !line.starts_with("snapshot_cycle"))
+        .fold(String::new(), |mut text, line| {
+            text.push_str(line);
+            text.push('\n');
+            text
+        });
+    let error = resolve(without_snapshot_port).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            StartupError::SnapshotPortRequired {
+                spec: "market-by-order"
+            }
+        ),
+        "{error}"
+    );
+
+    let colliding = Doc::order_feed_block().replace(
+        &format!("snapshot_port = {}", harness::DEPTH_SNAPSHOT_PORT),
+        &format!("snapshot_port = {}", harness::DEPTH_MKTDATA_PORT),
+    );
+    let error = resolve(colliding).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            StartupError::PortsCollide {
+                left: "mktdata_port",
+                right: "snapshot_port",
+                ..
+            }
+        ),
+        "{error}"
+    );
+}
+
+/// A shard carries at most one depth feed, and the refusal names the shard
+/// and both specifications. Top-of-book beside market-by-order resolves.
+///
+/// **The revert:** count only market-by-price blocks per shard. The first
+/// document resolves.
+#[test]
+fn a_shard_naming_both_depth_feeds_is_refused_by_name() {
+    // The order block on ports and a `Channel ID` of its own, so nothing but
+    // the shard rule is in its way.
+    let order_block = Doc::order_feed_block()
+        .replace(
+            &format!("channel_id = {DEPTH_CHANNEL_ID}"),
+            "channel_id = 7",
+        )
+        .replace(
+            &format!("mktdata_port = {}", harness::DEPTH_MKTDATA_PORT),
+            "mktdata_port = 30041",
+        )
+        .replace(
+            &format!("refdata_port = {}", harness::DEPTH_REFDATA_PORT),
+            "refdata_port = 30042",
+        )
+        .replace(
+            &format!("snapshot_port = {}", harness::DEPTH_SNAPSHOT_PORT),
+            "snapshot_port = 30043",
+        );
+    let resolve = |blocks: String| {
+        Document::parse(&Doc::valid().feed(blocks).render())
+            .expect("parses")
+            .resolve()
+    };
+
+    let error = resolve(format!("{}\n{order_block}", Doc::depth_feed_block())).unwrap_err();
+    let message = error.to_string();
+    assert!(
+        matches!(
+            &error,
+            StartupError::TwoDepthFeedsOnOneShard {
+                shard,
+                first: "market-by-price",
+                second: "market-by-order",
+            } if shard == "default"
+        ),
+        "{error}"
+    );
+    for named in ["default", "market-by-price", "market-by-order"] {
+        assert!(message.contains(named), "{message}");
+    }
+
+    let config = resolve(format!("{}\n{order_block}", Doc::valid().feed))
+        .expect("top-of-book and one depth feed on one shard");
+    let specs: Vec<FeedSpec> = config.feeds.iter().map(|feed| feed.spec).collect();
+    assert_eq!(specs, [FeedSpec::TopOfBook, FeedSpec::MarketByOrder]);
+}
+
 #[test]
 fn a_depth_feed_with_no_snapshot_port_is_refused() {
     // Refused rather than run without one. A subscriber that lost a datagram
@@ -588,22 +704,22 @@ fn two_feeds_naming_different_source_ids_are_refused() {
 
 #[test]
 fn a_feed_specification_this_build_has_no_codec_for_names_the_ones_it_has() {
-    // Market-by-order is the live example: `dz-edge-mbo` does not exist, so the
-    // boundary has no event variants for it and this crate has nothing to
-    // compose. Named rather than defaulted, and the message lists both
-    // specifications that do resolve.
+    // A token no codec crate spells. Named rather than defaulted, and the
+    // message lists every specification that does resolve. Market-by-order
+    // was this test's example until it became a feed this build composes.
     let error = Document::parse(
         &Doc::valid()
-            .edit_feed("spec = \"top-of-book\"", "spec = \"market-by-order\"")
+            .edit_feed("spec = \"top-of-book\"", "spec = \"market-by-quote\"")
             .render(),
     )
     .expect("the document parses")
     .resolve()
-    .expect_err("this build has no market-by-order codec");
+    .expect_err("this build has no such codec");
     let message = error.to_string();
-    assert!(message.contains("market-by-order"), "{message}");
+    assert!(message.contains("market-by-quote"), "{message}");
     assert!(message.contains("top-of-book"), "{message}");
     assert!(message.contains("market-by-price"), "{message}");
+    assert!(message.contains("market-by-order"), "{message}");
     assert!(matches!(error, StartupError::UnsupportedFeedSpec { .. }));
 }
 
@@ -1842,10 +1958,9 @@ fn a_fan_out_socket_is_named_by_the_shard_as_well_as_the_feed_and_the_role() {
         "/run/a-publisher/fan-out.top-of-book.mktdata"
     );
 
-    // Every socket two shards of both feeds open, distinct: two shards, two
-    // specifications, three port roles between them. A name missing the shard
-    // collapses these in half, which is the pair of channel instances writing
-    // to one socket.
+    // Every socket three shards of every specification open, distinct. A
+    // name missing the shard collapses them to a third, which is channel
+    // instances of one feed on different shards writing to one socket.
     let shards = [alpha, beta, ShardName::default_shard()];
     let mut sockets: Vec<String> = shards
         .iter()
@@ -1860,8 +1975,8 @@ fn a_fan_out_socket_is_named_by_the_shard_as_well_as_the_feed_and_the_role() {
         .collect();
     let opened = sockets.len();
     assert_eq!(
-        opened, 15,
-        "three shards of both feeds open five sockets each"
+        opened, 24,
+        "three shards of the three feeds open eight sockets each"
     );
     sockets.sort();
     sockets.dedup();

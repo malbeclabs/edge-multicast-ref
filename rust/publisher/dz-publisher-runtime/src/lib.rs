@@ -153,6 +153,7 @@
 
 pub mod clock;
 pub mod config;
+pub mod depth;
 mod duration;
 pub mod error;
 pub mod guard;
@@ -211,12 +212,13 @@ pub use config::{
     MetricsSection, Refdata, RefdataSection, ReplayConfig, SelectionSection, ShardName, Source,
     SourceRole, SourceSection, TeeConfig,
 };
+pub use depth::DepthPipeline;
 pub use error::{AdapterInitError, StartupError};
 pub use guard::{ConsistencyGuard, Exit, IdleGuard, Inconsistency, Upstream};
 pub use observer::MetricsObserver;
 pub use pipeline::{DroppedSink, FeedPipeline, Port, Ports, RouteSink};
 pub use publisher::{
-    Feeds, Publisher, Refusals, ShardFeeds, SnapshotError, SnapshotRefusals, Teardown,
+    Captured, Feeds, Publisher, Refusals, ShardFeeds, SnapshotError, SnapshotRefusals, Teardown,
     TeardownStep, LISTING_POLL, MAX_LIVE_HOLD,
 };
 pub use replay::ReplayInput;

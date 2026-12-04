@@ -29,6 +29,7 @@ use dz_adapter_core::{
     ParseError, Payload, PriceBound, Scalar, SettleType,
 };
 use dz_edge_core::{Datagram, PortRole, ResetCount};
+use dz_edge_mbo::{MarketByOrder, MAGIC_MBO};
 use dz_edge_mbp::{MarketByPrice, MAGIC_MBP};
 use dz_edge_tob::{TopOfBook, MAGIC_TOB};
 use dz_publisher_egress::{DatagramSink, EgressEndpoint, FailureScope, SinkError, Tee};
@@ -38,8 +39,8 @@ use dz_publisher_refdata::{
     CycleSchedule, MemoryStore, Registry, RegistryConfig, SelectionPolicy, ShardConfig,
 };
 use dz_publisher_runtime::{
-    EmittedFeed, Feed, FeedPipeline, FeedSpec, Feeds, ManualClock, Port, Ports, Publisher,
-    ShardFeeds, ShardName,
+    DepthPipeline, EmittedFeed, Feed, FeedPipeline, FeedSpec, Feeds, ManualClock, Port, Ports,
+    Publisher, ShardFeeds, ShardName,
 };
 
 /// The documentation-range source address every endpoint here sends from.
@@ -65,6 +66,9 @@ pub const TOB_ERA: u8 = 2;
 /// keyed per feed, so a newly enabled feed must not inherit one from a feed that
 /// has published for months — and two feeds in one process must not share one.
 pub const MBP_ERA: u8 = 5;
+/// The market-by-order feed's era, distinct from the other two so a header
+/// read off the wrong feed's datagram fails.
+pub const MBO_ERA: u8 = 6;
 /// In the assigned production range, which is what `SourceId` admits.
 pub const SOURCE_ID: u16 = 41;
 
@@ -256,6 +260,23 @@ impl Recorder {
         self.messages().into_iter().map(|(id, _)| id).collect()
     }
 
+    /// The type ids of each datagram's messages, one list per datagram, so a
+    /// test can say which messages shared a datagram.
+    #[must_use]
+    pub fn datagram_type_ids(&self) -> Vec<Vec<u8>> {
+        self.datagrams
+            .borrow()
+            .iter()
+            .map(|datagram| {
+                Datagram::decode(datagram, self.magic)
+                    .expect("composed")
+                    .messages()
+                    .map(|message| message.type_id)
+                    .collect()
+            })
+            .collect()
+    }
+
     /// The `(sequence_number, reset_count)` of each datagram, in order.
     #[must_use]
     pub fn headers(&self) -> Vec<(u64, u8)> {
@@ -378,6 +399,9 @@ pub struct Harness {
     /// The market-by-price feed's recorders on the first shard, when this
     /// publisher emits it.
     pub mbp: Option<FeedRecorders>,
+    /// The market-by-order feed's recorders on the first shard, when this
+    /// publisher emits it.
+    pub mbo: Option<FeedRecorders>,
     /// Every shard's recorders, in the order the send paths are indexed.
     ///
     /// What a test asserting *and no other shard's* reads: an emptiness across
@@ -391,6 +415,7 @@ pub struct Harness {
 pub struct ShardRecorders {
     pub tob: Option<FeedRecorders>,
     pub mbp: Option<FeedRecorders>,
+    pub mbo: Option<FeedRecorders>,
 }
 
 /// What one feed's port roles recorded, and the switches that break them.
@@ -419,6 +444,14 @@ pub struct FeedRecorders {
     pub refdata_reference_refusal: Rc<Cell<bool>>,
     /// The same, on the snapshot role. Depth feeds only.
     pub snapshot_reference_refusal: Option<Rc<Cell<bool>>>,
+    /// Breaks the snapshot role's transmitter non-transiently. With its
+    /// reference path broken too, the fan-out has no live member left and
+    /// the next snapshot datagram is refused. Depth feeds only.
+    pub snapshot_refusal: Option<Rc<Cell<bool>>>,
+    /// Makes the snapshot role's transmitter find its send buffer full.
+    /// Absorbed by the fan-out with the route up: the datagram did not leave.
+    /// Depth feeds only.
+    pub snapshot_would_block: Option<Rc<Cell<bool>>>,
 }
 
 impl Harness {
@@ -426,16 +459,14 @@ impl Harness {
     ///
     /// # Panics
     ///
-    /// When it emits both, because then "the feed" is ambiguous and the test
-    /// means one of `tob` or `mbp`.
+    /// When it emits two, because then "the feed" is ambiguous and the test
+    /// means one of `tob`, `mbp` or `mbo`.
     #[must_use]
     pub fn only(&self) -> &FeedRecorders {
-        match (self.tob.as_ref(), self.mbp.as_ref()) {
-            (Some(one), None) | (None, Some(one)) => one,
-            (Some(_), Some(_)) => {
-                panic!("this publisher emits both feeds; name `tob` or `mbp`")
-            }
-            (None, None) => panic!("this publisher emits no feed"),
+        match (self.tob.as_ref(), self.mbp.as_ref(), self.mbo.as_ref()) {
+            (Some(one), None, None) | (None, Some(one), None) | (None, None, Some(one)) => one,
+            (None, None, None) => panic!("this publisher emits no feed"),
+            _ => panic!("this publisher emits two feeds; name `tob`, `mbp` or `mbo`"),
         }
     }
 
@@ -525,6 +556,52 @@ pub fn depth_feed_with_rotation(cycle: Duration) -> Feed {
         snapshot_cycle: Some(cycle),
         ..depth_feed()
     }
+}
+
+/// The market-by-order `[[feed]]`, on the depth block's `Channel ID` and
+/// ports: a shard carries one depth feed, so the two never meet in one
+/// harness.
+#[must_use]
+pub fn order_feed() -> Feed {
+    Feed {
+        spec: FeedSpec::MarketByOrder,
+        ..depth_feed()
+    }
+}
+
+/// The market-by-order `[[feed]]` with a snapshot rotation configured.
+#[must_use]
+pub fn order_feed_with_rotation(cycle: Duration) -> Feed {
+    Feed {
+        snapshot_cycle: Some(cycle),
+        ..order_feed()
+    }
+}
+
+/// Top-of-book and market-by-order from one adapter on one shard.
+#[must_use]
+pub fn harness_with_orders() -> Harness {
+    harness_inner(&[feed(), order_feed()], false)
+}
+
+/// Two shards: top-of-book and market-by-price on the first, top-of-book
+/// and market-by-order on the second.
+///
+/// No document resolves this, because every shard carries the same
+/// specifications. It is stated as structs because what it is for is the
+/// channel-wide rules, which hold whichever depth feed a shard carries.
+#[must_use]
+pub fn harness_mixed_depth() -> Harness {
+    let mut feeds = two_shard_feeds();
+    feeds[3].spec = FeedSpec::MarketByOrder;
+    harness_inner(&feeds, false)
+}
+
+/// A publisher composed from the stated blocks, as a document would state
+/// them: shards in first-appearance order, one depth feed per shard.
+#[must_use]
+pub fn harness_of(feeds: &[Feed]) -> Harness {
+    harness_inner(feeds, false)
 }
 
 /// A publisher emitting the stated feed and nothing else.
@@ -625,7 +702,7 @@ pub fn harness_two_shards_with_rotation(cycle: Duration) -> Harness {
                 snapshot_cycle: Some(cycle),
                 ..feed
             },
-            FeedSpec::TopOfBook => feed,
+            FeedSpec::TopOfBook | FeedSpec::MarketByOrder => feed,
         })
         .collect();
     harness_inner(&configured, false)
@@ -756,6 +833,12 @@ pub fn ports(feed: &Feed, metrics: &Arc<PublisherMetrics>, magic: u16) -> (Ports
     let snapshot_reference_refusal = snapshot
         .as_ref()
         .map(|(_, _, (_, refusal))| Rc::clone(refusal));
+    let snapshot_refusal = snapshot
+        .as_ref()
+        .map(|(_, (_, refusal, _, _), _)| Rc::clone(refusal));
+    let snapshot_would_block = snapshot
+        .as_ref()
+        .map(|(_, (_, _, _, would_block), _)| Rc::clone(would_block));
 
     (
         Ports {
@@ -774,6 +857,8 @@ pub fn ports(feed: &Feed, metrics: &Arc<PublisherMetrics>, magic: u16) -> (Ports
             reference_refusal,
             refdata_reference_refusal,
             snapshot_reference_refusal,
+            snapshot_refusal,
+            snapshot_would_block,
         },
     )
 }
@@ -858,6 +943,7 @@ fn harness_inner(configured: &[Feed], break_writes: bool) -> Harness {
     for shard in &shards {
         let mut top_of_book = None;
         let mut market_by_price = None;
+        let mut market_by_order = None;
         for feed in configured.iter().filter(|feed| &feed.shard == shard) {
             match feed.spec {
                 FeedSpec::TopOfBook => {
@@ -868,15 +954,28 @@ fn harness_inner(configured: &[Feed], break_writes: bool) -> Harness {
                         feed, &metrics, MBP_ERA, MAGIC_MBP,
                     ));
                 }
+                FeedSpec::MarketByOrder => {
+                    market_by_order = Some(pipeline::<MarketByOrder>(
+                        feed, &metrics, MBO_ERA, MAGIC_MBO,
+                    ));
+                }
             }
         }
         let (top_of_book, tob) = split(top_of_book);
         let (market_by_price, mbp) = split(market_by_price);
+        let (market_by_order, mbo) = split(market_by_order);
+        // One depth feed per shard, as the load refuses otherwise.
+        let depth = match (market_by_price, market_by_order) {
+            (Some(pipeline), None) => Some(DepthPipeline::MarketByPrice(pipeline)),
+            (None, Some(pipeline)) => Some(DepthPipeline::MarketByOrder(pipeline)),
+            (None, None) => None,
+            (Some(_), Some(_)) => panic!("a shard carries at most one depth feed"),
+        };
         feeds.push(
-            ShardFeeds::new(top_of_book, market_by_price)
+            ShardFeeds::new(top_of_book, depth)
                 .expect("a shard in the list has at least one block"),
         );
-        recorded.push(ShardRecorders { tob, mbp });
+        recorded.push(ShardRecorders { tob, mbp, mbo });
     }
 
     let store = MemoryStore::new();
@@ -925,9 +1024,9 @@ fn harness_inner(configured: &[Feed], break_writes: bool) -> Harness {
         identity.idle_guard,
     );
 
-    let (tob, mbp) = {
+    let (tob, mbp, mbo) = {
         let first = recorded.first().expect("at least one shard");
-        (first.tob.clone(), first.mbp.clone())
+        (first.tob.clone(), first.mbp.clone(), first.mbo.clone())
     };
     Harness {
         publisher,
@@ -935,6 +1034,7 @@ fn harness_inner(configured: &[Feed], break_writes: bool) -> Harness {
         metrics,
         tob,
         mbp,
+        mbo,
         shards: recorded,
     }
 }
@@ -992,6 +1092,10 @@ pub struct FakeAdapter {
     /// snapshot. `Complete` by default because the fake writes its whole book;
     /// `with_depth_bound` states a bound instead.
     depth: dz_adapter_core::DepthBound,
+    /// The resting orders this adapter writes when the runtime pulls an order
+    /// snapshot, as `(order_id, side, px, qty)`. `None` refuses as a book that
+    /// has not bootstrapped; `Some` of nothing is an empty book.
+    orders: Option<Vec<(u64, dz_adapter_core::Side, String, String)>>,
 }
 
 impl FakeAdapter {
@@ -1005,6 +1109,7 @@ impl FakeAdapter {
             withdrawing: Vec::new(),
             book: Vec::new(),
             depth: dz_adapter_core::DepthBound::Complete,
+            orders: None,
         }
     }
 
@@ -1035,6 +1140,21 @@ impl FakeAdapter {
             .iter()
             .map(|(side, px, qty)| (*side, (*px).to_owned(), (*qty).to_owned()))
             .collect();
+        self
+    }
+
+    /// Give this adapter resting orders, so the runtime has an order book to
+    /// pull.
+    #[must_use]
+    pub fn with_orders(mut self, orders: &[(u64, dz_adapter_core::Side, &str, &str)]) -> Self {
+        self.orders = Some(
+            orders
+                .iter()
+                .map(|(order_id, side, px, qty)| {
+                    (*order_id, *side, (*px).to_owned(), (*qty).to_owned())
+                })
+                .collect(),
+        );
         self
     }
 
@@ -1116,6 +1236,29 @@ impl Adapter for FakeAdapter {
             out.level(*side, Scalar::text(px), Scalar::text(qty), None);
         }
         Ok(self.depth)
+    }
+
+    fn snapshot_orders(
+        &self,
+        _instrument: InstrumentRef,
+        out: &mut dyn dz_adapter_core::OrderSnapshotSink,
+    ) -> Result<(), dz_adapter_core::AdapterError> {
+        let Some(orders) = &self.orders else {
+            return Err(dz_adapter_core::AdapterError::NotReady {
+                detail: "the order book has not bootstrapped",
+            });
+        };
+        for (order_id, side, px, qty) in orders {
+            out.order(dz_adapter_core::RestingOrder {
+                order_id: *order_id,
+                side: *side,
+                px: Scalar::text(px),
+                qty: Scalar::text(qty),
+                flags: dz_adapter_core::OrderFlags::NONE,
+                enter_ts_ns: 0,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -1249,6 +1392,25 @@ impl Doc {
         )
     }
 
+    /// A market-by-order block on the depth block's ports, with a snapshot
+    /// cycle: the three ports and the cycle are the depth feed's, and no key
+    /// is new.
+    #[must_use]
+    pub fn order_feed_block() -> String {
+        format!(
+            "[[feed]]\n\
+             spec = \"market-by-order\"\n\
+             enabled = true\n\
+             channel_id = {DEPTH_CHANNEL_ID}\n\
+             source_id = {SOURCE_ID}\n\
+             multicast_group = \"{GROUP}\"\n\
+             mktdata_port = {DEPTH_MKTDATA_PORT}\n\
+             refdata_port = {DEPTH_REFDATA_PORT}\n\
+             snapshot_port = {DEPTH_SNAPSHOT_PORT}\n\
+             snapshot_cycle = \"15s\"\n"
+        )
+    }
+
     #[must_use]
     pub fn render(&self) -> String {
         [
@@ -1326,6 +1488,60 @@ pub fn trade(instrument: InstrumentRef, source_ts_ns: u64) -> dz_adapter_core::E
         cumulative_volume: None,
         flags: TradeFlags::NONE,
         liquidation: None,
+    }
+}
+
+/// An order resting on the bid at `"100.25"` for `"2.500"`, which scale to
+/// `10_025` and `2_500` at the harness instrument's exponents.
+#[must_use]
+pub fn order_add(
+    instrument: InstrumentRef,
+    order_id: u64,
+    source_ts_ns: u64,
+) -> dz_adapter_core::Event<'static> {
+    dz_adapter_core::Event::OrderAdd {
+        instrument,
+        source_ts_ns,
+        order_id,
+        side: dz_adapter_core::Side::Bid,
+        px: Scalar::text("100.25"),
+        qty: Scalar::text("2.500"),
+        flags: dz_adapter_core::OrderFlags::NONE,
+    }
+}
+
+/// The venue cancelled an order at its owner's request.
+#[must_use]
+pub fn order_cancel(
+    instrument: InstrumentRef,
+    order_id: u64,
+    source_ts_ns: u64,
+) -> dz_adapter_core::Event<'static> {
+    dz_adapter_core::Event::OrderCancel {
+        instrument,
+        source_ts_ns,
+        order_id,
+        reason: dz_adapter_core::CancelReason::UserCancel,
+    }
+}
+
+/// A sell aggressor took `"0.500"` of an order at `"100.25"`, in trade
+/// `987_654`, the id [`trade`] states.
+#[must_use]
+pub fn order_execute(
+    instrument: InstrumentRef,
+    order_id: u64,
+    source_ts_ns: u64,
+) -> dz_adapter_core::Event<'static> {
+    dz_adapter_core::Event::OrderExecute {
+        instrument,
+        source_ts_ns,
+        order_id,
+        px: Scalar::text("100.25"),
+        qty: Scalar::text("0.500"),
+        aggressor: dz_adapter_core::Aggressor::Sell,
+        trade_id: Some(987_654),
+        flags: dz_adapter_core::ExecFlags::NONE,
     }
 }
 

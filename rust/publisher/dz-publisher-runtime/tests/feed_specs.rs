@@ -6,6 +6,7 @@
 //! added to without the others.
 
 use dz_edge_core::{AppMessage, EndOfSession, Feed as WireFeed, Heartbeat, PortRole};
+use dz_edge_mbo::{MarketByOrder, OrderAdd, OrderCancel, OrderExecute, SnapshotOrder};
 use dz_edge_mbp::{
     BookClear, LevelUpdate, MarketByPrice, SnapshotBegin, SnapshotEnd, SnapshotLevel,
 };
@@ -23,6 +24,10 @@ fn every_token_is_the_codec_crates_own_feed_name() {
     assert_eq!(
         FeedSpec::MarketByPrice.as_str(),
         <MarketByPrice as WireFeed>::NAME
+    );
+    assert_eq!(
+        FeedSpec::MarketByOrder.as_str(),
+        <MarketByOrder as WireFeed>::NAME
     );
 }
 
@@ -51,6 +56,16 @@ fn the_supported_list_is_the_specification_set() {
     // format string. This is what keeps it from drifting from `ALL`.
     let built: Vec<&str> = FeedSpec::ALL.iter().map(|spec| spec.as_str()).collect();
     assert_eq!(FeedSpec::SUPPORTED, built.join(", "));
+    // And the set is the three this build composes, so a specification
+    // dropped from both lists at once is caught too.
+    assert_eq!(
+        FeedSpec::ALL,
+        [
+            FeedSpec::TopOfBook,
+            FeedSpec::MarketByPrice,
+            FeedSpec::MarketByOrder
+        ]
+    );
 }
 
 #[test]
@@ -64,7 +79,9 @@ fn every_feed_takes_the_settle_type_rule_the_dated_future_refusal_applies() {
     // compile here until someone says which rule it takes.
     for spec in FeedSpec::ALL {
         let requires_settle_type = match spec {
-            FeedSpec::TopOfBook | FeedSpec::MarketByPrice => true,
+            // Market-by-order carries the same definitions on the same
+            // refdata port as the other two.
+            FeedSpec::TopOfBook | FeedSpec::MarketByPrice | FeedSpec::MarketByOrder => true,
         };
         assert!(
             requires_settle_type,
@@ -93,6 +110,14 @@ fn the_type_level_specification_agrees_with_the_value() {
     assert_eq!(
         <MarketByPrice as EmittedFeed>::SPEC.as_str(),
         <MarketByPrice as WireFeed>::NAME
+    );
+    assert_eq!(
+        <MarketByOrder as EmittedFeed>::SPEC,
+        FeedSpec::MarketByOrder
+    );
+    assert_eq!(
+        <MarketByOrder as EmittedFeed>::SPEC.as_str(),
+        <MarketByOrder as WireFeed>::NAME
     );
 }
 
@@ -138,6 +163,21 @@ fn each_specifications_port_roles_are_the_union_its_message_types_declare() {
         SnapshotEnd::PORT_ROLES,
     ]);
     assert_eq!(FeedSpec::MarketByPrice.port_roles(), market_by_price);
+
+    let market_by_order = union(&[
+        Heartbeat::PORT_ROLES,
+        EndOfSession::PORT_ROLES,
+        Trade::PORT_ROLES,
+        OrderAdd::PORT_ROLES,
+        OrderCancel::PORT_ROLES,
+        OrderExecute::PORT_ROLES,
+        InstrumentDefinition::PORT_ROLES,
+        ManifestSummary::PORT_ROLES,
+        dz_edge_mbo::SnapshotBegin::PORT_ROLES,
+        SnapshotOrder::PORT_ROLES,
+        dz_edge_mbo::SnapshotEnd::PORT_ROLES,
+    ]);
+    assert_eq!(FeedSpec::MarketByOrder.port_roles(), market_by_order);
 }
 
 #[test]

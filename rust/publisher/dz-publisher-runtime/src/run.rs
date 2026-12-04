@@ -56,6 +56,7 @@ use dz_adapter_core::{
     VenueTimestampKind,
 };
 use dz_edge_core::{PortRole, MAX_DATAGRAM_SIZE};
+use dz_edge_mbo::MarketByOrder;
 use dz_edge_mbp::MarketByPrice;
 use dz_edge_tob::TopOfBook;
 use dz_ingress_core::Input;
@@ -69,6 +70,7 @@ use dz_publisher_refdata::{
 
 use crate::clock::{Clock, SystemClock};
 use crate::config::{Config, Feed, FeedSpec, ShardName, Source, SourceRole};
+use crate::depth::DepthPipeline;
 use crate::error::StartupError;
 use crate::guard::Exit;
 use crate::observer::MetricsObserver;
@@ -1094,8 +1096,22 @@ pub fn compose_feeds(
     let mut composed = Feeds::default();
     for shard in shards {
         let mut top_of_book = None;
-        let mut market_by_price = None;
+        let mut depth: Option<DepthPipeline> = None;
         for feed in feeds.iter().filter(|feed| feed.shard == *shard) {
+            // A second depth block is refused before its ports open and its era
+            // begins, so the refusal leaves nothing half-composed behind. No
+            // resolved document reaches this, for the reason `ShardWithNoFeed`
+            // is returned rather than asserted: an invariant no document can
+            // violate is one a later refactor can.
+            if feed.spec.has_snapshot_port() {
+                if let Some(first) = &depth {
+                    return Err(StartupError::TwoDepthFeedsOnOneShard {
+                        shard: shard.as_str().to_owned(),
+                        first: first.spec().as_str(),
+                        second: feed.spec.as_str(),
+                    });
+                }
+            }
             let opened = ports.open(feed)?;
             // The match is total over a set that is not `#[non_exhaustive]`, so
             // a feed specification added to `FeedSpec` breaks the build here -
@@ -1111,16 +1127,24 @@ pub fn compose_feeds(
                     ));
                 }
                 FeedSpec::MarketByPrice => {
-                    market_by_price = Some(FeedPipeline::new(
+                    depth = Some(DepthPipeline::MarketByPrice(FeedPipeline::new(
                         feed,
                         Arc::clone(metrics),
                         eras.begin_era::<MarketByPrice>(feed.shard.era_shard())?,
                         opened,
-                    ));
+                    )));
+                }
+                FeedSpec::MarketByOrder => {
+                    depth = Some(DepthPipeline::MarketByOrder(FeedPipeline::new(
+                        feed,
+                        Arc::clone(metrics),
+                        eras.begin_era::<MarketByOrder>(feed.shard.era_shard())?,
+                        opened,
+                    )));
                 }
             }
         }
-        let Some(shard_feeds) = ShardFeeds::new(top_of_book, market_by_price) else {
+        let Some(shard_feeds) = ShardFeeds::new(top_of_book, depth) else {
             // Refused rather than skipped, because skipping would shift every
             // later shard's index one off the registry's and publish a shard's
             // instruments under another channel instance's sequence series.
@@ -1386,6 +1410,13 @@ fn report<S: StateStore, K: Clock + Clone>(
         eprintln!(
             "dz-publisher-runtime: {} events had no feed to carry them",
             publisher.unroutable()
+        );
+    }
+    if publisher.held_for_recovery() > 0 {
+        eprintln!(
+            "dz-publisher-runtime: {} order events were dropped while their instrument waited for \
+             its recovery snapshot; each recovery carried the book they left",
+            publisher.held_for_recovery()
         );
     }
     if observer.adapter_errors() > 0 {
@@ -1701,29 +1732,27 @@ impl Ticker {
                     // that payload.
                     sink.close_scope();
                 }
-                // The recovery snapshots an `InstrumentReset` obliged. Drained
+                // The recovery snapshots an `InstrumentReset` obliged. Served
                 // here rather than inside the adapter's own callback because
                 // capturing a book is a walk of it, and because a snapshot has
                 // to be captured *after* the reset that announced it — a
                 // subscriber discards any snapshot for the instrument with an
-                // older anchor.
+                // older anchor. Whatever `tick.snapshots` says: a recovery is
+                // owed, not paced.
                 //
-                // A capture that refuses is not retried: the reset already
-                // reached the wire, so the instrument is waiting, and the next
-                // consistency check will announce it again with a fresh anchor.
-                // Retrying here would hold a tick open on a book that is not
-                // ready.
+                // Each is captured and sent whole. A market-by-price capture
+                // that refuses is not retried: the next consistency check will
+                // announce the instrument again with a fresh anchor. A
+                // market-by-order one is retried next tick at the same anchor,
+                // because its instrument stays held until it succeeds.
                 //
                 // Every refusal is counted before it is printed, and printed on
                 // the decade schedule `worth_a_line` states — including
                 // `NotReady`, which is filtered here as it is below because a
                 // book that has not bootstrapped is the expected refusal and the
                 // count is where it is recorded.
-                for (instrument, anchor) in publisher.owed_snapshots() {
-                    if let Err(error) = publisher.snapshot_anchored_at(&**held, instrument, anchor)
-                    {
-                        report_snapshot_refusal("a recovery", &error, &publisher);
-                    }
+                for error in publisher.recover_owed(&**held) {
+                    report_snapshot_refusal("a recovery", &error, &publisher);
                 }
                 // The periodic rotation, which is what a subscriber joining
                 // mid-session bootstraps from. One instrument per tick, so this
@@ -2995,6 +3024,59 @@ mod tests {
         sink.book_lost(Desync::UpstreamGap);
 
         assert_eq!(calls.0, ["book_lost UpstreamGap"]);
+    }
+
+    /// A boundary an adapter states from `on_payload` reaches the publisher
+    /// through the driver's `SharedSink`, and from there the wire.
+    ///
+    /// **The revert:** an empty `SharedSink::batch_boundary`. The depth feed
+    /// holds no `0x13`.
+    #[test]
+    fn the_shared_sink_forwards_a_batch_boundary() {
+        let crate::harness::Harness { publisher, mbo, .. } =
+            crate::harness::harness(crate::harness::order_feed());
+        let publisher = RefCell::new(publisher);
+
+        SharedSink(&publisher).batch_boundary(Some(7), 3);
+
+        let mktdata = mbo.expect("a market-by-order feed").mktdata;
+        assert_eq!(mktdata.type_ids(), [0x13]);
+    }
+
+    /// A lost book stated through the driver's `SharedSink` ends the process
+    /// at the next tick through the consistency guard, and the teardown sends
+    /// `EndOfSession` on every channel of every shard, whichever depth feed it
+    /// carries: the loss is channel-wide, and the restart is one era for the
+    /// whole process.
+    ///
+    /// **The revert:** count `book_lost` as unroutable. The tick returns
+    /// `None`.
+    #[test]
+    fn a_lost_book_ends_the_process_through_the_consistency_guard() {
+        let crate::harness::Harness {
+            publisher, shards, ..
+        } = crate::harness::harness_mixed_depth();
+        let publisher = RefCell::new(publisher);
+
+        SharedSink(&publisher).book_lost(Desync::UpstreamGap);
+        let exit = publisher.borrow_mut().tick();
+
+        let exit = exit.expect("the guard ends the process");
+        assert_eq!(
+            exit,
+            Exit::ConsistencyGuard(crate::Inconsistency::BookLost {
+                reason: Desync::UpstreamGap
+            })
+        );
+        publisher.borrow_mut().shut_down(exit);
+        let mut channels = 0;
+        for shard in &shards {
+            for feed in [&shard.tob, &shard.mbp, &shard.mbo].into_iter().flatten() {
+                assert_eq!(feed.mktdata.type_ids().last(), Some(&0x06));
+                channels += 1;
+            }
+        }
+        assert_eq!(channels, 4, "two shards of two feeds each");
     }
 
     /// A block closed by its grace states its boundary from the hook, so the
