@@ -79,6 +79,12 @@ impl Side {
             Self::UNKNOWN
         }
     }
+
+    /// Whatever byte arrived, for a decoder. Crate-private, so only a decode
+    /// can build a value the table does not assign.
+    pub(crate) const fn from_wire(byte: u8) -> Self {
+        Self(byte)
+    }
 }
 
 /// `OrderNew` and `OrderModify` `Order Type`. [`Self::UNKNOWN`] is the absent
@@ -149,6 +155,12 @@ impl OrderType {
     pub const fn is_trigger(self) -> bool {
         matches!(self.0, 2 | 3)
     }
+
+    /// Whatever byte arrived, for a decoder. Crate-private, so only a decode
+    /// can build a value the table does not assign.
+    pub(crate) const fn from_wire(byte: u8) -> Self {
+        Self(byte)
+    }
 }
 
 /// `OrderNew` and `OrderModify` `TIF`, the time in force. [`Self::UNKNOWN`] is
@@ -203,6 +215,12 @@ impl TimeInForce {
             Self::UNKNOWN
         }
     }
+
+    /// Whatever byte arrived, for a decoder. Crate-private, so only a decode
+    /// can build a value the table does not assign.
+    pub(crate) const fn from_wire(byte: u8) -> Self {
+        Self(byte)
+    }
 }
 
 /// `OrderNew` and `OrderModify` `Grouping`: how a take-profit or stop-loss
@@ -253,6 +271,12 @@ impl Grouping {
         } else {
             Self::NA
         }
+    }
+
+    /// Whatever byte arrived, for a decoder. Crate-private, so only a decode
+    /// can build a value the table does not assign.
+    pub(crate) const fn from_wire(byte: u8) -> Self {
+        Self(byte)
     }
 }
 
@@ -323,6 +347,13 @@ impl EventFlags {
     pub const fn get(self) -> u8 {
         self.0
     }
+
+    /// Whatever byte arrived, for a decoder. Crate-private like the others',
+    /// though every byte is a set of named bits: which of them a message may
+    /// carry is that message's `defect` to judge.
+    pub(crate) const fn from_wire(byte: u8) -> Self {
+        Self(byte)
+    }
 }
 
 impl BitOr for EventFlags {
@@ -330,5 +361,40 @@ impl BitOr for EventFlags {
 
     fn bitor(self, other: Self) -> Self {
         self.union(other)
+    }
+}
+
+/// How a subscriber reads `Event Flags` bits 1 and 2 of an `OrderNew` or an
+/// `OrderModify`: the trigger's take-profit or stop-loss role.
+///
+/// A reading, not a wire value, so a plain `enum`: every case is something a
+/// receiver concludes, and none is a byte a decoder must keep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TriggerRole {
+    /// Neither role: both bits clear, both set (which a receiver must treat as
+    /// neither), or an order that is not a trigger order, on which the bits
+    /// mean nothing.
+    Unspecified,
+    /// Bit 1 alone, on a trigger order.
+    TakeProfit,
+    /// Bit 2 alone, on a trigger order.
+    StopLoss,
+}
+
+impl TriggerRole {
+    /// The receiver's rule for bits 1 and 2: meaningful only on a trigger
+    /// order type, and both set reads as neither.
+    pub(crate) const fn read(flags: EventFlags, order_type: OrderType) -> Self {
+        if !order_type.is_trigger() {
+            return Self::Unspecified;
+        }
+        match (
+            flags.contains(EventFlags::TRIGGER_IS_TP),
+            flags.contains(EventFlags::TRIGGER_IS_SL),
+        ) {
+            (true, false) => Self::TakeProfit,
+            (false, true) => Self::StopLoss,
+            _ => Self::Unspecified,
+        }
     }
 }
