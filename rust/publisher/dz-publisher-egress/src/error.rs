@@ -211,10 +211,11 @@ impl EgressError {
                 EncodeError::WrongPortRole { .. } => EgressErrorReason::WrongPortRole,
                 // Another feed's layout under a Type ID this feed shares is a
                 // message this feed does not carry, and the operator's fix is
-                // the same: compose with this feed's type.
-                EncodeError::NotCarriedByFeed { .. } | EncodeError::NotCarriedAtSize { .. } => {
-                    EgressErrorReason::NotCarriedByFeed
-                }
+                // the same: compose with this feed's type. So is another
+                // feed's payload under a Type ID and size this feed shares.
+                EncodeError::NotCarriedByFeed { .. }
+                | EncodeError::NotCarriedAtSize { .. }
+                | EncodeError::AnotherFeedsPayload { .. } => EgressErrorReason::NotCarriedByFeed,
                 EncodeError::MalformedMessage { .. } => EgressErrorReason::MalformedMessage,
             },
             Self::NotRegistered { .. } => EgressErrorReason::NotRegistered,
@@ -237,6 +238,19 @@ mod tests {
             type_id: 0x20,
             size: 40,
             carried: 36,
+        });
+        assert_eq!(refused.reason(), EgressErrorReason::NotCarriedByFeed);
+    }
+
+    #[test]
+    fn another_feeds_payload_counts_as_not_carried_by_feed() {
+        // No new label value, for the same reason: another feed's payload under
+        // a Type ID and size this feed shares is a message this feed does not
+        // carry, and the operator's fix is the same.
+        let refused = EgressError::from(EncodeError::AnotherFeedsPayload {
+            feed: "order-intent",
+            type_id: 0x30,
+            owner: 0x4450,
         });
         assert_eq!(refused.reason(), EgressErrorReason::NotCarriedByFeed);
     }
