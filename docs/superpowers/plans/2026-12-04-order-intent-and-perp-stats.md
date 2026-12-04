@@ -595,8 +595,8 @@ Further tests:
 
 ### 1. The crate and its feed
 
-- [ ] `rust/codec/dz-edge-perp-stats/Cargo.toml`: dependency `dz-edge-core`; dev-dependencies `dz-edge-refdata`, `dz-edge-tob`, `dz-edge-order-intent`, `serde_json`. Added to `rust/Cargo.toml` members after `dz-edge-order-intent`.
-- [ ] `src/lib.rs`: `#![forbid(unsafe_code)]`, the crate doc (one message, the fixed exponents, `0x30` and the magic), `MAGIC_PERP_STATS`, `RATE_EXPONENT`, `NOTIONAL_EXPONENT`, `PerpStatsFeed` with `CARRIES` and `SIZES`, and the private read helpers after `dz-edge-mbo/src/lib.rs:57-105`.
+- [x] `rust/codec/dz-edge-perp-stats/Cargo.toml`: dependency `dz-edge-core`; dev-dependencies `dz-edge-refdata`, `dz-edge-tob`, `dz-edge-order-intent`, `serde_json`. Added to `rust/Cargo.toml` members after `dz-edge-order-intent`.
+- [x] `src/lib.rs`: `#![forbid(unsafe_code)]`, the crate doc (one message, the fixed exponents, `0x30` and the magic), `MAGIC_PERP_STATS`, `RATE_EXPONENT`, `NOTIONAL_EXPONENT`, `PerpStatsFeed` with `CARRIES` and `SIZES`, and the private read helpers after `dz-edge-mbo/src/lib.rs:57-105`.
 
 **Test** (`tests/wire_layout.rs`, `the_feeds_tables_are_the_specifications`): `MAGIC_PERP_STATS == 0x4450`, `NAME == "perp-stats"`, `RATE_EXPONENT == -12`, `NOTIONAL_EXPONENT == -2`, and `CARRIES` and `SIZES` equal lists transcribed by hand from `perp-stats/spec.md:72-78`. The keys of `SIZES` equal `CARRIES`.
 
@@ -608,8 +608,8 @@ Further: `the_feed_carries_none_of_the_reserved_type_ids`: `0x03`, `0x04`, `0x05
 
 ### 2. The message
 
-- [ ] `src/perp_stats.rs`: `PerpStats` with the fields and offsets of Part 3, Decision 2; `AppMessage` with `0x30`, 124, `[Mktdata]`, `FEED_MAGIC = Some(MAGIC_PERP_STATS)`, empty `stamp_channel_id`; `encode_into` writing byte 11 as 0; `decode` refusing framing only; `UNAVAILABLE` and `unavailable(..)`.
-- [ ] Each field's doc states its scale and that `0` is unavailable (`perp-stats/spec.md:133`).
+- [x] `src/perp_stats.rs`: `PerpStats` with the fields and offsets of Part 3, Decision 2; `AppMessage` with `0x30`, 124, `[Mktdata]`, `FEED_MAGIC = Some(MAGIC_PERP_STATS)`, empty `stamp_channel_id`; `encode_into` writing byte 11 as 0; `decode` refusing framing only; `UNAVAILABLE` and `unavailable(..)`.
+- [x] Each field's doc states its scale and that `0` is unavailable (`perp-stats/spec.md:133`).
 
 **Test** (`tests/wire_layout.rs`, `perp_stats_puts_every_field_where_the_spec_says`): a message with a distinct value in every field, negative `funding_raw` and `premium_raw`, encoded into a `0xFF` buffer. Assert 0 Type `0x30`, 1 Length 124, then each field at its offset and width from `perp-stats/spec.md:135-155`, naming the spec's offset, and byte 11 equal to 0.
 
@@ -627,7 +627,7 @@ Further tests:
 
 ### 3. Datagrams of this feed, and `0x30`
 
-- [ ] `tests/datagram.rs`, after `dz-edge-mbo/tests/datagram.rs`.
+- [x] `tests/datagram.rs`, after `dz-edge-mbo/tests/datagram.rs`.
 
 **Test** (`an_order_new_is_refused_by_a_perp_stats_datagram_and_a_perp_stats_by_an_order_intent_one`): a `DatagramBuilder<PerpStatsFeed>` on mktdata refuses order-intent's `OrderNew` with `AnotherFeedsPayload { type_id: 0x30, owner: 0x494F, .. }` and is left empty. A `DatagramBuilder<OrderIntent>` refuses a `PerpStats` with `owner: 0x4450`. Each pushes its own message.
 
@@ -644,11 +644,11 @@ Further tests:
 
 ### 4. Golden vectors
 
-- [ ] `tests/generate_golden.rs`, `#[ignore]`d: writes `perp-stats-v3.bin` and `perp-stats-unavailable-v3.bin` field by field from `perp-stats/spec.md:135-155`, with its own little-endian writer. It never calls `encode_into`.
-- [ ] Canonical values: Part 3, "Golden vectors".
-- [ ] `testdata/golden/manifest.json`: two entries with `feed: "perp-stats"`, `flags_on_wire` 0, `spec_revision` naming edge-feed-spec `79b2ed8`, perp-stats `3.1.0`, and a `note` saying they are transcribed and that `mark_price_raw` and `mid_price_raw` join `liquidation-v3.bin` and `quote-v3.bin`.
-- [ ] `tests/golden.rs`, on the shape of `dz-edge-mbo/tests/golden.rs`: the encoder reproduces each file; the decoder reads each back; each is 124 bytes; `manifest_states` both ways.
-- [ ] `go/marketbyprice-parser/golden_test.go`: both files in `goldenVectorsReadElsewhere` (`:656-663`), each naming `rust/codec/dz-edge-perp-stats/tests/golden.rs` and that no Go parser decodes perp-stats; the count at `:651`.
+- [x] `tests/generate_golden.rs`, `#[ignore]`d: writes `perp-stats-v3.bin` and `perp-stats-unavailable-v3.bin` field by field from `perp-stats/spec.md:135-155`, with its own little-endian writer. It never calls `encode_into`.
+- [x] Canonical values: Part 3, "Golden vectors".
+- [x] `testdata/golden/manifest.json`: two entries with `feed: "perp-stats"`, `flags_on_wire` 0, `spec_revision` naming edge-feed-spec `79b2ed8`, perp-stats `3.1.0`, and a `note` saying they are transcribed and that `mark_price_raw` and `mid_price_raw` join `liquidation-v3.bin` and `quote-v3.bin`.
+- [x] `tests/golden.rs`, on the shape of `dz-edge-mbo/tests/golden.rs`: the encoder reproduces each file; the decoder reads each back; each is 124 bytes; `manifest_states` both ways.
+- [x] `go/marketbyprice-parser/golden_test.go`: both files in `goldenVectorsReadElsewhere` (`:656-663`), each naming `rust/codec/dz-edge-perp-stats/tests/golden.rs` and that no Go parser decodes perp-stats; the count at `:651`.
 
 **Test** (`tests/golden.rs`, `the_encoder_reproduces_every_golden_vector`): `PerpStats` built from the manifest's values encodes, inside a mktdata datagram, to each file's bytes.
 
@@ -663,8 +663,8 @@ Further tests:
 
 ### 5. Docs
 
-- [ ] `rust/codec/dz-edge-perp-stats/README.md`, new.
-- [ ] `rust/codec/README.md`, `README.md:41-46`, `RELEASING.md:60`, `testdata/golden/README.md`, as Part 3's "Docs to update" lists for the codec.
+- [x] `rust/codec/dz-edge-perp-stats/README.md`, new.
+- [x] `rust/codec/README.md`, `README.md:41-46`, `RELEASING.md:60`, `testdata/golden/README.md`, as Part 3's "Docs to update" lists for the codec.
 
 ## Pull request 6: the perp-stats event and its lowering (#271)
 
