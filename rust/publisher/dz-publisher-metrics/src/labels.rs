@@ -517,13 +517,26 @@ pub enum EgressMessageType {
     /// `0x08`, the annotation of a forced `Trade`, sent in that trade's
     /// datagram.
     Liquidation,
+    /// `0x10`, market-by-order: an order entered the book.
+    OrderAdd,
+    /// `0x11`, market-by-order: an order left the book without a further
+    /// execution.
+    OrderCancel,
+    /// `0x12`, market-by-order: a resting order was hit.
+    OrderExecute,
+    /// `0x13`, the end of one upstream batch, on a depth feed's mktdata port.
+    BatchBoundary,
     InstrumentDefinition,
     ManifestSummary,
     StrikeInterval,
     LevelUpdate,
     BookClear,
+    /// Shared by both depth feeds. Each has its own `SnapshotBegin` layout,
+    /// and the `feed` label on the per-channel series tells them apart.
     SnapshotBegin,
     SnapshotLevel,
+    /// `0x21`, market-by-order: one resting order of a snapshot.
+    SnapshotOrder,
     SnapshotEnd,
     InstrumentReset,
 }
@@ -531,12 +544,16 @@ pub enum EgressMessageType {
 impl EgressMessageType {
     /// Every variant, in no particular order. Used to pre-create every
     /// child series of this closed-label family at construction.
-    pub(crate) const ALL: [Self; 14] = [
+    pub(crate) const ALL: [Self; 19] = [
         Self::Heartbeat,
         Self::EndOfSession,
         Self::Quote,
         Self::Trade,
         Self::Liquidation,
+        Self::OrderAdd,
+        Self::OrderCancel,
+        Self::OrderExecute,
+        Self::BatchBoundary,
         Self::InstrumentDefinition,
         Self::ManifestSummary,
         Self::StrikeInterval,
@@ -544,6 +561,7 @@ impl EgressMessageType {
         Self::BookClear,
         Self::SnapshotBegin,
         Self::SnapshotLevel,
+        Self::SnapshotOrder,
         Self::SnapshotEnd,
         Self::InstrumentReset,
     ];
@@ -556,6 +574,10 @@ impl EgressMessageType {
             Self::Quote => "quote",
             Self::Trade => "trade",
             Self::Liquidation => "liquidation",
+            Self::OrderAdd => "order_add",
+            Self::OrderCancel => "order_cancel",
+            Self::OrderExecute => "order_execute",
+            Self::BatchBoundary => "batch_boundary",
             Self::InstrumentDefinition => "instrument_definition",
             Self::ManifestSummary => "manifest_summary",
             Self::StrikeInterval => "strike_interval",
@@ -563,6 +585,7 @@ impl EgressMessageType {
             Self::BookClear => "book_clear",
             Self::SnapshotBegin => "snapshot_begin",
             Self::SnapshotLevel => "snapshot_level",
+            Self::SnapshotOrder => "snapshot_order",
             Self::SnapshotEnd => "snapshot_end",
             Self::InstrumentReset => "instrument_reset",
         }
@@ -573,8 +596,8 @@ impl EgressMessageType {
     /// This is a second copy of what `AppMessage::PORT_ROLES` declares in
     /// the codec crates, kept because a metric label is not a wire concern
     /// and this crate does not otherwise depend on the message types. The
-    /// copy is held to the original by `port_roles_match_the_codec` in
-    /// `tests/enum_tokens.rs`, which fails if the two disagree or if a
+    /// copy is held to the original by `port_roles_match_the_codec` in this
+    /// module's tests, which fails if the two disagree or if a
     /// message type is added to the codec without an entry here.
     ///
     /// It keeps pre-creation honest: a `quote` on the refdata port is not
@@ -586,6 +609,10 @@ impl EgressMessageType {
             | Self::Quote
             | Self::Trade
             | Self::Liquidation
+            | Self::OrderAdd
+            | Self::OrderCancel
+            | Self::OrderExecute
+            | Self::BatchBoundary
             | Self::LevelUpdate
             | Self::BookClear
             | Self::InstrumentReset => &[PortRole::Mktdata],
@@ -595,7 +622,9 @@ impl EgressMessageType {
             // The snapshot port carries one book state cut across datagrams,
             // and nothing else does. A snapshot message on the market-data
             // port is a series that can never be written to.
-            Self::SnapshotBegin | Self::SnapshotLevel | Self::SnapshotEnd => &[PortRole::Snapshot],
+            Self::SnapshotBegin | Self::SnapshotLevel | Self::SnapshotOrder | Self::SnapshotEnd => {
+                &[PortRole::Snapshot]
+            }
         }
     }
 
@@ -655,7 +684,8 @@ mod tests {
     /// type is added to the codec without an entry here.
     #[test]
     fn port_roles_match_the_codec() {
-        use dz_edge_core::{AppMessage, EndOfSession, Heartbeat};
+        use dz_edge_core::{AppMessage, BatchBoundary, EndOfSession, Heartbeat};
+        use dz_edge_mbo::{OrderAdd, OrderCancel, OrderExecute, SnapshotOrder};
         use dz_edge_mbp::{
             BookClear, InstrumentReset, LevelUpdate, SnapshotBegin, SnapshotEnd, SnapshotLevel,
         };
@@ -676,6 +706,10 @@ mod tests {
         check::<Quote>(EgressMessageType::Quote);
         check::<Trade>(EgressMessageType::Trade);
         check::<Liquidation>(EgressMessageType::Liquidation);
+        check::<OrderAdd>(EgressMessageType::OrderAdd);
+        check::<OrderCancel>(EgressMessageType::OrderCancel);
+        check::<OrderExecute>(EgressMessageType::OrderExecute);
+        check::<BatchBoundary>(EgressMessageType::BatchBoundary);
         check::<InstrumentDefinition>(EgressMessageType::InstrumentDefinition);
         check::<ManifestSummary>(EgressMessageType::ManifestSummary);
         check::<StrikeInterval>(EgressMessageType::StrikeInterval);
@@ -683,14 +717,23 @@ mod tests {
         check::<BookClear>(EgressMessageType::BookClear);
         check::<SnapshotBegin>(EgressMessageType::SnapshotBegin);
         check::<SnapshotLevel>(EgressMessageType::SnapshotLevel);
+        check::<SnapshotOrder>(EgressMessageType::SnapshotOrder);
         check::<SnapshotEnd>(EgressMessageType::SnapshotEnd);
         check::<InstrumentReset>(EgressMessageType::InstrumentReset);
+
+        // The shared labels name a message type, not a feed's layout of it:
+        // market-by-order's 36-byte `SnapshotBegin` and its re-exported
+        // `SnapshotEnd` and `InstrumentReset` count under the same values as
+        // market-by-price's, and must leave on the same port.
+        check::<dz_edge_mbo::SnapshotBegin>(EgressMessageType::SnapshotBegin);
+        check::<dz_edge_mbo::SnapshotEnd>(EgressMessageType::SnapshotEnd);
+        check::<dz_edge_mbo::InstrumentReset>(EgressMessageType::InstrumentReset);
 
         // Every variant is covered above. A message type added to the codec
         // with no entry here would be pre-created nowhere, silently.
         assert_eq!(
             EgressMessageType::ALL.len(),
-            14,
+            19,
             "a new message type needs a port-role entry and a line in this test"
         );
     }
