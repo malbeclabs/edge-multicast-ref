@@ -953,6 +953,34 @@ fn split<F: EmittedFeed>(
 }
 
 fn harness_inner(configured: &[Feed], break_writes: bool, restarts: u8) -> Harness {
+    harness_selecting(
+        configured,
+        break_writes,
+        restarts,
+        SelectionPolicy::new(8, 16, 8).expect("a coherent policy"),
+    )
+}
+
+/// A publisher composed from the stated blocks that may publish up to
+/// `max_published` instruments, for a test that needs a published set larger
+/// than the harness's usual sixteen.
+#[must_use]
+pub fn harness_publishing(feeds: &[Feed], max_published: usize) -> Harness {
+    harness_selecting(
+        feeds,
+        false,
+        0,
+        SelectionPolicy::new(max_published, max_published, max_published - 1)
+            .expect("a coherent policy"),
+    )
+}
+
+fn harness_selecting(
+    configured: &[Feed],
+    break_writes: bool,
+    restarts: u8,
+    selection: SelectionPolicy,
+) -> Harness {
     let clock = ManualClock::at_unix_ns(1_700_000_000_000_000_000);
     let identity = configured.first().expect("at least one feed");
 
@@ -1094,7 +1122,7 @@ fn harness_inner(configured: &[Feed], break_writes: bool, restarts: u8) -> Harne
                     }
                 })
                 .collect(),
-            selection: SelectionPolicy::new(8, 16, 8).expect("a coherent policy"),
+            selection,
             schedule: CycleSchedule::new(identity.definition_cycle, 1232, 1),
             forget_delisted_after: None,
             id_allocation: dz_publisher_refdata::IdAllocation::Sequential,
