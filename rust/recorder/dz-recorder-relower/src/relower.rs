@@ -672,10 +672,12 @@ impl EventSink for Collector<'_> {
                 Ok(clear) => self.keep(MessageBody::Clear(clear)),
                 Err(error) => self.refuse("BookClear", instrument, error),
             },
-            // `Event` is `#[non_exhaustive]`: the market-by-order variants land
-            // with their codec crate. Counted, so that a window of events this
-            // build cannot lower is visible rather than reported as a publisher
-            // inventing every message it sent.
+            // The order events, and any variant added to the boundary later.
+            // Re-lowering an order event is a follow-up: the wire walk decodes
+            // no order message, so there would be nothing recorded to compare
+            // it with. Counted, so that a window of events this build cannot
+            // lower is visible rather than reported as a publisher inventing
+            // every message it sent.
             _ => self.out.events_not_lowerable += 1,
         }
         self.event_index += 1;

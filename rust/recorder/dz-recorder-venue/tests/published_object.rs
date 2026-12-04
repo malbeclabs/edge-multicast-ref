@@ -34,8 +34,17 @@ const LINES: &[&str] = &[
 /// Writes the segment, publishes it under `compression`, and hands back the
 /// identity the manifest states along with the bytes that landed.
 fn published(dir: &std::path::Path, compression: Compression) -> (VenueObjectId, Vec<u8>) {
+    published_lines(dir, compression, LINES)
+}
+
+/// [`published`], over the caller's own lines.
+fn published_lines(
+    dir: &std::path::Path,
+    compression: Compression,
+    lines: &[&str],
+) -> (VenueObjectId, Vec<u8>) {
     let segment = dir.join("segment.dzus");
-    std::fs::write(&segment, object_bytes(BASE, LINES)).expect("the segment is written");
+    std::fs::write(&segment, object_bytes(BASE, lines)).expect("the segment is written");
 
     let landed = publish(
         &segment,
@@ -54,7 +63,7 @@ fn published(dir: &std::path::Path, compression: Compression) -> (VenueObjectId,
             segment_seq: 4,
             start_ns: BASE,
             end_ns: BASE + 1_000_000,
-            message_count: LINES.len() as u64,
+            message_count: lines.len() as u64,
             object_key: String::new(),
             sha256: String::new(),
             byte_count: 0,
@@ -144,4 +153,35 @@ fn the_key_decides_whether_the_object_is_decoded() {
         Some(other) => panic!("a name that lied about compression: {other:?}"),
         None => panic!("a zstd frame was read as an upstream object"),
     }
+}
+
+/// **An order event moves no top-of-book row.**
+///
+/// The derivation folds quotes, levels and clears into a level map, and counts
+/// an order event as an event without folding it. A venue that emits both
+/// grains states each change twice, once as levels and once as orders, so
+/// folding the orders too would apply one change twice. Here the add is at a
+/// better bid than the quote, so a fold would write a second row at it.
+#[test]
+fn an_order_event_moves_no_top_of_book_row() {
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let (id, bytes) = published_lines(
+        dir.path(),
+        Compression::None,
+        &["chan=113 pubseq=990001 seq=5001 sid=7 quote AAA 100.50 3 100.60 4;orderadd AAA bid 100.55 2"],
+    );
+
+    let mut object =
+        ArchivedVenueObject::open_published(id, &bytes[..]).expect("the published object opens");
+    let mut sink = CollectingSink::new();
+    let mut adapter = FixtureAdapter::new(vec![Listing::new("AAA", -2, 0)]);
+    let derived =
+        derive_venue_object(&mut adapter, &mut object, &mut sink).expect("the object derives");
+
+    assert_eq!(
+        derived.event_count, 2,
+        "the quote and the add, both counted"
+    );
+    assert_eq!(derived.book_top_count, 1, "only the quote moved the top");
+    assert_eq!(sink.book_tops()[0].bid_px_raw, Some(10_050));
 }
