@@ -1416,10 +1416,34 @@ async fn tick_loop<S: StateStore, K: Clock + Clone>(
     let mut ticker = Ticker::new();
     loop {
         clock.sleep(TICK).await;
-        if let Some(exit) = ticker.tick(publisher, adapter) {
+        let now_ns = publisher.borrow().unix_ns();
+        if let Some(exit) = ticker.tick(
+            publisher,
+            adapter,
+            Tick {
+                now_ns: Some(now_ns),
+            },
+        ) {
             return exit;
         }
     }
+}
+
+/// What one tick body is handed: everything a caller decides about the tick,
+/// so that [`Ticker::tick`] is the one way into the body.
+///
+/// The fields are public so a caller states every one of them where it builds
+/// the tick, and a test states them too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tick {
+    /// The time to hand [`Adapter::on_tick`]: the wall clock in nanoseconds
+    /// since the Unix epoch, the timeline a payload's receive stamp is on.
+    /// [`Ticker::tick`] makes it non-decreasing before the hook sees it.
+    ///
+    /// `None` runs the body without calling the hook, for a tick whose time
+    /// the adapter must not see: an offline run's tick taken from the host
+    /// clock, which would make the run's output depend on how fast it ran.
+    pub now_ns: Option<u64>,
 }
 
 /// One tick body, and what it remembers between ticks.
@@ -1464,12 +1488,17 @@ impl Ticker {
         }
     }
 
-    /// Poll listings, call the adapter's time hook, serve what is owed, and
-    /// tick once. `Some` when a guard fired.
+    /// Poll listings, call the adapter's time hook when `tick` carries a time,
+    /// serve what is owed, and tick once. `Some` when a guard fired.
+    ///
+    /// The only way into the tick body. The hook is handed the larger of
+    /// `tick.now_ns` and the last time it was handed: that clamp lives here and
+    /// nowhere else, so no caller can hand the adapter a time that goes back.
     pub fn tick<S: StateStore, K: Clock + Clone>(
         &mut self,
         publisher: &RefCell<Publisher<S, K>>,
         adapter: &Arc<Mutex<Box<dyn Adapter>>>,
+        tick: Tick,
     ) -> Option<Exit> {
         let Self {
             named_dropped,
@@ -1523,16 +1552,19 @@ impl Ticker {
                 // snapshot on this tick, captured after its reset. What it
                 // packs leaves in `publisher.tick()` below.
                 //
-                // The wall clock, the timeline a payload's receive stamp is
-                // on, made non-decreasing: see `last_tick_ns`.
-                let now_ns = publisher.unix_ns().max(*last_tick_ns);
-                *last_tick_ns = now_ns;
-                let mut sink = TickSink::new(&mut *publisher);
-                held.on_tick(now_ns, &mut sink);
-                // A scope the adapter opened to attribute a held event ends
-                // with the hook, so nothing after it is measured from that
-                // payload.
-                sink.close_scope();
+                // The caller's time, made non-decreasing: see `last_tick_ns`.
+                // A tick with no time runs the rest of the body and leaves
+                // the hook, and the time it last saw, alone.
+                if let Some(now_ns) = tick.now_ns {
+                    let now_ns = now_ns.max(*last_tick_ns);
+                    *last_tick_ns = now_ns;
+                    let mut sink = TickSink::new(&mut *publisher);
+                    held.on_tick(now_ns, &mut sink);
+                    // A scope the adapter opened to attribute a held event
+                    // ends with the hook, so nothing after it is measured from
+                    // that payload.
+                    sink.close_scope();
+                }
                 // The recovery snapshots an `InstrumentReset` obliged. Drained
                 // here rather than inside the adapter's own callback because
                 // capturing a book is a walk of it, and because a snapshot has
