@@ -19,14 +19,21 @@
 //!
 //! # The routing, and why `Trade` is lowered once
 //!
-//! | Event | Top-of-book feed | Market-by-price feed |
-//! |---|---|---|
-//! | `Quote` | `0x03` on mktdata | — |
-//! | `Trade` | `0x04` on mktdata | `0x04` on mktdata |
-//! | `Trade` with a liquidation | `0x04` and `0x08`, in one mktdata datagram | the same |
-//! | `Level` | — | `0x40` on mktdata |
-//! | `Clear` | — | `0x41` on mktdata |
-//! | a pulled snapshot | — | `0x20`/`0x42`/`0x22` on snapshot |
+//! A shard carries top-of-book and at most one depth feed, market-by-price or
+//! market-by-order.
+//!
+//! | Event | Top-of-book feed | Market-by-price feed | Market-by-order feed |
+//! |---|---|---|---|
+//! | `Quote` | `0x03` on mktdata | — | — |
+//! | `Trade` | `0x04` on mktdata | `0x04` on mktdata | `0x04` on mktdata |
+//! | `Trade` with a liquidation | `0x04` and `0x08`, in one mktdata datagram | the same | the same |
+//! | `Level` | — | `0x40` on mktdata | — |
+//! | `Clear` | — | `0x41` on mktdata | — |
+//! | `OrderAdd`, `OrderCancel`, `OrderExecute` | — | — | `0x10`, `0x11`, `0x12` on mktdata |
+//! | `batch_boundary` | — | `0x13` on mktdata, every shard | the same |
+//! | `desynchronised` | — | `0x14` on mktdata | `0x14`, and the instrument is held |
+//! | `book_lost` | the process exits | the process exits | the process exits |
+//! | a pulled snapshot | — | `0x20`/`0x42`/`0x22` on snapshot | `0x20`/`0x21`/`0x22` on snapshot |
 //!
 //! `Trade` is the row that needs an argument. The wire's cross-specification
 //! policy requires `0x04` to be **byte-for-byte identical** across the feeds in
@@ -40,13 +47,24 @@
 //!
 //! A liquidation follows the same rule. It is lowered once, from the lowered
 //! trade, so its `Trade ID` is the trade's by construction, and the pair goes
-//! to both send paths, which push it into one datagram. A liquidation the
+//! to both send paths, whichever the depth feed is, which push it into one
+//! datagram. A liquidation the
 //! lowering refuses is counted and the trade goes alone; a refused trade takes
 //! its liquidation with it and counts once.
 //!
 //! An event no enabled feed carries — a `Quote` on a publisher that emits only
 //! depth, or a variant a later boundary release adds — is counted and dropped
 //! **before** it is lowered. See [`Publisher::unroutable`].
+//!
+//! # The hold, the batch boundary and the lost book
+//!
+//! After a market-by-order reset, the instrument's order events are dropped
+//! until its recovery snapshot has been sent, which the wire requires; the
+//! recovery reads the adapter's book after them, so nothing is lost. See
+//! [`Publisher::recover_owed`]. The batch boundary names no shard, so it goes
+//! on every shard's depth feed. A lost book is channel-wide, and the answer is
+//! a new era, which is a restart: the next tick exits through the consistency
+//! guard.
 //!
 //! # Which shard, and where that answer comes from
 //!
