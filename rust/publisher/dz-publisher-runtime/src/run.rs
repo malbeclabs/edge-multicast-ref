@@ -52,7 +52,7 @@ use std::time::Duration;
 
 use dz_adapter_core::{
     Adapter, AdapterError, ConnectionId, DepthBound, Desync, DisconnectReason, Event, EventSink,
-    InstrumentRef, ListingSink, ParseError, Payload, SnapshotSink, UpstreamSink,
+    InstrumentRef, ListingSink, OrderSnapshotSink, ParseError, Payload, SnapshotSink, UpstreamSink,
     VenueTimestampKind,
 };
 use dz_edge_core::{PortRole, MAX_DATAGRAM_SIZE};
@@ -2081,6 +2081,18 @@ impl Adapter for SharedAdapter {
     ) -> Result<DepthBound, AdapterError> {
         self.held().snapshot(instrument, out)
     }
+
+    /// Written out for the rule, and never called: the runtime snapshots the
+    /// shared box, not this delegate. The default refuses, so a delegate that
+    /// inherited it would report every venue's order book as unimplemented
+    /// the day something did ask it.
+    fn snapshot_orders(
+        &self,
+        instrument: InstrumentRef,
+        out: &mut dyn OrderSnapshotSink,
+    ) -> Result<(), AdapterError> {
+        self.held().snapshot_orders(instrument, out)
+    }
 }
 
 /// Whether a fatal error on `connection` ends the process.
@@ -2868,6 +2880,73 @@ mod tests {
         assert_eq!(
             named.0,
             ["A-B"],
+            "the venue's adapter wrote into the sink it was handed"
+        );
+    }
+
+    /// An adapter whose book holds one resting order, written by its order
+    /// snapshot.
+    struct OneOrder;
+
+    impl Adapter for OneOrder {
+        fn message_types(&self) -> &[&'static str] {
+            &["A-B"]
+        }
+
+        fn poll_listings(&mut self, _out: &mut dyn ListingSink) {}
+
+        fn on_payload(
+            &mut self,
+            _payload: &Payload<'_>,
+            _out: &mut dyn EventSink,
+        ) -> Result<(), ParseError> {
+            Ok(())
+        }
+
+        fn snapshot_orders(
+            &self,
+            instrument: InstrumentRef,
+            out: &mut dyn OrderSnapshotSink,
+        ) -> Result<(), AdapterError> {
+            out.order(dz_adapter_core::RestingOrder {
+                order_id: u64::from(instrument.index()) + 40,
+                side: dz_adapter_core::Side::Ask,
+                px: dz_adapter_core::Scalar::fixed(101, -2),
+                qty: dz_adapter_core::Scalar::fixed(2, 0),
+                flags: dz_adapter_core::OrderFlags::NONE,
+                enter_ts_ns: 0,
+            });
+            Ok(())
+        }
+    }
+
+    /// The order IDs an order snapshot wrote.
+    #[derive(Default)]
+    struct OrderIds(Vec<u64>);
+
+    impl OrderSnapshotSink for OrderIds {
+        fn order(&mut self, order: dz_adapter_core::RestingOrder<'_>) {
+            self.0.push(order.order_id);
+        }
+    }
+
+    /// The delegate forwards the order snapshot, with its instrument and its
+    /// sink.
+    ///
+    /// The runtime snapshots the shared box and never this delegate, so
+    /// nothing else would notice one that inherited the refusing default.
+    #[test]
+    fn the_delegate_forwards_the_order_snapshot() {
+        let inner: Arc<Mutex<Box<dyn Adapter>>> = Arc::new(Mutex::new(Box::new(OneOrder)));
+        let shared = SharedAdapter::new(inner, vec!["A-B"]);
+        let mut ids = OrderIds::default();
+
+        let written = shared.snapshot_orders(InstrumentRef::from_admission(2), &mut ids);
+
+        assert_eq!(written, Ok(()));
+        assert_eq!(
+            ids.0,
+            [42],
             "the venue's adapter wrote into the sink it was handed"
         );
     }

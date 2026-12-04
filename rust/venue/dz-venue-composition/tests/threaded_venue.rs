@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use dz_adapter_core::threaded::{ClaimTable, DecodedSink, Decoder, Inline, Order, ThreadedAdapter};
 use dz_adapter_core::{
-    Adapter, ConnectionId, Event, EventSink, InstrumentRef, ListingSink, ParseError, Payload,
-    Scalar, SideUpdate,
+    Adapter, AdapterError, ConnectionId, Event, EventSink, InstrumentRef, ListingSink, OrderFlags,
+    OrderSnapshotSink, ParseError, Payload, RestingOrder, Scalar, Side, SideUpdate,
 };
 use dz_ingress_core::{BoxFuture, IngressError, Input, Received, UpstreamMessage};
 use dz_venue_composition::Venue;
@@ -197,4 +197,89 @@ fn a_threaded_venues_inline_handle_forwards_the_tick() {
     venue.adapter.on_tick(7, &mut events);
 
     assert_eq!(*seen.lock().expect("uncontended"), [7]);
+}
+
+/// A threaded adapter whose book holds two resting orders, which its order
+/// snapshot writes in the order it holds them.
+struct TwoOrders;
+
+/// The two orders [`TwoOrders`] holds.
+fn resting(order_id: u64, side: Side, px: i64) -> RestingOrder<'static> {
+    RestingOrder {
+        order_id,
+        side,
+        px: Scalar::fixed(px, -2),
+        qty: Scalar::fixed(3, 0),
+        flags: OrderFlags::NONE,
+        enter_ts_ns: 11,
+    }
+}
+
+impl ThreadedAdapter for TwoOrders {
+    fn decoder(&self, _conn: ConnectionId, _claims: ClaimTable) -> Box<dyn Decoder> {
+        Box::new(OneQuoteDecoder)
+    }
+}
+
+impl Adapter for TwoOrders {
+    fn message_types(&self) -> &[&'static str] {
+        &["quote"]
+    }
+
+    fn poll_listings(&mut self, _out: &mut dyn ListingSink) {}
+
+    fn on_payload(
+        &mut self,
+        _payload: &Payload<'_>,
+        _out: &mut dyn EventSink,
+    ) -> Result<(), ParseError> {
+        Ok(())
+    }
+
+    fn snapshot_orders(
+        &self,
+        _instrument: InstrumentRef,
+        out: &mut dyn OrderSnapshotSink,
+    ) -> Result<(), AdapterError> {
+        out.order(resting(1, Side::Bid, 100));
+        out.order(resting(2, Side::Ask, 101));
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Orders(Vec<RestingOrder<'static>>);
+
+impl OrderSnapshotSink for Orders {
+    fn order(&mut self, order: RestingOrder<'_>) {
+        // Kept past the call, so the fixture's fixed scalars are copied out.
+        let owned = |scalar| match scalar {
+            Scalar::Fixed { mantissa, exponent } => Scalar::fixed(mantissa, exponent),
+            Scalar::Text(_) => panic!("the fixture writes fixed scalars"),
+        };
+        self.0.push(RestingOrder {
+            px: owned(order.px),
+            qty: owned(order.qty),
+            ..order
+        });
+    }
+}
+
+#[test]
+fn a_threaded_venues_inline_handle_forwards_the_order_snapshot() {
+    // For a threaded venue the runtime snapshots `adapter`, so this handle is
+    // the one forward that matters. A handle that inherited the default would
+    // refuse every order snapshot the venue's book could serve.
+    let venue = Venue::threaded(Box::new(TwoOrders), vec![Box::new(Unused)]);
+    let mut orders = Orders::default();
+
+    let written = venue
+        .adapter
+        .snapshot_orders(InstrumentRef::from_admission(0), &mut orders);
+
+    assert_eq!(written, Ok(()));
+    assert_eq!(
+        orders.0,
+        [resting(1, Side::Bid, 100), resting(2, Side::Ask, 101)]
+    );
 }

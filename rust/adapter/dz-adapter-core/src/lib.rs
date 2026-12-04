@@ -146,7 +146,10 @@ pub use instrument::{
 };
 pub use payload::{ConnectionId, DisconnectReason, Payload};
 pub use scalar::Scalar;
-pub use sink::{EventSink, ListingSink, SnapshotSink, UpstreamSink, DEFAULT_SHARD};
+pub use sink::{
+    EventSink, ListingSink, OrderSnapshotSink, RestingOrder, SnapshotSink, UpstreamSink,
+    DEFAULT_SHARD,
+};
 pub use strike::{Strike, StrikeBound};
 pub use threaded::{
     Admission, Claim, ClaimTable, CounterGenerations, Decoded, DecodedSink, Decoder, Order,

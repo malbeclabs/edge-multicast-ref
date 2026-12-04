@@ -106,8 +106,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use dz_adapter_core::{
     Adapter, AdapterError, ConnectionId, DepthBound, DisconnectReason, EventSink, InstrumentRef,
-    ListingSink, ParseError, Payload, SnapshotSink, ThreadedAdapter, UpstreamSink,
-    VenueTimestampKind,
+    ListingSink, OrderSnapshotSink, ParseError, Payload, SnapshotSink, ThreadedAdapter,
+    UpstreamSink, VenueTimestampKind,
 };
 use dz_ingress_core::Input;
 use prometheus::core::Collector;
@@ -351,6 +351,17 @@ impl Adapter for ThreadedAsInline {
         out: &mut dyn SnapshotSink,
     ) -> Result<DepthBound, AdapterError> {
         self.held().snapshot(instrument, out)
+    }
+
+    /// The forward that matters for a threaded venue's order book: this handle
+    /// is what the runtime snapshots, so a default here would refuse every
+    /// order snapshot the venue could serve.
+    fn snapshot_orders(
+        &self,
+        instrument: InstrumentRef,
+        out: &mut dyn OrderSnapshotSink,
+    ) -> Result<(), AdapterError> {
+        self.held().snapshot_orders(instrument, out)
     }
 }
 
