@@ -66,7 +66,8 @@ use dz_publisher_egress::{
 use dz_publisher_lowering::LoweringError;
 use dz_publisher_metrics::{PublisherMetrics, PublisherMetricsConfig};
 use dz_publisher_refdata::{
-    CycleSchedule, FileStore, Registry, RegistryConfig, ShardConfig, StateStore, UnavailableId,
+    CycleSchedule, FileStore, IdAllocation, MovedId, Registry, RegistryConfig, ShardConfig,
+    StateStore, UnavailableId,
 };
 
 use crate::clock::{Clock, SystemClock};
@@ -1358,6 +1359,50 @@ fn refused_liquidation_line(
     )
 }
 
+/// The line an instrument declined under `id_allocation = "stated"` earns,
+/// because another instrument holds the ID its adapter stated.
+///
+/// Not [`unavailable_id_line`]: a stated collision is the venue's, so there is
+/// no floor and no other order to speak of. Two keys stating one ID is a fact
+/// about what the venue said, the same on every host.
+fn stated_collision_line(declined: &UnavailableId) -> String {
+    let holder = declined.holder.as_ref().map_or_else(
+        || "another instrument".to_owned(),
+        |holder| named(holder, declined.holder_venue_key.as_deref()),
+    );
+    format!(
+        "dz-publisher-runtime: {} states Instrument ID {}, which {holder} already holds. It is \
+         declined and reaches no channel. Instrument IDs are unique across the process, \
+         published or delisted, whatever the shard, so the venue has given two instruments one \
+         ID or re-used a retired one. Said once for this key.",
+        named(&declined.symbol, declined.venue_key.as_deref()),
+        declined.instrument_id,
+    )
+}
+
+/// The line a key whose stated `Instrument ID` moved earns.
+///
+/// **Both IDs, and what happened to the instrument.** The move is never
+/// followed, so the operator's next step is to ask the venue which ID is right.
+/// A published instrument keeps its recorded ID; one not yet published stays
+/// unpublished until the operator acts.
+fn moved_id_line(moved: &MovedId) -> String {
+    let outcome = if moved.published {
+        format!("It stays published under {}", moved.recorded)
+    } else {
+        "It is declined and reaches no channel".to_owned()
+    };
+    format!(
+        "dz-publisher-runtime: {} is stated as Instrument ID {}, and the state record holds it as \
+         {}. {outcome}: a moved ID is never followed. If the venue really renumbered it, start \
+         every path from an empty `state_dir`; the adapter states every ID again on the next \
+         poll. Said once for this key.",
+        named(&moved.symbol, Some(&moved.venue_key)),
+        moved.stated,
+        moved.recorded,
+    )
+}
+
 /// An instrument for a log line: its `Symbol`, and its venue key beside it
 /// where the registry recalls by one.
 fn named(symbol: &[u8; dz_edge_refdata::SYMBOL_LEN], venue_key: Option<&[u8]>) -> String {
@@ -1520,9 +1565,25 @@ fn report<S: StateStore, K: Clock + Clone>(
     if counts.declined_id_unavailable > 0 {
         eprintln!(
             "dz-publisher-runtime: {} offers were declined because the Instrument ID their symbol \
-             derives is unavailable; the symbols are in the lines written when each was first \
-             declined",
+             derives, or their adapter states, is unavailable; the symbols are in the lines \
+             written when each was first declined",
             counts.declined_id_unavailable
+        );
+    }
+    if counts.declined_id_moved > 0 {
+        eprintln!(
+            "dz-publisher-runtime: {} offers stated an Instrument ID other than the one the state \
+             record holds for their key, and the move was not followed; the keys are in the lines \
+             written when each was first stated",
+            counts.declined_id_moved
+        );
+    }
+    if counts.declined_stated_id_mismatch > 0 {
+        eprintln!(
+            "dz-publisher-runtime: {} offers were declined because the adapter and \
+             [refdata] id_allocation disagree on whether Instrument IDs are stated: an offer with \
+             no ID under \"stated\", or a stated ID under another allocation",
+            counts.declined_stated_id_mismatch
         );
     }
     if counts.declined_strike_unfixed > 0 {
@@ -1826,8 +1887,17 @@ impl Ticker {
                 *undeclared_venue_keys = undeclared;
                 // An instrument declined because the ID its symbol derives is
                 // taken, zero, or below the floor. Once per symbol, as above.
+                let stated = publisher.refdata().id_allocation() == IdAllocation::Stated;
                 for declined in publisher.take_unavailable_ids() {
-                    eprintln!("{}", unavailable_id_line(&declined));
+                    if stated {
+                        eprintln!("{}", stated_collision_line(&declined));
+                    } else {
+                        eprintln!("{}", unavailable_id_line(&declined));
+                    }
+                }
+                // A key whose stated ID moved. Once per key, as above.
+                for moved in publisher.take_moved_ids() {
+                    eprintln!("{}", moved_id_line(&moved));
                 }
                 // A liquidation refused while its trade was published. The
                 // refusal series counts it beside trades refused outright, so
@@ -4035,6 +4105,56 @@ mod tests {
         assert!(
             line.contains("venue key `LONG-TICKER-2` (Symbol `LONG`)")
                 && line.contains("venue key `LONG-TICKER-1`"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn the_moved_id_line_names_the_key_both_ids_and_what_happened() {
+        let mut symbol = [0u8; dz_edge_refdata::SYMBOL_LEN];
+        symbol[..5].copy_from_slice(b"FIRST");
+        let moved = |published| MovedId {
+            venue_key: b"first-key".to_vec().into_boxed_slice(),
+            symbol,
+            recorded: 5,
+            stated: 6,
+            published,
+        };
+        let published = moved_id_line(&moved(true));
+        assert!(
+            published.contains("venue key `first-key` (Symbol `FIRST`)")
+                && published.contains("Instrument ID 6")
+                && published.contains("holds it as 5"),
+            "{published}"
+        );
+        assert!(published.contains("stays published under 5"), "{published}");
+        let withheld = moved_id_line(&moved(false));
+        assert!(withheld.contains("declined"), "{withheld}");
+        assert!(!withheld.contains("stays published"), "{withheld}");
+    }
+
+    #[test]
+    fn the_stated_collision_line_names_both_keys_and_no_floor() {
+        let mut symbol = [0u8; dz_edge_refdata::SYMBOL_LEN];
+        symbol[..1].copy_from_slice(b"B");
+        let mut holder = [0u8; dz_edge_refdata::SYMBOL_LEN];
+        holder[..1].copy_from_slice(b"A");
+        let line = stated_collision_line(&UnavailableId {
+            symbol,
+            venue_key: Some(b"b".to_vec().into_boxed_slice()),
+            holder_venue_key: Some(b"a".to_vec().into_boxed_slice()),
+            instrument_id: 0,
+            holder: Some(holder),
+            below_floor: false,
+        });
+        assert!(
+            line.contains("venue key `b`")
+                && line.contains("states Instrument ID 0")
+                && line.contains("venue key `a`"),
+            "{line}"
+        );
+        assert!(
+            !line.contains("floor") && !line.contains("other order"),
             "{line}"
         );
     }

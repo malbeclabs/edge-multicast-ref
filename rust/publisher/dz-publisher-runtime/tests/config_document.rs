@@ -1673,6 +1673,40 @@ fn derived_key_is_read_and_refused_without_the_venue_key_identity_or_with_forget
 }
 
 #[test]
+fn id_allocation_stated_resolves_only_under_the_venue_key() {
+    let keyed = Document::parse(&with_refdata_lines(
+        "identity = \"venue_key\"\nid_allocation = \"stated\"\n",
+    ))
+    .expect("valid")
+    .resolve()
+    .expect("resolvable");
+    assert_eq!(keyed.refdata.id_allocation, IdAllocation::Stated);
+
+    let error = Document::parse(&with_refdata_lines("id_allocation = \"stated\"\n"))
+        .expect("parses")
+        .resolve()
+        .unwrap_err();
+    assert!(
+        matches!(error, StartupError::StatedWithoutVenueKey),
+        "{error}"
+    );
+}
+
+#[test]
+fn id_allocation_stated_with_forget_delisted_after_is_refused() {
+    let error = Document::parse(&with_refdata_lines(
+        "identity = \"venue_key\"\nid_allocation = \"stated\"\nforget_delisted_after = \"168h\"\n",
+    ))
+    .expect("parses")
+    .resolve()
+    .unwrap_err();
+    assert!(
+        matches!(error, StartupError::ForgettingUnderStatedIds),
+        "{error}"
+    );
+}
+
+#[test]
 fn stated_venue_keys_under_the_symbol_identity_are_refused() {
     let error = Document::parse(&with_refdata_lines("venue_keys = \"stated\"\n"))
         .expect("parses")
