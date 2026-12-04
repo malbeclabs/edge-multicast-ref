@@ -143,6 +143,19 @@ pub enum SeedError {
     )]
     DerivedWithStatedVenueKeys,
 
+    /// The record holds stated `Instrument ID`s, written under
+    /// `id_allocation = "stated"`.
+    ///
+    /// A stated publisher takes no seed: its adapter states every ID on the
+    /// next poll, and the record exists only to catch a collision or a moved
+    /// ID. A seed's IDs are another publisher's numbering, which the venue did
+    /// not state. Refused before anything is written.
+    #[error(
+        "the record holds stated Instrument IDs, and a stated publisher takes no seed: its \
+         adapter states every ID"
+    )]
+    RecordIsStated,
+
     /// The record is keyed under the other `venue_keys` declaration. Neither
     /// can be read as the other; see
     /// [`RefdataError::VenueKeysChanged`](crate::RefdataError::VenueKeysChanged).
@@ -190,7 +203,9 @@ pub enum SeedError {
 ///
 /// A record allocating derived IDs takes only a seed that resolves entries it
 /// already holds: no new entries, no retiring, and a `next_id` equal to its
-/// floor, which is not moved.
+/// floor, which is not moved. A record holding stated IDs takes none; see
+/// [`SeedError::RecordIsStated`]. A seed into an empty directory writes a
+/// sequential record, which a registry under `"stated"` then refuses to open.
 ///
 /// A version-5 record, one that serves several `Source ID`s, takes a seed for
 /// one of them. Its keys are matched only against the entries minted under
@@ -436,6 +451,9 @@ fn add_pairs(
 
 /// Why `record` takes no seed like `seed` at all, whatever its pairs.
 fn admits(record: &StateRecord, seed: &Seed) -> Result<(), SeedError> {
+    if record.allocation == IdAllocation::Stated {
+        return Err(SeedError::RecordIsStated);
+    }
     match &record.source_ids {
         RecordSourceIds::One(persisted) if *persisted != seed.source_id => {
             return Err(SeedError::SourceIdMismatch {
