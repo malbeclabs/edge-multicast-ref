@@ -959,3 +959,116 @@ fn a_stated_batch_boundary_and_a_reset_lower_to_their_canonical_vectors() {
         reset
     );
 }
+
+#[test]
+fn a_pulled_order_snapshot_lowers_to_the_canonical_snapshot_vectors() {
+    // The codec's snapshot vectors carry `Flags` bit 0, which the builder
+    // stamps for the snapshot port. So the framed messages go through a
+    // market-by-order builder on that port and are compared as they leave it.
+    //
+    // `snapshot-end-v3.bin` is market by price's, byte-identical here, and
+    // names snapshot 77 where the begin names 78. So the lowering takes 76
+    // empty snapshots, frames the 77th for the end and the 78th for the begin
+    // and its first order. Order 5_000_000_002 rests second in it, which is
+    // the order `order-cancel-v3.bin` later cancels.
+    use dz_adapter_core::{OrderSnapshotSink, RestingOrder};
+    use dz_edge_core::{
+        ChannelSequence, DatagramBuilder, PortRole, ResetCount, DATAGRAM_HEADER_SIZE,
+        MAX_DATAGRAM_SIZE,
+    };
+    use dz_edge_mbo::MarketByOrder;
+
+    let instruments = table();
+    let mut orders = order_lowering_at_the_vectors_sequence();
+    let handle = dz_adapter_core::InstrumentRef::from_admission(0);
+    let mut buffer = Vec::new();
+
+    for _ in 0..76 {
+        orders
+            .open_snapshot(&instruments, handle, ANCHOR_SEQ, 0, &mut buffer)
+            .expect("held")
+            .finish()
+            .expect("empty");
+    }
+    let seventy_seventh = orders
+        .open_snapshot(&instruments, handle, ANCHOR_SEQ, 0, &mut buffer)
+        .expect("held")
+        .finish()
+        .expect("empty");
+
+    let mut framer = orders
+        .open_snapshot(
+            &instruments,
+            handle,
+            ANCHOR_SEQ,
+            1_700_000_000_000_000_011,
+            &mut buffer,
+        )
+        .expect("held");
+    // `side = 0` is bid; `order_flags = 20` is hidden and TWAP child.
+    framer.order(RestingOrder {
+        order_id: 5_000_000_003,
+        side: Side::Bid,
+        px: Scalar::text("999.95"),
+        qty: Scalar::text("125.00"),
+        flags: OrderFlags {
+            hidden: true,
+            twap_child: true,
+            ..OrderFlags::NONE
+        },
+        enter_ts_ns: 1_700_000_000_000_000_012,
+    });
+    framer.order(RestingOrder {
+        order_id: 5_000_000_002,
+        side: Side::Ask,
+        px: Scalar::text("1000.10"),
+        qty: Scalar::text("1.00"),
+        flags: OrderFlags::NONE,
+        enter_ts_ns: 1_700_000_000_000_000_002,
+    });
+    let seventy_eighth = framer.finish().expect("both orders are exact");
+
+    let mut datagram = DatagramBuilder::<MarketByOrder>::new(
+        ChannelSequence::new(0, ResetCount::NEVER_RESET),
+        PortRole::Snapshot,
+        MAX_DATAGRAM_SIZE as u16,
+    );
+    datagram.push(&seventy_eighth.begin).expect("fits");
+    datagram.push(&buffer[0]).expect("fits");
+    datagram.push(&seventy_seventh.end).expect("fits");
+    let bytes = datagram.finish(0).expect("not empty");
+    let begin_at = DATAGRAM_HEADER_SIZE;
+    let order_at = begin_at + dz_edge_mbo::SnapshotBegin::SIZE;
+    let end_at = order_at + dz_edge_mbo::SnapshotOrder::SIZE;
+
+    assert_eq!(
+        &bytes[begin_at..order_at],
+        golden("snapshot-begin-market-by-order-v3.bin").as_slice(),
+        "the lowering no longer reproduces the cross-language vector"
+    );
+    assert_eq!(
+        &bytes[order_at..end_at],
+        golden("snapshot-order-v3.bin").as_slice(),
+        "the lowering no longer reproduces the cross-language vector"
+    );
+    assert_eq!(
+        &bytes[end_at..end_at + dz_edge_mbo::SnapshotEnd::SIZE],
+        golden("snapshot-end-v3.bin").as_slice(),
+        "the lowering no longer reproduces the cross-language vector"
+    );
+
+    // And back: the codec reads the vectors to what the lowering framed.
+    assert_eq!(
+        dz_edge_mbo::SnapshotBegin::decode(&golden("snapshot-begin-market-by-order-v3.bin"))
+            .expect("decodes"),
+        seventy_eighth.begin
+    );
+    assert_eq!(
+        dz_edge_mbo::SnapshotOrder::decode(&golden("snapshot-order-v3.bin")).expect("decodes"),
+        buffer[0]
+    );
+    assert_eq!(
+        dz_edge_mbo::SnapshotEnd::decode(&golden("snapshot-end-v3.bin")).expect("decodes"),
+        seventy_seventh.end
+    );
+}
