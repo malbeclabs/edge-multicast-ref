@@ -67,11 +67,13 @@
 //! [`Event::Intent`] pushed with `push` is refused too, for another reason:
 //! it borrows its [`Intent`], and an owned event cannot hold a reference
 //! built at run time. So an intent crosses as the struct itself, by value,
-//! through `push_intent`, under [`Order::None`] only. A [`Scalar::Text`] is
-//! the expensive half of the decode left undone, and an owned event cannot
-//! borrow the payload it came from anyway. Each is refused at its push: the
-//! event or the intent is dropped and the payload is counted as a parse
-//! error. See [`carried`] and [`carried_intent`].
+//! through `push_intent`, under [`Order::None`] only. An
+//! [`Event::PerpStats`] never crosses: it borrows its struct too, and a
+//! polled feed is one payload a poll, with nothing to decode in parallel. A
+//! [`Scalar::Text`] is the expensive half of the decode left undone, and an
+//! owned event cannot borrow the payload it came from anyway. Each is refused
+//! at its push: the event or the intent is dropped and the payload is counted
+//! as a parse error. See [`carried`] and [`carried_intent`].
 //!
 //! # A threaded adapter is also an inline one
 //!
@@ -431,7 +433,10 @@ pub struct DecodedIntent {
 /// `Event<'static>` cannot hold a reference to one built at run time, so an
 /// intent crosses by value through [`DecodedSink::push_intent`], under
 /// [`carried_intent`]. It has no dedupe key to return either, and an
-/// account-wide one names no instrument. And for a
+/// account-wide one names no instrument. For an [`Event::PerpStats`]: it
+/// borrows its struct as an intent does, and there is nothing to parallelize,
+/// since a polled feed is one payload a poll and one parse, so a perp-stats
+/// adapter is read inline. The loop half may still emit one. And for a
 /// [`Scalar::Text`] anywhere in a
 /// quote or a trade, a liquidation's mark price included: the decode stage
 /// exists to parse the decimal, and a text scalar is that work handed back to
