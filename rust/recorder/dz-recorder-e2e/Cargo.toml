@@ -14,6 +14,9 @@ publish = false
 dz-edge-core = { path = "../../codec/dz-edge-core" }
 dz-edge-tob = { path = "../../codec/dz-edge-tob" }
 dz-edge-mbp = { path = "../../codec/dz-edge-mbp" }
+# The publisher harness these suites include by path composes a
+# market-by-order send path when a test asks for one.
+dz-edge-mbo = { path = "../../codec/dz-edge-mbo" }
 # No message type in `dz-edge-core` or `dz-edge-tob` lists the `refdata` port
 # role, so without this the real encoder cannot produce a `refdata` datagram at
 # all and the round trip would cover one port role out of three.

@@ -56,6 +56,7 @@ use dz_adapter_core::{
     VenueTimestampKind,
 };
 use dz_edge_core::{PortRole, MAX_DATAGRAM_SIZE};
+use dz_edge_mbo::MarketByOrder;
 use dz_edge_mbp::MarketByPrice;
 use dz_edge_tob::TopOfBook;
 use dz_ingress_core::Input;
@@ -69,6 +70,7 @@ use dz_publisher_refdata::{
 
 use crate::clock::{Clock, SystemClock};
 use crate::config::{Config, Feed, FeedSpec, ShardName, Source, SourceRole};
+use crate::depth::DepthPipeline;
 use crate::error::StartupError;
 use crate::guard::Exit;
 use crate::observer::MetricsObserver;
@@ -1094,8 +1096,22 @@ pub fn compose_feeds(
     let mut composed = Feeds::default();
     for shard in shards {
         let mut top_of_book = None;
-        let mut market_by_price = None;
+        let mut depth: Option<DepthPipeline> = None;
         for feed in feeds.iter().filter(|feed| feed.shard == *shard) {
+            // A second depth block is refused before its ports open and its era
+            // begins, so the refusal leaves nothing half-composed behind. No
+            // resolved document reaches this, for the reason `ShardWithNoFeed`
+            // is returned rather than asserted: an invariant no document can
+            // violate is one a later refactor can.
+            if feed.spec.has_snapshot_port() {
+                if let Some(first) = &depth {
+                    return Err(StartupError::TwoDepthFeedsOnOneShard {
+                        shard: shard.as_str().to_owned(),
+                        first: first.spec().as_str(),
+                        second: feed.spec.as_str(),
+                    });
+                }
+            }
             let opened = ports.open(feed)?;
             // The match is total over a set that is not `#[non_exhaustive]`, so
             // a feed specification added to `FeedSpec` breaks the build here -
@@ -1111,25 +1127,24 @@ pub fn compose_feeds(
                     ));
                 }
                 FeedSpec::MarketByPrice => {
-                    market_by_price = Some(FeedPipeline::new(
+                    depth = Some(DepthPipeline::MarketByPrice(FeedPipeline::new(
                         feed,
                         Arc::clone(metrics),
                         eras.begin_era::<MarketByPrice>(feed.shard.era_shard())?,
                         opened,
-                    ));
+                    )));
                 }
-                // Resolved by the document and not yet composed: the shard's
-                // depth slot holds market-by-price only until `ShardFeeds`
-                // holds either depth feed.
                 FeedSpec::MarketByOrder => {
-                    return Err(StartupError::UnsupportedFeedSpec {
-                        spec: feed.spec.as_str().to_owned(),
-                        supported: "top-of-book, market-by-price".to_owned(),
-                    });
+                    depth = Some(DepthPipeline::MarketByOrder(FeedPipeline::new(
+                        feed,
+                        Arc::clone(metrics),
+                        eras.begin_era::<MarketByOrder>(feed.shard.era_shard())?,
+                        opened,
+                    )));
                 }
             }
         }
-        let Some(shard_feeds) = ShardFeeds::new(top_of_book, market_by_price) else {
+        let Some(shard_feeds) = ShardFeeds::new(top_of_book, depth) else {
             // Refused rather than skipped, because skipping would shift every
             // later shard's index one off the registry's and publish a shard's
             // instruments under another channel instance's sequence series.

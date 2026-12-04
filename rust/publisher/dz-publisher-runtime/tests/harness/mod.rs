@@ -29,6 +29,7 @@ use dz_adapter_core::{
     ParseError, Payload, PriceBound, Scalar, SettleType,
 };
 use dz_edge_core::{Datagram, PortRole, ResetCount};
+use dz_edge_mbo::{MarketByOrder, MAGIC_MBO};
 use dz_edge_mbp::{MarketByPrice, MAGIC_MBP};
 use dz_edge_tob::{TopOfBook, MAGIC_TOB};
 use dz_publisher_egress::{DatagramSink, EgressEndpoint, FailureScope, SinkError, Tee};
@@ -38,8 +39,8 @@ use dz_publisher_refdata::{
     CycleSchedule, MemoryStore, Registry, RegistryConfig, SelectionPolicy, ShardConfig,
 };
 use dz_publisher_runtime::{
-    EmittedFeed, Feed, FeedPipeline, FeedSpec, Feeds, ManualClock, Port, Ports, Publisher,
-    ShardFeeds, ShardName,
+    DepthPipeline, EmittedFeed, Feed, FeedPipeline, FeedSpec, Feeds, ManualClock, Port, Ports,
+    Publisher, ShardFeeds, ShardName,
 };
 
 /// The documentation-range source address every endpoint here sends from.
@@ -65,6 +66,9 @@ pub const TOB_ERA: u8 = 2;
 /// keyed per feed, so a newly enabled feed must not inherit one from a feed that
 /// has published for months — and two feeds in one process must not share one.
 pub const MBP_ERA: u8 = 5;
+/// The market-by-order feed's era, distinct from the other two so a header
+/// read off the wrong feed's datagram fails.
+pub const MBO_ERA: u8 = 6;
 /// In the assigned production range, which is what `SourceId` admits.
 pub const SOURCE_ID: u16 = 41;
 
@@ -378,6 +382,9 @@ pub struct Harness {
     /// The market-by-price feed's recorders on the first shard, when this
     /// publisher emits it.
     pub mbp: Option<FeedRecorders>,
+    /// The market-by-order feed's recorders on the first shard, when this
+    /// publisher emits it.
+    pub mbo: Option<FeedRecorders>,
     /// Every shard's recorders, in the order the send paths are indexed.
     ///
     /// What a test asserting *and no other shard's* reads: an emptiness across
@@ -391,6 +398,7 @@ pub struct Harness {
 pub struct ShardRecorders {
     pub tob: Option<FeedRecorders>,
     pub mbp: Option<FeedRecorders>,
+    pub mbo: Option<FeedRecorders>,
 }
 
 /// What one feed's port roles recorded, and the switches that break them.
@@ -426,16 +434,14 @@ impl Harness {
     ///
     /// # Panics
     ///
-    /// When it emits both, because then "the feed" is ambiguous and the test
-    /// means one of `tob` or `mbp`.
+    /// When it emits two, because then "the feed" is ambiguous and the test
+    /// means one of `tob`, `mbp` or `mbo`.
     #[must_use]
     pub fn only(&self) -> &FeedRecorders {
-        match (self.tob.as_ref(), self.mbp.as_ref()) {
-            (Some(one), None) | (None, Some(one)) => one,
-            (Some(_), Some(_)) => {
-                panic!("this publisher emits both feeds; name `tob` or `mbp`")
-            }
-            (None, None) => panic!("this publisher emits no feed"),
+        match (self.tob.as_ref(), self.mbp.as_ref(), self.mbo.as_ref()) {
+            (Some(one), None, None) | (None, Some(one), None) | (None, None, Some(one)) => one,
+            (None, None, None) => panic!("this publisher emits no feed"),
+            _ => panic!("this publisher emits two feeds; name `tob`, `mbp` or `mbo`"),
         }
     }
 
@@ -858,6 +864,7 @@ fn harness_inner(configured: &[Feed], break_writes: bool) -> Harness {
     for shard in &shards {
         let mut top_of_book = None;
         let mut market_by_price = None;
+        let mut market_by_order = None;
         for feed in configured.iter().filter(|feed| &feed.shard == shard) {
             match feed.spec {
                 FeedSpec::TopOfBook => {
@@ -868,16 +875,28 @@ fn harness_inner(configured: &[Feed], break_writes: bool) -> Harness {
                         feed, &metrics, MBP_ERA, MAGIC_MBP,
                     ));
                 }
-                FeedSpec::MarketByOrder => panic!("no harness composes market-by-order yet"),
+                FeedSpec::MarketByOrder => {
+                    market_by_order = Some(pipeline::<MarketByOrder>(
+                        feed, &metrics, MBO_ERA, MAGIC_MBO,
+                    ));
+                }
             }
         }
         let (top_of_book, tob) = split(top_of_book);
         let (market_by_price, mbp) = split(market_by_price);
+        let (market_by_order, mbo) = split(market_by_order);
+        // One depth feed per shard, as the load refuses otherwise.
+        let depth = match (market_by_price, market_by_order) {
+            (Some(pipeline), None) => Some(DepthPipeline::MarketByPrice(pipeline)),
+            (None, Some(pipeline)) => Some(DepthPipeline::MarketByOrder(pipeline)),
+            (None, None) => None,
+            (Some(_), Some(_)) => panic!("a shard carries at most one depth feed"),
+        };
         feeds.push(
-            ShardFeeds::new(top_of_book, market_by_price)
+            ShardFeeds::new(top_of_book, depth)
                 .expect("a shard in the list has at least one block"),
         );
-        recorded.push(ShardRecorders { tob, mbp });
+        recorded.push(ShardRecorders { tob, mbp, mbo });
     }
 
     let store = MemoryStore::new();
@@ -926,9 +945,9 @@ fn harness_inner(configured: &[Feed], break_writes: bool) -> Harness {
         identity.idle_guard,
     );
 
-    let (tob, mbp) = {
+    let (tob, mbp, mbo) = {
         let first = recorded.first().expect("at least one shard");
-        (first.tob.clone(), first.mbp.clone())
+        (first.tob.clone(), first.mbp.clone(), first.mbo.clone())
     };
     Harness {
         publisher,
@@ -936,6 +955,7 @@ fn harness_inner(configured: &[Feed], break_writes: bool) -> Harness {
         metrics,
         tob,
         mbp,
+        mbo,
         shards: recorded,
     }
 }

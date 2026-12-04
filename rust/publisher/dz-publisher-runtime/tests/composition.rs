@@ -430,3 +430,63 @@ fn a_send_for_a_shard_with_no_pipeline_is_refused_before_the_lowering() {
         "a send for a shard with no pipeline has to be refused and counted"
     );
 }
+
+/// A shard holds one depth feed, and a second depth block on it is refused
+/// by name rather than replacing the first.
+///
+/// No resolved document reaches this: the load refuses the shard first. It is
+/// asserted here because an invariant no document can violate is one a later
+/// refactor can, and the composition would otherwise publish one depth feed
+/// and drop the other with no word.
+///
+/// **The revert:** in `compose_feeds`, let the second depth block replace the
+/// first. The composition succeeds with one depth feed on the shard.
+#[test]
+fn a_shard_holds_no_second_depth_feed() {
+    let order = Feed {
+        spec: FeedSpec::MarketByOrder,
+        channel_id: 7,
+        mktdata_port: 30041,
+        refdata_port: 30042,
+        snapshot_port: Some(30043),
+        ..harness::depth_feed()
+    };
+    let feeds = vec![harness::feed(), harness::depth_feed(), order];
+    let shards = shards_of(&feeds);
+    let metrics = metrics_for(&feeds);
+    let dir = TempStateDir::new("two-depth");
+    let eras = EraStore::open(dir.path()).expect("an era store");
+    let ports = RecordingPorts::new(Arc::clone(&metrics));
+
+    let Err(error) = compose_feeds(&shards, &feeds, &eras, &metrics, &ports) else {
+        panic!("a shard composed with two depth feeds");
+    };
+    assert!(
+        matches!(
+            &error,
+            StartupError::TwoDepthFeedsOnOneShard {
+                shard,
+                first: "market-by-price",
+                second: "market-by-order",
+            } if shard == "default"
+        ),
+        "{error}"
+    );
+    // Refused before the second depth block's ports were opened.
+    assert_eq!(
+        ports.asked(),
+        [harness::CHANNEL_ID, harness::DEPTH_CHANNEL_ID]
+    );
+
+    // Top-of-book and market-by-order on one shard compose, and the depth
+    // slot holds the order feed.
+    let feeds = vec![harness::feed(), feeds[2].clone()];
+    let metrics = metrics_for(&feeds);
+    let ports = RecordingPorts::new(Arc::clone(&metrics));
+    let composed = compose_feeds(&shards_of(&feeds), &feeds, &eras, &metrics, &ports)
+        .expect("top-of-book and one depth feed");
+    let shard = composed.shard(0).expect("one shard");
+    assert!(shard.top_of_book().is_some());
+    assert!(shard.market_by_order().is_some());
+    assert!(shard.market_by_price().is_none());
+}

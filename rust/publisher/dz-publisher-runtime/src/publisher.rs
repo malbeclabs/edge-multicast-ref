@@ -76,6 +76,7 @@ use dz_adapter_core::{
     Adapter, AdapterError, DepthBound, Desync, Event, EventSink, InstrumentRef, VenueTimestampKind,
 };
 use dz_edge_core::fixed_point::ScaleError;
+use dz_edge_mbo::MarketByOrder;
 use dz_edge_mbp::MarketByPrice;
 use dz_edge_refdata::ManifestSummary;
 use dz_edge_tob::TopOfBook;
@@ -88,6 +89,7 @@ use dz_publisher_refdata::{Counts, PublishedDefinition, Registry, StateStore, Un
 
 use crate::clock::Clock;
 use crate::config::EmittedFeed;
+use crate::depth::{dispatch, DepthPipeline};
 use crate::guard::{ConsistencyGuard, Exit, IdleGuard, Inconsistency};
 use crate::pipeline::{Arrival, DroppedSink, FeedPipeline, RouteSink};
 use crate::rotation::{schedule_share, SnapshotRotation, WHOLE_SNAPSHOT_CAPACITY};
@@ -126,8 +128,8 @@ pub const MAX_LIVE_HOLD: std::time::Duration = std::time::Duration::from_millis(
 /// One shard's send paths: a channel instance per feed specification it carries.
 ///
 /// A shard is a partition of the instrument set and a channel instance is the
-/// unit of sequencing, so a shard carrying both specifications is two channel
-/// instances over one published set. This type is that pairing, and it is a
+/// unit of sequencing, so a shard carrying top-of-book and a depth feed is two
+/// channel instances over one published set. This type is that pairing, and it is a
 /// type rather than a position in two collections because the pairing is what
 /// routing depends on: an instrument's quotes and its levels have to leave by
 /// the channels of the *same* shard, and a shape that holds them apart can be
@@ -153,6 +155,12 @@ pub const MAX_LIVE_HOLD: std::time::Duration = std::time::Duration::from_millis(
 /// publisher's vector would be sized for it. A document carries the same
 /// specifications on every shard, so that padding would be paid on all of them
 /// or none.
+///
+/// # One depth feed, market-by-price or market-by-order
+///
+/// The depth slot is a [`DepthPipeline`], so a shard holding two depth feeds
+/// cannot be built. The load refuses a document naming both on one shard; see
+/// [`crate::StartupError::TwoDepthFeedsOnOneShard`].
 pub struct ShardFeeds {
     /// The shard these send paths carry, as the reference-data owner keys its
     /// published sets on.
@@ -164,13 +172,13 @@ pub struct ShardFeeds {
     /// names, and this cannot fall out of step with anything.
     name: String,
     top_of_book: Option<FeedPipeline<TopOfBook>>,
-    market_by_price: Option<FeedPipeline<MarketByPrice>>,
+    depth: Option<DepthPipeline>,
 }
 
 impl ShardFeeds {
     /// One shard's send paths, from the blocks that composed for it.
     ///
-    /// `None` when neither specification composed, which no resolved document
+    /// `None` when neither composed, which no resolved document
     /// produces: the shard set is the distinct shards *of the enabled blocks*,
     /// so a shard with neither is a shard nothing named. It is returned rather
     /// than asserted because the caller has somewhere honest to put it — see
@@ -179,17 +187,17 @@ impl ShardFeeds {
     #[must_use]
     pub fn new(
         top_of_book: Option<FeedPipeline<TopOfBook>>,
-        market_by_price: Option<FeedPipeline<MarketByPrice>>,
+        depth: Option<DepthPipeline>,
     ) -> Option<Self> {
         let name = top_of_book
             .as_ref()
             .map(FeedPipeline::shard)
-            .or_else(|| market_by_price.as_ref().map(FeedPipeline::shard))?
+            .or_else(|| depth.as_ref().map(DepthPipeline::shard))?
             .to_owned();
         Some(Self {
             name,
             top_of_book,
-            market_by_price,
+            depth,
         })
     }
 
@@ -214,16 +222,52 @@ impl ShardFeeds {
         self.top_of_book.as_mut()
     }
 
-    /// This shard's market-by-price send path, or `None` if it carries no depth
-    /// block.
+    /// This shard's depth send path, whichever depth feed it is, or `None` if
+    /// it carries no depth block.
+    #[must_use]
+    pub const fn depth(&self) -> Option<&DepthPipeline> {
+        self.depth.as_ref()
+    }
+
+    /// This shard's depth send path, to send on.
+    pub const fn depth_mut(&mut self) -> Option<&mut DepthPipeline> {
+        self.depth.as_mut()
+    }
+
+    /// This shard's market-by-price send path, or `None` if its depth block is
+    /// another feed or it carries none.
     #[must_use]
     pub const fn market_by_price(&self) -> Option<&FeedPipeline<MarketByPrice>> {
-        self.market_by_price.as_ref()
+        match &self.depth {
+            Some(depth) => depth.market_by_price(),
+            None => None,
+        }
     }
 
     /// This shard's market-by-price send path, to send on.
     pub const fn market_by_price_mut(&mut self) -> Option<&mut FeedPipeline<MarketByPrice>> {
-        self.market_by_price.as_mut()
+        match &mut self.depth {
+            Some(depth) => depth.market_by_price_mut(),
+            None => None,
+        }
+    }
+
+    /// This shard's market-by-order send path, or `None` if its depth block is
+    /// another feed or it carries none.
+    #[must_use]
+    pub const fn market_by_order(&self) -> Option<&FeedPipeline<MarketByOrder>> {
+        match &self.depth {
+            Some(depth) => depth.market_by_order(),
+            None => None,
+        }
+    }
+
+    /// This shard's market-by-order send path, to send on.
+    pub const fn market_by_order_mut(&mut self) -> Option<&mut FeedPipeline<MarketByOrder>> {
+        match &mut self.depth {
+            Some(depth) => depth.market_by_order_mut(),
+            None => None,
+        }
     }
 
     /// The `Source ID` this shard stamps, read off a send path as
@@ -235,20 +279,20 @@ impl ShardFeeds {
     pub fn source_id(&self) -> SourceId {
         self.top_of_book()
             .map(FeedPipeline::source_id)
-            .or_else(|| self.market_by_price().map(FeedPipeline::source_id))
+            .or_else(|| self.depth().map(DepthPipeline::source_id))
             .expect("a shard has a send path; see `new`")
     }
 
     /// The `Channel ID`s this shard publishes on: one per block it carries.
     ///
-    /// A shard carrying both specifications is two channel instances over one
-    /// published set, so a gauge keyed on `Channel ID` and fed from a shard's
-    /// reference data has two numbers to write and not one.
+    /// A shard carrying top-of-book and a depth feed is two channel instances
+    /// over one published set, so a gauge keyed on `Channel ID` and fed from a
+    /// shard's reference data has two numbers to write and not one.
     pub fn channel_ids(&self) -> impl Iterator<Item = u8> + '_ {
         self.top_of_book()
             .map(FeedPipeline::channel_id)
             .into_iter()
-            .chain(self.market_by_price().map(FeedPipeline::channel_id))
+            .chain(self.depth().map(DepthPipeline::channel_id))
     }
 
     /// A dropped fan-out member whose failure darkens this shard, on either
@@ -257,10 +301,7 @@ impl ShardFeeds {
     pub fn dark_transmitter(&self) -> Option<&str> {
         self.top_of_book()
             .and_then(FeedPipeline::dark_transmitter)
-            .or_else(|| {
-                self.market_by_price()
-                    .and_then(FeedPipeline::dark_transmitter)
-            })
+            .or_else(|| self.depth().and_then(DepthPipeline::dark_transmitter))
     }
 
     /// Every fan-out member of this shard, on either feed and any port role,
@@ -271,7 +312,7 @@ impl ShardFeeds {
         if let Some(pipeline) = self.top_of_book() {
             dropped.extend(pipeline.dropped_sinks());
         }
-        if let Some(pipeline) = self.market_by_price() {
+        if let Some(pipeline) = self.depth() {
             dropped.extend(pipeline.dropped_sinks());
         }
         dropped
@@ -285,7 +326,7 @@ impl ShardFeeds {
         if let Some(pipeline) = self.top_of_book() {
             states.extend(pipeline.route_states());
         }
-        if let Some(pipeline) = self.market_by_price() {
+        if let Some(pipeline) = self.depth() {
             states.extend(pipeline.route_states());
         }
         states
@@ -310,8 +351,8 @@ impl ShardFeeds {
         if let Some(pipeline) = self.top_of_book_mut() {
             tick_pipeline(pipeline, owed, manifest, now_mono_ns, now_unix_ns);
         }
-        if let Some(pipeline) = self.market_by_price_mut() {
-            tick_pipeline(pipeline, owed, manifest, now_mono_ns, now_unix_ns);
+        if let Some(depth) = self.depth_mut() {
+            dispatch!(depth, pipeline => tick_pipeline(pipeline, owed, manifest, now_mono_ns, now_unix_ns));
         }
     }
 }
@@ -442,6 +483,33 @@ impl Feeds {
             .and_then(ShardFeeds::market_by_price_mut)
     }
 
+    /// One shard's market-by-order send path, or `None` if this publisher
+    /// carries no market-by-order feed for it.
+    #[must_use]
+    pub fn market_by_order_on(&self, shard: usize) -> Option<&FeedPipeline<MarketByOrder>> {
+        self.shard(shard).and_then(ShardFeeds::market_by_order)
+    }
+
+    /// One shard's market-by-order send path, to send on.
+    pub fn market_by_order_on_mut(
+        &mut self,
+        shard: usize,
+    ) -> Option<&mut FeedPipeline<MarketByOrder>> {
+        self.shard_mut(shard)
+            .and_then(ShardFeeds::market_by_order_mut)
+    }
+
+    /// One shard's depth send path, whichever depth feed it is.
+    #[must_use]
+    pub fn depth_on(&self, shard: usize) -> Option<&DepthPipeline> {
+        self.shard(shard).and_then(ShardFeeds::depth)
+    }
+
+    /// One shard's depth send path, to send on.
+    pub fn depth_on_mut(&mut self, shard: usize) -> Option<&mut DepthPipeline> {
+        self.shard_mut(shard).and_then(ShardFeeds::depth_mut)
+    }
+
     /// Whether any shard carries a top-of-book feed.
     ///
     /// The question a publisher answers before it considers a handle at all: a
@@ -455,6 +523,18 @@ impl Feeds {
     #[must_use]
     pub fn carries_market_by_price(&self) -> bool {
         self.shards().any(|shard| shard.market_by_price().is_some())
+    }
+
+    /// Whether any shard carries a market-by-order feed.
+    #[must_use]
+    pub fn carries_market_by_order(&self) -> bool {
+        self.shards().any(|shard| shard.market_by_order().is_some())
+    }
+
+    /// Whether any shard carries a depth feed of either kind.
+    #[must_use]
+    pub fn carries_depth(&self) -> bool {
+        self.shards().any(|shard| shard.depth().is_some())
     }
 
     /// The `Channel ID`s one shard publishes on. See
@@ -1068,7 +1148,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             if let Some(pipeline) = shard.top_of_book_mut() {
                 let _ = pipeline.send_manifest(&manifest, now_mono, now_unix);
             }
-            if let Some(pipeline) = shard.market_by_price_mut() {
+            if let Some(pipeline) = shard.depth_mut() {
                 let _ = pipeline.send_manifest(&manifest, now_mono, now_unix);
             }
         }
@@ -1524,7 +1604,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             if let Some(pipeline) = shard.top_of_book_mut() {
                 let _ = pipeline.send_manifest(&manifest, now_mono, now_unix);
             }
-            if let Some(pipeline) = shard.market_by_price_mut() {
+            if let Some(pipeline) = shard.depth_mut() {
                 let _ = pipeline.send_manifest(&manifest, now_mono, now_unix);
             }
         }
@@ -1538,7 +1618,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             if let Some(pipeline) = shard.top_of_book_mut() {
                 let _ = pipeline.send_end_of_session(now_mono, now_unix);
             }
-            if let Some(pipeline) = shard.market_by_price_mut() {
+            if let Some(pipeline) = shard.depth_mut() {
                 let _ = pipeline.send_end_of_session(now_mono, now_unix);
             }
         }
@@ -1548,7 +1628,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             if let Some(pipeline) = shard.top_of_book_mut() {
                 let _ = pipeline.flush(now_unix);
             }
-            if let Some(pipeline) = shard.market_by_price_mut() {
+            if let Some(pipeline) = shard.depth_mut() {
                 let _ = pipeline.flush(now_unix);
             }
         }
@@ -1883,14 +1963,14 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
 
     /// Send every packed live datagram.
     ///
-    /// Market-by-price on every shard, and top-of-book where it packs, which
+    /// The depth feed on every shard, and top-of-book where it packs, which
     /// is under the threaded model only: an inline venue's top-of-book sent
     /// each message as it came and has nothing open here.
     fn flush_live(&mut self) {
         let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
         let now_unix = self.clock.unix_ns();
         for shard in 0..self.feeds.shard_count() {
-            if let Some(pipeline) = self.feeds.market_by_price_on_mut(shard) {
+            if let Some(pipeline) = self.feeds.depth_on_mut(shard) {
                 let _ = pipeline.flush_mktdata(now_mono, now_unix);
             }
             if let Some(pipeline) = self.feeds.top_of_book_on_mut(shard) {
@@ -1923,12 +2003,12 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         for shard in 0..self.feeds.shard_count() {
             let expired = self
                 .feeds
-                .market_by_price_on(shard)
-                .and_then(FeedPipeline::live_held_since)
+                .depth_on(shard)
+                .and_then(DepthPipeline::live_held_since)
                 .is_some_and(|since| now_mono.saturating_sub(since) >= hold);
             if expired {
                 let now_unix = self.clock.unix_ns();
-                if let Some(pipeline) = self.feeds.market_by_price_on_mut(shard) {
+                if let Some(pipeline) = self.feeds.depth_on_mut(shard) {
                     let _ = pipeline.flush_mktdata(now_mono, now_unix);
                 }
                 self.settle_live(Some(shard));
@@ -1952,19 +2032,16 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
                 self.trade_outcomes.extend(pipeline.resolved_tokens());
                 settled
             });
-        let depth = self
-            .feeds
-            .market_by_price_on_mut(shard)
-            .and_then(|pipeline| {
+        let deferred = &mut self.deferred_fallbacks;
+        let depth = self.feeds.depth_on_mut(shard).and_then(|depth| {
+            dispatch!(depth, pipeline => {
                 let reached_wire = !pipeline.mktdata_route_down();
-                self.deferred_fallbacks
-                    .extend(pipeline.sent_fallback_arrivals().map(
-                        |(arrival, sent_unix_ns, token)| {
-                            (arrival, sent_unix_ns, token, reached_wire)
-                        },
-                    ));
+                deferred.extend(pipeline.sent_fallback_arrivals().map(
+                    |(arrival, sent_unix_ns, token)| (arrival, sent_unix_ns, token, reached_wire),
+                ));
                 settle(pipeline, metrics, timestamp_kind)
-            });
+            })
+        });
         // A trade on both feeds is measured on top-of-book where that copy
         // left, and on depth where it did not, each decided by its own
         // datagram. A fallback whose top-of-book copy is still packed waits.
@@ -2600,8 +2677,11 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
                                     ));
                                 }
                             }
+                            // The shard's depth feed, whichever it is: the
+                            // same value on market-by-order as on
+                            // market-by-price.
                             if let Some(pipeline) =
-                                shard.and_then(|shard| self.feeds.market_by_price_on_mut(shard))
+                                shard.and_then(|shard| self.feeds.depth_on_mut(shard))
                             {
                                 let sent =
                                     pipeline.send_trade(&trade, liquidation, now_mono, now_unix);
