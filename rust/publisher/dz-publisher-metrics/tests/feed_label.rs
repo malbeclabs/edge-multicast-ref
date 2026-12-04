@@ -192,6 +192,49 @@ fn a_market_by_order_channel_precreates_its_three_roles() {
     );
 }
 
+/// An order-intent channel is labelled with its codec's `Feed::NAME` and
+/// pre-created on mktdata and refdata, the two port roles the runtime passes
+/// for a document whose only feed is order-intent. It has no snapshot port, so
+/// a snapshot series would be one nothing can write to.
+///
+/// **The revert:** pre-create every channel's sequence series on all three
+/// roles, whatever roles the configuration supplies.
+#[test]
+fn an_order_intent_channel_precreates_two_roles() {
+    use dz_edge_core::Feed;
+    let order_intent = dz_edge_order_intent::OrderIntent::NAME;
+    assert_eq!(order_intent, "order-intent");
+
+    let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
+        venue: "test-venue",
+        source_ids: &[1],
+        port_roles: &[PortRole::Mktdata, PortRole::Refdata],
+        connections: &[],
+        channels: &labelled(&[(order_intent, 0)]),
+        ingress_message_types: &[],
+    });
+    let rendered = metrics.render();
+    let all = samples(&rendered);
+    let roles: BTreeSet<&str> = of(&all, "dz_publisher_egress_sequence_current")
+        .into_iter()
+        .filter(|s| s.labels["feed"] == order_intent && s.labels["channel_id"] == "0")
+        .inspect(|s| assert_eq!(s.value, 0.0, "{:?}", s.labels))
+        .map(|s| s.labels["port_role"].as_str())
+        .collect();
+    assert_eq!(roles, BTreeSet::from(["mktdata", "refdata"]), "{rendered}");
+
+    // Its heartbeat goes on mktdata only, as every feed's does.
+    let heartbeats: BTreeSet<&str> = of(
+        &all,
+        "dz_publisher_egress_heartbeat_last_sent_timestamp_seconds",
+    )
+    .into_iter()
+    .filter(|s| s.labels["feed"] == order_intent)
+    .map(|s| s.labels["port_role"].as_str())
+    .collect();
+    assert_eq!(heartbeats, BTreeSet::from(["mktdata"]), "{rendered}");
+}
+
 // ------------------------------------------------- the README's two rules
 
 /// The README's PromQL blocks, in order.
