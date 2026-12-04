@@ -11,7 +11,7 @@ use dz_publisher_egress::{
 };
 use dz_publisher_metrics::{EgressErrorReason, EgressMessageType};
 
-use common::{doc_source, metrics, sample, FakeSink, Small, TestFeed, Verdict};
+use common::{doc_source, metrics, sample, Big, FakeSink, Small, TestFeed, Verdict};
 
 const MTU: u16 = 1232;
 
@@ -344,6 +344,42 @@ fn a_datagram_an_absorbed_would_block_lost_is_not_a_packed_datagram() {
     egress.flush(7, 0).expect("sent");
     assert_eq!(wire.accepted_count(), 1);
     assert_eq!(observed(&metrics), 1);
+}
+
+#[test]
+fn a_datagram_lost_inside_a_push_is_counted_as_undelivered() {
+    // A push that does not fit sends the open datagram from inside the call,
+    // so its caller never sees the fan-out's word on that datagram. The
+    // composer keeps the count instead, for a caller whose datagrams must all
+    // arrive. The recovery snapshot that releases a hold is the one that
+    // reads it.
+    let metrics = metrics(&[PortRole::Mktdata], &[7]);
+    let wire = FakeSink::essential("wire");
+    wire.script([Verdict::WouldBlock, Verdict::Accept]);
+    let mut tee = Tee::new(PortRole::Mktdata, Arc::clone(&metrics));
+    tee.add(wire.boxed());
+    let mut egress = ChannelEgress::<TestFeed, _>::new(
+        EgressEndpoint::new(PortRole::Mktdata, doc_source(), 30001),
+        tee,
+        Arc::clone(&metrics),
+        common::SOURCE_ID,
+        ResetCount(1),
+        MTU,
+    );
+    assert!(egress.register(7));
+
+    // Four fill a datagram; the fifth sends it, into a full buffer.
+    for _ in 0..5 {
+        egress
+            .push(7, &Big, EgressMessageType::Quote, 0)
+            .expect("the fan-out absorbs the full buffer");
+    }
+    assert_eq!(wire.accepted_count(), 0, "nothing left the host");
+    assert_eq!(egress.undelivered(), 1);
+
+    egress.flush(7, 0).expect("sent");
+    assert_eq!(wire.accepted_count(), 1);
+    assert_eq!(egress.undelivered(), 1, "a delivered datagram was counted");
 }
 
 #[test]

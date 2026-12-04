@@ -53,6 +53,9 @@ pub struct ChannelEgress<F: Feed, S: DatagramSink> {
     sequencer: Sequencer,
     mtu: u16,
     open: HashMap<u8, Open<F>>,
+    /// Datagrams the sink took with `Ok` that did not leave. See
+    /// [`undelivered`](Self::undelivered).
+    undelivered: u64,
 }
 
 /// A datagram under construction, and what is in it.
@@ -139,6 +142,7 @@ impl<F: Feed, S: DatagramSink> ChannelEgress<F, S> {
             sequencer: Sequencer::new(era),
             mtu,
             open: HashMap::new(),
+            undelivered: 0,
         }
     }
 
@@ -168,6 +172,22 @@ impl<F: Feed, S: DatagramSink> ChannelEgress<F, S> {
     #[must_use]
     pub const fn sink(&self) -> &S {
         &self.sink
+    }
+
+    /// How many datagrams the sink took with `Ok` and did not deliver, since
+    /// this send path was built.
+    ///
+    /// A fan-out answers `Ok` for a datagram its essential member lost to a
+    /// full send buffer or a route that is down, and says so only until the
+    /// next send, through [`DatagramSink::delivered`] and
+    /// [`DatagramSink::reached_wire`]. A push that does not fit sends the open
+    /// datagram from inside the call, so a caller sending several datagrams
+    /// cannot read those answers for each. This count is read before and
+    /// after: a caller whose datagrams must all arrive, such as a recovery
+    /// snapshot that releases a hold, compares the two.
+    #[must_use]
+    pub const fn undelivered(&self) -> u64 {
+        self.undelivered
     }
 
     /// Pack a message into this `Channel ID`'s datagram, flushing first if it
@@ -372,6 +392,8 @@ impl<F: Feed, S: DatagramSink> ChannelEgress<F, S> {
         // should count.
         if self.sink.reached_wire() && self.sink.delivered() {
             egress.messages_in_datagram(port_role, tally.iter().map(|(_, count)| count).sum());
+        } else {
+            self.undelivered += 1;
         }
         egress.bytes(port_role, datagram.len() as u64);
         for (message_type, count) in tally {

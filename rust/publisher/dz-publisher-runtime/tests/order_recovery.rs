@@ -373,3 +373,51 @@ fn a_refused_execution_resets_its_instrument_and_holds_it_until_recovery() {
     let resumed = OrderAdd::decode(&messages[3].1).expect("composed");
     assert_eq!((resumed.order_id, resumed.per_instrument_seq), (104, 3));
 }
+
+/// A recovery the snapshot transmitter could not send, its send buffer full,
+/// keeps the hold and the anchor, and the next tick sends it again. The
+/// fan-out answers `Ok` for that send, so `Ok` alone must not release.
+///
+/// **The revert:** release on `Ok` from the send. The instrument is released
+/// with no recovery on the wire, and its next delta follows the reset with
+/// no snapshot behind it.
+#[test]
+fn a_recovery_that_did_not_leave_keeps_its_hold_and_is_sent_again() {
+    let (mut h, instrument) = two_adds();
+    h.publisher.desynchronised(instrument, Desync::UpstreamGap);
+    let anchor = reset_anchors(h.mktdata())[0];
+    let full = h
+        .mbo
+        .as_ref()
+        .and_then(|feed| feed.snapshot_would_block.clone())
+        .expect("a snapshot port");
+
+    full.set(true);
+    let refused = h.publisher.recover_owed(&book_after_the_hold());
+    assert!(
+        matches!(refused.as_slice(), [SnapshotError::NotDelivered]),
+        "{refused:?}"
+    );
+    assert!(h.snapshot().type_ids().is_empty(), "the recovery left");
+    assert!(
+        h.publisher.is_held(instrument),
+        "released on a recovery that did not leave"
+    );
+    h.publisher.arrive(order_add(instrument, 103, 3));
+    assert_eq!(
+        h.mktdata().type_ids(),
+        [TYPE_ORDER_ADD, TYPE_ORDER_ADD, TYPE_INSTRUMENT_RESET],
+        "a delta followed the reset with no recovery behind it"
+    );
+
+    // The next tick: the buffer has room, and the recovery goes out at the
+    // reset's anchor.
+    full.set(false);
+    let refused = h.publisher.recover_owed(&book_after_the_hold());
+    assert!(refused.is_empty(), "{refused:?}");
+    assert!(!h.publisher.is_held(instrument));
+    let begins = begins(&h);
+    assert_eq!(begins.len(), 1);
+    assert_eq!(begins[0].anchor_seq, anchor);
+    assert_eq!(reset_anchors(h.mktdata()).len(), 1, "no second reset");
+}
