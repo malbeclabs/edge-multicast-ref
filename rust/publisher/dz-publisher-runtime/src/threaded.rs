@@ -1222,30 +1222,49 @@ mod tests {
         assert_eq!(applied, events, "the queue was starved by the tick");
     }
 
+    /// A clock whose sleep never ends, and whose time moves only when the
+    /// test moves it.
+    struct NeverWakes {
+        now_ns: Arc<AtomicU64>,
+    }
+
+    impl dz_ingress_core::Clock for NeverWakes {
+        fn wall_ns(&self) -> u64 {
+            self.now_ns.load(Ordering::SeqCst)
+        }
+
+        fn steady_ns(&self) -> u64 {
+            self.now_ns.load(Ordering::SeqCst)
+        }
+
+        fn sleep(&self, _duration: Duration) -> BoxFuture<'_, ()> {
+            Box::pin(std::future::pending())
+        }
+    }
+
     #[test]
     fn a_threaded_backlog_delays_the_tick_by_at_most_one_batch() {
-        // A queue that stays full, and an `apply` that takes 100 µs a batch.
-        // Waiting on the sleep alone, the tick waits for tokio's time driver,
-        // which runs only once the cooperative budget sends the task back to
-        // the runtime: dozens of batches, about 7 ms on a quiet host. Read
-        // between batches, the clock bounds it at one batch, about 0.1 ms.
-        // A real runtime and a real clock, because `Stepped` reads the time
-        // on every poll of its sleep and would hide the driver's delay.
-        const SPIN: Duration = Duration::from_micros(100);
-        const RUN: Duration = Duration::from_millis(300);
-        // One batch is 0.1 ms. The rest is margin for a loaded host, and
-        // still well under what the budget allows.
-        const BOUND: Duration = Duration::from_millis(5);
-        // More batches than `RUN` can apply, so the queue never empties and
-        // never sends the task back to the runtime on its own.
-        let events = 2 * BATCH * usize::try_from(RUN.as_nanos() / SPIN.as_nanos()).expect("small");
-        let (mut drain, _open) = drain_with(events);
-        let clock = crate::clock::SystemClock::new();
-        let started = std::time::Instant::now();
+        // A queue that stays full, and an `apply` that takes `STEP_NS` a
+        // batch. The sleep never ends, which is the worst a tokio `Sleep` does
+        // while `recv` keeps returning batches: it reads as ready only once
+        // the time driver runs, and that waits on the cooperative budget. So
+        // every tick here comes from the clock read between batches, and each
+        // starts within one batch of when it was due. `STEP_NS` does not
+        // divide `TICK`, so a tick is late by more than nothing.
+        const STEP_NS: u64 = 300_000;
+        const TICKS: usize = 10;
+        let tick_ns = u64::try_from(TICK.as_nanos()).expect("small");
+        // The batches `TICKS` ticks take, and twice that queued, so the queue
+        // never empties before the last tick.
+        let batches = usize::try_from(tick_ns / STEP_NS + 1).expect("small") * TICKS;
+        let (mut drain, _open) = drain_with(2 * BATCH * batches);
+        let now_ns = Arc::new(AtomicU64::new(0));
+        let clock = NeverWakes {
+            now_ns: Arc::clone(&now_ns),
+        };
         let mut lateness = Vec::new();
         let mut applied = 0;
         let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
             .build()
             .expect("a runtime");
         let exit = runtime.block_on(publish(
@@ -1253,25 +1272,28 @@ mod tests {
             &clock,
             |_, late| {
                 lateness.push(late);
-                (started.elapsed() >= RUN).then_some(Exit::Signal)
+                (lateness.len() == TICKS).then_some(Exit::Signal)
             },
             |drain| {
-                let spin = std::time::Instant::now();
-                while spin.elapsed() < SPIN {
-                    std::hint::spin_loop();
-                }
-                applied += drain.batch.len();
+                now_ns.fetch_add(STEP_NS, Ordering::SeqCst);
+                applied += 1;
+                // A loop that ticks only on the sleep never ticks here. It
+                // fails on the last queued batch rather than waiting for ever
+                // on a queue that has emptied.
+                assert!(
+                    applied < 2 * batches,
+                    "{applied} batches applied and the tick has not run {TICKS} times"
+                );
                 drain.batch.clear();
             },
         ));
 
         assert!(matches!(exit, Exit::Signal));
-        assert!(applied < events, "the queue emptied, so nothing was held");
-        assert!(lateness.len() >= 10, "{} ticks", lateness.len());
-        let worst = lateness.iter().max().expect("ticks ran");
+        assert_eq!(lateness.len(), TICKS);
+        let step = Duration::from_nanos(STEP_NS);
         assert!(
-            *worst < BOUND,
-            "a tick started {worst:?} late under a backlog, more than {BOUND:?}: {lateness:?}"
+            lateness.iter().all(|late| *late <= step),
+            "a tick started more than one batch ({step:?}) late under a backlog: {lateness:?}"
         );
     }
 }
