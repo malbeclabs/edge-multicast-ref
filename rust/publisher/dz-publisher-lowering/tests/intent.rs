@@ -557,3 +557,257 @@ fn every_lowered_message_passes_the_codecs_defect_check() {
     }
     assert!(lowered > 1_000, "the matrix is {lowered} cases");
 }
+
+// ---------------------------------------------------------------------------
+// The golden vectors, from events
+// ---------------------------------------------------------------------------
+//
+// `dz-edge-order-intent`'s canonical values, stated as an adapter states
+// them, at the instrument above: price exponent -2, quantity exponent -3.
+// Half the intents state their prices as text and half as fixed integers, so
+// both conversions are held to the same bytes.
+
+const CANONICAL_TAG: u64 = 0x1122_3344_5566_7788;
+const CANONICAL_NONCE: u64 = 1_700_000_000_123;
+const CANONICAL_TS_NS: u64 = 1_700_000_000_000_000_021;
+
+/// `0x2122…34`.
+fn canonical_signer() -> Signer {
+    Signer::new(core::array::from_fn(|i| 0x21 + i as u8)).expect("not all zero")
+}
+
+/// `0x4142…54`.
+fn canonical_vault() -> [u8; 20] {
+    core::array::from_fn(|i| 0x41 + i as u8)
+}
+
+/// `0x6162…70`.
+fn canonical_client_order_id() -> [u8; 16] {
+    core::array::from_fn(|i| 0x61 + i as u8)
+}
+
+/// `0x7172…80`.
+fn canonical_new_client_order_id() -> [u8; 16] {
+    core::array::from_fn(|i| 0x71 + i as u8)
+}
+
+/// An intent with the canonical tag, nonce and timestamp.
+fn canonical(
+    action_tag: fn(u64) -> ActionTag,
+    signer: Option<Signer>,
+    vault: Option<[u8; 20]>,
+    kind: IntentKind<'_>,
+) -> Intent<'_> {
+    Intent {
+        source_ts_ns: CANONICAL_TS_NS,
+        action_tag: action_tag(CANONICAL_TAG),
+        nonce: CANONICAL_NONCE,
+        signer,
+        vault,
+        kind,
+    }
+}
+
+fn entry(index: u16, count: u16) -> ActionEntry {
+    ActionEntry::new(index, count).expect("an entry")
+}
+
+/// The eight files, each with the intent that lowers to it.
+fn canonical_intents() -> [(&'static str, Intent<'static>); 8] {
+    [
+        (
+            "order-intent-order-new-v3.bin",
+            canonical(
+                ActionTag::Primary,
+                Some(canonical_signer()),
+                Some(canonical_vault()),
+                IntentKind::New {
+                    instrument: handle(),
+                    entry: entry(2, 5),
+                    terms: OrderTerms {
+                        side: Some(Side::Ask),
+                        order_type: OrderType::TriggerLimit {
+                            px: Scalar::text("100005.00"),
+                            trigger_px: Scalar::text("100010"),
+                            role: TriggerRole::TakeProfit,
+                        },
+                        tif: TimeInForce::Gtc,
+                        grouping: Grouping::NormalTpsl,
+                        reduce_only: true,
+                        qty: Scalar::text("7.25"),
+                    },
+                    client_order_id: Some(canonical_client_order_id()),
+                },
+            ),
+        ),
+        (
+            "order-intent-order-new-absent-v3.bin",
+            canonical(
+                ActionTag::Fallback,
+                None,
+                None,
+                IntentKind::New {
+                    instrument: handle(),
+                    entry: ActionEntry::SINGLE,
+                    terms: OrderTerms {
+                        side: Some(Side::Bid),
+                        order_type: OrderType::Limit {
+                            px: Scalar::fixed(99_995, 0),
+                        },
+                        tif: TimeInForce::Ioc,
+                        grouping: Grouping::NotApplicable,
+                        reduce_only: false,
+                        qty: Scalar::fixed(125, -2),
+                    },
+                    client_order_id: None,
+                },
+            ),
+        ),
+        (
+            "order-intent-order-cancel-v3.bin",
+            canonical(
+                ActionTag::Primary,
+                Some(canonical_signer()),
+                Some(canonical_vault()),
+                IntentKind::Cancel {
+                    instrument: handle(),
+                    entry: entry(1, 3),
+                    order_id: 5_000_000_001,
+                },
+            ),
+        ),
+        (
+            "order-intent-order-cancel-by-client-id-v3.bin",
+            canonical(
+                ActionTag::Primary,
+                None,
+                None,
+                IntentKind::CancelByClientId {
+                    instrument: handle(),
+                    entry: entry(0, 2),
+                    client_order_id: canonical_client_order_id(),
+                },
+            ),
+        ),
+        (
+            "order-intent-order-modify-v3.bin",
+            canonical(
+                ActionTag::Primary,
+                Some(canonical_signer()),
+                Some(canonical_vault()),
+                IntentKind::Modify {
+                    instrument: handle(),
+                    entry: entry(3, 5),
+                    target: ModifyTarget::ClientOrderId(canonical_client_order_id()),
+                    terms: OrderTerms {
+                        side: Some(Side::Bid),
+                        order_type: OrderType::TriggerMarket {
+                            px: None,
+                            trigger_px: Scalar::fixed(99_900_000, -3),
+                            role: TriggerRole::StopLoss,
+                        },
+                        tif: TimeInForce::Ioc,
+                        grouping: Grouping::PositionTpsl,
+                        reduce_only: true,
+                        qty: Scalar::fixed(3, 0),
+                    },
+                    new_client_order_id: Some(canonical_new_client_order_id()),
+                },
+            ),
+        ),
+        (
+            "order-intent-order-modify-absent-v3.bin",
+            canonical(
+                ActionTag::Primary,
+                None,
+                None,
+                IntentKind::Modify {
+                    instrument: handle(),
+                    entry: ActionEntry::SINGLE,
+                    target: ModifyTarget::OrderId(5_000_000_001),
+                    terms: OrderTerms {
+                        side: Some(Side::Ask),
+                        order_type: OrderType::Limit {
+                            px: Scalar::text("100020"),
+                        },
+                        tif: TimeInForce::Gtc,
+                        grouping: Grouping::NotApplicable,
+                        reduce_only: false,
+                        qty: Scalar::text("0.500"),
+                    },
+                    new_client_order_id: None,
+                },
+            ),
+        ),
+        (
+            "order-intent-schedule-cancel-v3.bin",
+            canonical(
+                ActionTag::Primary,
+                Some(canonical_signer()),
+                Some(canonical_vault()),
+                IntentKind::ScheduleCancel {
+                    schedule: CancelSchedule::Set {
+                        fires_at_ms: NonZeroU64::new(1_700_000_060_000).expect("not zero"),
+                    },
+                },
+            ),
+        ),
+        (
+            "order-intent-schedule-cancel-clear-v3.bin",
+            canonical(
+                ActionTag::Fallback,
+                None,
+                None,
+                IntentKind::ScheduleCancel {
+                    schedule: CancelSchedule::Clear,
+                },
+            ),
+        ),
+    ]
+}
+
+fn golden(name: &str) -> Vec<u8> {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../testdata/golden")
+        .join(name);
+    std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
+#[test]
+fn each_kind_lowers_to_its_golden_vector() {
+    use dz_edge_core::{
+        ChannelSequence, DatagramBuilder, PortRole, ResetCount, DATAGRAM_HEADER_SIZE,
+        MAX_DATAGRAM_SIZE,
+    };
+    use dz_edge_order_intent::OrderIntent;
+
+    // The two schedule-cancels are lowered with the canonical `Source ID`, 2,
+    // which is the instrument's too, as each shard would lower its own copy.
+    let canonical_source_id = source_id(2);
+    let mut kinds = std::collections::HashSet::new();
+    for (file, intent) in canonical_intents() {
+        let message = lower_intent(&table(), &intent, canonical_source_id)
+            .unwrap_or_else(|e| panic!("{file}: {e}"));
+        let mut datagram = DatagramBuilder::<OrderIntent>::new(
+            ChannelSequence::new(0, ResetCount::NEVER_RESET),
+            PortRole::Mktdata,
+            MAX_DATAGRAM_SIZE as u16,
+        );
+        let pushed = match &message {
+            IntentMessage::New(m) => datagram.push(m),
+            IntentMessage::Cancel(m) => datagram.push(m),
+            IntentMessage::CancelByClientId(m) => datagram.push(m),
+            IntentMessage::Modify(m) => datagram.push(m),
+            IntentMessage::ScheduleCancel(m) => datagram.push(m),
+        };
+        pushed.unwrap_or_else(|e| panic!("{file}: {e}"));
+        let bytes = datagram.finish(0).expect("not empty");
+        assert_eq!(
+            &bytes[DATAGRAM_HEADER_SIZE..],
+            golden(file).as_slice(),
+            "{file}: the lowering no longer reproduces the vector"
+        );
+        kinds.insert(core::mem::discriminant(&message));
+    }
+    assert_eq!(kinds.len(), 5, "every kind is held to a vector");
+}
