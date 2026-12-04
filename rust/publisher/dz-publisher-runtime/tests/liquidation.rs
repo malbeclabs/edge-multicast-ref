@@ -9,6 +9,7 @@ mod harness;
 
 use std::sync::Arc;
 
+use dz_adapter_core::{Event, InstrumentRef, Scalar};
 use dz_edge_core::{AppMessage, Datagram, PortRole, ResetCount, DATAGRAM_HEADER_SIZE};
 use dz_edge_mbp::{LevelUpdate, MarketByPrice, MAGIC_MBP};
 use dz_edge_tob::{
@@ -18,7 +19,7 @@ use dz_edge_tob::{
 use dz_publisher_metrics::{ChannelLabels, PublisherMetrics, PublisherMetricsConfig};
 use dz_publisher_runtime::config::EmittedFeed;
 use dz_publisher_runtime::FeedPipeline;
-use harness::{depth_feed, feed, FeedRecorders};
+use harness::{depth_feed, feed, harness_both, Arrive, FakeAdapter, FeedRecorders};
 
 /// One feed's send path over the harness's recording ports, outside a
 /// publisher, so the pair can be handed to it directly.
@@ -168,4 +169,200 @@ fn on_inline_top_of_book_the_pair_is_its_own_datagram() {
             vec![Trade::TYPE_ID],
         ]
     );
+}
+
+// ---------------------------------------------------------------------------
+// Through the publisher: the trade branch lowers the pair and routes it
+// ---------------------------------------------------------------------------
+
+/// `harness::trade` with the liquidation the caller states.
+fn liquidation_trade(
+    instrument: InstrumentRef,
+    liquidation: dz_adapter_core::Liquidation<'static>,
+) -> Event<'static> {
+    match harness::trade(instrument, 77) {
+        Event::Trade {
+            instrument,
+            source_ts_ns,
+            px,
+            qty,
+            aggressor,
+            trade_id,
+            cumulative_volume,
+            flags,
+            ..
+        } => Event::Trade {
+            instrument,
+            source_ts_ns,
+            px,
+            qty,
+            aggressor,
+            trade_id,
+            cumulative_volume,
+            flags,
+            liquidation: Some(liquidation),
+        },
+        _ => unreachable!("harness::trade builds a trade"),
+    }
+}
+
+/// A liquidation every field of which the harness's instrument can state: two
+/// decimals of mark price.
+fn stated(mark_px: &'static str) -> dz_adapter_core::Liquidation<'static> {
+    dz_adapter_core::Liquidation {
+        liquidated: dz_adapter_core::LiquidatedSide::Short,
+        adl: false,
+        method: dz_adapter_core::LiquidationMethod::Backstop,
+        mark_px: Some(Scalar::text(mark_px)),
+        user: Some([0x11; 20]),
+    }
+}
+
+/// A publisher emitting both feeds on one shard, with one instrument listed.
+fn both() -> (harness::Harness, InstrumentRef) {
+    let mut h = harness_both();
+    let mut adapter = FakeAdapter::new(&["A-B"]);
+    h.publisher.poll_listings(&mut adapter);
+    let instrument = adapter.handles()[0];
+    (h, instrument)
+}
+
+/// The two feeds' mktdata recorders, with each feed's magic.
+fn feeds(h: &harness::Harness) -> [(&'static str, &harness::Recorder, u16); 2] {
+    [
+        (
+            "top-of-book",
+            &h.tob.as_ref().expect("top-of-book").mktdata,
+            MAGIC_TOB,
+        ),
+        (
+            "market-by-price",
+            &h.mbp.as_ref().expect("market-by-price").mktdata,
+            MAGIC_MBP,
+        ),
+    ]
+}
+
+#[test]
+fn a_liquidation_that_cannot_be_stated_leaves_its_trade_on_the_wire() {
+    let (mut h, instrument) = both();
+    // Three decimals of mark price at an exponent of -2.
+    h.publisher
+        .arrive(liquidation_trade(instrument, stated("100.251")));
+
+    for (name, recorder, _) in feeds(&h) {
+        let ids = recorder.type_ids();
+        assert!(ids.contains(&Trade::TYPE_ID), "{name}: the trade was sent");
+        assert!(
+            !ids.contains(&Liquidation::TYPE_ID),
+            "{name}: no liquidation the lowering refused"
+        );
+    }
+    assert_eq!(h.publisher.refusals().too_precise, 1);
+    assert_eq!(h.publisher.refusals().total(), 1);
+}
+
+#[test]
+fn the_pair_is_identical_on_both_feeds_of_a_shard() {
+    let (mut h, instrument) = both();
+    h.publisher
+        .arrive(liquidation_trade(instrument, stated("100.25")));
+
+    let mut pairs = Vec::new();
+    for (name, recorder, magic) in feeds(&h) {
+        let with_pair: Vec<Vec<(u8, Vec<u8>)>> = recorder
+            .datagrams()
+            .iter()
+            .map(|datagram| {
+                Datagram::decode(datagram, magic)
+                    .expect("composed")
+                    .messages()
+                    .map(|m| (m.type_id, m.bytes.to_vec()))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|messages| messages.iter().any(|(id, _)| *id == Liquidation::TYPE_ID))
+            .collect();
+        assert_eq!(with_pair.len(), 1, "{name}: one datagram holds the pair");
+        let messages = &with_pair[0];
+        assert_eq!(messages.len(), 2, "{name}: and nothing else");
+        assert_eq!(messages[0].0, Trade::TYPE_ID, "{name}: Trade first");
+        let trade = Trade::decode(&messages[0].1).expect("decodes");
+        let liquidation = Liquidation::decode(&messages[1].1).expect("decodes");
+        assert!(liquidation.annotates(&trade), "{name}: joined on Trade ID");
+        assert_eq!(liquidation.trade_id, 987_654);
+        assert_eq!(liquidation.mark_price, 10_025);
+        pairs.push((messages[0].1.clone(), messages[1].1.clone()));
+    }
+    assert_eq!(
+        pairs[0], pairs[1],
+        "one liquidation, the same bytes on both feeds"
+    );
+    assert_eq!(h.publisher.refusals().total(), 0);
+}
+
+#[test]
+fn a_refused_trade_counts_one_refusal() {
+    // A trade whose own price cannot be stated takes its liquidation with it,
+    // and counts once: the liquidation is never lowered, so its own too-precise
+    // mark price is never counted.
+    let (mut h, instrument) = both();
+    let event = match liquidation_trade(instrument, stated("100.251")) {
+        Event::Trade {
+            instrument,
+            source_ts_ns,
+            qty,
+            aggressor,
+            trade_id,
+            cumulative_volume,
+            flags,
+            liquidation,
+            ..
+        } => Event::Trade {
+            instrument,
+            source_ts_ns,
+            px: Scalar::text("100.505"),
+            qty,
+            aggressor,
+            trade_id,
+            cumulative_volume,
+            flags,
+            liquidation,
+        },
+        _ => unreachable!(),
+    };
+    h.publisher.arrive(event);
+
+    for (name, recorder, _) in feeds(&h) {
+        let ids = recorder.type_ids();
+        assert!(!ids.contains(&Trade::TYPE_ID), "{name}: no trade");
+        assert!(
+            !ids.contains(&Liquidation::TYPE_ID),
+            "{name}: no liquidation"
+        );
+    }
+    assert_eq!(h.publisher.refusals().too_precise, 1);
+    assert_eq!(h.publisher.refusals().total(), 1);
+}
+
+/// The mktdata datagrams `harness::trade` produced on each feed at `ed208af`,
+/// before `Event::Trade` had a liquidation: captured there by running the
+/// publisher over this harness, and pinned here byte for byte.
+const PLAIN_TRADE_ON_TOP_OF_BOOK: &str = "5a440303000000000000000000002a36fe9c971701024c000434000001000000290001004d000000000000004227000000000000ee0200000000000006120f00000000000000000000000000";
+const PLAIN_TRADE_ON_MARKET_BY_PRICE: &str = "42440304000000000000000000002a36fe9c971701054c000434000001000000290001004d000000000000004227000000000000ee0200000000000006120f00000000000000000000000000";
+
+#[test]
+fn a_trade_that_is_not_a_liquidation_produces_todays_bytes() {
+    let (mut h, instrument) = both();
+    h.publisher.arrive(harness::trade(instrument, 77));
+
+    let hex = |recorder: &harness::Recorder| -> Vec<String> {
+        recorder
+            .datagrams()
+            .iter()
+            .map(|datagram| datagram.iter().map(|b| format!("{b:02x}")).collect())
+            .collect()
+    };
+    let [(_, tob, _), (_, mbp, _)] = feeds(&h);
+    assert_eq!(hex(tob), [PLAIN_TRADE_ON_TOP_OF_BOOK]);
+    assert_eq!(hex(mbp), [PLAIN_TRADE_ON_MARKET_BY_PRICE]);
 }
