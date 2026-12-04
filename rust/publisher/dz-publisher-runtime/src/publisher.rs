@@ -2080,14 +2080,106 @@ const fn seconds(nanos: u64) -> f64 {
 /// which is why it is written as an exhaustive-looking match with the wildcard
 /// last and a comment rather than as a lookup: a new variant is a decision
 /// somebody has to make here.
+///
+/// The order events are that decision made. An add, a cancel and an execute
+/// each change a resting order, so each is a book update, and an execute
+/// stays one although it fills: the trade it belongs to is its own
+/// [`Event::Trade`], which is the `trade` arrival. A trade with a liquidation
+/// is still one trade. No new value names an order event, because the family's
+/// two values are set by the normative playbook and the per-message-type
+/// egress counters already split the order messages (design, Part 3,
+/// Decision 14). A batch boundary is no event and records no arrival.
 const fn event_kind(event: &Event<'_>) -> EventKind {
     match event {
-        Event::Quote { .. } | Event::Level { .. } | Event::Clear { .. } => EventKind::BookUpdate,
+        Event::Quote { .. }
+        | Event::Level { .. }
+        | Event::Clear { .. }
+        | Event::OrderAdd { .. }
+        | Event::OrderCancel { .. }
+        | Event::OrderExecute { .. } => EventKind::BookUpdate,
         Event::Trade { .. } => EventKind::Trade,
         // A new feed's message is a book update until somebody decides
         // otherwise, which is the safer default: the alternative labels it a
         // trade and puts it in a panel counting executions.
         _ => EventKind::BookUpdate,
+    }
+}
+
+#[cfg(test)]
+mod event_kind_tests {
+    use dz_adapter_core::{
+        Aggressor, CancelReason, Event, ExecFlags, InstrumentRef, LiquidatedSide, Liquidation,
+        LiquidationMethod, OrderFlags, Scalar, Side, TradeFlags,
+    };
+    use dz_publisher_metrics::EventKind;
+
+    use super::event_kind;
+
+    const INSTRUMENT: InstrumentRef = InstrumentRef::from_admission(0);
+
+    /// Each order event is a `book_update` by name, and a trade is a `trade`
+    /// whether or not it carries a liquidation.
+    ///
+    /// The wildcard also returns `BookUpdate`, so the add and the cancel pass
+    /// on it as well; the execute is the one a reader would most plausibly
+    /// call a trade, and this pins that it is not. A future wildcard that
+    /// returns `Trade` would fail all three.
+    ///
+    /// **The revert:** map `OrderExecute` to `Trade`, and its arrival lands in
+    /// the panel counting trades beside the `Event::Trade` it came with.
+    #[test]
+    fn order_events_are_book_updates_and_a_trade_is_a_trade() {
+        let px = Scalar::fixed(10_050, -2);
+        let qty = Scalar::fixed(3, 0);
+        let add = Event::OrderAdd {
+            instrument: INSTRUMENT,
+            source_ts_ns: 1,
+            order_id: 7,
+            side: Side::Bid,
+            px,
+            qty,
+            flags: OrderFlags::NONE,
+        };
+        let cancel = Event::OrderCancel {
+            instrument: INSTRUMENT,
+            source_ts_ns: 2,
+            order_id: 7,
+            reason: CancelReason::UserCancel,
+        };
+        let execute = Event::OrderExecute {
+            instrument: INSTRUMENT,
+            source_ts_ns: 3,
+            order_id: 7,
+            px,
+            qty,
+            aggressor: Aggressor::Sell,
+            trade_id: Some(11),
+            flags: ExecFlags::NONE,
+        };
+        for event in [add, cancel, execute] {
+            assert_eq!(event_kind(&event), EventKind::BookUpdate, "{event:?}");
+        }
+
+        let trade = |liquidation| Event::Trade {
+            instrument: INSTRUMENT,
+            source_ts_ns: 3,
+            px,
+            qty,
+            aggressor: Aggressor::Sell,
+            trade_id: Some(11),
+            cumulative_volume: None,
+            flags: TradeFlags::NONE,
+            liquidation,
+        };
+        let liquidation = Liquidation {
+            liquidated: LiquidatedSide::Long,
+            adl: false,
+            method: LiquidationMethod::Market,
+            mark_px: None,
+            user: None,
+        };
+        assert_eq!(event_kind(&trade(None)), EventKind::Trade);
+        assert_eq!(event_kind(&trade(Some(liquidation))), EventKind::Trade);
     }
 }
 
