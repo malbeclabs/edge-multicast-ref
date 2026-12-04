@@ -57,6 +57,7 @@ Refused at load, each for a failure that is otherwise silent:
 | two blocks of different `Source ID`s on one group sharing a destination port, whatever their `channel_id`s (`SourceIdsShareAPort`) | two matching engines in what one recorder feed archives and one parser reads, since both take one group and one port per port role and key on `Channel ID`. One engine's two shards may share a port set |
 | a shard naming both depth feeds, `market-by-price` and `market-by-order` (`TwoDepthFeedsOnOneShard`) | a second rotation, owed list and book shape per shard that nothing keeps, and an adapter answering two snapshot pulls from one book |
 | an `order-intent` block on a `channel_id` other than 0 (`OrderIntentChannelNotZero`) | a channel this version of the order-intent specification does not define, which a subscriber told the channel is constant may not handle |
+| a shard naming `perp-stats` beside any other feed (`PerpStatsNotAlone`) | admission is per shard and perp-stats admits perpetuals only, so the other feed would lose every other asset class, or perp-stats would be handed them |
 | a shard with no block for a specification another shard has one for | an instrument admitted to it has quotes that reach no wire, which is the check that makes `list_on` total. It holds across engines: an engine published on fewer feeds runs as a second process with its own `state_dir` |
 | a shard name that is not one lowercase path component of at most sixty-four bytes | the name becomes a path component later, and one with a slash in it writes somewhere nobody configured |
 | a block spelling the default shard's own token | two spellings of one shard, and so two era files for one channel instance |
@@ -118,6 +119,22 @@ A shard carries top-of-book and at most one depth feed, market-by-price or marke
 **One shard per `Source ID`.** The feed's `Channel ID` is 0 in this version of its specification, and two blocks of one specification and one `Source ID` may not share an ID, so a process with one `Source ID` carries order-intent on one shard. Several shards need several `Source ID`s, each on `channel_id = 0` with ports of its own.
 
 **The runtime does not dedupe intents.** It holds no key, window or claim table for one, compares nothing across connections or shards, and keeps nothing across a restart. The adapter claims each action once, in its decoder, by the venue's own full-precision identity.
+
+## Perp-stats
+
+`[[feed]] spec = "perp-stats"` carries one `PerpStats` per admitted perpetual per poll on mktdata, reference data on refdata, and no snapshot port: each poll is a full pass, and the pass is the recovery. Every snapshot key is refused on it.
+
+**Alone on its shard, perpetuals only.** A shard that names perp-stats names no other feed, refused at load otherwise. Its shard admits `AssetClass::PerpetualFuture` only: an offer of another class is refused as `AssetClassNotCarried` before anything is recalled or minted, counted as `declined_asset_class`, and printed in the exit report. A published perpetual re-offered as another class keeps its definition. The documented deployment is a process of its own, one shard per matching engine, each with its own `Source ID` and `Channel ID`.
+
+| | What the runtime does |
+|---|---|
+| A perpetual's statistics | one `0x30` on its shard's perp-stats feed, **packed** nine to a datagram, flushed on the MTU, the drain, the tick and the hold. **Nothing paces a pass**: the specification asks for it promptly per poll |
+| A field the wire cannot carry exactly | sent as `0`, the wire's marker for unavailable, and counted by reason on `dz_publisher_lowering_refusals_total`. The message is sent: its fields are independent statistics. An unknown instrument refuses the whole message |
+| Latency | no arrival is recorded: the message carries our fetch time, not the venue's |
+| Definitions, heartbeats, the manifest | as on the other feeds; a listing between two polls sends its manifest at once, before the next pass |
+| The teardown | the final manifest, then `EndOfSession` on mktdata: the feed carries `0x06`. A restart is a new era on both ports, and the next poll is a full pass |
+
+The adapter emits the whole pass from one payload, an unavailable event for a perpetual the response omits, and the payload's `recv_ts_ns` as every event's fetch time. Its polled input sets `deliver_unchanged = true`, so an unchanged body is still a pass. The runtime keeps no state about a pass; `dz-recorder-e2e/tests/perp_stats_feed.rs` judges that each recorded pass is whole.
 
 ## The tick under a backlog
 
