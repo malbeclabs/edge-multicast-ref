@@ -807,9 +807,9 @@ Further: `a_lost_book_from_a_tick_ends_the_process`, through `TickSink`. Mutatio
 
 ### Review fixes
 
-- [ ] `SequenceExhausted` ends the process through the consistency guard, with its own `Inconsistency` variant. Test and mutation.
-- [ ] A refused order delta is one `InstrumentReset` and the recovery hold, as `desynchronised` is; further refusals while held cause no second reset. Test (`a_refused_execution_resets_and_holds_the_instrument`): a refused execution gives one reset, the hold, the recovery, and then deltas resume. Mutation: count the refusal and carry on.
-- [ ] A recovery the fan-out did not deliver keeps the hold, if the fan-out can report delivery; see the PR for what it reports.
+- [x] `SequenceExhausted` ends the process through the consistency guard, with its own `Inconsistency` variant. Test and mutation.
+- [x] A refused order delta is one `InstrumentReset` and the recovery hold, as `desynchronised` is; further refusals while held cause no second reset. Test (`a_refused_execution_resets_and_holds_the_instrument`): a refused execution gives one reset, the hold, the recovery, and then deltas resume. Mutation: count the refusal and carry on.
+- [x] A recovery the fan-out did not deliver keeps the hold, if the fan-out can report delivery; see the PR for what it reports.
 
 ## Pull request 7: pacing a snapshot across ticks (#263)
 
