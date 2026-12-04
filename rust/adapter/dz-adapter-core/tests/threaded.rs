@@ -10,9 +10,10 @@ use dz_adapter_core::threaded::{
     ThreadedAdapter, IDENTITY_WINDOW, MAX_TRACKED_INSTRUMENTS,
 };
 use dz_adapter_core::{
-    Adapter, Aggressor, CancelReason, ClearScope, ConnectionId, Event, EventSink, ExecFlags,
-    InstrumentRef, LiquidatedSide, Liquidation, LiquidationMethod, ListingSink, OrderFlags,
-    ParseError, Payload, Presence, Scalar, Side, SideUpdate, TradeFlags,
+    ActionEntry, ActionTag, Adapter, Aggressor, CancelReason, CancelSchedule, ClearScope,
+    ConnectionId, Event, EventSink, ExecFlags, Grouping, InstrumentRef, Intent, IntentKind,
+    LiquidatedSide, Liquidation, LiquidationMethod, ListingSink, OrderFlags, OrderTerms, OrderType,
+    ParseError, Payload, Presence, Scalar, Side, SideUpdate, TimeInForce, TradeFlags,
 };
 
 fn instrument(index: u32) -> InstrumentRef {
@@ -314,6 +315,49 @@ fn push_carries_a_liquidation_with_its_trade_and_refuses_a_text_mark_price() {
         matches!(carried(&text_mark), Err(ParseError::Schema { .. })),
         "a text mark price is decode work handed back to the loop"
     );
+}
+
+#[test]
+fn the_threaded_model_refuses_an_intent_until_it_carries_one() {
+    let terms = OrderTerms {
+        side: Some(Side::Ask),
+        order_type: OrderType::Limit {
+            px: Scalar::fixed(100, 0),
+        },
+        tif: TimeInForce::Gtc,
+        grouping: Grouping::NotApplicable,
+        reduce_only: false,
+        qty: Scalar::fixed(1, 0),
+    };
+    let new = Intent {
+        source_ts_ns: 1,
+        action_tag: ActionTag::Primary(2),
+        nonce: 3,
+        signer: None,
+        vault: None,
+        kind: IntentKind::New {
+            instrument: instrument(4),
+            entry: ActionEntry::SINGLE,
+            terms,
+            client_order_id: None,
+        },
+    };
+    let schedule_cancel = Intent {
+        kind: IntentKind::ScheduleCancel {
+            schedule: CancelSchedule::Clear,
+        },
+        ..new
+    };
+    // Fixed scalars only, so the refusal is the intent's and not the text's.
+    for intent in [new, schedule_cancel] {
+        assert!(
+            matches!(
+                carried(&Event::Intent(&intent)),
+                Err(ParseError::Schema { .. })
+            ),
+            "{intent:?}"
+        );
+    }
 }
 
 /// Payloads of space-separated messages, each `<kind>:<instrument>:<key>:<px>`:
