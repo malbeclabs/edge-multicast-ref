@@ -26,8 +26,16 @@
 
 #![forbid(unsafe_code)]
 
+pub mod order_add;
+pub mod order_cancel;
+pub mod order_execute;
+pub mod snapshot;
 pub mod vocabulary;
 
+pub use order_add::OrderAdd;
+pub use order_cancel::OrderCancel;
+pub use order_execute::OrderExecute;
+pub use snapshot::{SnapshotBegin, SnapshotOrder};
 pub use vocabulary::{Aggressor, CancelReason, ExecFlags, OrderFlags, Side};
 
 /// The payloads both depth feeds carry byte for byte, defined once in
@@ -37,6 +45,82 @@ pub use dz_edge_core::{
     BatchBoundary, InstrumentReset, SnapshotEnd, RESET_OTHER, RESET_PUBLISHER_INCONSISTENCY,
     RESET_UNSPECIFIED, RESET_UPSTREAM_GAP, RESET_VENUE_RESYNC,
 };
+
+/// The three checks every `decode` in this crate makes before reading a field,
+/// in the order that keeps each one answerable.
+///
+/// Length first, because a buffer too short to hold the type id cannot be
+/// judged by it; then the type id, because a body decoded at the wrong layout
+/// is worse than a refusal; then the declared length, which is the publisher's
+/// own claim about the message and is checked against the size this build
+/// knows rather than trusted.
+fn check_header<M: dz_edge_core::AppMessage>(buf: &[u8]) -> Result<(), dz_edge_core::DecodeError> {
+    if buf.len() < M::SIZE {
+        return Err(dz_edge_core::DecodeError::ShortBuffer {
+            need: M::SIZE,
+            got: buf.len(),
+        });
+    }
+    if buf[0] != M::TYPE_ID {
+        return Err(dz_edge_core::DecodeError::BadTypeId(buf[0]));
+    }
+    if buf[1] as usize != M::SIZE {
+        return Err(dz_edge_core::DecodeError::LengthMismatch {
+            type_id: M::TYPE_ID,
+            declared: buf[1],
+            expected: M::SIZE as u8,
+        });
+    }
+    Ok(())
+}
+
+/// The little-endian reads the bodies share. `at` is always a literal in the
+/// caller, so the ranges are the wire layout written down once per field.
+fn u16_at(buf: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([buf[at], buf[at + 1]])
+}
+
+fn u32_at(buf: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(
+        buf[at..at + 4]
+            .try_into()
+            .expect("range width matches the target array"),
+    )
+}
+
+fn u64_at(buf: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(
+        buf[at..at + 8]
+            .try_into()
+            .expect("range width matches the target array"),
+    )
+}
+
+fn i64_at(buf: &[u8], at: usize) -> i64 {
+    i64::from_le_bytes(
+        buf[at..at + 8]
+            .try_into()
+            .expect("range width matches the target array"),
+    )
+}
+
+/// What [`AppMessage::validate`](dz_edge_core::AppMessage::validate) returns
+/// for a message whose `defect` named something: the push refuses it.
+fn refuse<M>(defect: Option<&'static str>) -> Result<(), dz_edge_core::EncodeError> {
+    match defect {
+        Some(what) => Err(dz_edge_core::EncodeError::MalformedMessage {
+            message: core::any::type_name::<M>(),
+            what,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// The defect every delta shares: `Per-Instrument Seq` 0. The first delta of an
+/// instrument in an era is 1 and each adds exactly 1, so 0 is a number no delta
+/// is ever stamped with. A delta built without its number would reach every
+/// subscriber as a gap and be read as loss.
+const UNNUMBERED_DELTA: &str = "Per-Instrument Seq is 0, and every delta is numbered from 1";
 
 /// Datagram delimiter for the market-by-order feed: "DD", little-endian on the
 /// wire.

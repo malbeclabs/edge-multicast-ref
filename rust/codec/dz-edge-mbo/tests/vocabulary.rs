@@ -144,3 +144,27 @@ fn flags_combine_and_report_what_they_contain() {
     assert!(exec.contains(ExecFlags::SELF_MATCH));
     assert!(!ExecFlags::FULL_FILL.contains(ExecFlags::SELF_MATCH));
 }
+#[test]
+fn an_unassigned_cancel_reason_reads_as_unknown() {
+    // A value built from a byte the table does not assign can only come from a
+    // decoder, so it is built here the way a subscriber meets it.
+    let mut bytes = [0u8; 32];
+    bytes[0] = 0x11;
+    bytes[1] = 32;
+    bytes[10] = 7;
+    let decoded = dz_edge_mbo::OrderCancel::decode(&bytes)
+        .expect("framing is all decode refuses")
+        .reason;
+    assert_eq!(decoded.get(), 7, "the decoder keeps the byte");
+    assert!(!decoded.is_assigned());
+    assert_eq!(decoded.or_unknown(), CancelReason::UNKNOWN);
+
+    // And an assigned one reads as itself, every one of them.
+    for reason in CancelReason::ALL {
+        assert_eq!(reason.or_unknown(), reason);
+    }
+    assert_eq!(
+        CancelReason::USER_CANCEL.or_unknown(),
+        CancelReason::USER_CANCEL
+    );
+}
