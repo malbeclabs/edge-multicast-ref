@@ -482,51 +482,43 @@ fn compose_and_run(
     // leaving an operator to wonder why nothing connected. What the path names
     // decides the shape: see `replay_plan`.
     let plan = replay_plan(&config, &venue)?;
-    let threaded_model = runs_threaded(venue.threaded.is_some(), plan.as_ref());
-    let (inputs, recorded): (Vec<Box<dyn Input>>, Option<RecordedTime>) = match plan {
-        Some(ReplayPlan::Directory(replaying)) => {
-            eprintln!(
-                "replaying {} payloads as `{}` from {}: {}",
-                replaying.remaining(),
-                replaying.connection(),
-                config
-                    .adapter
-                    .replay
-                    .path
-                    .as_deref()
-                    .unwrap_or_else(|| std::path::Path::new(""))
-                    .display(),
-                replaying.names().join(", ")
-            );
-            (vec![Box::new(replaying)], None)
-        }
+    match &plan {
+        Some(ReplayPlan::Directory(replaying)) => eprintln!(
+            "replaying {} payloads as `{}` from {}: {}",
+            replaying.remaining(),
+            replaying.connection(),
+            config
+                .adapter
+                .replay
+                .path
+                .as_deref()
+                .unwrap_or_else(|| std::path::Path::new(""))
+                .display(),
+            replaying.names().join(", ")
+        ),
         Some(ReplayPlan::Recording(recording)) => {
-            eprintln!("{}", recording_line(&config, &recording));
-            // A threaded venue replays through its inline form: the order
-            // across worker threads is the order they reach a queue, which
-            // no recording can fix.
+            eprintln!("{}", recording_line(&config, recording));
             if let (Some(_), Some(threads)) = (&venue.threaded, config.decode_threads) {
                 eprintln!(
                     "dz-publisher-runtime: the recording is replayed on the inline model, so \
                          `[ingress] decode_threads = {threads}` is not used"
                 );
             }
-            let (inputs, clock, ticks) = recording.into_parts();
-            let inputs = inputs
-                .into_iter()
-                .map(|input| Box::new(input) as Box<dyn Input>)
-                .collect();
-            (inputs, Some((clock, ticks)))
         }
-        None => (venue.sources, None),
-    };
+        None => {}
+    }
+    // `threaded` is `Some` exactly when the run uses the threaded input model,
+    // and every choice below reads it. `venue.adapter` is then a handle on the
+    // same object, so the tick, the listings and the snapshots below reach it
+    // exactly as they reach an inline adapter.
+    let Driven {
+        inputs,
+        recorded,
+        threaded,
+    } = driven(plan, venue.sources, venue.threaded);
     // Taken before the adapter is, because both are fields of the same value
     // and the adapter is about to be moved out of it.
     let venue_collectors = venue.collectors;
-    // `Some` picks the threaded input model. `venue.adapter` is then a handle on
-    // the same object, so the tick, the listings and the snapshots below reach
-    // it exactly as they reach an inline adapter.
-    let threaded = venue.threaded;
     let adapter = Arc::new(Mutex::new(venue.adapter));
     let message_types = {
         let held = adapter.lock().unwrap_or_else(|held| held.into_inner());
@@ -618,7 +610,7 @@ fn compose_and_run(
     // top-of-book packs as depth does; an inline venue keeps one datagram per
     // message. Fixed here, from the venue's variant, before anything is sent.
     // A recording replays on the inline model, so it keeps the inline rule.
-    if threaded_model {
+    if threaded.is_some() {
         publisher.borrow_mut().send_live_per_batch();
     }
     // A depth feed with no cadence emits recovery snapshots and no others,
@@ -687,7 +679,7 @@ fn compose_and_run(
         publisher.poll_listings(&mut **held);
     }
 
-    let exit = if let (Some(shared), true) = (&threaded, threaded_model) {
+    let exit = if let Some(shared) = &threaded {
         crate::threaded::run(
             &runtime, &publisher, &adapter, shared, inputs, &clock, &observer, &config, &metrics,
         )?
@@ -910,11 +902,49 @@ fn recording_line(config: &Config, recording: &Recording) -> String {
     )
 }
 
-/// Whether a venue runs on the threaded model, given what the replay plan
-/// chose: never under a recording, whose order no queue between worker threads
-/// could keep.
-fn runs_threaded(venue_is_threaded: bool, plan: Option<&ReplayPlan>) -> bool {
-    venue_is_threaded && !matches!(plan, Some(ReplayPlan::Recording(_)))
+/// What a run drives: its inputs, the recorded time a recording brings, and
+/// the threaded half of the venue when it runs on the threaded model.
+struct Driven<T> {
+    inputs: Vec<Box<dyn Input>>,
+    recorded: Option<RecordedTime>,
+    threaded: Option<T>,
+}
+
+/// The inputs the replay plan substitutes for the venue's own, and the model
+/// they run on.
+///
+/// **A recording never runs threaded**: the order across worker threads is
+/// the order they reach a queue, which no recording can fix. So its arm drops
+/// the threaded half, and the run reads only what this returns: there is no
+/// second value for the loop's branch to disagree with.
+fn driven<T>(
+    plan: Option<ReplayPlan>,
+    sources: Vec<Box<dyn Input>>,
+    threaded: Option<T>,
+) -> Driven<T> {
+    match plan {
+        Some(ReplayPlan::Directory(replaying)) => Driven {
+            inputs: vec![Box::new(replaying)],
+            recorded: None,
+            threaded,
+        },
+        Some(ReplayPlan::Recording(recording)) => {
+            let (inputs, clock, ticks) = recording.into_parts();
+            Driven {
+                inputs: inputs
+                    .into_iter()
+                    .map(|input| Box::new(input) as Box<dyn Input>)
+                    .collect(),
+                recorded: Some((clock, ticks)),
+                threaded: None,
+            }
+        }
+        None => Driven {
+            inputs: sources,
+            recorded: None,
+            threaded,
+        },
+    }
 }
 
 /// The connection a replay run publishes under.
@@ -3462,7 +3492,8 @@ mod tests {
     }
 
     /// A threaded venue replays a recording on the inline model, and a
-    /// directory or a live run on its own.
+    /// directory or a live run on its own. `driven` is what the run reads its
+    /// model from, so this is the run's own choice and not a copy of it.
     #[test]
     fn a_threaded_venue_under_a_recording_takes_the_inline_branch() {
         let dir = tempfile::tempdir().expect("a temporary directory");
@@ -3470,15 +3501,22 @@ mod tests {
         let config = three_connections_replaying(&state_dir_that_cannot_be_created("model"), &path);
         let plan = replay_plan(&config, &three_transports()).expect("the object replays");
         assert!(matches!(plan, Some(ReplayPlan::Recording(_))));
-        assert!(!runs_threaded(true, plan.as_ref()));
-        assert!(!runs_threaded(false, plan.as_ref()));
-        assert!(runs_threaded(true, None));
+        let run = driven(plan, Vec::new(), Some("threaded"));
+        assert!(run.threaded.is_none(), "a recording ran on worker threads");
+        assert!(run.recorded.is_some());
+        assert_eq!(run.inputs.len(), 3);
+
+        let live = driven(None, Vec::new(), Some("threaded"));
+        assert_eq!(live.threaded, Some("threaded"));
+        assert!(live.recorded.is_none());
 
         std::fs::write(dir.path().join("1.json"), b"{}").expect("a payload");
         let config =
             three_connections_replaying(&state_dir_that_cannot_be_created("model"), dir.path());
         let plan = replay_plan(&config, &three_transports()).expect("the directory replays");
-        assert!(runs_threaded(true, plan.as_ref()));
+        let directory = driven(plan, Vec::new(), Some("threaded"));
+        assert_eq!(directory.threaded, Some("threaded"));
+        assert!(directory.recorded.is_none());
     }
 
     #[test]
