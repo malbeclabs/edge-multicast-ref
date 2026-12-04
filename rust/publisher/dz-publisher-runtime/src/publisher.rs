@@ -1541,6 +1541,12 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             if let Some(pipeline) = shard.depth_mut() {
                 let _ = pipeline.send_manifest(&manifest, now_mono, now_unix);
             }
+            // An intent names an instrument the poll just admitted as soon as
+            // the next payload arrives. Left to the cadence, it would leave on
+            // a channel whose last manifest still counts the set without it.
+            if let Some(pipeline) = shard.order_intent_mut() {
+                let _ = pipeline.send_manifest(&manifest, now_mono, now_unix);
+            }
         }
     }
 
