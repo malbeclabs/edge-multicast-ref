@@ -2455,7 +2455,7 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
                             {
                                 let (source_id, feed) = (pipeline.source_id(), pipeline.feed());
                                 let channel_id = pipeline.channel_id();
-                                let sent = pipeline.send_trade(&trade, now_mono, now_unix);
+                                let sent = pipeline.send_trade(&trade, None, now_mono, now_unix);
                                 if pipeline.packs_live() {
                                     // Packed under the threaded model, and so
                                     // measured and counted as published when
@@ -2483,7 +2483,7 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
                             if let Some(pipeline) =
                                 shard.and_then(|shard| self.feeds.market_by_price_on_mut(shard))
                             {
-                                let sent = pipeline.send_trade(&trade, now_mono, now_unix);
+                                let sent = pipeline.send_trade(&trade, None, now_mono, now_unix);
                                 if let (Ok(()), Some(arrival)) = (sent, arrival) {
                                     if measure_on_depth {
                                         pipeline.packed_arrival(arrival);

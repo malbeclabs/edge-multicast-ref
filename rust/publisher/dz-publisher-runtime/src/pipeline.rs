@@ -52,7 +52,7 @@ use std::time::Duration;
 use dz_edge_core::{AppMessage, EndOfSession, Heartbeat, PortRole, ResetCount, MAX_DATAGRAM_SIZE};
 use dz_edge_mbp::{BookClear, InstrumentReset, LevelUpdate};
 use dz_edge_refdata::ManifestSummary;
-use dz_edge_tob::{Quote, Trade};
+use dz_edge_tob::{Liquidation, Quote, Trade};
 use dz_publisher_egress::{
     ChannelEgress, DatagramSink, EgressEndpoint, EgressError, RouteState, Tee,
 };
@@ -389,25 +389,49 @@ impl<F: EmittedFeed> FeedPipeline<F> {
         self.packs_live
     }
 
-    /// One `0x04 Trade`: packed where live messages pack, otherwise sent.
+    /// One `0x04 Trade`, and its `0x08 Liquidation` where it was one: packed
+    /// where live messages pack, otherwise sent.
     ///
     /// Takes an already-lowered `Trade` rather than lowering one, and that is
     /// the mechanism behind the cross-specification obligation: the wire
     /// requires `0x04` to be **byte-for-byte identical** across the feeds in
     /// the family a venue publishes, and a publisher emitting two of them sends
     /// *one* lowered value to both send paths rather than two values that
-    /// agree.
+    /// agree. The liquidation is the same: one lowered value, on every feed of
+    /// the shard that carries the trade.
+    ///
+    /// **With `None` this is the call it always was**, and the bytes it sends
+    /// are unchanged. With `Some`, the two are pushed as a pair, `Trade` first:
+    /// the specification puts a liquidation in its trade's datagram, and two
+    /// pushes cannot hold that, since the second can meet a full datagram after
+    /// the first went in. A pair that does not fit the open datagram sends it
+    /// and starts the next one. A send path that does not pack pushes the pair
+    /// and flushes, so it leaves as a datagram of its own.
     ///
     /// # Errors
     ///
-    /// As [`send_quote`](Self::send_quote).
+    /// As [`send_quote`](Self::send_quote). A refused pair drops both.
     pub fn send_trade(
         &mut self,
         trade: &Trade,
+        liquidation: Option<&Liquidation>,
         now_mono_ns: u64,
         send_ts_ns: u64,
     ) -> Result<(), EgressError> {
-        self.live_mktdata(trade, EgressMessageType::Trade, now_mono_ns, send_ts_ns)
+        let Some(liquidation) = liquidation else {
+            return self.live_mktdata(trade, EgressMessageType::Trade, now_mono_ns, send_ts_ns);
+        };
+        self.pack_mktdata_pair(
+            (trade, EgressMessageType::Trade),
+            (liquidation, EgressMessageType::Liquidation),
+            now_mono_ns,
+            send_ts_ns,
+        )?;
+        if !self.packs_live {
+            return self.flush_mktdata(now_mono_ns, send_ts_ns);
+        }
+        self.live_packed_at(now_mono_ns);
+        Ok(())
     }
 
     /// One `0x40 LevelUpdate`, packed.
@@ -882,14 +906,18 @@ impl<F: EmittedFeed> FeedPipeline<F> {
             return self.send_mktdata(message, message_type, now_mono_ns, send_ts_ns);
         }
         self.pack_mktdata(message, message_type, now_mono_ns, send_ts_ns)?;
-        // After the push, which may have sent the datagram this message did
-        // not fit in: the clock is the new datagram's, and it starts with this
-        // message.
+        self.live_packed_at(now_mono_ns);
+        Ok(())
+    }
+
+    /// A live message was packed. Called after the push, which may have sent
+    /// the datagram this message did not fit in: the clock is the new
+    /// datagram's, and it starts with this message.
+    fn live_packed_at(&mut self, now_mono_ns: u64) {
         if !self.live_packed {
             self.live_since_ns = Some(now_mono_ns);
         }
         self.live_packed = true;
-        Ok(())
     }
 
     /// The datagram holding packed live messages was sent, or lost.
@@ -945,6 +973,30 @@ impl<F: EmittedFeed> FeedPipeline<F> {
             .push(self.channel_id, message, message_type, send_ts_ns);
         if self.mktdata_sequence() != before {
             // The message did not fit, so the push sent the open datagram first.
+            let sent = !matches!(result, Err(EgressError::Sink { .. }));
+            self.live_finished(sent, now_mono_ns, send_ts_ns);
+        }
+        result
+    }
+
+    /// [`pack_mktdata`](Self::pack_mktdata) for two messages that must share a
+    /// datagram, over [`ChannelEgress::push_pair`]: both go into the open
+    /// datagram, or it is sent and both start the next one. Its rule holds
+    /// unchanged: a sequence that moved means the open datagram left.
+    fn pack_mktdata_pair<A: AppMessage, B: AppMessage>(
+        &mut self,
+        first: (&A, EgressMessageType),
+        second: (&B, EgressMessageType),
+        now_mono_ns: u64,
+        send_ts_ns: u64,
+    ) -> Result<(), EgressError> {
+        self.last_mktdata_ns = Some(now_mono_ns);
+        let before = self.mktdata_sequence();
+        let result = self
+            .mktdata
+            .push_pair(self.channel_id, first, second, send_ts_ns);
+        if self.mktdata_sequence() != before {
+            // The pair did not fit, so the push sent the open datagram first.
             let sent = !matches!(result, Err(EgressError::Sink { .. }));
             self.live_finished(sent, now_mono_ns, send_ts_ns);
         }

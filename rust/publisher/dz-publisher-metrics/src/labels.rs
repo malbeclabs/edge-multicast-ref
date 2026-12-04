@@ -514,6 +514,9 @@ pub enum EgressMessageType {
     EndOfSession,
     Quote,
     Trade,
+    /// `0x08`, the annotation of a forced `Trade`, sent in that trade's
+    /// datagram.
+    Liquidation,
     InstrumentDefinition,
     ManifestSummary,
     StrikeInterval,
@@ -528,11 +531,12 @@ pub enum EgressMessageType {
 impl EgressMessageType {
     /// Every variant, in no particular order. Used to pre-create every
     /// child series of this closed-label family at construction.
-    pub(crate) const ALL: [Self; 13] = [
+    pub(crate) const ALL: [Self; 14] = [
         Self::Heartbeat,
         Self::EndOfSession,
         Self::Quote,
         Self::Trade,
+        Self::Liquidation,
         Self::InstrumentDefinition,
         Self::ManifestSummary,
         Self::StrikeInterval,
@@ -551,6 +555,7 @@ impl EgressMessageType {
             Self::EndOfSession => "end_of_session",
             Self::Quote => "quote",
             Self::Trade => "trade",
+            Self::Liquidation => "liquidation",
             Self::InstrumentDefinition => "instrument_definition",
             Self::ManifestSummary => "manifest_summary",
             Self::StrikeInterval => "strike_interval",
@@ -580,6 +585,7 @@ impl EgressMessageType {
             | Self::EndOfSession
             | Self::Quote
             | Self::Trade
+            | Self::Liquidation
             | Self::LevelUpdate
             | Self::BookClear
             | Self::InstrumentReset => &[PortRole::Mktdata],
@@ -654,7 +660,7 @@ mod tests {
             BookClear, InstrumentReset, LevelUpdate, SnapshotBegin, SnapshotEnd, SnapshotLevel,
         };
         use dz_edge_refdata::{InstrumentDefinition, ManifestSummary, StrikeInterval};
-        use dz_edge_tob::{Quote, Trade};
+        use dz_edge_tob::{Liquidation, Quote, Trade};
 
         fn check<M: AppMessage>(message_type: EgressMessageType) {
             assert_eq!(
@@ -669,6 +675,7 @@ mod tests {
         check::<EndOfSession>(EgressMessageType::EndOfSession);
         check::<Quote>(EgressMessageType::Quote);
         check::<Trade>(EgressMessageType::Trade);
+        check::<Liquidation>(EgressMessageType::Liquidation);
         check::<InstrumentDefinition>(EgressMessageType::InstrumentDefinition);
         check::<ManifestSummary>(EgressMessageType::ManifestSummary);
         check::<StrikeInterval>(EgressMessageType::StrikeInterval);
@@ -683,7 +690,7 @@ mod tests {
         // with no entry here would be pre-created nowhere, silently.
         assert_eq!(
             EgressMessageType::ALL.len(),
-            13,
+            14,
             "a new message type needs a port-role entry and a line in this test"
         );
     }
