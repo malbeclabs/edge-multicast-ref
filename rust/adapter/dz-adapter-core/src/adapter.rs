@@ -339,6 +339,7 @@ pub trait Adapter: Send {
     /// | `EventSink` call | What happens |
     /// | --- | --- |
     /// | [`event`](crate::EventSink::event) | Lowered and sent like any event. |
+    /// | [`batch_boundary`](crate::EventSink::batch_boundary) | Taken. A block closed by its grace states its boundary here. |
     /// | [`desynchronised`](crate::EventSink::desynchronised) | Taken. The recovery snapshot follows on the same tick. |
     /// | [`payload_scope`](crate::EventSink::payload_scope) | Taken, so an event held from an earlier payload is measured from that payload's receipt. The runtime closes a scope left open when this returns. |
     /// | [`upstream_message`](crate::EventSink::upstream_message), [`upstream_identity`](crate::EventSink::upstream_identity) | Dropped. A tick is not an upstream message. Counted as one, a hook that named a message on every tick would feed the idle guard's upstream half, and on a quiet market the guard would read *upstream in, nothing out* and end a healthy process. |

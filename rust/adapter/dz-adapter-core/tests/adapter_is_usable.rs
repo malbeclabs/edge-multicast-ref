@@ -595,3 +595,21 @@ fn an_adapter_that_reads_a_venue_clock_declares_which_one() {
         Some("matching_engine")
     );
 }
+
+#[test]
+fn a_sink_that_ignores_batch_boundaries_still_compiles() {
+    // `Events` was written before the method existed and does not implement
+    // it. An adapter that states a boundary through it still compiles, and the
+    // default drops the boundary without touching anything the sink keeps.
+    let mut events = Events::default();
+    let out: &mut dyn EventSink = &mut events;
+    out.batch_boundary(Some(9), 5);
+    out.batch_boundary(None, 0);
+
+    assert_eq!(
+        (events.quotes, events.levels, events.trades, events.clears),
+        (0, 0, 0, 0)
+    );
+    assert!(events.message_types.is_empty());
+    assert!(events.scopes.is_empty());
+}

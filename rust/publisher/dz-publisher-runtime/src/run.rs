@@ -1922,6 +1922,10 @@ impl<S: StateStore, K: Clock + Clone> EventSink for SharedSink<'_, S, K> {
         self.0.borrow_mut().event(event);
     }
 
+    fn batch_boundary(&mut self, batch_id: Option<u64>, batch_ts_ns: u64) {
+        self.0.borrow_mut().batch_boundary(batch_id, batch_ts_ns);
+    }
+
     fn desynchronised(&mut self, instrument: dz_adapter_core::InstrumentRef, reason: Desync) {
         self.0.borrow_mut().desynchronised(instrument, reason);
     }
@@ -1970,6 +1974,12 @@ impl<E: EventSink + ?Sized> EventSink for TickSink<'_, E> {
 
     fn event(&mut self, event: Event<'_>) {
         self.out.event(event);
+    }
+
+    /// Taken. A block closed by its grace states its boundary here, and it
+    /// leaves in this tick with the block's events.
+    fn batch_boundary(&mut self, batch_id: Option<u64>, batch_ts_ns: u64) {
+        self.out.batch_boundary(batch_id, batch_ts_ns);
     }
 
     /// Taken, so an event held from an earlier payload is measured from that
@@ -2915,6 +2925,26 @@ mod tests {
         fn drained(&mut self) {
             self.0.push("drained".to_owned());
         }
+
+        fn batch_boundary(&mut self, batch_id: Option<u64>, batch_ts_ns: u64) {
+            self.0
+                .push(format!("batch_boundary {batch_id:?} {batch_ts_ns}"));
+        }
+    }
+
+    /// A block closed by its grace states its boundary from the hook, so the
+    /// hook's sink has to pass it on.
+    #[test]
+    fn a_tick_sink_forwards_a_batch_boundary() {
+        let mut calls = Calls::default();
+        let mut sink = TickSink::new(&mut calls);
+        sink.batch_boundary(Some(9), 5);
+        sink.batch_boundary(None, 0);
+
+        assert_eq!(
+            calls.0,
+            ["batch_boundary Some(9) 5", "batch_boundary None 0"]
+        );
     }
 
     /// What the hook's sink passes on, and the scope it closes.

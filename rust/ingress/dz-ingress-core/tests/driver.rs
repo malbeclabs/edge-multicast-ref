@@ -385,6 +385,13 @@ const FORGED_STAMP: u64 = 1;
 /// A payload after which the adapter no longer trusts its own book.
 const DIVERGED: &[u8] = b"upstream-gap";
 
+/// A payload that completes a batch: two quotes, then the batch's boundary.
+const BATCH_CLOSED: &[u8] = b"two-quotes-and-a-boundary";
+
+/// The venue's number and time for the batch [`BATCH_CLOSED`] closes.
+const BATCH_ID: u64 = 9;
+const BATCH_TS_NS: u64 = 5;
+
 #[derive(Default)]
 struct RecordingAdapter {
     connected: Vec<ConnectionId>,
@@ -482,7 +489,11 @@ impl Adapter for RecordingAdapter {
         }
         // A payload carrying a batch is several upstream messages, and the
         // boundary's contract is one `upstream_message` per member.
-        let members = if payload.bytes == BATCH { 3 } else { 1 };
+        let members = match payload.bytes {
+            BATCH => 3,
+            BATCH_CLOSED => 2,
+            _ => 1,
+        };
         for member in 0..members {
             out.upstream_message("quote");
             out.event(Event::Quote {
@@ -499,6 +510,10 @@ impl Adapter for RecordingAdapter {
                 ask: SideUpdate::Gone,
                 venue_update_id: None,
             });
+        }
+        if payload.bytes == BATCH_CLOSED {
+            // After the batch's last event, as the method's contract says.
+            out.batch_boundary(Some(BATCH_ID), BATCH_TS_NS);
         }
         Ok(())
     }
@@ -522,10 +537,21 @@ fn source_ts_ns(event: Event<'_>) -> u64 {
     }
 }
 
+/// One call the runtime's sink was handed, for a test that asserts the order
+/// of calls of different kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Call {
+    Scope(Option<u64>),
+    Event,
+    BatchBoundary(Option<u64>, u64),
+}
+
 /// The runtime's own sink, holding the payload attribution the way a runtime
 /// has to hold it.
 #[derive(Default)]
 struct RecordingEvents {
+    /// Every scope, event and boundary, in the order they arrived.
+    calls: Vec<Call>,
     message_types: Vec<&'static str>,
     events: usize,
     /// The payload being mapped: `Some` between the two halves of one scope,
@@ -552,7 +578,12 @@ impl EventSink for RecordingEvents {
 
     fn event(&mut self, event: Event<'_>) {
         self.events += 1;
+        self.calls.push(Call::Event);
         self.attributed.push((self.in_force, source_ts_ns(event)));
+    }
+
+    fn batch_boundary(&mut self, batch_id: Option<u64>, batch_ts_ns: u64) {
+        self.calls.push(Call::BatchBoundary(batch_id, batch_ts_ns));
     }
 
     fn desynchronised(&mut self, instrument: InstrumentRef, reason: Desync) {
@@ -560,6 +591,7 @@ impl EventSink for RecordingEvents {
     }
 
     fn payload_scope(&mut self, recv_ts_ns: Option<u64>) {
+        self.calls.push(Call::Scope(recv_ts_ns));
         self.scopes.push(recv_ts_ns);
         self.in_force = recv_ts_ns;
     }
@@ -1801,6 +1833,32 @@ fn a_book_the_adapter_stopped_trusting_reaches_the_runtime_through_the_wrapper()
     // Reported from inside the payload's own scope, like every other report the
     // adapter makes about it.
     assert_eq!(outcome.events.scopes, vec![Some(RECV_A), None]);
+}
+
+#[test]
+fn a_batch_boundary_stated_in_a_payload_reaches_the_runtime_after_its_events() {
+    // Every inline payload's events pass through the driver's wrapper, so a
+    // boundary the adapter states there is lost unless the wrapper forwards
+    // it. It arrives after the batch's events and inside the payload's scope.
+    let outcome = run(
+        policy(),
+        RecordingAdapter::default(),
+        vec![Connection::live(vec![
+            Read::Stamped(BATCH_CLOSED, RECV_A),
+            Read::Ended(DisconnectReason::RemoteClose),
+        ])],
+    );
+
+    assert_eq!(
+        outcome.events.calls,
+        vec![
+            Call::Scope(Some(RECV_A)),
+            Call::Event,
+            Call::Event,
+            Call::BatchBoundary(Some(BATCH_ID), BATCH_TS_NS),
+            Call::Scope(None),
+        ]
+    );
 }
 
 // ---------------------------------------------------------------------------
