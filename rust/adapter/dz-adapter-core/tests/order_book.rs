@@ -11,10 +11,10 @@
 //! It is also the worked example `Adapter::snapshot_orders` points to.
 
 use dz_adapter_core::{
-    Adapter, Aggressor, CancelReason, Event, EventSink, ExecFlags, InstrumentRef, ListingSink,
-    OrderFlags, OrderSnapshotSink, ParseError, Payload, RestingOrder, Scalar, Side, TradeFlags,
+    Adapter, AdapterError, Aggressor, CancelReason, ConnectionId, Event, EventSink, ExecFlags,
+    InstrumentRef, ListingSink, OrderFlags, OrderSnapshotSink, ParseError, Payload, RestingOrder,
+    Scalar, Side, TradeFlags,
 };
-use dz_adapter_core::{AdapterError, ConnectionId};
 
 /// How long a block stays open after its first payload.
 const GRACE_NS: u64 = 500_000_000;
