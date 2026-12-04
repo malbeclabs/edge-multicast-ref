@@ -590,6 +590,10 @@ fn egress_message_types_are_precreated_only_on_the_port_roles_that_permit_them()
         "quote",
         "trade",
         "liquidation",
+        "order_add",
+        "order_cancel",
+        "order_execute",
+        "batch_boundary",
     ] {
         assert_zero(
             &rendered,
@@ -622,6 +626,55 @@ fn egress_message_types_are_precreated_only_on_the_port_roles_that_permit_them()
     );
 }
 
+/// The order feed's snapshot message is pre-created on the snapshot port and
+/// nowhere else, and its deltas and the batch boundary on mktdata and nowhere
+/// else. A `snapshot_order` on mktdata is a series nothing can write to, and a
+/// panel summing the family by port role would show a role that carries no
+/// such message.
+///
+/// **The revert:** pre-create every message type on every supplied role, and
+/// `snapshot_order` appears on mktdata.
+#[test]
+fn every_message_type_is_precreated_on_its_own_port_only() {
+    let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
+        venue: "test-venue",
+        source_ids: &[1],
+        port_roles: &[PortRole::Mktdata, PortRole::Refdata, PortRole::Snapshot],
+        connections: &[],
+        channels: &[],
+        ingress_message_types: &[],
+    });
+    let rendered = metrics.render();
+    let present = |port_role: &str, message_type: &str| {
+        rendered.lines().any(|line| {
+            line.starts_with("dz_publisher_egress_messages_total{")
+                && line.contains(&format!("port_role=\"{port_role}\""))
+                && line.contains(&format!("message_type=\"{message_type}\""))
+        })
+    };
+
+    let on = |message_type: &str, own: &str| {
+        for port_role in ["mktdata", "refdata", "snapshot"] {
+            assert_eq!(
+                present(port_role, message_type),
+                port_role == own,
+                "{message_type} on {port_role}:\n{rendered}"
+            );
+        }
+    };
+    on("snapshot_order", "snapshot");
+    on("snapshot_begin", "snapshot");
+    on("snapshot_end", "snapshot");
+    for message_type in [
+        "order_add",
+        "order_cancel",
+        "order_execute",
+        "batch_boundary",
+    ] {
+        on(message_type, "mktdata");
+    }
+}
+
 #[test]
 fn every_egress_message_type_precreates_an_encode_duration_series() {
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
@@ -640,9 +693,14 @@ fn every_egress_message_type_precreates_an_encode_duration_series() {
         "quote",
         "trade",
         "liquidation",
+        "order_add",
+        "order_cancel",
+        "order_execute",
+        "batch_boundary",
         "instrument_definition",
         "manifest_summary",
         "strike_interval",
+        "snapshot_order",
     ] {
         assert_zero(
             &rendered,
