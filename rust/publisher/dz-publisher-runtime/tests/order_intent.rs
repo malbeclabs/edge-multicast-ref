@@ -9,6 +9,9 @@
 
 mod harness;
 
+#[path = "../examples/loopback/document.rs"]
+mod loopback;
+
 use std::time::Duration;
 
 use dz_adapter_core::{Event, EventSink};
@@ -619,4 +622,56 @@ fn the_canonical_intents_reach_the_wire_as_the_golden_vectors() {
             "{file}: the wire is not the vector"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// The loopback example
+// ---------------------------------------------------------------------------
+
+/// The loopback example's order-intent form, over its own document with
+/// recording sinks in place of sockets: one order-intent block, alone, and
+/// the example's adapter stating the eight canonical intents. Every one
+/// reaches mktdata as its vector's bytes, the two schedule-cancels included.
+///
+/// **The revert:** drop the schedule-cancels from the example adapter's
+/// script. Six messages reach the wire, not eight.
+#[test]
+fn the_loopback_document_publishes_every_canonical_intent() {
+    let feeds = loopback::feeds(
+        loopback::Form::OrderIntent,
+        loopback::Destinations {
+            group: harness::GROUP,
+            mktdata_port: harness::MKTDATA_PORT,
+            refdata_port: harness::REFDATA_PORT,
+            order_mktdata_port: harness::DEPTH_MKTDATA_PORT,
+            order_refdata_port: harness::DEPTH_REFDATA_PORT,
+            order_snapshot_port: harness::DEPTH_SNAPSHOT_PORT,
+            intent_mktdata_port: harness::INTENT_MKTDATA_PORT,
+            intent_refdata_port: harness::INTENT_REFDATA_PORT,
+        },
+    );
+    assert_eq!(feeds.len(), 1, "order-intent alone");
+    let mut h = harness::harness_of(&feeds);
+    let mut adapter = loopback::Fixture::new(loopback::Form::OrderIntent);
+    h.publisher.poll_listings(&mut adapter);
+    dz_adapter_core::Adapter::on_payload(
+        &mut adapter,
+        &dz_adapter_core::Payload {
+            bytes: b"go",
+            recv_ts_ns: 0,
+            connection: dz_adapter_core::ConnectionId::new("fixture"),
+        },
+        &mut h.publisher,
+    )
+    .expect("the fixture parses anything");
+    h.publisher.drained();
+
+    let instrument = adapter.handle().expect("admitted");
+    let files = loopback::intents::canonical(instrument);
+    let messages = intent_mktdata(&h).messages();
+    assert_eq!(messages.len(), files.len());
+    for ((_, bytes), (file, _)) in messages.iter().zip(files.iter()) {
+        assert_eq!(bytes.as_slice(), golden(file).as_slice(), "{file}");
+    }
+    assert!(h.tob.is_none() && h.mbo.is_none());
 }
