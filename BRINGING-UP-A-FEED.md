@@ -541,7 +541,7 @@ idle_guard = "30s"
 [refdata]
 state_dir = "/var/lib/a-venue-publisher"
 # forget_delisted_after = "168h"   # absent keeps every Instrument ID for good
-# id_allocation = "derived"        # absent is "sequential"; see below before setting it
+# id_allocation = "derived"        # or "derived_key" or "stated"; absent is "sequential"; see below
 # identity = "venue_key"          # absent is "symbol"; see below before setting it
 # venue_keys = "stated"            # absent is "symbol"; only under identity = "venue_key"
 
@@ -723,6 +723,46 @@ kind = "a-venue-tob"
     before a rename and one started from no record after it would publish one
     instrument under two IDs. `"derived_key"` derives from the key, which a
     rename leaves alone.
+- **`id_allocation = "stated"` is for a publisher moving onto this runtime
+  whose subscribers already hold its venue's IDs.** The adapter states each
+  instrument's ID when it lists it, through `ListingSink::list_stated`, and
+  never in an event: events still name an instrument by the handle the
+  listing returned. The runtime mints nothing. It checks each stated ID,
+  stores it in the record and publishes it, so two hosts with no shared state
+  agree on every ID while the venue's own IDs are stable. `0` is an ID like
+  any other here, and `0xFFFFFFFF` is refused, because the order-intent
+  specification reserves it as "no instrument". Five rules come with it:
+  - **It needs `identity = "venue_key"`.** A moved ID is a rule per key, and
+    under `"symbol"` two keys that agree on their first 64 bytes are one
+    instrument, so the second key's ID would read as a move of the first's.
+  - **Every offer states an ID, and only under this key.** An offer through
+    `list` or `list_on` is declined under `"stated"`, and an offer through
+    `list_stated` is declined under any other allocation. Both are counted
+    under `dz_publisher_refdata_load_errors_total{reason="config"}`, and the
+    exit report says how many.
+  - **A collision is refused, never moved.** IDs are unique across the
+    process, whatever the shard or its `source_id`, and whether the holder is
+    published or delisted. A key stating an ID another key holds is declined,
+    named in a log line with the key that holds it, and counted under
+    `reason="schema"`. A venue that numbers each matching engine from 0
+    cannot state IDs for two engines in one process.
+  - **A moved ID is refused, never followed.** A key the record holds under
+    one ID and the adapter states under another keeps publishing under the
+    recorded ID if it is published, and is declined if it is not. Either way
+    a log line names the key and both IDs, and it is counted under
+    `reason="schema"`. Confirm with the venue. If the venue really renumbered
+    the instrument, start every path from an empty `state_dir`: that loses no
+    published ID, since the adapter states every one again on the next poll,
+    but it loses the retired entries, so a later re-use of one of those IDs is
+    no longer caught.
+  - **It takes no seed, forgets nothing, and has no way in or out.** `seed`
+    refuses a stated record (`RecordIsStated`), and a seed into an empty
+    directory writes a sequential record, which a `"stated"` start refuses.
+    `forget_delisted_after` is refused with it, because the retired entry is
+    what turns a venue's re-use of a retired ID into a collision. A record is
+    never moved to or from `"stated"` (`StatedAllocationChanged`). The record
+    is layout 6, which a build that predates this release refuses at startup,
+    so a rollback past it needs an empty `state_dir`.
 - **The state record remembers which shard was served under which
   `source_id`.** There is still one record and one `Instrument ID` space per
   process. A process stating one `Source ID` writes the record as before. The

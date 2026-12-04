@@ -696,6 +696,17 @@ pub fn harness_with_broken_writes(feed: Feed) -> Harness {
     harness_inner(&[feed], true)
 }
 
+/// The same as [`harness`], with the registry under `id_allocation` and
+/// `identity`, as `[refdata]` states them.
+#[must_use]
+pub fn harness_with_allocation(
+    feed: Feed,
+    id_allocation: dz_publisher_refdata::IdAllocation,
+    identity: dz_publisher_refdata::Identity,
+) -> Harness {
+    harness_inner_with(&[feed], false, id_allocation, identity)
+}
+
 /// Build one feed's three fan-outs over recorders.
 ///
 /// **Two members per fan-out, which is the shape a publisher with
@@ -804,6 +815,20 @@ fn split<F: EmittedFeed>(
 }
 
 fn harness_inner(configured: &[Feed], break_writes: bool) -> Harness {
+    harness_inner_with(
+        configured,
+        break_writes,
+        dz_publisher_refdata::IdAllocation::Sequential,
+        dz_publisher_refdata::Identity::Symbol,
+    )
+}
+
+fn harness_inner_with(
+    configured: &[Feed],
+    break_writes: bool,
+    id_allocation: dz_publisher_refdata::IdAllocation,
+    recalled_by: dz_publisher_refdata::Identity,
+) -> Harness {
     let clock = ManualClock::at_unix_ns(1_700_000_000_000_000_000);
     let identity = configured.first().expect("at least one feed");
 
@@ -908,8 +933,8 @@ fn harness_inner(configured: &[Feed], break_writes: bool) -> Harness {
             selection: SelectionPolicy::new(8, 16, 8).expect("a coherent policy"),
             schedule: CycleSchedule::new(identity.definition_cycle, 1232, 1),
             forget_delisted_after: None,
-            id_allocation: dz_publisher_refdata::IdAllocation::Sequential,
-            identity: dz_publisher_refdata::Identity::Symbol,
+            id_allocation,
+            identity: recalled_by,
             venue_keys: dz_publisher_refdata::VenueKeys::Symbol,
         },
         store,
