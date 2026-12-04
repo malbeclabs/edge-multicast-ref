@@ -189,8 +189,10 @@ pub enum Refusal {
     IdSpaceExhausted,
 
     /// Under [`IdAllocation::Derived`](crate::IdAllocation::Derived), the ID
-    /// this symbol derives is `0`, below the record's floor, or held by another
-    /// symbol.
+    /// this symbol derives is `0`, `u32::MAX`, below the record's floor, or
+    /// held by another symbol. `u32::MAX` is reserved: order-intent states it
+    /// as the `Instrument ID` of an account-wide message, and one published set
+    /// serves every feed of a shard.
     ///
     /// **Declined, never moved.** The instrument holding the ID keeps it, and
     /// nothing probes to a free neighbour: which neighbour is free depends on
