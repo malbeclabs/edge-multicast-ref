@@ -16,7 +16,7 @@ use dz_adapter_core::{
     ActionEntry, ActionTag, Adapter, Aggressor, CancelReason, CancelSchedule, ClearScope,
     ConnectionId, Event, EventSink, ExecFlags, Grouping, InstrumentRef, Intent, IntentKind,
     LiquidatedSide, Liquidation, LiquidationMethod, ListingSink, OrderFlags, OrderTerms, OrderType,
-    ParseError, Payload, Presence, Scalar, Side, SideUpdate, TimeInForce, TradeFlags,
+    ParseError, Payload, PerpStats, Presence, Scalar, Side, SideUpdate, TimeInForce, TradeFlags,
 };
 
 fn instrument(index: u32) -> InstrumentRef {
@@ -397,10 +397,11 @@ fn an_account_wide_intent_is_carried() {
 /// Payloads of space-separated messages, each `<kind>:<instrument>:<key>:<px>`:
 /// `q` a quote under `Supersedes`, `t` a trade under `Identity`, `L` a trade
 /// that was a liquidation under `Identity`, `n` a trade with no order, `l` a
-/// level (refused), `x` a quote with a text price (refused). A `q` is claimed
-/// before its price is read. `i` is an order intent with `<key>` as its action
-/// tag, pushed owned under `Order::None`; `I` one with a text price
-/// (refused), and `k` one under `Order::Identity` (refused).
+/// level (refused), `x` a quote with a text price (refused), `p` a
+/// perp-stats event (refused). A `q` is claimed before its price is read.
+/// `i` is an order intent with `<key>` as its action tag, pushed owned under
+/// `Order::None`; `I` one with a text price (refused), and `k` one under
+/// `Order::Identity` (refused).
 pub struct Fixture {
     inline: Option<Inline>,
     /// Quotes `on_decoded` saw, so an override is observable.
@@ -509,6 +510,18 @@ impl Decoder for FixtureDecoder {
                     },
                     Order::Supersedes(key),
                 ),
+                "p" => {
+                    // A `static`, because a decoded event is owned and this
+                    // one borrows its struct. The refusal is the variant's.
+                    static STATS: PerpStats<'static> = PerpStats::fetched_at(1);
+                    out.push(
+                        Event::PerpStats {
+                            instrument: instrument(index),
+                            stats: &STATS,
+                        },
+                        Order::None,
+                    );
+                }
                 _ => return Err(ParseError::schema("kind")),
             }
         }
@@ -712,6 +725,23 @@ fn an_order_event_is_refused_at_push_and_never_reaches_on_decoded() {
         result,
         Err(ParseError::schema(
             "the threaded model carries no order events: an order event is a delta"
+        ))
+    );
+    assert_eq!(adapter.decoded, 1, "only the quote reaches on_decoded");
+    assert_eq!(out.events, vec![format!("{:?}", quote(1, 100))]);
+}
+
+#[test]
+fn perp_stats_are_refused_at_push_and_never_reach_on_decoded() {
+    // A polled feed is read inline, and the event borrows its struct, so the
+    // queue refuses it. The quote beside it still applies.
+    let mut adapter = Fixture::new(false);
+    let mut out = Recorded::default();
+    let result = adapter.on_payload(&payload("q:1:1:100 p:1:0", "a"), &mut out);
+    assert_eq!(
+        result,
+        Err(ParseError::schema(
+            "the threaded model carries no perp-stats: a polled feed is read inline"
         ))
     );
     assert_eq!(adapter.decoded, 1, "only the quote reaches on_decoded");
