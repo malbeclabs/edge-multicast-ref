@@ -418,6 +418,111 @@ fn a_shard_naming_both_depth_feeds_is_refused_by_name() {
     assert_eq!(specs, [FeedSpec::TopOfBook, FeedSpec::MarketByOrder]);
 }
 
+/// An order-intent block resolves with its two ports, and each snapshot key is
+/// refused on it by the rule that already reads `has_snapshot_port`: a port,
+/// a cycle and a rate for a role the feed does not carry are keys nobody
+/// reads. No check is new; the feed only has to answer `false`.
+///
+/// **The revert:** `has_snapshot_port` true for `OrderIntent`. The first
+/// document is refused as `SnapshotPortRequired`.
+#[test]
+fn an_order_intent_block_resolves_with_two_ports_and_refuses_every_snapshot_key() {
+    let resolve = |block: String| {
+        Document::parse(&Doc::valid().feed(block).render())
+            .expect("parses")
+            .resolve()
+    };
+
+    let config = resolve(Doc::order_intent_block()).expect("two ports");
+    let feed = &config.feeds[0];
+    assert_eq!(feed.spec, FeedSpec::OrderIntent);
+    assert_eq!(feed.spec.as_str(), "order-intent");
+    assert_eq!(feed.channel_id, harness::INTENT_CHANNEL_ID);
+    assert_eq!(feed.mktdata_port, harness::INTENT_MKTDATA_PORT);
+    assert_eq!(feed.refdata_port, harness::INTENT_REFDATA_PORT);
+    assert_eq!(feed.snapshot_port, None);
+    assert_eq!(feed.snapshot_cycle, None);
+    assert_eq!(config.port_roles(), [PortRole::Mktdata, PortRole::Refdata]);
+    assert_eq!(
+        feed_channels(&config),
+        [("order-intent", harness::INTENT_CHANNEL_ID)]
+    );
+
+    let error = resolve(format!(
+        "{}snapshot_port = 30053\n",
+        Doc::order_intent_block()
+    ))
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            StartupError::SnapshotPortNotCarried {
+                spec: "order-intent",
+                port: 30053,
+            }
+        ),
+        "{error}"
+    );
+    let error = resolve(format!(
+        "{}snapshot_cycle = \"5s\"\n",
+        Doc::order_intent_block()
+    ))
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            StartupError::SnapshotCycleWithoutPort {
+                spec: "order-intent"
+            }
+        ),
+        "{error}"
+    );
+    let error = resolve(format!(
+        "{}snapshot_rate = 800\n",
+        Doc::order_intent_block()
+    ))
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            StartupError::SnapshotRateWithoutPort {
+                spec: "order-intent"
+            }
+        ),
+        "{error}"
+    );
+}
+
+/// Order-intent is not a depth feed: one shard with top-of-book,
+/// market-by-order and order-intent resolves, and the one-depth-feed rule does
+/// not count it.
+///
+/// **The revert:** count `OrderIntent` in the one-depth-feed pass. The
+/// document is refused as `TwoDepthFeedsOnOneShard`.
+#[test]
+fn order_intent_is_not_a_depth_feed() {
+    let blocks = format!(
+        "{}\n{}\n{}",
+        Doc::valid().feed,
+        Doc::order_feed_block(),
+        Doc::order_intent_block()
+    );
+    let config = Document::parse(&Doc::valid().feed(blocks).render())
+        .expect("parses")
+        .resolve()
+        .expect("top-of-book, one depth feed and order-intent on one shard");
+    let specs: Vec<FeedSpec> = config.feeds.iter().map(|feed| feed.spec).collect();
+    assert_eq!(
+        specs,
+        [
+            FeedSpec::TopOfBook,
+            FeedSpec::MarketByOrder,
+            FeedSpec::OrderIntent
+        ]
+    );
+    assert!(config.feeds.iter().all(|feed| feed.shard.is_default()));
+}
+
 #[test]
 fn a_depth_feed_with_no_snapshot_port_is_refused() {
     // Refused rather than run without one. A subscriber that lost a datagram
@@ -2016,8 +2121,8 @@ fn a_fan_out_socket_is_named_by_the_shard_as_well_as_the_feed_and_the_role() {
         .collect();
     let opened = sockets.len();
     assert_eq!(
-        opened, 24,
-        "three shards of the three feeds open eight sockets each"
+        opened, 30,
+        "three shards of the four feeds open ten sockets each"
     );
     sockets.sort();
     sockets.dedup();

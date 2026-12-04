@@ -42,6 +42,7 @@ use dz_adapter_core::ConnectionId;
 use dz_edge_core::{Feed as WireFeed, PortRole};
 use dz_edge_mbo::MarketByOrder;
 use dz_edge_mbp::MarketByPrice;
+use dz_edge_order_intent::OrderIntent;
 use dz_edge_tob::TopOfBook;
 use dz_ingress_core::{IngressConfig, Kind, Policy, PolicyOverrides};
 use dz_publisher_egress::{EgressPolicy, Ipv4Prefix};
@@ -896,6 +897,10 @@ impl EmittedFeed for MarketByPrice {
 
 impl EmittedFeed for MarketByOrder {
     const SPEC: FeedSpec = FeedSpec::MarketByOrder;
+}
+
+impl EmittedFeed for OrderIntent {
+    const SPEC: FeedSpec = FeedSpec::OrderIntent;
 }
 
 /// Which shard of the instrument set a block carries, as a venue names it.

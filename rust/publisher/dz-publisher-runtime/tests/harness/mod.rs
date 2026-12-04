@@ -71,6 +71,12 @@ pub const MBP_ERA: u8 = 5;
 pub const MBO_ERA: u8 = 6;
 /// In the assigned production range, which is what `SourceId` admits.
 pub const SOURCE_ID: u16 = 41;
+/// The order-intent feed's `Channel ID` and ports. The ID is 0, the one
+/// channel its specification defines; the ports are its own, so it may sit on
+/// a shard beside the top-of-book and depth blocks without a collision.
+pub const INTENT_CHANNEL_ID: u8 = 0;
+pub const INTENT_MKTDATA_PORT: u16 = 30051;
+pub const INTENT_REFDATA_PORT: u16 = 30052;
 
 /// The two shards a two-shard harness carries, named as a venue would name a
 /// partition of its instrument set rather than after a `Channel ID`.
@@ -738,7 +744,7 @@ pub fn harness_two_shards_with_rotation(cycle: Duration) -> Harness {
                 snapshot_cycle: Some(cycle),
                 ..feed
             },
-            FeedSpec::TopOfBook | FeedSpec::MarketByOrder => feed,
+            FeedSpec::TopOfBook | FeedSpec::MarketByOrder | FeedSpec::OrderIntent => feed,
         })
         .collect();
     harness_inner(&configured, false, 0)
@@ -1006,6 +1012,7 @@ fn harness_inner(configured: &[Feed], break_writes: bool, restarts: u8) -> Harne
                         MAGIC_MBO,
                     ));
                 }
+                FeedSpec::OrderIntent => panic!("no harness composes order-intent yet"),
             }
         }
         let (top_of_book, tob) = split(top_of_book);
@@ -1790,6 +1797,22 @@ impl Doc {
              refdata_port = {DEPTH_REFDATA_PORT}\n\
              snapshot_port = {DEPTH_SNAPSHOT_PORT}\n\
              snapshot_cycle = \"15s\"\n"
+        )
+    }
+
+    /// An order-intent block: two ports, `Channel ID` 0, and no snapshot key.
+    /// Its own ports, so it resolves beside the top-of-book and depth blocks.
+    #[must_use]
+    pub fn order_intent_block() -> String {
+        format!(
+            "[[feed]]\n\
+             spec = \"order-intent\"\n\
+             enabled = true\n\
+             channel_id = {INTENT_CHANNEL_ID}\n\
+             source_id = {SOURCE_ID}\n\
+             multicast_group = \"{GROUP}\"\n\
+             mktdata_port = {INTENT_MKTDATA_PORT}\n\
+             refdata_port = {INTENT_REFDATA_PORT}\n"
         )
     }
 
