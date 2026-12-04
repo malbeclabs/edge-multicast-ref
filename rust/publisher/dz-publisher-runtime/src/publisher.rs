@@ -82,7 +82,7 @@ use dz_edge_refdata::ManifestSummary;
 use dz_edge_tob::TopOfBook;
 use dz_publisher_egress::EgressError;
 use dz_publisher_lowering::{
-    DepthLowering, Lowering, LoweringError, OrderLowering, Snapshot, SourceId,
+    DepthLowering, Lowering, LoweringError, OrderLowering, OrderSnapshot, Snapshot, SourceId,
 };
 use dz_publisher_metrics::{
     EgressMessageType, EventKind, LoweringRefusalReason, PublisherMetrics, RefdataLoadErrorReason,
@@ -574,6 +574,54 @@ impl Feeds {
     #[must_use]
     pub fn route_states(&self) -> Vec<RouteSink<'_>> {
         self.shards().flat_map(ShardFeeds::route_states).collect()
+    }
+}
+
+/// One snapshot as it was captured and sent: what a caller logs and a test
+/// asserts.
+///
+/// Not the framed messages, because the two depth feeds capture different
+/// shapes: levels into a value the framing returns, orders into a buffer the
+/// channel keeps. What both share is the framing a subscriber's recovery
+/// reads, and that is this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Captured {
+    /// The instrument, as the runtime's handle.
+    pub instrument: InstrumentRef,
+    /// Its `Instrument ID` on the wire.
+    pub instrument_id: u32,
+    /// `Anchor Seq`: the mktdata datagram the book is true as of.
+    pub anchor_seq: u64,
+    /// `Last Instrument Seq`: the last delta's number at the capture, from
+    /// which a subscriber resumes.
+    pub last_instrument_seq: u32,
+    /// `Snapshot ID`.
+    pub snapshot_id: u32,
+    /// The levels or orders written: `Total Levels` or `Total Orders`.
+    pub count: u32,
+}
+
+impl Captured {
+    fn levels(instrument: InstrumentRef, snapshot: &Snapshot) -> Self {
+        Self {
+            instrument,
+            instrument_id: snapshot.begin.instrument_id,
+            anchor_seq: snapshot.begin.anchor_seq,
+            last_instrument_seq: snapshot.begin.last_instrument_seq,
+            snapshot_id: snapshot.begin.snapshot_id,
+            count: snapshot.begin.total_levels,
+        }
+    }
+
+    fn orders(instrument: InstrumentRef, snapshot: &OrderSnapshot) -> Self {
+        Self {
+            instrument,
+            instrument_id: snapshot.begin.instrument_id,
+            anchor_seq: snapshot.begin.anchor_seq,
+            last_instrument_seq: snapshot.begin.last_instrument_seq,
+            snapshot_id: snapshot.begin.snapshot_id,
+            count: snapshot.begin.total_orders,
+        }
     }
 }
 
@@ -1266,8 +1314,14 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// [`periodic_snapshot`](Self::periodic_snapshot) drives `[[feed]]
     /// snapshot_cycle`.
     ///
-    /// Returns the snapshot as it went out, so a caller can log the level count
-    /// and a test can assert the framing.
+    /// **The shard's depth feed decides the shape.** Market-by-price pulls
+    /// [`Adapter::snapshot`] and anchors at the next mktdata number, as it
+    /// always has. Market-by-order pulls [`Adapter::snapshot_orders`] into the
+    /// channel's own buffer and anchors at the last mktdata datagram sent; see
+    /// [`FeedPipeline::capture_anchor`].
+    ///
+    /// Returns what was captured, so a caller can log the count and a test can
+    /// assert the framing.
     ///
     /// # Errors
     ///
@@ -1278,7 +1332,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         &mut self,
         adapter: &dyn Adapter,
         instrument: InstrumentRef,
-    ) -> Result<Snapshot, SnapshotError> {
+    ) -> Result<Captured, SnapshotError> {
         // The point in the live feed this book state is true as of, which is
         // what tells a subscriber which live messages to apply after it and
         // which to discard — read off **this instrument's own shard**. Another
@@ -1296,10 +1350,16 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
         let now_unix = self.clock.unix_ns();
         let anchor = shard
-            .and_then(|shard| self.feeds.market_by_price_on_mut(shard))
-            .map_or(0, |pipeline| {
-                pipeline.anchor_sequence(now_mono, now_unix).unwrap_or(0)
-            });
+            .and_then(|shard| self.feeds.depth_on_mut(shard))
+            .and_then(|depth| match depth {
+                DepthPipeline::MarketByPrice(pipeline) => {
+                    pipeline.anchor_sequence(now_mono, now_unix)
+                }
+                DepthPipeline::MarketByOrder(pipeline) => {
+                    pipeline.capture_anchor(now_mono, now_unix)
+                }
+            })
+            .unwrap_or(0);
         self.settle_live(shard);
         self.snapshot_anchored_at(adapter, instrument, anchor)
     }
@@ -1323,7 +1383,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         adapter: &dyn Adapter,
         instrument: InstrumentRef,
         anchor: u64,
-    ) -> Result<Snapshot, SnapshotError> {
+    ) -> Result<Captured, SnapshotError> {
         // **Counted here rather than by the caller**, because both entry points
         // reach this one and a count a caller has to remember to take is a count
         // that is missing from whichever path was added last. See
@@ -1342,9 +1402,27 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         adapter: &dyn Adapter,
         instrument: InstrumentRef,
         anchor: u64,
-    ) -> Result<Snapshot, SnapshotError> {
+    ) -> Result<Captured, SnapshotError> {
         let now_unix = self.clock.unix_ns();
         let shard = self.depth_shard(instrument)?;
+        let depth = shard.and_then(|shard| self.feeds.depth_on_mut(shard));
+        if let Some(DepthPipeline::MarketByOrder(pipeline)) = depth {
+            // Into the channel's own buffer, which the framer clears and
+            // fills and the send reads back. The capture is one call to the
+            // adapter, in this body, so the book, the anchor and
+            // `Last Instrument Seq` describe one point.
+            let mut framer = self.orders.open_snapshot(
+                self.refdata.instruments(),
+                instrument,
+                anchor,
+                now_unix,
+                pipeline.capture_buffer(),
+            )?;
+            adapter.snapshot_orders(instrument, &mut framer)?;
+            let snapshot = framer.finish()?;
+            pipeline.send_order_snapshot(&snapshot, now_unix)?;
+            return Ok(Captured::orders(instrument, &snapshot));
+        }
         let mut framer =
             self.depth
                 .open_snapshot(self.refdata.instruments(), instrument, anchor, now_unix)?;
@@ -1354,11 +1432,11 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         // is the one field of the framing that is the venue's.
         let depth_bound: DepthBound = adapter.snapshot(instrument, &mut framer)?;
         let snapshot = framer.finish(depth_bound)?;
-        shard
-            .and_then(|shard| self.feeds.market_by_price_on_mut(shard))
+        depth
+            .and_then(DepthPipeline::market_by_price_mut)
             .expect("the framing resolved this instrument, so it is on a shard with a depth feed")
             .send_snapshot(&snapshot, now_unix)?;
-        Ok(snapshot)
+        Ok(Captured::levels(instrument, &snapshot))
     }
 
     /// Which shard's depth send path serves an instrument's snapshots.
@@ -1377,7 +1455,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// [`SnapshotError::NoDepthFeed`], and nothing else.
     fn depth_shard(&self, instrument: InstrumentRef) -> Result<Option<usize>, SnapshotError> {
         let shard = self.shard_of(instrument);
-        if self.market_by_price_carries(shard) {
+        if self.depth_carries(shard) {
             Ok(shard)
         } else {
             Err(SnapshotError::NoDepthFeed)
@@ -1414,7 +1492,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     pub fn periodic_snapshot(
         &mut self,
         adapter: &dyn Adapter,
-    ) -> Option<Result<Snapshot, SnapshotError>> {
+    ) -> Option<Result<Captured, SnapshotError>> {
         let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
         self.periodic_snapshot_at(adapter, now_mono)
     }
@@ -1433,7 +1511,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         &mut self,
         adapter: &dyn Adapter,
         now_ns: u64,
-    ) -> Option<Result<Snapshot, SnapshotError>> {
+    ) -> Option<Result<Captured, SnapshotError>> {
         let due = self.due_snapshot(now_ns)?;
         Some(self.snapshot(adapter, due))
     }
@@ -1865,6 +1943,12 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     fn market_by_price_carries(&self, shard: Option<usize>) -> bool {
         self.feeds.carries_market_by_price()
             && shard.is_none_or(|shard| self.feeds.market_by_price_on(shard).is_some())
+    }
+
+    /// Whether an instrument on this shard has a depth feed of either kind.
+    /// As [`top_of_book_carries`](Self::top_of_book_carries).
+    fn depth_carries(&self, shard: Option<usize>) -> bool {
+        self.feeds.carries_depth() && shard.is_none_or(|shard| self.feeds.depth_on(shard).is_some())
     }
 
     /// Whether a message for an instrument on this shard reaches a

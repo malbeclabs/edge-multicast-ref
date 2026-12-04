@@ -133,9 +133,25 @@ fn a_pulled_snapshot_reaches_the_snapshot_port_as_a_begin_the_levels_and_an_end(
     );
 
     // What was returned is what went out.
-    assert_eq!(framed.begin, begin);
-    assert_eq!(framed.levels, levels);
-    assert_eq!(framed.end, end);
+    assert_eq!(
+        (
+            framed.instrument,
+            framed.instrument_id,
+            framed.anchor_seq,
+            framed.last_instrument_seq,
+            framed.snapshot_id,
+            framed.count
+        ),
+        (
+            instrument,
+            begin.instrument_id,
+            begin.anchor_seq,
+            begin.last_instrument_seq,
+            begin.snapshot_id,
+            begin.total_levels
+        )
+    );
+    assert_eq!(framed.count as usize, levels.len());
 
     // ---- one book state, one datagram's worth of numbering ----
     // Packed and flushed together rather than one level per datagram: a
@@ -176,12 +192,12 @@ fn the_snapshot_anchor_is_the_live_sequence_the_book_state_is_true_as_of() {
 
     assert_eq!(h.mktdata().len(), 3);
     assert_eq!(
-        framed.begin.anchor_seq, 3,
+        framed.anchor_seq, 3,
         "the anchor is the next live sequence number, which is the point the \
          book state is true as of"
     );
     // And the deltas already sent are what a subscriber resumes from.
-    assert_eq!(framed.begin.last_instrument_seq, 3);
+    assert_eq!(framed.last_instrument_seq, 3);
 }
 
 #[test]
@@ -197,7 +213,7 @@ fn opening_a_snapshot_does_not_reset_the_per_instrument_sequence() {
     h.publisher.arrive(harness::bid_level(instrument, 1));
     h.publisher.arrive(harness::bid_level(instrument, 2));
     let framed = h.publisher.snapshot(&adapter, instrument).expect("framed");
-    assert_eq!(framed.begin.last_instrument_seq, 2);
+    assert_eq!(framed.last_instrument_seq, 2);
 
     h.publisher.arrive(harness::bid_level(instrument, 3));
     let levels: Vec<_> = h
@@ -328,12 +344,7 @@ fn a_cycle_puts_each_instrument_on_the_snapshot_port_once_a_pass() {
     for _ in 0..4 {
         h.clock.advance(Duration::from_secs(1));
         if let Some(framed) = h.publisher.periodic_snapshot(&adapter) {
-            instruments.push(
-                framed
-                    .expect("the adapter holds a book")
-                    .begin
-                    .instrument_id,
-            );
+            instruments.push(framed.expect("the adapter holds a book").instrument_id);
         }
     }
 
@@ -371,7 +382,16 @@ fn a_periodic_snapshot_carries_the_depth_the_adapter_declared() {
         .expect("one instrument fell due")
         .expect("the adapter holds a book");
 
-    assert_eq!(framed.begin.depth_bound, 25);
+    // The bound is on the wire's begin, which the capture does not repeat.
+    let _ = framed;
+    let begin = h
+        .snapshot()
+        .messages()
+        .into_iter()
+        .find(|(type_id, _)| *type_id == 0x20)
+        .map(|(_, bytes)| SnapshotBegin::decode(&bytes).expect("composed"))
+        .expect("a begin went out");
+    assert_eq!(begin.depth_bound, 25);
 }
 
 #[test]
@@ -411,7 +431,7 @@ fn a_book_that_has_not_bootstrapped_is_skipped_and_the_rotation_moves_on() {
         .expect("the second instrument fell due")
         .expect("this one has a book");
     assert_eq!(
-        framed.begin.instrument_id, 2,
+        framed.instrument_id, 2,
         "a refusal must not hold the rotation on the instrument that refused"
     );
 }
@@ -441,7 +461,7 @@ fn a_periodic_snapshot_is_anchored_where_the_live_stream_has_reached() {
         .expect("due")
         .expect("framed");
 
-    assert_eq!(framed.begin.anchor_seq, h.mktdata().len() as u64);
+    assert_eq!(framed.anchor_seq, h.mktdata().len() as u64);
 }
 
 #[test]
