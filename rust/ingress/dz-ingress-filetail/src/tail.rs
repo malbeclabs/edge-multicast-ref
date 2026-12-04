@@ -173,6 +173,9 @@ enum Step {
     Passed,
     /// A read brought bytes in, and they may complete a line.
     Read,
+    /// A read of the current file brought bytes in and stopped short, at the
+    /// file's end as it stood: the reader is within one read of the writer.
+    ReadToEnd,
     /// Every open file is at its end.
     AtEnd,
 }
@@ -412,11 +415,37 @@ impl FileTailInput {
 
     /// The reader stands at the live edge: nothing is behind it, and this
     /// connection's time behind starts again from here.
+    ///
+    /// That is every open file read to its end with no newer file known, or
+    /// the current file read to within one read of the writer: see
+    /// [`read_to_end`](Self::read_to_end).
     fn at_live_edge(&mut self, now: u64) {
         self.behind_ns = 0;
         if let Some(since) = self.behind_since_ns.as_mut() {
             *since = now;
         }
+    }
+
+    /// A read of the current file came back short: it stopped at the file's
+    /// end as it stood, so the reader is within one read of the writer.
+    ///
+    /// On a busy writer that is as close as a reader gets. The writer has
+    /// added more by the time the next read runs, so a read that returns
+    /// nothing may never come, and a reader keeping up would otherwise be
+    /// counted behind until it jumped. It is the live edge when no newer file
+    /// is known; the walk for one runs when its interval is due, as it does
+    /// at the end of a file. Every file in grace was read to its end before
+    /// the current file was read, so none of them holds more.
+    ///
+    /// A full read is not the live edge: the file may hold any amount more.
+    fn read_to_end(&mut self, now: u64) -> Result<(), IngressError> {
+        if self.pending.is_empty() && now >= self.next_rescan_ns {
+            self.rescan(now)?;
+        }
+        if self.pending.is_empty() {
+            self.at_live_edge(now);
+        }
+        Ok(())
     }
 
     /// The connection ends: its time behind the live edge joins what the
@@ -615,7 +644,7 @@ impl FileTailInput {
                 // The end, unless the file is now shorter than what was read
                 // from it: checked as the current file is checked, because
                 // what a truncation took is lost here too.
-                Ok(0) => match graced.file.file.metadata() {
+                Ok((0, _)) => match graced.file.file.metadata() {
                     Ok(metadata) if metadata.len() < graced.file.read_pos => {
                         let detail = format!(
                             "{} was truncated during its grace to {} bytes below the {} already \
@@ -632,7 +661,7 @@ impl FileTailInput {
                         return Err(self.end(detail));
                     }
                 },
-                Ok(n) => {
+                Ok((n, _)) => {
                     self.since_yield_bytes += n as u64;
                     graced.deadline_ns = self
                         .clock
@@ -656,13 +685,13 @@ impl FileTailInput {
             return Ok(Step::AtEnd);
         }
         match read_into(&self.clock, &self.stats, current, &mut self.current_buf) {
-            Ok(0) => {
+            Ok((0, _)) => {
                 current.at_end = true;
                 Ok(Step::AtEnd)
             }
-            Ok(n) => {
+            Ok((n, short)) => {
                 self.since_yield_bytes += n as u64;
-                Ok(Step::Read)
+                Ok(if short { Step::ReadToEnd } else { Step::Read })
             }
             Err(ReadFailed::Oversize) => Err(self.oversize(Which::Current)),
             Err(ReadFailed::Io(error)) => {
@@ -1106,6 +1135,10 @@ impl Input for FileTailInput {
                         continue;
                     }
                     Step::Read => continue,
+                    Step::ReadToEnd => {
+                        self.read_to_end(clock.steady_ns())?;
+                        continue;
+                    }
                     Step::AtEnd => {}
                 }
 
@@ -1211,16 +1244,19 @@ enum ReadFailed {
 }
 
 /// One read at the file's position into its buffer, stamped with the wall
-/// clock read right after it returned.
+/// clock read right after it returned: the bytes read, and whether the read
+/// came back short. A read of a regular file comes back short only at the
+/// file's end, so a short read reached the end as it stood when it ran.
 fn read_into(
     clock: &Arc<dyn Clock>,
     stats: &FileTailStats,
     file: &mut OpenFile,
     buf: &mut LineBuffer,
-) -> Result<usize, ReadFailed> {
+) -> Result<(usize, bool), ReadFailed> {
     let space = buf
         .space_for_read(READ_CHUNK)
         .map_err(|Oversize| ReadFailed::Oversize)?;
+    let room = space.len();
     let before = clock.steady_ns();
     let n = file
         .file
@@ -1233,7 +1269,7 @@ fn read_into(
     buf.commit(n, stamp);
     file.read_pos += n as u64;
     stats.bytes_read(n as u64);
-    Ok(n)
+    Ok((n, n < room))
 }
 
 /// Drops what `buf` holds for `file` and releases it, with the read position

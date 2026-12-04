@@ -105,11 +105,15 @@ fn short_connections_while_behind_add_up_to_a_jump() {
     // from zero would replay stale lines for as long as the endings went on.
     // The first connection here ends on a line past `max_line_bytes`, which
     // recv returns; the second on a shutdown alone, as the driver's idle
-    // guard ends one. The time between connections does not count.
+    // guard ends one. The time between connections does not count. The
+    // backlog after the long line is 600 KB, so every read fills and none
+    // reaches the writer: a reader within one read of it is at the live
+    // edge.
     let series = Series::new();
     let mut bytes = b"a\n".to_vec();
     bytes.extend_from_slice(&[b'x'; 2_000]);
-    bytes.extend_from_slice(b"\nb\nc\nd\ne\n");
+    bytes.push(b'\n');
+    bytes.extend_from_slice(&lines_of(600, 1_000, 'b'));
     series.append("20261203/14", &bytes);
     let clock = TestClock::new();
     let mut harness = Harness::new();
@@ -117,6 +121,7 @@ fn short_connections_while_behind_add_up_to_a_jump() {
         &clock,
         "start = \"beginning\"\nmax_line_bytes = 1024\njump_after = \"10s\"",
     );
+    let b_line = "b".repeat(999);
 
     connect(&mut harness, &mut input).expect("connects");
     assert_eq!(next_line(&mut harness, &mut input), "a");
@@ -131,13 +136,13 @@ fn short_connections_while_behind_add_up_to_a_jump() {
     clock.advance(Duration::from_secs(30));
 
     connect(&mut harness, &mut input).expect("reconnects");
-    assert_eq!(next_line(&mut harness, &mut input), "b");
+    assert_eq!(next_line(&mut harness, &mut input), b_line);
     clock.advance(Duration::from_secs(4));
     shutdown(&mut harness, &mut input);
     clock.advance(Duration::from_secs(30));
 
     connect(&mut harness, &mut input).expect("reconnects");
-    assert_eq!(next_line(&mut harness, &mut input), "c");
+    assert_eq!(next_line(&mut harness, &mut input), b_line);
     clock.advance(Duration::from_secs(4));
     match recv(&mut harness, &mut input, None) {
         Err(IngressError::Ended { detail, .. }) => {
@@ -152,7 +157,10 @@ fn short_connections_while_behind_add_up_to_a_jump() {
     assert_eq!(next_line(&mut harness, &mut input), "x");
     let counts = input.stats().read();
     assert_eq!(counts.jumps, 1);
-    assert_eq!(counts.skipped_bytes, 4, "`d` and `e` are passed over");
+    assert_eq!(
+        counts.skipped_bytes, 598_000,
+        "the 598 lines after the two read are passed over"
+    );
 }
 
 #[test]
@@ -182,6 +190,56 @@ fn reaching_the_live_edge_clears_the_connected_time_behind() {
     clock.advance(Duration::from_secs(8));
     assert_eq!(next_line(&mut harness, &mut input), "d");
     assert_eq!(input.stats().read().jumps, 0);
+}
+
+#[test]
+fn a_reader_keeping_up_with_a_busy_writer_never_jumps() {
+    // On a busy market the writer has appended again by the time the reader
+    // reads, so a read that returns nothing never comes. Each read comes
+    // back short instead, at the writer, and that is the live edge. Counted
+    // as behind, this reader would jump every 10 s and skip lines on exactly
+    // the load the transport is for.
+    let series = Series::new();
+    series.append("20261203/14", b"line 0\n");
+    let clock = TestClock::new();
+    let mut harness = Harness::new();
+    let mut input = series.input(&clock, "start = \"beginning\"\njump_after = \"10s\"");
+    connect(&mut harness, &mut input).expect("connects");
+    for n in 0..300 {
+        match recv(&mut harness, &mut input, None) {
+            Ok(Got::Line(line)) => assert_eq!(line, format!("line {n}")),
+            other => panic!("expected line {n} after {} ms, got {other:?}", n * 100),
+        }
+        series.append("20261203/14", format!("line {}\n", n + 1).as_bytes());
+        clock.advance(Duration::from_millis(100));
+    }
+    assert_eq!(input.stats().read().jumps, 0);
+}
+
+#[test]
+fn a_reader_whose_reads_all_fill_is_behind_and_jumps() {
+    // Only a short read is the live edge. A full one leaves the file holding
+    // any amount more, so a reader 2 MiB behind in one file, reading it a
+    // full 256 KiB at a time, still stalls.
+    let series = Series::new();
+    series.append("20261203/14", &lines_of(64, 32 * 1024, 'a'));
+    let clock = TestClock::new();
+    let mut harness = Harness::new();
+    let mut input = series.input(&clock, "start = \"beginning\"\njump_after = \"10s\"");
+    connect(&mut harness, &mut input).expect("connects");
+    for n in 0..64 {
+        clock.advance(Duration::from_millis(200));
+        match recv(&mut harness, &mut input, None) {
+            Ok(Got::Line(_)) => {}
+            Err(IngressError::Ended { detail, .. }) => {
+                assert!(detail.contains("behind the writer"), "{detail}");
+                assert_eq!(n, 49, "stalls once 10 s have passed, and not before");
+                return;
+            }
+            other => panic!("expected a line or the stall, got {other:?}"),
+        }
+    }
+    panic!("a reader 2 MiB behind read 64 lines over 12.8 s and never stalled");
 }
 
 #[test]
