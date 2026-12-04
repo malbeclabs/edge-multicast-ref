@@ -86,8 +86,8 @@ use dz_publisher_lowering::{
     Snapshot, SourceId,
 };
 use dz_publisher_metrics::{
-    EgressMessageType, EventKind, LoweringRefusalReason, PublisherMetrics, RefdataLoadErrorReason,
-    TimestampKind,
+    EgressMessageType, EventKind, LoweringRefusalReason, PublisherMetrics, RecoveryOutcome,
+    RefdataLoadErrorReason, TimestampKind,
 };
 use dz_publisher_refdata::{Counts, PublishedDefinition, Registry, StateStore, UnavailableId};
 
@@ -927,9 +927,16 @@ pub struct Publisher<S: StateStore, K: Clock + Clone> {
     refused_liquidations: Vec<(InstrumentRef, LoweringError)>,
     /// How many of `refused_liquidations` have been handed out.
     refused_liquidations_taken: usize,
+    /// Order events dropped because their instrument was held for recovery.
+    /// See [`Self::held_for_recovery`].
+    held_for_recovery: u64,
     /// Instruments announced as discarded, each with the anchor its
     /// `InstrumentReset` promised. See [`Self::owed_snapshots`].
     owed: Vec<(InstrumentRef, u64)>,
+    /// Which market-by-order instruments are held between their reset and
+    /// the end of their recovery snapshot, by handle. Grown to the largest
+    /// handle held: retained state bounded by the admitted set.
+    held: Vec<bool>,
     /// The receive stamp of the payload currently being mapped, stated by the
     /// transport's wrapper before the adapter is handed anything and withdrawn
     /// when the mapping ends. `None` means no payload is in force — a snapshot
@@ -1045,7 +1052,9 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             liquidations_refused: 0,
             refused_liquidations: Vec::new(),
             refused_liquidations_taken: 0,
+            held_for_recovery: 0,
             owed: Vec::new(),
+            held: Vec::new(),
             payload_recv_ts_ns: None,
             venue_timestamp_kind: None,
             last_poll_ns: None,
@@ -1099,6 +1108,10 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// instrument owed twice: the second reset supersedes the first, and a
     /// snapshot at the older anchor is one the second reset has already told
     /// subscribers to discard.
+    ///
+    /// [`recover_owed`](Self::recover_owed) drains this and serves it, and is
+    /// what releases a market-by-order hold. A caller that drains it itself
+    /// leaves any such instrument held.
     pub fn owed_snapshots(&mut self) -> Vec<(InstrumentRef, u64)> {
         let mut owed = std::mem::take(&mut self.owed);
         // Instrument ascending, anchor **descending**, so the first entry for
@@ -1108,6 +1121,58 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         owed.sort_unstable_by_key(|(instrument, anchor)| (*instrument, std::cmp::Reverse(*anchor)));
         owed.dedup_by_key(|(instrument, _)| *instrument);
         owed
+    }
+
+    /// Capture and send every owed recovery snapshot, each whole, at the
+    /// anchor its reset promised. Returns the refusals, each already counted,
+    /// for the caller to report.
+    ///
+    /// **Market-by-order keeps a refused debt.** Its instrument is held until
+    /// the recovery's end leaves, so a dropped debt would hold it for the
+    /// rest of the process. The anchor stays valid while nothing for the
+    /// instrument is sent, so the next call retries at the same one. A later
+    /// reset supersedes it, as [`owed_snapshots`](Self::owed_snapshots) says.
+    /// On success the hold is released.
+    ///
+    /// **Market-by-price drops a refused debt**, as it always has: nothing is
+    /// held, and the next consistency check announces the instrument again.
+    ///
+    /// **Sent whole, in this call.** If a recovery spread over ticks, an event
+    /// for its instrument between the capture and the end could neither be
+    /// sent, because the instrument is held, nor dropped, because the
+    /// captured book lacks it.
+    ///
+    /// A held instrument withdrawn before its recovery has its debt and its
+    /// hold dropped: it has left the manifest, and the capture would refuse
+    /// it on every call.
+    ///
+    /// `dz_publisher_book_recovery_total` moves here, for both depth feeds:
+    /// `success` once the snapshot's end has been sent, `failed` for a
+    /// capture or a send that refused.
+    pub fn recover_owed(&mut self, adapter: &dyn Adapter) -> Vec<SnapshotError> {
+        let mut refused = Vec::new();
+        for (instrument, anchor) in self.owed_snapshots() {
+            let shard = self.shard_of(instrument);
+            if shard.is_none() && self.is_held(instrument) {
+                self.release(instrument);
+                continue;
+            }
+            let orders = shard.is_some_and(|shard| self.feeds.market_by_order_on(shard).is_some());
+            match self.snapshot_anchored_at(adapter, instrument, anchor) {
+                Ok(_) => {
+                    self.metrics.book().recovery(RecoveryOutcome::Success);
+                    self.release(instrument);
+                }
+                Err(error) => {
+                    self.metrics.book().recovery(RecoveryOutcome::Failed);
+                    if orders {
+                        self.owed.push((instrument, anchor));
+                    }
+                    refused.push(error);
+                }
+            }
+        }
+        refused
     }
 
     /// Read the adapter's venue-timestamp declaration, once, at startup.
@@ -1609,6 +1674,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             let Some(rotation) = self.snapshots[shard].as_mut() else {
                 continue;
             };
+            let held = &self.held;
             let due = rotation.due(
                 now_mono_ns,
                 self.refdata.instruments(),
@@ -1616,8 +1682,16 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
                 // The slots are shared across shards, so a rotation that
                 // walked all of them would spend most of its ticks on
                 // instruments another channel serves and lap its own set as
-                // many times too slowly as there are shards.
-                |instrument| self.refdata.shard_of(instrument) == Some(shard),
+                // many times too slowly as there are shards. A held
+                // instrument is skipped: its recovery covers it, and it comes
+                // back on the next lap.
+                |instrument| {
+                    self.refdata.shard_of(instrument) == Some(shard)
+                        && !held
+                            .get(instrument.index() as usize)
+                            .copied()
+                            .unwrap_or(false)
+                },
             );
             if let Some(instrument) = due {
                 self.snapshot_cursor = (shard + 1) % shards;
@@ -1801,6 +1875,41 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         taken
     }
 
+    /// Order events dropped because their instrument was held between its
+    /// reset and its recovery snapshot.
+    ///
+    /// Counted and not lost: the recovery reads the adapter's book after
+    /// them, so what they did is in it. A number that keeps growing for one
+    /// instrument is a recovery that keeps refusing, which the recovery
+    /// refusals name.
+    #[must_use]
+    pub const fn held_for_recovery(&self) -> u64 {
+        self.held_for_recovery
+    }
+
+    /// Whether an instrument is held for its recovery snapshot.
+    #[must_use]
+    pub fn is_held(&self, instrument: InstrumentRef) -> bool {
+        self.held
+            .get(instrument.index() as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn hold(&mut self, instrument: InstrumentRef) {
+        let index = instrument.index() as usize;
+        if self.held.len() <= index {
+            self.held.resize(index + 1, false);
+        }
+        self.held[index] = true;
+    }
+
+    fn release(&mut self, instrument: InstrumentRef) {
+        if let Some(held) = self.held.get_mut(instrument.index() as usize) {
+            *held = false;
+        }
+    }
+
     /// Every fan-out member that is no longer being fed, on any feed and any
     /// port role.
     ///
@@ -1961,7 +2070,8 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     }
 
     /// The shard an order event leaves by, or `None` when it is counted and
-    /// dropped instead.
+    /// dropped instead: no market-by-order feed carries it, or its instrument
+    /// is held for recovery.
     ///
     /// **Asked before the lowering**, which stamps `Per-Instrument Seq`: a
     /// number spent on a message no feed carries is a gap every subscriber
@@ -1972,6 +2082,10 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         let shard = self.shard_of(instrument);
         if !self.market_by_order_carries(shard) {
             self.unroutable += 1;
+            return None;
+        }
+        if self.is_held(instrument) {
+            self.held_for_recovery += 1;
             return None;
         }
         Some(shard)
@@ -2581,14 +2695,24 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
     /// snapshot for the instrument with an older anchor, so it has to be
     /// captured after this message and before the next delta for that
     /// instrument — and capturing a book costs a walk of it, which does not
-    /// belong inside an adapter's callback. [`owed_snapshots`](Self::owed_snapshots)
-    /// is what the caller drains.
+    /// belong inside an adapter's callback. [`recover_owed`](Self::recover_owed)
+    /// is what the caller runs.
+    ///
+    /// **On market-by-order the instrument is also held**: its order events
+    /// are dropped, uncounted against its series, until the recovery
+    /// snapshot's end has left. The wire requires the pause, and an order
+    /// message between the reset and the recovery is a delta for a book the
+    /// subscriber has just been told to discard. Dropping loses nothing: the
+    /// recovery reads the adapter's book as it then stands, which includes
+    /// every dropped event, and no number was spent on them. Market-by-price
+    /// is not held: its levels are absolute, and one between the reset and
+    /// the recovery is harmless to a level book.
     fn desynchronised(&mut self, instrument: InstrumentRef, reason: Desync) {
         let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
         let now_unix = self.clock.unix_ns();
 
         let shard = self.shard_of(instrument);
-        if !self.market_by_price_carries(shard) {
+        if !self.depth_carries(shard) {
             // No depth feed on this instrument's shard carries `0x14`, so there
             // is nothing to announce and nothing to recover. Counted as
             // unroutable, which is what every other event no enabled feed
@@ -2603,19 +2727,31 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
         // another channel instance's series, which the subscriber will compare
         // against its own — a wrong answer, not a late one.
         let anchor = shard
-            .and_then(|shard| self.feeds.market_by_price_on_mut(shard))
-            .map_or(0, |pipeline| {
-                pipeline.anchor_sequence(now_mono, now_unix).unwrap_or(0)
-            });
+            .and_then(|shard| self.feeds.depth_on_mut(shard))
+            .and_then(|depth| depth.anchor_sequence(now_mono, now_unix))
+            .unwrap_or(0);
         self.settle_live(shard);
 
-        let lowered = self.depth.lower_instrument_reset(
-            self.refdata.instruments(),
-            instrument,
-            now_unix,
-            reason,
-            anchor,
-        );
+        // The same message from either lowering, and neither touches its
+        // series; the reset is lowered by the feed's own.
+        let orders = shard.is_some_and(|shard| self.feeds.market_by_order_on(shard).is_some());
+        let lowered = if orders {
+            self.orders.lower_instrument_reset(
+                self.refdata.instruments(),
+                instrument,
+                now_unix,
+                reason,
+                anchor,
+            )
+        } else {
+            self.depth.lower_instrument_reset(
+                self.refdata.instruments(),
+                instrument,
+                now_unix,
+                reason,
+                anchor,
+            )
+        };
         match lowered {
             Ok(reset) => {
                 // **Resolved before the send, not unwrapped inside
@@ -2629,9 +2765,7 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
                 // and the registry clears that table and the slot
                 // together — an invariant in another crate that nothing
                 // here states. Counted instead.
-                let Some(pipeline) =
-                    shard.and_then(|shard| self.feeds.market_by_price_on_mut(shard))
-                else {
+                let Some(pipeline) = shard.and_then(|shard| self.feeds.depth_on_mut(shard)) else {
                     self.unroutable += 1;
                     return;
                 };
@@ -2644,8 +2778,12 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
                 if sent.is_ok() {
                     // Recorded only once the announcement reached the wire. A
                     // snapshot owed for a reset no subscriber saw would arrive
-                    // with an anchor nobody is waiting for.
+                    // with an anchor nobody is waiting for, and a hold for one
+                    // would pause an instrument no subscriber was told about.
                     self.owed.push((instrument, reset.new_anchor_seq));
+                    if orders {
+                        self.hold(instrument);
+                    }
                     self.published(
                         source_id,
                         feed,
