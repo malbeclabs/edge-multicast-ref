@@ -6,12 +6,18 @@
 //! one, that a refusal takes none, and that nothing else moves it.
 
 use dz_adapter_core::{
-    Aggressor, CancelReason, ExecFlags, InstrumentRef, OrderFlags, Scalar, Side,
+    Aggressor, CancelReason, Desync, ExecFlags, InstrumentRef, LiquidatedSide, Liquidation,
+    LiquidationMethod, OrderFlags, Scalar, Side, TradeFlags,
 };
 use dz_edge_core::fixed_point::ScaleError;
-use dz_edge_core::AppMessage;
+use dz_edge_core::{
+    AppMessage, InstrumentReset, RESET_UNSPECIFIED, RESET_UPSTREAM_GAP, RESET_VENUE_RESYNC,
+};
 use dz_edge_mbo::{OrderAdd, OrderCancel, OrderExecute};
-use dz_publisher_lowering::{Instrument, InstrumentTable, LoweringError, OrderLowering, SourceId};
+use dz_publisher_lowering::{
+    lower_batch_boundary, DepthLowering, Instrument, InstrumentTable, LoweringError, OrderLowering,
+    SourceId,
+};
 
 fn source_id() -> SourceId {
     SourceId::new(7).expect("7 is an assigned production id")
@@ -405,4 +411,106 @@ fn a_refusal_names_its_field_and_reason_for_each_scaled_field() {
             ..
         }
     ));
+}
+
+#[test]
+fn only_order_messages_advance_the_sequence() {
+    // A trade with its liquidation, a batch boundary and a reset between two
+    // order messages. None of them carries `Per-Instrument Seq`, so none may
+    // take a number: the cancel follows the add with no gap.
+    let instruments = table();
+    let mut lowering = OrderLowering::new();
+
+    let added = add(&mut lowering, &instruments, handle(), "100.25").expect("lowers");
+    assert_eq!(added.per_instrument_seq, 1);
+
+    let trade = lowering
+        .lower_trade(
+            &instruments,
+            handle(),
+            1_701,
+            Scalar::text("100.25"),
+            Scalar::text("1"),
+            Aggressor::Sell,
+            Some(77),
+            None,
+            TradeFlags::NONE,
+        )
+        .expect("lowers");
+    lowering
+        .lower_liquidation(
+            &instruments,
+            handle(),
+            &trade,
+            &Liquidation {
+                liquidated: LiquidatedSide::Long,
+                adl: false,
+                method: LiquidationMethod::Market,
+                mark_px: Some(Scalar::text("100.20")),
+                user: None,
+            },
+        )
+        .expect("lowers");
+    let _boundary = lower_batch_boundary(18_000_000, 1_702);
+    let reset = lowering
+        .lower_instrument_reset(&instruments, handle(), 1_703, Desync::UpstreamGap, 9_001)
+        .expect("lowers");
+
+    let cancelled = cancel(&mut lowering, &instruments, handle()).expect("lowers");
+    assert_eq!(
+        cancelled.per_instrument_seq, 2,
+        "a trade, a liquidation, a boundary or a reset took a number"
+    );
+
+    // The reset is the depth feed's, byte for byte: one message, one reason
+    // mapping, on both depth feeds.
+    let from_depth = DepthLowering::new()
+        .lower_instrument_reset(&instruments, handle(), 1_703, Desync::UpstreamGap, 9_001)
+        .expect("lowers");
+    let mut ours = [0u8; InstrumentReset::SIZE];
+    reset.encode_into(&mut ours);
+    let mut theirs = [0u8; InstrumentReset::SIZE];
+    from_depth.encode_into(&mut theirs);
+    assert_eq!(ours, theirs);
+}
+
+#[test]
+fn every_venue_reset_reason_reaches_the_order_feed_as_on_the_depth_feed() {
+    let instruments = table();
+    let mut lowering = OrderLowering::new();
+
+    for (reason, byte) in [
+        (Desync::Unspecified, RESET_UNSPECIFIED),
+        (Desync::VenueResync, RESET_VENUE_RESYNC),
+        (Desync::UpstreamGap, RESET_UPSTREAM_GAP),
+    ] {
+        let reset = lowering
+            .lower_instrument_reset(&instruments, handle(), 1_700, reason, 9_001)
+            .expect("lowers");
+        assert_eq!(reset.reason, byte, "{reason:?}");
+        assert_eq!(reset.instrument_id, 41);
+        assert_eq!(reset.new_anchor_seq, 9_001);
+    }
+    assert_eq!(
+        lowering.lower_instrument_reset(
+            &instruments,
+            InstrumentRef::from_admission(9_999),
+            1_700,
+            Desync::Unspecified,
+            9_001
+        ),
+        Err(LoweringError::UnknownInstrument)
+    );
+}
+
+#[test]
+fn a_batch_id_is_the_block_number_truncated() {
+    // The wire asks for the block number truncated to `u32`. A saturated ID
+    // would repeat `u32::MAX` for every block past 2^32.
+    let boundary = lower_batch_boundary((1 << 32) + 7, 1_700);
+    assert_eq!(boundary.batch_id, 7);
+    assert_eq!(boundary.batch_time_ns, 1_700);
+
+    // An ID that fits is carried as it is.
+    assert_eq!(lower_batch_boundary(123_456, 1).batch_id, 123_456);
 }

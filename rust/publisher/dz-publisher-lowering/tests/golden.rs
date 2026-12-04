@@ -915,3 +915,47 @@ fn normalized_order_events_lower_to_the_canonical_order_vectors() {
     );
     assert_eq!(OrderExecute::decode(&bytes).expect("decodes"), execute);
 }
+
+#[test]
+fn a_stated_batch_boundary_and_a_reset_lower_to_their_canonical_vectors() {
+    // Both are the same bytes on market by price, which reads these files
+    // too. The boundary is a free function because either depth feed sends
+    // it; the reset is the order lowering's, from the reason a venue states.
+    let boundary = dz_publisher_lowering::lower_batch_boundary(123_456, 1_700_000_000_000_000_009);
+    let mut bytes = [0u8; dz_edge_core::BatchBoundary::SIZE];
+    boundary.encode_into(&mut bytes);
+    assert_eq!(
+        bytes.as_slice(),
+        golden("batch-boundary-v3.bin").as_slice(),
+        "the lowering no longer reproduces the cross-language vector"
+    );
+    assert_eq!(
+        dz_edge_core::BatchBoundary::decode(&bytes).expect("decodes"),
+        boundary
+    );
+
+    // `reason = 3` is upstream gap, and `new_anchor_seq` is the datagram the
+    // reset goes out in, which the runtime passes.
+    let instruments = table();
+    let mut orders = OrderLowering::new();
+    let reset = orders
+        .lower_instrument_reset(
+            &instruments,
+            dz_adapter_core::InstrumentRef::from_admission(0),
+            1_700_000_000_000_000_010,
+            dz_adapter_core::Desync::UpstreamGap,
+            918_273_700,
+        )
+        .expect("held");
+    let mut bytes = [0u8; dz_edge_core::InstrumentReset::SIZE];
+    reset.encode_into(&mut bytes);
+    assert_eq!(
+        bytes.as_slice(),
+        golden("instrument-reset-v3.bin").as_slice(),
+        "the lowering no longer reproduces the cross-language vector"
+    );
+    assert_eq!(
+        dz_edge_core::InstrumentReset::decode(&bytes).expect("decodes"),
+        reset
+    );
+}

@@ -325,3 +325,89 @@ fn a_trade_spends_no_per_instrument_sequence_number() {
         "the trade must not have taken a number"
     );
 }
+
+#[test]
+fn a_trade_on_the_order_feed_is_byte_identical_to_top_of_book() {
+    // The third feed in the family that carries `0x04`, and `0x08` beside it.
+    // The order lowering calls the same two functions, and this is what keeps
+    // it from growing a body of its own.
+    use dz_adapter_core::{LiquidatedSide, Liquidation, LiquidationMethod};
+    use dz_publisher_lowering::OrderLowering;
+
+    let mut instruments = InstrumentTable::new();
+    let instrument = instruments.admit(Instrument {
+        instrument_id: 41,
+        source_id: source_id(),
+        price_exponent: -4,
+        qty_exponent: -2,
+        quoted_per_contract: None,
+    });
+
+    let tob = Lowering::new();
+    let orders = OrderLowering::new();
+    let liquidation = Liquidation {
+        liquidated: LiquidatedSide::Short,
+        adl: true,
+        method: LiquidationMethod::Backstop,
+        mark_px: Some(Scalar::text("0.4101")),
+        user: Some([7; 20]),
+    };
+
+    for Case {
+        state,
+        px,
+        qty,
+        aggressor,
+        trade_id,
+        volume,
+        flags,
+    } in cases()
+    {
+        let from_tob = tob
+            .lower_trade(
+                &instruments,
+                instrument,
+                1_700,
+                px,
+                qty,
+                aggressor,
+                trade_id,
+                volume,
+                flags,
+            )
+            .expect("lowers");
+        let from_orders = orders
+            .lower_trade(
+                &instruments,
+                instrument,
+                1_700,
+                px,
+                qty,
+                aggressor,
+                trade_id,
+                volume,
+                flags,
+            )
+            .expect("lowers");
+        assert_eq!(
+            encoded(&from_tob),
+            encoded(&from_orders),
+            "{state}: the order feed's trade differs from top-of-book's"
+        );
+
+        let liq_tob = tob
+            .lower_liquidation(&instruments, instrument, &from_tob, &liquidation)
+            .expect("lowers");
+        let liq_orders = orders
+            .lower_liquidation(&instruments, instrument, &from_orders, &liquidation)
+            .expect("lowers");
+        let mut a = [0u8; dz_edge_tob::Liquidation::SIZE];
+        liq_tob.encode_into(&mut a);
+        let mut b = [0u8; dz_edge_tob::Liquidation::SIZE];
+        liq_orders.encode_into(&mut b);
+        assert_eq!(
+            a, b,
+            "{state}: the order feed's liquidation differs from top-of-book's"
+        );
+    }
+}
