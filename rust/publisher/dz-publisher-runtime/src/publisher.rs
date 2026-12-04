@@ -96,6 +96,7 @@ use dz_adapter_core::{
 use dz_edge_core::fixed_point::ScaleError;
 use dz_edge_mbo::MarketByOrder;
 use dz_edge_mbp::MarketByPrice;
+use dz_edge_order_intent::OrderIntent;
 use dz_edge_refdata::ManifestSummary;
 use dz_edge_tob::TopOfBook;
 use dz_publisher_egress::EgressError;
@@ -183,6 +184,14 @@ pub const MAX_LIVE_HOLD: std::time::Duration = std::time::Duration::from_millis(
 /// The depth slot is a [`DepthPipeline`], so a shard holding two depth feeds
 /// cannot be built. The load refuses a document naming both on one shard; see
 /// [`crate::StartupError::TwoDepthFeedsOnOneShard`].
+///
+/// # Order-intent, a third slot
+///
+/// Order-intent is not depth and sits beside a depth feed, so it is a slot of
+/// its own and not a third [`DepthPipeline`] variant. It shares only the
+/// shard's reference data, which every feed of a shard shares, and its own
+/// ports, era and channel egress are its own. Every method that walks a
+/// shard's send paths walks it too.
 pub struct ShardFeeds {
     /// The shard these send paths carry, as the reference-data owner keys its
     /// published sets on.
@@ -195,6 +204,7 @@ pub struct ShardFeeds {
     name: String,
     top_of_book: Option<FeedPipeline<TopOfBook>>,
     depth: Option<DepthPipeline>,
+    order_intent: Option<FeedPipeline<OrderIntent>>,
     /// The depth feed has ended for the rest of the process. See
     /// [`end_depth`](Self::end_depth).
     depth_ended: bool,
@@ -203,7 +213,7 @@ pub struct ShardFeeds {
 impl ShardFeeds {
     /// One shard's send paths, from the blocks that composed for it.
     ///
-    /// `None` when neither composed, which no resolved document
+    /// `None` when none of the three composed, which no resolved document
     /// produces: the shard set is the distinct shards *of the enabled blocks*,
     /// so a shard with neither is a shard nothing named. It is returned rather
     /// than asserted because the caller has somewhere honest to put it — see
@@ -213,16 +223,19 @@ impl ShardFeeds {
     pub fn new(
         top_of_book: Option<FeedPipeline<TopOfBook>>,
         depth: Option<DepthPipeline>,
+        order_intent: Option<FeedPipeline<OrderIntent>>,
     ) -> Option<Self> {
         let name = top_of_book
             .as_ref()
             .map(FeedPipeline::shard)
-            .or_else(|| depth.as_ref().map(DepthPipeline::shard))?
+            .or_else(|| depth.as_ref().map(DepthPipeline::shard))
+            .or_else(|| order_intent.as_ref().map(FeedPipeline::shard))?
             .to_owned();
         Some(Self {
             name,
             top_of_book,
             depth,
+            order_intent,
             depth_ended: false,
         })
     }
@@ -253,8 +266,8 @@ impl ShardFeeds {
 
     /// The shard these send paths carry.
     ///
-    /// Both send paths carry the same name: they are composed from one shard's
-    /// blocks, and two spellings of one shard are refused at load.
+    /// Every send path carries the same name: they are composed from one
+    /// shard's blocks, and two spellings of one shard are refused at load.
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
@@ -324,16 +337,31 @@ impl ShardFeeds {
         }
     }
 
+    /// This shard's order-intent send path, or `None` if it carries no
+    /// order-intent block.
+    #[must_use]
+    pub const fn order_intent(&self) -> Option<&FeedPipeline<OrderIntent>> {
+        self.order_intent.as_ref()
+    }
+
+    /// This shard's order-intent send path, to send on. Not ended with the
+    /// depth feed: a depth feed's ended era says nothing about intents, and
+    /// the process ends at the next tick anyway.
+    pub const fn order_intent_mut(&mut self) -> Option<&mut FeedPipeline<OrderIntent>> {
+        self.order_intent.as_mut()
+    }
+
     /// The `Source ID` this shard stamps, read off a send path as
     /// [`name`](Self::name) is.
     ///
-    /// Both send paths carry the same one: every block of one shard states the
-    /// same `source_id`, which the document check refuses otherwise.
+    /// Every send path carries the same one: every block of one shard states
+    /// the same `source_id`, which the document check refuses otherwise.
     #[must_use]
     pub fn source_id(&self) -> SourceId {
         self.top_of_book()
             .map(FeedPipeline::source_id)
             .or_else(|| self.depth().map(DepthPipeline::source_id))
+            .or_else(|| self.order_intent().map(FeedPipeline::source_id))
             .expect("a shard has a send path; see `new`")
     }
 
@@ -347,19 +375,21 @@ impl ShardFeeds {
             .map(FeedPipeline::channel_id)
             .into_iter()
             .chain(self.depth().map(DepthPipeline::channel_id))
+            .chain(self.order_intent().map(FeedPipeline::channel_id))
     }
 
-    /// A dropped fan-out member whose failure darkens this shard, on either
-    /// feed and any port role.
+    /// A dropped fan-out member whose failure darkens this shard, on any of
+    /// its feeds and any port role.
     #[must_use]
     pub fn dark_transmitter(&self) -> Option<&str> {
         self.top_of_book()
             .and_then(FeedPipeline::dark_transmitter)
             .or_else(|| self.depth().and_then(DepthPipeline::dark_transmitter))
+            .or_else(|| self.order_intent().and_then(FeedPipeline::dark_transmitter))
     }
 
-    /// Every fan-out member of this shard, on either feed and any port role,
-    /// that is no longer being fed. See [`FeedPipeline::dropped_sinks`].
+    /// Every fan-out member of this shard, on any of its feeds and any port
+    /// role, that is no longer being fed. See [`FeedPipeline::dropped_sinks`].
     #[must_use]
     pub fn dropped_sinks(&self) -> Vec<DroppedSink<'_>> {
         let mut dropped: Vec<DroppedSink<'_>> = Vec::new();
@@ -367,6 +397,9 @@ impl ShardFeeds {
             dropped.extend(pipeline.dropped_sinks());
         }
         if let Some(pipeline) = self.depth() {
+            dropped.extend(pipeline.dropped_sinks());
+        }
+        if let Some(pipeline) = self.order_intent() {
             dropped.extend(pipeline.dropped_sinks());
         }
         dropped
@@ -381,6 +414,9 @@ impl ShardFeeds {
             states.extend(pipeline.route_states());
         }
         if let Some(pipeline) = self.depth() {
+            states.extend(pipeline.route_states());
+        }
+        if let Some(pipeline) = self.order_intent() {
             states.extend(pipeline.route_states());
         }
         states
@@ -408,12 +444,27 @@ impl ShardFeeds {
         if let Some(depth) = self.depth_mut() {
             dispatch!(depth, pipeline => tick_pipeline(pipeline, owed, manifest, now_mono_ns, now_unix_ns));
         }
+        if let Some(pipeline) = self.order_intent_mut() {
+            tick_pipeline(pipeline, owed, manifest, now_mono_ns, now_unix_ns);
+        }
     }
 }
 
 #[cfg(test)]
 mod shard_feeds_tests {
+    use std::net::Ipv4Addr;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use dz_edge_core::{PortRole, ResetCount};
+    use dz_edge_order_intent::OrderIntent;
+    use dz_publisher_egress::{EgressEndpoint, Tee};
+    use dz_publisher_lowering::SourceId;
+    use dz_publisher_metrics::{PublisherMetrics, PublisherMetricsConfig};
+
     use super::ShardFeeds;
+    use crate::config::{Feed, FeedSpec, ShardName};
+    use crate::pipeline::{FeedPipeline, Port, Ports};
 
     /// The property the rest of this module is written against: after
     /// construction there is always a send path to read a name off, so
@@ -425,8 +476,66 @@ mod shard_feeds_tests {
     /// invariant no document can violate is one a later refactor can, which is
     /// what `StartupError::ShardWithNoFeed` exists for.
     #[test]
-    fn a_shard_with_neither_specification_is_not_a_shard() {
-        assert!(ShardFeeds::new(None, None).is_none());
+    fn a_shard_with_no_feed_is_not_a_shard() {
+        assert!(ShardFeeds::new(None, None, None).is_none());
+    }
+
+    /// A shard whose only block is order-intent is a shard, and its name and
+    /// `Source ID` are read off the intent pipeline, as they are off whichever
+    /// send path a shard has. The documented deployment runs order-intent
+    /// alone, so this is the shape a real intent process composes.
+    ///
+    /// **The revert:** derive the name from top-of-book and depth only. `new`
+    /// returns `None`.
+    #[test]
+    fn a_shard_with_only_an_order_intent_feed_is_a_shard() {
+        let shard = ShardName::new("intents").expect("one path component");
+        let source_id = SourceId::new(32_768).expect("in the private range");
+        let feed = Feed {
+            spec: FeedSpec::OrderIntent,
+            shard: shard.clone(),
+            channel_id: 0,
+            source_id,
+            group: Ipv4Addr::new(233, 252, 0, 12),
+            mktdata_port: 7100,
+            refdata_port: 7101,
+            snapshot_port: None,
+            snapshot_cycle: None,
+            snapshot_rate: None,
+            heartbeat_interval: Duration::from_secs(1),
+            definition_cycle: Duration::from_secs(30),
+            manifest_cadence: Duration::from_secs(1),
+            idle_guard: Duration::from_secs(60),
+        };
+        let metrics = Arc::new(PublisherMetrics::new(&PublisherMetricsConfig {
+            venue: "a-venue",
+            source_ids: &[source_id.get()],
+            port_roles: FeedSpec::OrderIntent.port_roles(),
+            connections: &[],
+            channels: &[],
+            ingress_message_types: &[],
+        }));
+        let port = |role: PortRole, number: u16| Port {
+            endpoint: EgressEndpoint::new(role, Ipv4Addr::new(203, 0, 113, 7), number),
+            sink: Tee::new(role, Arc::clone(&metrics)),
+        };
+        let intent = FeedPipeline::<OrderIntent>::new(
+            &feed,
+            Arc::clone(&metrics),
+            ResetCount(1),
+            Ports {
+                mktdata: port(PortRole::Mktdata, feed.mktdata_port),
+                refdata: port(PortRole::Refdata, feed.refdata_port),
+                snapshot: None,
+            },
+        );
+
+        let feeds = ShardFeeds::new(None, None, Some(intent)).expect("an intent feed is a feed");
+        assert_eq!(feeds.name(), "intents");
+        assert_eq!(feeds.source_id(), source_id);
+        assert_eq!(feeds.channel_ids().collect::<Vec<_>>(), [0]);
+        assert!(feeds.order_intent().is_some());
+        assert!(feeds.top_of_book().is_none() && feeds.depth().is_none());
     }
 }
 
@@ -564,6 +673,18 @@ impl Feeds {
         self.shard_mut(shard).and_then(ShardFeeds::depth_mut)
     }
 
+    /// One shard's order-intent send path, or `None` if this publisher carries
+    /// no order-intent feed for it.
+    #[must_use]
+    pub fn order_intent_on(&self, shard: usize) -> Option<&FeedPipeline<OrderIntent>> {
+        self.shard(shard).and_then(ShardFeeds::order_intent)
+    }
+
+    /// One shard's order-intent send path, to send on.
+    pub fn order_intent_on_mut(&mut self, shard: usize) -> Option<&mut FeedPipeline<OrderIntent>> {
+        self.shard_mut(shard).and_then(ShardFeeds::order_intent_mut)
+    }
+
     /// Whether the depth feed of the shard at an index has ended. See
     /// [`ShardFeeds::end_depth`].
     #[must_use]
@@ -590,6 +711,12 @@ impl Feeds {
     #[must_use]
     pub fn carries_market_by_order(&self) -> bool {
         self.shards().any(|shard| shard.market_by_order().is_some())
+    }
+
+    /// Whether any shard carries an order-intent feed.
+    #[must_use]
+    pub fn carries_order_intent(&self) -> bool {
+        self.shards().any(|shard| shard.order_intent().is_some())
     }
 
     /// Whether any shard carries a depth feed of either kind.
