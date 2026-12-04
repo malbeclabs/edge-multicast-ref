@@ -751,6 +751,66 @@
         "vault": "0x0000000000000000000000000000000000000000"
       },
       "flags_on_wire": 0
+    },
+    {
+      "file": "perp-stats-v3.bin",
+      "message": "PerpStats",
+      "type_id": "0x30",
+      "size": 124,
+      "schema_version": 3,
+      "feed": "perp-stats",
+      "spec_revision": "edge-feed-spec 79b2ed8f45b98394fc599fb79708edf40f9adf48 (2026-12-01); perp-stats 3.1.0",
+      "note": "Transcribed from the specification's field table, not captured from an encoder. No Go parser decodes perp-stats; Rust's dz-edge-perp-stats reads it. Every field stated. instrument_id and source_id are trade-v3.bin's; mark_price_raw is liquidation-v3.bin's mark_price and mid_price_raw is quote-v3.bin's mid, (9999500 + 10000500) / 2. Prices and quantities take the instrument's exponents; the three rates are at the fixed exponent -12 and day_notional_volume_raw at the fixed -2. funding_raw is positive and predicted_funding_raw and premium_raw negative, so a sign error cannot hide. Byte 11 is reserved and zero.",
+      "fields": {
+        "instrument_id": 1,
+        "source_id": 2,
+        "funding_interval_hours": 1,
+        "fetched_ts_ns": 1700000000000000013,
+        "mark_price_raw": 10000250,
+        "oracle_price_raw": 10000100,
+        "mid_price_raw": 10000000,
+        "prev_day_price_raw": 9800000,
+        "impact_bid_price_raw": 9999000,
+        "impact_ask_price_raw": 10001000,
+        "open_interest_raw": 1234567,
+        "day_base_volume_raw": 7654321,
+        "day_notional_volume_raw": 98765432101,
+        "funding_raw": 12500000,
+        "predicted_funding_raw": -6250000,
+        "premium_raw": -310000000,
+        "next_funding_time_ns": 1700003600000000000
+      },
+      "flags_on_wire": 0
+    },
+    {
+      "file": "perp-stats-unavailable-v3.bin",
+      "message": "PerpStats",
+      "type_id": "0x30",
+      "size": 124,
+      "schema_version": 3,
+      "feed": "perp-stats",
+      "spec_revision": "edge-feed-spec 79b2ed8f45b98394fc599fb79708edf40f9adf48 (2026-12-01); perp-stats 3.1.0",
+      "note": "Transcribed from the specification's field table, not captured from an encoder. No Go parser decodes perp-stats; Rust's dz-edge-perp-stats reads it. Every value unavailable: 0 is the one marker for a value the venue did not state (perp-stats/spec.md:133), so only instrument_id, source_id and fetched_ts_ns are stated. Byte 11 is reserved and zero.",
+      "fields": {
+        "instrument_id": 1,
+        "source_id": 2,
+        "funding_interval_hours": 0,
+        "fetched_ts_ns": 1700000000000000014,
+        "mark_price_raw": 0,
+        "oracle_price_raw": 0,
+        "mid_price_raw": 0,
+        "prev_day_price_raw": 0,
+        "impact_bid_price_raw": 0,
+        "impact_ask_price_raw": 0,
+        "open_interest_raw": 0,
+        "day_base_volume_raw": 0,
+        "day_notional_volume_raw": 0,
+        "funding_raw": 0,
+        "predicted_funding_raw": 0,
+        "premium_raw": 0,
+        "next_funding_time_ns": 0
+      },
+      "flags_on_wire": 0
     }
   ],
   "lowered_vectors_note": "Vectors whose file name carries `-from-event-` are produced by the venue adapter boundary rather than by a hand-written wire struct: the `lowered_from` block is the normalized event a venue states plus the instrument's exponents, and the bytes are what the shared lowering produces from them. They exist separately from the codec's own vectors because those set every field to a distinct value, including three the boundary cannot state - a level's Level Index, an Update Reason and a Clear Reason - so no normalized event can reproduce them."
