@@ -760,10 +760,10 @@ fn order_events_are_counted_not_lowerable_and_order_messages_unknown() {
     assert!(order_messages > 0 && trades > 0 && begins > 0);
 
     // The wire walk.
-    let mut source = dz_recorder_replay::ArchiveSource::open(&archive.object).expect("opens");
+    let mut input = dz_recorder_replay::ArchiveSource::open(&archive.object).expect("opens");
     let mut capture = dz_recorder_relower::WireCapture::new();
     capture
-        .absorb(&mut source, MAGIC_MBO)
+        .absorb(&mut input, MAGIC_MBO)
         .expect("the archive is whole");
     let skipped = capture.skipped();
     assert_eq!(
@@ -835,10 +835,10 @@ fn order_events_are_counted_not_lowerable_and_order_messages_unknown() {
     assert!(rows.book_tops().is_empty());
 
     // The market data derivation, over the archive.
-    let mut source = dz_recorder_replay::ArchiveSource::open(&archive.object).expect("opens");
+    let mut input = dz_recorder_replay::ArchiveSource::open(&archive.object).expect("opens");
     let identity = common::identity();
     let derived = dz_recorder_events::derive_events(
-        &mut source,
+        &mut input,
         &dz_recorder_events::EventInput {
             identity: &identity,
             feed: MarketByOrder::NAME,
