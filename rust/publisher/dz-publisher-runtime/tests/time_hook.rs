@@ -279,3 +279,179 @@ fn a_tick_with_no_time_calls_no_hook() {
         .is_none());
     assert_eq!(*seen.lock().expect("uncontended"), vec![now_ns]);
 }
+
+/// The `Type ID`s of an `InstrumentReset` and a snapshot group's two ends on
+/// the market-by-price feed, transcribed from the specification's tables.
+const INSTRUMENT_RESET: u8 = 0x14;
+const SNAPSHOT_BEGIN: u8 = 0x20;
+const SNAPSHOT_END: u8 = 0x22;
+
+/// The receive-to-send latency observations, summed over the family's series.
+fn recv_to_send_observations(exposition: &str) -> u64 {
+    exposition
+        .lines()
+        .filter(|line| line.starts_with("dz_publisher_recv_to_send_latency_seconds_count"))
+        .filter_map(|line| line.rsplit(' ').next())
+        .filter_map(|value| value.parse::<f64>().ok())
+        .map(|value| value as u64)
+        .sum()
+}
+
+/// An adapter whose first tick releases a quote scoped to the payload that
+/// opened it, leaving the scope open, and whose second tick emits a quote with
+/// no scope of its own.
+struct ScopesOnlyItsFirstTick {
+    instrument: Option<InstrumentRef>,
+    ticks: u32,
+    recv_ts_ns: u64,
+}
+
+impl Adapter for ScopesOnlyItsFirstTick {
+    fn message_types(&self) -> &[&'static str] {
+        &["quote"]
+    }
+
+    fn poll_listings(&mut self, out: &mut dyn ListingSink) {
+        self.instrument = out.list(&harness::spec("A-B"));
+    }
+
+    fn on_payload(
+        &mut self,
+        _payload: &Payload<'_>,
+        _out: &mut dyn EventSink,
+    ) -> Result<(), ParseError> {
+        Ok(())
+    }
+
+    fn on_tick(&mut self, _now_ns: u64, out: &mut dyn EventSink) {
+        let Some(instrument) = self.instrument else {
+            return;
+        };
+        self.ticks += 1;
+        let source_ts_ns = 1_700_000_000_000_000_000 + u64::from(self.ticks);
+        match self.ticks {
+            1 => {
+                out.payload_scope(Some(self.recv_ts_ns));
+                out.event(harness::quote(instrument, source_ts_ns));
+            }
+            2 => out.event(harness::quote(instrument, source_ts_ns)),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn a_scope_the_hook_opened_ends_with_the_hook() {
+    // A quote the next tick emits with no scope came from no payload, so no
+    // arrival latency may be measured for it. Left open, the first tick's
+    // scope would measure it from that tick's payload.
+    let h = harness(feed());
+    let clock = h.clock.clone();
+    let mktdata = h.mktdata().clone();
+    let metrics = Arc::clone(&h.metrics);
+    let publisher = RefCell::new(h.publisher);
+    let recv_ts_ns = publisher.borrow().unix_ns() - 1_000_000;
+    let adapter = shared(ScopesOnlyItsFirstTick {
+        instrument: None,
+        ticks: 0,
+        recv_ts_ns,
+    });
+    let mut ticker = Ticker::new();
+
+    for _ in 0..2 {
+        assert!(ticker
+            .tick(&publisher, &adapter, on_the_clock(&publisher))
+            .is_none());
+        clock.advance(Duration::from_millis(10));
+    }
+
+    let quotes = mktdata
+        .messages()
+        .iter()
+        .filter(|(type_id, _)| *type_id == QUOTE)
+        .count();
+    assert_eq!(quotes, 2, "both ticks' quotes were sent");
+    assert_eq!(
+        recv_to_send_observations(&metrics.render()),
+        1,
+        "only the scoped quote is measured from a payload"
+    );
+}
+
+/// A depth adapter whose hook finds its book wrong on its first tick.
+struct DesynchronisesOnItsFirstTick {
+    inner: harness::FakeAdapter,
+    said: bool,
+}
+
+impl Adapter for DesynchronisesOnItsFirstTick {
+    fn message_types(&self) -> &[&'static str] {
+        self.inner.message_types()
+    }
+
+    fn poll_listings(&mut self, out: &mut dyn ListingSink) {
+        self.inner.poll_listings(out);
+    }
+
+    fn on_payload(
+        &mut self,
+        payload: &Payload<'_>,
+        out: &mut dyn EventSink,
+    ) -> Result<(), ParseError> {
+        self.inner.on_payload(payload, out)
+    }
+
+    fn snapshot(
+        &self,
+        instrument: InstrumentRef,
+        out: &mut dyn dz_adapter_core::SnapshotSink,
+    ) -> Result<dz_adapter_core::DepthBound, dz_adapter_core::AdapterError> {
+        self.inner.snapshot(instrument, out)
+    }
+
+    fn on_tick(&mut self, _now_ns: u64, out: &mut dyn EventSink) {
+        if self.said {
+            return;
+        }
+        if let Some(&instrument) = self.inner.handles().first() {
+            out.desynchronised(instrument, dz_adapter_core::Desync::UpstreamGap);
+            self.said = true;
+        }
+    }
+}
+
+#[test]
+fn a_reset_the_hook_says_is_snapshotted_on_the_same_tick() {
+    // The hook runs before the recovery snapshots. Run after them, the
+    // snapshot its reset obliges would wait for the next tick, and so would
+    // every subscriber holding the instrument.
+    let h = harness(harness::depth_feed());
+    let mktdata = h.mktdata().clone();
+    let snapshot = h.snapshot().clone();
+    let publisher = RefCell::new(h.publisher);
+    let adapter = shared(DesynchronisesOnItsFirstTick {
+        inner: harness::FakeAdapter::new(&["ONE"]).with_book(&[
+            (dz_adapter_core::Side::Bid, "0.41", "5"),
+            (dz_adapter_core::Side::Ask, "0.43", "7"),
+        ]),
+        said: false,
+    });
+    let mut ticker = Ticker::new();
+
+    // One tick: the poll admits the instrument, and the hook says it is wrong.
+    assert!(ticker
+        .tick(&publisher, &adapter, on_the_clock(&publisher))
+        .is_none());
+
+    assert!(
+        mktdata.type_ids().contains(&INSTRUMENT_RESET),
+        "the hook's reset reached the wire"
+    );
+    let ids = snapshot.type_ids();
+    assert_eq!(
+        ids.first().copied(),
+        Some(SNAPSHOT_BEGIN),
+        "the recovery snapshot was taken on the tick that said the reset"
+    );
+    assert_eq!(ids.last().copied(), Some(SNAPSHOT_END));
+}
