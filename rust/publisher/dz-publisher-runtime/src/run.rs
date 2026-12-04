@@ -832,7 +832,7 @@ pub(crate) enum ReplayPlan {
 /// The replay `[adapter.replay]` asks for, or `None` when it is off.
 ///
 /// **What `path` names decides.** A directory is today's replay, unchanged:
-/// one [`ReplayInput`] named after the primary replaces every source. Anything
+/// one [`ReplayInput`] named after the primary replaces every input. Anything
 /// else is read as an upstream object, checked against the declared
 /// connections: the enabled `[[source]]` blocks' names, in document order, or
 /// for a document with none, the one transport the venue built.
@@ -872,13 +872,13 @@ pub(crate) fn replay_plan(
         config
             .sources
             .iter()
-            .map(|source| source.connection)
+            .map(|block| block.connection)
             .collect()
     };
     let recording =
-        Recording::open(path, &declared).map_err(|source| StartupError::ReplayRecording {
+        Recording::open(path, &declared).map_err(|cause| StartupError::ReplayRecording {
             path: path.to_path_buf(),
-            source,
+            cause,
         })?;
     Ok(Some(ReplayPlan::Recording(recording)))
 }
@@ -3384,7 +3384,7 @@ mod tests {
         };
         match &error {
             StartupError::ReplayRecording {
-                source: crate::replay::ReplayError::ConnectionsDisagree { recorded, declared },
+                cause: crate::replay::ReplayError::ConnectionsDisagree { recorded, declared },
                 ..
             } => {
                 assert_eq!(recorded, "book, catalogue, fills");

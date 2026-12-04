@@ -874,8 +874,7 @@ impl<R: Read> UpstreamObjectReader<R> {
 
         // The first byte decides between a clean end and a record. Read alone,
         // because a version 2 record's length depends on it.
-        let first =
-            read_some(&mut self.inner, &mut header[..1]).map_err(|source| self.io(source))?;
+        let first = read_some(&mut self.inner, &mut header[..1]).map_err(|cause| self.io(cause))?;
         if first == 0 {
             // The one place an end of file is an answer rather than a refusal:
             // no byte of a record had been read, so the object ended where the
@@ -901,7 +900,7 @@ impl<R: Read> UpstreamObjectReader<R> {
             }
         };
         let got = 1 + read_some(&mut self.inner, &mut header[1..wanted])
-            .map_err(|source| self.io(source))?;
+            .map_err(|cause| self.io(cause))?;
         if got < wanted {
             return Err(UpstreamFormatError::Truncated {
                 object_key: self.object_key.clone(),
@@ -937,7 +936,7 @@ impl<R: Read> UpstreamObjectReader<R> {
             self.buffer.clear();
             self.buffer.resize(len as usize, 0);
             let got =
-                read_some(&mut self.inner, &mut self.buffer).map_err(|source| self.io(source))?;
+                read_some(&mut self.inner, &mut self.buffer).map_err(|cause| self.io(cause))?;
             if got < self.buffer.len() {
                 return Err(UpstreamFormatError::Truncated {
                     object_key: self.object_key.clone(),
@@ -984,10 +983,10 @@ impl<R: Read> UpstreamObjectReader<R> {
         }
     }
 
-    fn io(&self, source: io::Error) -> UpstreamFormatError {
+    fn io(&self, cause: io::Error) -> UpstreamFormatError {
         UpstreamFormatError::Io {
             object_key: self.object_key.clone(),
-            source,
+            source: cause,
         }
     }
 }

@@ -953,10 +953,10 @@ pub enum StartupError {
     ///
     /// A startup error for the reason [`Self::Replay`] is: nothing a driver
     /// retries will change the file.
-    #[error("the replay recording {} cannot be used: {source}", path.display())]
+    #[error("the replay recording {} cannot be used: {cause}", path.display())]
     ReplayRecording {
         path: PathBuf,
         #[source]
-        source: crate::replay::ReplayError,
+        cause: crate::replay::ReplayError,
     },
 }

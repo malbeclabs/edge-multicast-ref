@@ -301,10 +301,10 @@ const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 pub enum ReplayError {
     /// The file could not be read: missing, unreadable, or not a regular
     /// file.
-    #[error("it cannot be read: {source}")]
+    #[error("it cannot be read: {cause}")]
     Read {
         #[source]
-        source: std::io::Error,
+        cause: std::io::Error,
     },
 
     /// The file is a zstd frame, as the recorder publishes objects by default.
@@ -312,10 +312,10 @@ pub enum ReplayError {
     Compressed,
 
     /// The file is not an upstream object this build can read.
-    #[error("it is not an upstream object this build can read: {source}")]
+    #[error("it is not an upstream object this build can read: {cause}")]
     Format {
         #[source]
-        source: UpstreamFormatError,
+        cause: UpstreamFormatError,
     },
 
     /// The object's connections and the document's are different sets.
@@ -462,11 +462,11 @@ impl Recording {
     /// upstream object, or it fails a check [`from_records`](Self::from_records)
     /// makes.
     pub fn open(path: &Path, declared: &[ConnectionId]) -> Result<Self, ReplayError> {
-        let bytes = std::fs::read(path).map_err(|source| ReplayError::Read { source })?;
+        let bytes = std::fs::read(path).map_err(|cause| ReplayError::Read { cause })?;
         if bytes.starts_with(&ZSTD_MAGIC) {
             return Err(ReplayError::Compressed);
         }
-        let format = |source| ReplayError::Format { source };
+        let format = |cause| ReplayError::Format { cause };
         let mut reader =
             UpstreamObjectReader::open(path.display().to_string(), &bytes[..]).map_err(format)?;
         let mut builder = Builder::new(reader.connections(), declared)?;
