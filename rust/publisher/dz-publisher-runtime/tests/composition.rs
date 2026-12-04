@@ -29,6 +29,7 @@ use std::sync::Arc;
 
 use dz_edge_mbo::MAGIC_MBO;
 use dz_edge_mbp::MAGIC_MBP;
+use dz_edge_order_intent::MAGIC_ORDER_INTENT;
 use dz_edge_tob::MAGIC_TOB;
 use std::time::Duration;
 
@@ -108,6 +109,7 @@ impl PortOpener for RecordingPorts {
             FeedSpec::TopOfBook => MAGIC_TOB,
             FeedSpec::MarketByPrice => MAGIC_MBP,
             FeedSpec::MarketByOrder => MAGIC_MBO,
+            FeedSpec::OrderIntent => MAGIC_ORDER_INTENT,
         };
         let metrics = self.metrics.as_ref().expect("metrics");
         // The recorders are dropped: what these tests read is the shape of the

@@ -12,6 +12,7 @@ dz-adapter-core = { path = "../../adapter/dz-adapter-core" }
 dz-edge-core = { path = "../../codec/dz-edge-core" }
 dz-edge-mbo = { path = "../../codec/dz-edge-mbo" }
 dz-edge-mbp = { path = "../../codec/dz-edge-mbp" }
+dz-edge-order-intent = { path = "../../codec/dz-edge-order-intent" }
 dz-edge-refdata = { path = "../../codec/dz-edge-refdata" }
 dz-edge-tob = { path = "../../codec/dz-edge-tob" }
 dz-ingress-core = { path = "../../ingress/dz-ingress-core" }
