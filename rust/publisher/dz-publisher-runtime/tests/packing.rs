@@ -125,8 +125,8 @@ fn a_snapshot_is_anchored_after_what_was_packed_has_left() {
 
     assert_eq!(h.mktdata().len(), 1);
     assert_eq!(h.mktdata().headers()[0].0, 0);
-    assert_eq!(framed.begin.anchor_seq, 1);
-    assert_eq!(framed.begin.last_instrument_seq, 3);
+    assert_eq!(framed.anchor_seq, 1);
+    assert_eq!(framed.last_instrument_seq, 3);
 }
 
 #[test]
