@@ -10,6 +10,7 @@ description = "The publisher a venue links: config composition, the adapter regi
 [dependencies]
 dz-adapter-core = { path = "../../adapter/dz-adapter-core" }
 dz-edge-core = { path = "../../codec/dz-edge-core" }
+dz-edge-mbo = { path = "../../codec/dz-edge-mbo" }
 dz-edge-mbp = { path = "../../codec/dz-edge-mbp" }
 dz-edge-refdata = { path = "../../codec/dz-edge-refdata" }
 dz-edge-tob = { path = "../../codec/dz-edge-tob" }
