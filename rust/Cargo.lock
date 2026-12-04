@@ -435,6 +435,7 @@ dependencies = [
  "dz-edge-core",
  "dz-edge-mbo",
  "dz-edge-mbp",
+ "dz-edge-order-intent",
  "dz-edge-refdata",
  "dz-edge-tob",
  "serde_json",
