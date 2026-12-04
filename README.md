@@ -39,10 +39,11 @@ Crates a publisher depends on from its own repository — by git tag, which [REL
 
 | Crate | Owns |
 |---|---|
-| [`dz-edge-core`](rust/codec/dz-edge-core/) | Datagram and message headers, sequencing, receive-side walk, decimal conversion |
+| [`dz-edge-core`](rust/codec/dz-edge-core/) | Datagram and message headers, sequencing, receive-side walk, decimal conversion, and the payloads the depth feeds share |
 | [`dz-edge-tob`](rust/codec/dz-edge-tob/) | Top-of-Book: `Quote`, `Trade` |
 | [`dz-edge-refdata`](rust/codec/dz-edge-refdata/) | Reference data: `InstrumentDefinition`, `ManifestSummary`, `StrikeInterval` |
-| [`dz-edge-mbp`](rust/codec/dz-edge-mbp/) | Market-by-Price, the first depth feed: `LevelUpdate`, `BookClear`, and the three snapshot messages |
+| [`dz-edge-mbp`](rust/codec/dz-edge-mbp/) | Market-by-Price, the first depth feed: `LevelUpdate`, `BookClear`, and the snapshot messages |
+| [`dz-edge-mbo`](rust/codec/dz-edge-mbo/) | Market-by-Order: `OrderAdd`, `OrderCancel`, `OrderExecute`, and the snapshot messages |
 | [`dz-publisher-metrics`](rust/publisher/dz-publisher-metrics/) | The normative `dz_publisher_*` Prometheus set |
 
 ## Subscribing to market data
