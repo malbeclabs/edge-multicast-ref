@@ -2085,6 +2085,101 @@ pub fn too_precise_quote(
     }
 }
 
+/// An `OrderNew` intent for `instrument`: a limit bid at `100.25` for
+/// `2.500`, good until cancelled, entry 0 of 1, with `action_tag` as its
+/// primary tag so a test can tell intents apart on the wire.
+///
+/// At the harness's exponents, `100.25` is `10_025` and `2.500` is `2_500`.
+#[must_use]
+pub fn order_new(
+    instrument: InstrumentRef,
+    source_ts_ns: u64,
+    action_tag: u64,
+) -> dz_adapter_core::Intent<'static> {
+    order_new_at(instrument, source_ts_ns, action_tag, "100.25")
+}
+
+/// [`order_new`] at a stated price, for a price the instrument's exponent
+/// cannot state.
+#[must_use]
+pub fn order_new_at(
+    instrument: InstrumentRef,
+    source_ts_ns: u64,
+    action_tag: u64,
+    px: &'static str,
+) -> dz_adapter_core::Intent<'static> {
+    use dz_adapter_core::{
+        ActionEntry, ActionTag, Grouping, Intent, IntentKind, OrderTerms, OrderType, Side,
+        TimeInForce,
+    };
+    Intent {
+        source_ts_ns,
+        action_tag: ActionTag::Primary(action_tag),
+        nonce: action_tag,
+        signer: None,
+        vault: None,
+        kind: IntentKind::New {
+            instrument,
+            entry: ActionEntry::SINGLE,
+            terms: OrderTerms {
+                side: Some(Side::Bid),
+                order_type: OrderType::Limit {
+                    px: Scalar::text(px),
+                },
+                tif: TimeInForce::Gtc,
+                grouping: Grouping::NotApplicable,
+                reduce_only: false,
+                qty: Scalar::text("2.500"),
+            },
+            client_order_id: None,
+        },
+    }
+}
+
+/// An account-wide `ScheduleCancel` setting the dead-man switch to fire at
+/// `fires_at_ms`, the venue's milliseconds.
+#[must_use]
+pub fn schedule_cancel(source_ts_ns: u64, fires_at_ms: u64) -> dz_adapter_core::Intent<'static> {
+    use dz_adapter_core::{ActionTag, CancelSchedule, Intent, IntentKind};
+    Intent {
+        source_ts_ns,
+        action_tag: ActionTag::Primary(fires_at_ms),
+        nonce: fires_at_ms,
+        signer: None,
+        vault: None,
+        kind: IntentKind::ScheduleCancel {
+            schedule: CancelSchedule::Set {
+                fires_at_ms: std::num::NonZeroU64::new(fires_at_ms).expect("a set switch"),
+            },
+        },
+    }
+}
+
+/// Two shards each carrying order-intent alone, on `Channel ID` 0 under two
+/// `Source ID`s, 32768 on [`SHARD_A`] and 32769 on [`SHARD_B`], each with its
+/// own group and ports: what a process carrying the feed on several shards
+/// must state.
+#[must_use]
+pub fn two_intent_shard_feeds() -> Vec<Feed> {
+    vec![
+        Feed {
+            shard: ShardName::new(SHARD_A).expect("one path component"),
+            source_id: SourceId::new(ENGINE_A_SOURCE_ID).expect("in the private range"),
+            mktdata_port: ENGINE_A_MKTDATA_PORT,
+            refdata_port: ENGINE_A_REFDATA_PORT,
+            ..order_intent_feed()
+        },
+        Feed {
+            shard: ShardName::new(SHARD_B).expect("one path component"),
+            source_id: SourceId::new(ENGINE_B_SOURCE_ID).expect("in the private range"),
+            group: ENGINE_B_GROUP,
+            mktdata_port: ENGINE_B_MKTDATA_PORT,
+            refdata_port: ENGINE_B_REFDATA_PORT,
+            ..order_intent_feed()
+        },
+    ]
+}
+
 /// An [`Input`](dz_ingress_core::Input) that refuses everything, named.
 ///
 /// For the checks about *which* sources a venue built: nothing in those tests
