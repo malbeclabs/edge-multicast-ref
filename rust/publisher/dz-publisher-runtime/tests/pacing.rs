@@ -160,6 +160,80 @@ fn a_deep_order_snapshot_leaves_at_or_under_the_stated_rate() {
     );
 }
 
+/// A book whose capture takes `cost` of the publisher's clock, as walking a
+/// deep book takes wall time live.
+struct SlowCapture {
+    book: FakeAdapter,
+    clock: dz_publisher_runtime::ManualClock,
+    cost: Duration,
+}
+
+impl Adapter for SlowCapture {
+    fn message_types(&self) -> &[&'static str] {
+        self.book.message_types()
+    }
+
+    fn poll_listings(&mut self, out: &mut dyn dz_adapter_core::ListingSink) {
+        self.book.poll_listings(out);
+    }
+
+    fn on_payload(
+        &mut self,
+        payload: &dz_adapter_core::Payload<'_>,
+        out: &mut dyn EventSink,
+    ) -> Result<(), dz_adapter_core::ParseError> {
+        self.book.on_payload(payload, out)
+    }
+
+    fn snapshot_orders(
+        &self,
+        instrument: dz_adapter_core::InstrumentRef,
+        out: &mut dyn dz_adapter_core::OrderSnapshotSink,
+    ) -> Result<(), dz_adapter_core::AdapterError> {
+        self.clock.advance(self.cost);
+        self.book.snapshot_orders(instrument, out)
+    }
+}
+
+/// A capture that takes 100 ms of the clock still sends at most one tick's
+/// worth in its tick: the pacer is read after the capture, so the tick's
+/// paced send finds it spent at the same reading.
+///
+/// **The revert:** read the clock before the capture. The capture sends 8
+/// at the old reading, the tick's paced send finds 100 ms credited and sends
+/// 8 more, and the tick sends 16.
+#[test]
+fn a_slow_capture_sends_no_more_than_one_tick_s_worth_in_its_tick() {
+    let h = harness(order_feed_with_rotation(Duration::from_secs(1)));
+    let clock = h.clock.clone();
+    let snapshot = h.snapshot().clone();
+    let publisher = RefCell::new(h.publisher);
+    let adapter: Arc<Mutex<Box<dyn Adapter>>> = Arc::new(Mutex::new(Box::new(SlowCapture {
+        book: book_of(&["A-B"], DEEP),
+        clock: clock.clone(),
+        cost: Duration::from_millis(100),
+    })));
+    let mut ticker = Ticker::new();
+
+    let mut per_tick = Vec::new();
+    for _ in 0..(1_600 / TICK.as_millis()) {
+        clock.advance(TICK);
+        let before = snapshot.len();
+        let tick = Tick {
+            now_ns: Some(publisher.borrow().unix_ns()),
+            late: Duration::ZERO,
+            listings: Listings::Gate,
+            snapshots: Snapshots::Clock,
+        };
+        assert!(ticker.tick(&publisher, &adapter, tick).is_none());
+        per_tick.push(snapshot.len() - before);
+    }
+
+    assert!(per_tick.iter().any(|n| *n > 0), "no capture");
+    let most = per_tick.iter().copied().max().unwrap_or(0);
+    assert!(most <= PER_TICK, "a tick sent {most}: {per_tick:?}");
+}
+
 /// A level snapshot of three datagrams is under one tick's worth, so it
 /// leaves whole in the call that captured it, as every snapshot did before
 /// pacing.

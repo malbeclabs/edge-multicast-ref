@@ -707,9 +707,17 @@ enum SendRule {
     /// Whole, in the capturing call, drawing nothing from the pacer: a
     /// recovery.
     Whole,
-    /// What the channel's pacer allows at this reading, the rest on later
-    /// ticks.
-    Paced(u64),
+    /// What the channel's pacer allows on this publisher's monotonic clock,
+    /// **read after the capture**, the rest on later ticks.
+    ///
+    /// After, because a capture of a deep book takes time. Read before, a
+    /// 100 ms capture sends a tick's worth at the old reading, and the same
+    /// tick's [`Publisher::pace_snapshots`] finds the pacer refilled at the new
+    /// one and sends another: twice the burst at once.
+    PacedOnClock,
+    /// What the channel's pacer allows at this stated reading, the rest on
+    /// later ticks: a replay's recorded time, which a capture does not move.
+    PacedAt(u64),
 }
 
 /// Why a pulled snapshot did not reach the wire.
@@ -1555,18 +1563,17 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         adapter: &dyn Adapter,
         instrument: InstrumentRef,
     ) -> Result<Captured, SnapshotError> {
-        let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
-        self.snapshot_paced(adapter, instrument, now_mono)
+        self.snapshot_paced(adapter, instrument, SendRule::PacedOnClock)
     }
 
-    /// [`snapshot`](Self::snapshot), with the channel's pacer read at
-    /// `pace_ns`: the rotation's own timeline, which is recorded time in a
-    /// replay.
+    /// [`snapshot`](Self::snapshot), with the channel's pacer read as `send`
+    /// says: on this publisher's clock after the capture, or at a reading on
+    /// the rotation's own timeline, which is recorded time in a replay.
     fn snapshot_paced(
         &mut self,
         adapter: &dyn Adapter,
         instrument: InstrumentRef,
-        pace_ns: u64,
+        send: SendRule,
     ) -> Result<Captured, SnapshotError> {
         // The point in the live feed this book state is true as of, which is
         // what tells a subscriber which live messages to apply after it and
@@ -1596,7 +1603,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             })
             .unwrap_or(0);
         self.settle_live(shard);
-        self.capture_counted(adapter, instrument, anchor, SendRule::Paced(pace_ns))
+        self.capture_counted(adapter, instrument, anchor, send)
     }
 
     /// The recovery snapshot an [`InstrumentReset`] obliged, at the anchor that
@@ -1706,12 +1713,18 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
                 .hold_snapshot(snapshot);
             captured
         };
+        // The clocks are read again: the capture took time, and the datagrams
+        // leave now. Live, the pacer reads the same instant, so the tick's
+        // later `pace_snapshots` finds it as this send left it.
+        let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
+        let now_unix = self.clock.unix_ns();
         let depth = shard
             .and_then(|shard| self.feeds.depth_on_mut(shard))
             .expect("a snapshot was captured, so its shard has a depth feed");
         match send {
             SendRule::Whole => depth.finish_snapshot(now_unix)?,
-            SendRule::Paced(now_ns) => depth.pace_snapshot(now_ns, now_unix)?,
+            SendRule::PacedOnClock => depth.pace_snapshot(now_mono, now_unix)?,
+            SendRule::PacedAt(now_ns) => depth.pace_snapshot(now_ns, now_unix)?,
         };
         Ok(captured)
     }
@@ -1809,7 +1822,8 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         adapter: &dyn Adapter,
     ) -> Option<Result<Captured, SnapshotError>> {
         let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
-        self.periodic_snapshot_at(adapter, now_mono)
+        let due = self.due_snapshot(now_mono)?;
+        Some(self.snapshot_paced(adapter, due, SendRule::PacedOnClock))
     }
 
     /// [`periodic_snapshot`](Self::periodic_snapshot), due on `now_ns` rather
@@ -1829,7 +1843,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         now_ns: u64,
     ) -> Option<Result<Captured, SnapshotError>> {
         let due = self.due_snapshot(now_ns)?;
-        Some(self.snapshot_paced(adapter, due, now_ns))
+        Some(self.snapshot_paced(adapter, due, SendRule::PacedAt(now_ns)))
     }
 
     /// Count this tick if the configured cycles ask for more than can be sent.
