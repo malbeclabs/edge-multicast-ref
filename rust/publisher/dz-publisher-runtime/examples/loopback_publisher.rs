@@ -64,11 +64,11 @@ impl PortOpener for Transmitters {
                 &KernelRoute,
             )?;
             let endpoint = transmitter.endpoint();
-            let mut tee = Tee::new(role, Arc::clone(&self.metrics));
-            tee.add(Box::new(transmitter));
+            let mut fan_out = Tee::new(role, Arc::clone(&self.metrics));
+            fan_out.add(Box::new(transmitter));
             Ok(Port {
                 endpoint,
-                sink: tee,
+                sink: fan_out,
             })
         };
         Ok(Ports {
