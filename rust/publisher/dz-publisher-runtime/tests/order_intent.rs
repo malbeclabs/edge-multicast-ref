@@ -502,3 +502,70 @@ fn top_of_book_still_ends_its_session_beside_order_intent() {
     let intent = &h.intent.as_ref().expect("intent").mktdata;
     assert!(!intent.type_ids().contains(&0x06));
 }
+
+// ---------------------------------------------------------------------------
+// A restart is a new era
+// ---------------------------------------------------------------------------
+
+/// A state directory that goes away with the test, as `composition.rs` keeps
+/// one: the era store is real here, because a fake would assert the fake.
+struct TempStateDir(std::path::PathBuf);
+
+impl TempStateDir {
+    fn new(tag: &str) -> Self {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "dz-order-intent-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("a temporary state directory");
+        Self(path)
+    }
+}
+
+impl Drop for TempStateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// One run of an order-intent process over `eras`: compose, publish one
+/// intent and a tick's reference data, shut down. Returns the first
+/// datagram's `(Sequence Number, Reset Count)` on mktdata and on refdata.
+fn one_run(eras: &dz_publisher_egress::EraStore) -> [(u64, u8); 2] {
+    let mut h = harness::harness_composed(&[harness::order_intent_feed()], eras);
+    let mut adapter = FakeAdapter::new(&["A-B"]);
+    h.publisher.poll_listings(&mut adapter);
+    let instrument = adapter.handles()[0];
+    let intent = harness::order_new(instrument, 1_000, 1);
+    h.publisher.event(Event::Intent(&intent));
+    h.publisher.drained();
+    let _ = h.publisher.tick();
+    h.publisher.shut_down(dz_publisher_runtime::Exit::Signal);
+
+    let recorders = h.intent.as_ref().expect("intent");
+    [
+        recorders.mktdata.headers()[0],
+        recorders.refdata.headers()[0],
+    ]
+}
+
+/// A restart is a new era on both ports: the second process's first datagram
+/// on each has `Sequence Number` 0 and a `Reset Count` one past the first
+/// process's, which was 1 with no history. Nothing from the downtime is
+/// published, and no `EndOfSession` announced the gap; the `Reset Count`
+/// change is the announcement.
+///
+/// **The revert:** in `compose_feeds`, take `persisted_era::<OrderIntent>` for
+/// an existing file instead of `begin_era`. The second run repeats the first
+/// run's `Reset Count`.
+#[test]
+fn a_restart_begins_a_new_era_on_both_ports_and_each_series_at_zero() {
+    let dir = TempStateDir::new("restart");
+    let eras = dz_publisher_egress::EraStore::open(&dir.0).expect("an era store");
+
+    assert_eq!(one_run(&eras), [(0, 1), (0, 1)], "the first era");
+    assert_eq!(one_run(&eras), [(0, 2), (0, 2)], "the next era");
+}

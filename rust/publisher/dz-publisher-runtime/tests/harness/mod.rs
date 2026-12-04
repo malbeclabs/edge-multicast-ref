@@ -1015,6 +1015,66 @@ fn harness_selecting_inner(
     recalled_by: dz_publisher_refdata::Identity,
     selection: SelectionPolicy,
 ) -> Harness {
+    harness_built(
+        configured,
+        break_writes,
+        restarts,
+        id_allocation,
+        recalled_by,
+        selection,
+        None,
+    )
+}
+
+/// A publisher composed through the runtime's own `compose_feeds`, over
+/// recording ports, with its eras from `eras`: what a process does at
+/// startup, so a second one built over the same store is a restart.
+///
+/// The harness's other builders state each feed's era; this one takes what
+/// the store says, which is the thing a restart test is about.
+#[must_use]
+pub fn harness_composed(feeds: &[Feed], eras: &dz_publisher_egress::EraStore) -> Harness {
+    harness_built(
+        feeds,
+        false,
+        0,
+        dz_publisher_refdata::IdAllocation::Sequential,
+        dz_publisher_refdata::Identity::Symbol,
+        SelectionPolicy::new(8, 16, 8).expect("a coherent policy"),
+        Some(eras),
+    )
+}
+
+/// A port opener that opens no socket and keeps each feed's recorders, in the
+/// order the composition asked for them.
+struct RecordingOpener {
+    metrics: Arc<PublisherMetrics>,
+    opened: RefCell<Vec<(Feed, FeedRecorders)>>,
+}
+
+impl dz_publisher_runtime::PortOpener for RecordingOpener {
+    fn open(&self, feed: &Feed) -> Result<Ports, dz_publisher_runtime::StartupError> {
+        let magic = match feed.spec {
+            FeedSpec::TopOfBook => MAGIC_TOB,
+            FeedSpec::MarketByPrice => MAGIC_MBP,
+            FeedSpec::MarketByOrder => MAGIC_MBO,
+            FeedSpec::OrderIntent => MAGIC_ORDER_INTENT,
+        };
+        let (opened, recorders) = ports(feed, &self.metrics, magic);
+        self.opened.borrow_mut().push((feed.clone(), recorders));
+        Ok(opened)
+    }
+}
+
+fn harness_built(
+    configured: &[Feed],
+    break_writes: bool,
+    restarts: u8,
+    id_allocation: dz_publisher_refdata::IdAllocation,
+    recalled_by: dz_publisher_refdata::Identity,
+    selection: SelectionPolicy,
+    eras: Option<&dz_publisher_egress::EraStore>,
+) -> Harness {
     let clock = ManualClock::at_unix_ns(1_700_000_000_000_000_000);
     let identity = configured.first().expect("at least one feed");
 
@@ -1066,7 +1126,30 @@ fn harness_selecting_inner(
 
     let mut feeds = Feeds::default();
     let mut recorded: Vec<ShardRecorders> = Vec::new();
-    for shard in &shards {
+    if let Some(eras) = eras {
+        let opener = RecordingOpener {
+            metrics: Arc::clone(&metrics),
+            opened: RefCell::new(Vec::new()),
+        };
+        feeds = dz_publisher_runtime::compose_feeds(&shards, configured, eras, &metrics, &opener)
+            .expect("the stated blocks compose");
+        let opened = opener.opened.into_inner();
+        for shard in &shards {
+            let of = |spec: FeedSpec| {
+                opened
+                    .iter()
+                    .find(|(feed, _)| &feed.shard == shard && feed.spec == spec)
+                    .map(|(_, recorders)| recorders.clone())
+            };
+            recorded.push(ShardRecorders {
+                tob: of(FeedSpec::TopOfBook),
+                mbp: of(FeedSpec::MarketByPrice),
+                mbo: of(FeedSpec::MarketByOrder),
+                intent: of(FeedSpec::OrderIntent),
+            });
+        }
+    }
+    for shard in shards.iter().filter(|_| eras.is_none()) {
         let mut top_of_book = None;
         let mut market_by_price = None;
         let mut market_by_order = None;
