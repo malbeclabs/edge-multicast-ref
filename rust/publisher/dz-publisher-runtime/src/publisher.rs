@@ -20,22 +20,24 @@
 //! # The routing, and why `Trade` is lowered once
 //!
 //! A shard carries top-of-book, at most one depth feed, market-by-price or
-//! market-by-order, and order-intent, in any combination with at least one.
+//! market-by-order, and order-intent, in any combination with at least one;
+//! or perp-stats alone.
 //!
-//! | Event | Top-of-book feed | Market-by-price feed | Market-by-order feed | Order-intent feed |
-//! |---|---|---|---|---|
-//! | `Quote` | `0x03` on mktdata | — | — | — |
-//! | `Trade` | `0x04` on mktdata | `0x04` on mktdata | `0x04` on mktdata | — |
-//! | `Trade` with a liquidation | `0x04` and `0x08`, in one mktdata datagram | the same | the same | — |
-//! | `Level` | — | `0x40` on mktdata | — | — |
-//! | `Clear` | — | `0x41` on mktdata | — | — |
-//! | `OrderAdd`, `OrderCancel`, `OrderExecute` | — | — | `0x10`, `0x11`, `0x12` on mktdata | — |
-//! | `Intent` naming an instrument | — | — | — | `0x30` to `0x33` on mktdata, on that instrument's shard |
-//! | `Intent` naming none | — | — | — | `0x34` on mktdata, every shard, each with its shard's `Source ID` |
-//! | `batch_boundary` | — | `0x13` on mktdata, every shard | the same | — |
-//! | `desynchronised` | — | `0x14` on mktdata | `0x14`, and the instrument is held | — |
-//! | `book_lost` | the process exits | the process exits | the process exits | the process exits |
-//! | a pulled snapshot | — | `0x20`/`0x42`/`0x22` on snapshot | `0x20`/`0x21`/`0x22` on snapshot | — |
+//! | Event | Top-of-book feed | Market-by-price feed | Market-by-order feed | Order-intent feed | Perp-stats feed |
+//! |---|---|---|---|---|---|
+//! | `Quote` | `0x03` on mktdata | — | — | — | — |
+//! | `Trade` | `0x04` on mktdata | `0x04` on mktdata | `0x04` on mktdata | — | — |
+//! | `Trade` with a liquidation | `0x04` and `0x08`, in one mktdata datagram | the same | the same | — | — |
+//! | `Level` | — | `0x40` on mktdata | — | — | — |
+//! | `Clear` | — | `0x41` on mktdata | — | — | — |
+//! | `OrderAdd`, `OrderCancel`, `OrderExecute` | — | — | `0x10`, `0x11`, `0x12` on mktdata | — | — |
+//! | `Intent` naming an instrument | — | — | — | `0x30` to `0x33` on mktdata, on that instrument's shard | — |
+//! | `Intent` naming none | — | — | — | `0x34` on mktdata, every shard, each with its shard's `Source ID` | — |
+//! | `PerpStats` | — | — | — | — | `0x30` on mktdata, packed, with no latency arrival |
+//! | `batch_boundary` | — | `0x13` on mktdata, every shard | the same | — | — |
+//! | `desynchronised` | — | `0x14` on mktdata | `0x14`, and the instrument is held | — | — |
+//! | `book_lost` | the process exits | the process exits | the process exits | the process exits | the process exits |
+//! | a pulled snapshot | — | `0x20`/`0x42`/`0x22` on snapshot | `0x20`/`0x21`/`0x22` on snapshot | — | — |
 //!
 //! `Trade` is the row that needs an argument. The wire's cross-specification
 //! policy requires `0x04` to be **byte-for-byte identical** across the feeds in
@@ -100,7 +102,7 @@
 use std::sync::Arc;
 
 use dz_adapter_core::{
-    Adapter, AdapterError, DepthBound, Desync, Event, EventSink, InstrumentRef, Intent,
+    Adapter, AdapterError, DepthBound, Desync, Event, EventSink, InstrumentRef, Intent, PerpStats,
     VenueTimestampKind,
 };
 use dz_edge_core::fixed_point::ScaleError;
@@ -113,8 +115,8 @@ use dz_edge_refdata::ManifestSummary;
 use dz_edge_tob::TopOfBook;
 use dz_publisher_egress::EgressError;
 use dz_publisher_lowering::{
-    lower_batch_boundary, lower_intent, DepthLowering, IntentMessage, Lowering, LoweringError,
-    OrderLowering, OrderLoweringError, OrderSnapshot, Snapshot, SourceId,
+    lower_batch_boundary, lower_intent, lower_perp_stats, DepthLowering, IntentMessage, Lowering,
+    LoweringError, OrderLowering, OrderLoweringError, OrderSnapshot, Snapshot, SourceId,
 };
 use dz_publisher_metrics::{
     EgressMessageType, EventKind, LoweringRefusalReason, PublisherMetrics, RecoveryOutcome,
@@ -864,6 +866,12 @@ impl Feeds {
     #[must_use]
     pub fn carries_order_intent(&self) -> bool {
         self.shards().any(|shard| shard.order_intent().is_some())
+    }
+
+    /// Whether any shard carries a perp-stats feed.
+    #[must_use]
+    pub fn carries_perp_stats(&self) -> bool {
+        self.shards().any(|shard| shard.perp_stats().is_some())
     }
 
     /// Whether any shard carries a depth feed of either kind.
@@ -3006,6 +3014,60 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             && shard.is_none_or(|shard| self.feeds.order_intent_on(shard).is_some())
     }
 
+    /// Whether a perp-stats message for an instrument on this shard reaches a
+    /// perp-stats feed. As [`top_of_book_carries`](Self::top_of_book_carries):
+    /// a handle on no shard answers `true`, so the lowering refuses it as an
+    /// unknown instrument.
+    fn perp_stats_carries(&self, shard: Option<usize>) -> bool {
+        self.feeds.carries_perp_stats()
+            && shard.is_none_or(|shard| self.feeds.perp_stats_on(shard).is_some())
+    }
+
+    /// One perpetual's statistics from one poll, routed (design, Part 3,
+    /// Decision 11).
+    ///
+    /// 1. **The shard**, the instrument's, as a quote's is. A shard with no
+    ///    perp-stats feed counts the event unroutable, before any lowering.
+    /// 2. **The lowering.** An unknown instrument refuses the whole message:
+    ///    there is no `Instrument ID` to publish under. Counted, and nothing
+    ///    is sent.
+    /// 3. **The send**, packed on the shard's perp-stats mktdata.
+    /// 4. **Each field the wire cannot carry exactly** was written as
+    ///    unavailable, and is counted here by its reason. Two refused fields
+    ///    count two. The message is sent all the same: its fields are
+    ///    independent statistics, and the pass is the recovery.
+    /// 5. **Settled**, so a datagram the MTU sent is reported as published.
+    ///
+    /// No latency arrival: a perp-stats message carries only our fetch time,
+    /// and `venue_to_recv` needs the venue's.
+    fn perp_stats(&mut self, instrument: InstrumentRef, stats: &PerpStats<'_>) {
+        let shard = self.shard_of(instrument);
+        if !self.perp_stats_carries(shard) {
+            self.unroutable += 1;
+            return;
+        }
+        let lowered = match lower_perp_stats(self.refdata.instruments(), instrument, stats) {
+            Ok(lowered) => lowered,
+            Err(error) => {
+                self.refusals.record(error, &self.metrics);
+                return;
+            }
+        };
+        let Some(pipeline) = shard.and_then(|shard| self.feeds.perp_stats_on_mut(shard)) else {
+            self.unroutable += 1;
+            return;
+        };
+        let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
+        let now_unix = self.clock.unix_ns();
+        let _ = timed(&self.metrics, EgressMessageType::PerpStats, || {
+            pipeline.send_perp_stats(&lowered.message, now_mono, now_unix)
+        });
+        for error in lowered.refused.iter() {
+            self.refusals.record(error, &self.metrics);
+        }
+        self.settle_live(shard);
+    }
+
     /// One intent, routed (design, Part 2, Decision 5).
     ///
     /// **An intent that names an instrument** goes to that instrument's shard,
@@ -3769,6 +3831,12 @@ const fn event_kind(event: &Event<'_>) -> EventKind {
         | Event::OrderExecute { .. }
         | Event::Intent(_) => EventKind::BookUpdate,
         Event::Trade { .. } => EventKind::Trade,
+        // Named, and never observed: the branch records no arrival, because
+        // a perp-stats message carries only our fetch time. Filed under
+        // `book_update` it would move a histogram an operator reads for book
+        // latency once a second, and a new value would change a normative
+        // label set.
+        Event::PerpStats { .. } => EventKind::BookUpdate,
         // A new feed's message is a book update until somebody decides
         // otherwise, which is the safer default: the alternative labels it a
         // trade and puts it in a panel counting executions.
@@ -4577,6 +4645,10 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
                 let arrival = self.arrival(intent.source_ts_ns, kind);
                 self.intent(intent, arrival);
             }
+
+            // One perpetual's statistics, on the perp-stats feed and no
+            // other, with no arrival: it carries no venue time.
+            Event::PerpStats { instrument, stats } => self.perp_stats(instrument, stats),
 
             // A variant a later boundary release adds. Counted and dropped
             // without being lowered, for the same reason the depth branches
