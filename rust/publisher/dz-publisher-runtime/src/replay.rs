@@ -30,7 +30,7 @@
 //!   [`Recording::steps`] is the single statement of the order it replays in:
 //!   opening connects, the recorded steps in the order they were written,
 //!   ticks from [`RecordedTicks`] starting at the first
-//!   payload's stamp, the tail, and the closing disconnects.
+//!   record's stamp, the tail, and the closing disconnects.
 //!
 //! # Why a recording has a cursor
 //!
@@ -400,9 +400,9 @@ impl Step {
 ///
 /// **The order is a pure function of the object and the declared names**, so
 /// one recording gives the adapter one sequence of calls on every run. The
-/// steps, in order:
+/// steps, in order, where `t0` is the first record's stamp:
 ///
-/// 1. **Opening connects.** A `Connected` at the object's smallest stamp for
+/// 1. **Opening connects.** A `Connected` at `t0` for
 ///    every connection that starts the window up, in declared order. A
 ///    connection starts up unless its first record is `connected`.
 /// 2. **Recorded steps, in record order.** Every record, in the order the
@@ -419,13 +419,12 @@ impl Step {
 ///    orders them as it writes, and that order is then the object's.
 /// 3. **Ticks.** The `Tick` steps come from one
 ///    [`RecordedTicks`], the one definition
-///    of when an offline run ticks. **The grid starts at the first payload's
-///    stamp**, in replay order, as the re-lowering's does, so one object
-///    ticks on one grid in both places. Connection steps before the first
-///    payload get no ticks. From the first payload on, every recorded step's
-///    stamp is fed to it in record order. So ticks fall at
-///    `t_payload + k * TICK_INTERVAL`, a tick at exactly a step's stamp comes
-///    before that step, and ticks never go backwards. After the last recorded
+///    of when an offline run ticks. **The grid starts at `t0`**, and every
+///    recorded step's stamp is fed to it in record order. So ticks fall at
+///    `t0 + k * TICK_INTERVAL`, a tick at exactly a step's stamp comes
+///    before that step, and a step stamped below the last tick gets none:
+///    ticks never go backwards. When the first record is a message, this is
+///    the re-lowering's grid, which starts at the first message. After the last recorded
 ///    step, the ticks through the largest stamp plus
 ///    [`RECORDED_TICK_TAIL`] follow, so a
 ///    unit an adapter held at the end of the recording is released. Ticks are
@@ -450,7 +449,15 @@ pub struct Recording {
     recorded: Vec<Step>,
     /// Declared indices of the connections still up after their last record.
     closing: Vec<usize>,
-    first_ns: u64,
+    /// `t0`: the first record's stamp, whatever its kind. Defined here and
+    /// read everywhere a replay needs a start: the tick grid starts at it,
+    /// the opening connects and the startup listings poll stand at it, and
+    /// [`RecordedClock`] reads it before the first step. Not the smallest
+    /// stamp: in record order a later record can be stamped earlier, and a
+    /// grid started there would tick before the first record for time the
+    /// replay has not reached.
+    t0_ns: u64,
+    smallest_ns: u64,
     last_ns: u64,
 }
 
@@ -506,7 +513,7 @@ impl Recording {
     pub fn steps(&self) -> Steps<'_> {
         Steps {
             recording: self,
-            order: Order::new(),
+            order: Order::new(self),
         }
     }
 
@@ -521,7 +528,7 @@ impl Recording {
     #[must_use]
     pub fn into_parts(self) -> (Vec<RecordingInput>, RecordedClock, RecordedTickSource) {
         let recording = Arc::new(self);
-        let mut order = Order::new();
+        let mut order = Order::new(&recording);
         let head = order.next(&recording);
         let n = recording.connections.len();
         let cursor = Arc::new(Mutex::new(Cursor {
@@ -530,7 +537,7 @@ impl Recording {
             head,
             wakers: vec![None; n],
             tick_waker: None,
-            latest_ns: recording.first_ns,
+            latest_ns: recording.t0_ns,
             settle_until: None,
             up: vec![false; n],
             passed_over: vec![None; n],
@@ -557,7 +564,7 @@ impl Recording {
             wall_due: None,
             last_was_wall: false,
             sleep: None,
-            listed_ns: recording.first_ns,
+            listed_ns: recording.t0_ns,
         };
         (inputs, clock, ticks)
     }
@@ -597,7 +604,7 @@ impl Recording {
     /// The smallest and the largest stamp in the object.
     #[must_use]
     pub const fn window(&self) -> (u64, u64) {
-        (self.first_ns, self.last_ns)
+        (self.smallest_ns, self.last_ns)
     }
 }
 
@@ -623,9 +630,6 @@ impl Iterator for Steps<'_> {
 struct Order {
     phase: Phase,
     ticks: RecordedTicks,
-    /// Whether a payload has been handed out yet. The grid starts at the
-    /// first one, so the steps before it are fed to no schedule.
-    started: bool,
 }
 
 /// Where an [`Order`] stands.
@@ -642,11 +646,15 @@ enum Phase {
 }
 
 impl Order {
-    fn new() -> Self {
+    fn new(recording: &Recording) -> Self {
+        let mut ticks = RecordedTicks::new(TICK_INTERVAL);
+        // The grid starts at `t0`. The schedule's first call fixes its start
+        // and yields nothing.
+        let first = ticks.up_to(recording.t0_ns).next();
+        debug_assert_eq!(first, None);
         Self {
             phase: Phase::Opening(0),
-            ticks: RecordedTicks::new(TICK_INTERVAL),
-            started: false,
+            ticks,
         }
     }
 
@@ -658,27 +666,19 @@ impl Order {
                         self.phase = Phase::Opening(i + 1);
                         return Some(Step::Connected {
                             connection: recording.connections[index],
-                            at_ns: recording.first_ns,
+                            at_ns: recording.t0_ns,
                         });
                     }
                     None => self.phase = Phase::Recorded(0),
                 },
                 Phase::Recorded(i) => match recording.recorded.get(i) {
                     Some(step) => {
-                        // The first payload starts the grid: its `up_to` call
-                        // is the schedule's first, which yields nothing. A
-                        // connection step before it is fed to no schedule, as
-                        // the re-lowering, which reads messages only, feeds
-                        // it none.
-                        self.started |= matches!(step, Step::Payload { .. });
                         // One tick at a time: a tick `up_to` has not yet
                         // yielded is still owed, so asking again for the same
                         // stamp yields the next one, and the step goes when
                         // none is left.
-                        if self.started {
-                            if let Some(at_ns) = self.ticks.up_to(step.at_ns()).next() {
-                                return Some(Step::Tick { at_ns });
-                            }
+                        if let Some(at_ns) = self.ticks.up_to(step.at_ns()).next() {
+                            return Some(Step::Tick { at_ns });
                         }
                         self.phase = Phase::Recorded(i + 1);
                         return Some(*step);
@@ -1027,8 +1027,9 @@ impl Input for RecordingInput {
 
 /// The clock a replay's drivers read: recorded time.
 ///
-/// `wall_ns` and `steady_ns` are both the largest stamp taken so far, or the
-/// object's smallest stamp before the first, so `steady_ns` never decreases.
+/// `wall_ns` and `steady_ns` are both the largest stamp taken so far, or
+/// `t0`, the first record's stamp, before the first, so `steady_ns` never
+/// decreases.
 /// `sleep` yields once and returns. So a backoff after a recorded disconnect
 /// costs no wall time, the backoff seed is the same on every run, and
 /// `poll_upstream` is asked every `UPSTREAM_POLL` of recorded time.
@@ -1081,9 +1082,9 @@ impl Future for YieldOnce {
 ///   once per [`LISTING_POLL`] of its clock: on the first `Tick` step at least
 ///   `LISTING_POLL` after the last poll, and not on the others. The count
 ///   starts from the startup poll, at the recorded clock's reading before the
-///   first step, the object's smallest stamp. On the publisher's own clock,
-///   how many polls fell inside the recording, and so which payloads found
-///   their instrument admitted, would depend on how fast the host ran it.
+///   first step, `t0`. On the publisher's own clock, how many polls fell
+///   inside the recording, and so which payloads found their instrument
+///   admitted, would depend on how fast the host ran it.
 ///   **The periodic snapshot rotation is paced on recorded time too**, so a
 ///   snapshot falls between the same payloads on every host.
 /// - **After every step is taken:** a tick every `TICK` of wall time again,
@@ -1099,8 +1100,8 @@ pub struct RecordedTickSource {
     /// tick, so [`ran`](TickSource::ran) schedules the next one.
     last_was_wall: bool,
     sleep: Option<Pin<Box<Sleep>>>,
-    /// The recorded time of the last listings poll: the object's smallest
-    /// stamp, for the startup poll, until a `Tick` step polls.
+    /// The recorded time of the last listings poll: `t0`, for the startup
+    /// poll, until a `Tick` step polls.
     listed_ns: u64,
 }
 
@@ -1227,7 +1228,7 @@ struct Builder<'d> {
     /// Every record, as the step it becomes, in object order.
     records: Vec<Step>,
     payloads: Vec<Vec<u8>>,
-    first_ns: u64,
+    smallest_ns: u64,
     last_ns: u64,
 }
 
@@ -1272,7 +1273,7 @@ impl<'d> Builder<'d> {
             payload_counts: vec![0; n],
             records: Vec::new(),
             payloads: Vec::new(),
-            first_ns: u64::MAX,
+            smallest_ns: u64::MAX,
             last_ns: 0,
         })
     }
@@ -1352,7 +1353,7 @@ impl<'d> Builder<'d> {
             (state, _) => state,
         };
 
-        self.first_ns = self.first_ns.min(step.at_ns());
+        self.smallest_ns = self.smallest_ns.min(step.at_ns());
         self.last_ns = self.last_ns.max(step.at_ns());
         self.records.push(step);
         Ok(())
@@ -1362,6 +1363,8 @@ impl<'d> Builder<'d> {
         if self.payloads.is_empty() {
             return Err(ReplayError::NoPayload);
         }
+        // There is a payload, so there is a record.
+        let t0_ns = self.records[0].at_ns();
         let recorded = self.records;
         let opening = (0..self.declared.len())
             .filter(|&i| self.starts_up[i])
@@ -1379,7 +1382,8 @@ impl<'d> Builder<'d> {
             opening,
             recorded,
             closing,
-            first_ns: self.first_ns,
+            t0_ns,
+            smallest_ns: self.smallest_ns,
             last_ns: self.last_ns,
         })
     }
@@ -1619,9 +1623,9 @@ mod recording_tests {
             steps[..2],
             [A, B].map(|connection| Step::Connected {
                 connection,
-                at_ns: T0 + 100
+                at_ns: T0 + 105
             }),
-            "the opening connects are in the document's order"
+            "the opening connects are at the first record's stamp, in the document's order"
         );
         assert_eq!(
             steps[steps.len() - 2..],
@@ -1685,51 +1689,50 @@ mod recording_tests {
         assert_eq!(recording.steps().collect::<Vec<_>>(), expected);
     }
 
-    /// **The grid starts at the first payload's stamp**, as the
-    /// re-lowering's does: a `connected` record before it gets no ticks, however
-    /// long before the first payload it was written.
+    /// **The tick grid starts at the first record's stamp**, `t0`, and not
+    /// at the smallest one.
+    ///
+    /// The records are @200, @100, @235. The grid is 210, 220, 230: all three
+    /// come before the record @235, none comes before the record @100, which
+    /// is stamped earlier than the grid's start, and none before the record
+    /// @200. Started at the smallest stamp, the grid would tick 110 to 200
+    /// before the first record, for time the replay has not reached. The
+    /// opening connect stands at `t0` too.
     #[test]
-    fn connection_steps_before_the_first_payload_get_no_ticks() {
-        let first = T0 + 25 * TICK + 3;
+    fn the_tick_grid_starts_at_the_first_record() {
+        // Stamps in milliseconds past `T0`, so the grid reads as stated.
+        const MS: u64 = 1_000_000;
         let recording = recording(
-            &["a", "b"],
+            &["a"],
             vec![
-                connected("b", T0),
-                message("a", first, b"a"),
-                message("b", first + TICK + 1, b"b"),
+                message("a", T0 + 200 * MS, b"200"),
+                message("a", T0 + 100 * MS, b"100"),
+                message("a", T0 + 235 * MS, b"235"),
             ],
-            &[A, B],
+            &[A],
         );
-        let steps: Vec<Step> = recording.steps().take(6).collect();
+        let payload = |at_ms: u64, payload| Step::Payload {
+            connection: A,
+            at_ns: T0 + at_ms * MS,
+            payload,
+        };
+        let tick = |at_ms: u64| Step::Tick {
+            at_ns: T0 + at_ms * MS,
+        };
+        let steps: Vec<Step> = recording.steps().take(7).collect();
         assert_eq!(
             steps,
             vec![
-                // `a` starts the window up, at the smallest stamp; `b`'s first
-                // record is its `connected`.
                 Step::Connected {
                     connection: A,
-                    at_ns: T0
+                    at_ns: T0 + 200 * MS
                 },
-                Step::Connected {
-                    connection: B,
-                    at_ns: T0
-                },
-                Step::Payload {
-                    connection: A,
-                    at_ns: first,
-                    payload: 0
-                },
-                Step::Tick {
-                    at_ns: first + TICK
-                },
-                Step::Payload {
-                    connection: B,
-                    at_ns: first + TICK + 1,
-                    payload: 1
-                },
-                Step::Tick {
-                    at_ns: first + 2 * TICK
-                },
+                payload(200, 0),
+                payload(100, 1),
+                tick(210),
+                tick(220),
+                tick(230),
+                payload(235, 2),
             ]
         );
     }
