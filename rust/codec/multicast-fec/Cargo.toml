@@ -1,0 +1,9 @@
+[package]
+name = "multicast-fec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Systematic Reed–Solomon erasure coding for fixed-width multicast cells"
+repository = "https://github.com/malbeclabs/edge-multicast-ref"

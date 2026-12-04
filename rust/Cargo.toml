@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "codec/multicast-fec",
     "codec/dz-edge-core",
     "codec/dz-edge-tob",
     "codec/dz-edge-mbp",
