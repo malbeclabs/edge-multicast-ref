@@ -431,7 +431,7 @@ By value, every `Event` in every publisher grows by 72 bytes (47%) for a feed mo
 
 Why one variant with a kind, not five:
 
-- **The five share seven fields** (`spec.md:203-212`). Five variants state them five times, and the publisher, the record writer and `carried()` each match five arms that do the same thing.
+- **The five share seven fields** (`spec.md:203-212`). Five variants state them five times, and the publisher, the record writer and `carried()` each match five branches that do the same thing.
 - **One routing decision.** The runtime routes an intent by `Intent::instrument()`, whatever its kind.
 - **Five borrowed variants buy nothing.** Each would hold a reference to its own struct, and the common fields would still be written five times.
 
@@ -1426,6 +1426,8 @@ heartbeat_interval = "1s"
 definition_cycle   = "30s"
 manifest_cadence   = "1s"
 
+# The polled input. The loader reads it under the key [[source]] until
+# issue #42 renames that key.
 [[source]]
 name    = "stats"
 ingress = "poll"
@@ -1447,7 +1449,7 @@ deliver_unchanged = true
 - **The published set and `Instrument Count` are the shard's** (`docs/superpowers/specs/2026-10-20-channel-id-shared-by-a-shards-feeds-design.md:17-31`). Perp-stats' count must be perpetuals only (`spec.md:128`, `:165`).
 - **The cadence differs**: a poll against a matching engine, which the spec keeps on separate feeds (`spec.md:18`).
 
-With `ShardSpecsDisagree` (`config.rs:1862-1880`), every shard of a perp-stats process carries perp-stats only. **A perp-stats process is its own process**: one inline loop, one polled `[[source]]` per engine, one adapter, and one shard per engine, each with its own `Source ID` and `Channel ID`.
+With `ShardSpecsDisagree` (`config.rs:1862-1880`), every shard of a perp-stats process carries perp-stats only. **A perp-stats process is its own process**: one inline loop, one polled input per engine, one adapter, and one shard per engine, each with its own `Source ID` and `Channel ID`.
 
 Rejected: **per-feed published sets in the registry**, a redesign of the reference-data owner and of `list_on` for a combination the spec argues against. Rejected: **allowing it and refusing non-perpetuals on the whole shard.** Top-of-book would silently lose every spot instrument.
 
@@ -1510,7 +1512,7 @@ Rejected: **the adapter re-emits its last pass from `on_tick`.** That is a timer
 
 **A request with a body.** `dz-ingress-poll` sends a `GET` with an empty body (`dz-ingress-poll/src/client.rs:459`, `:470-474`). The motivating upstream takes its request in a `POST` body, so **its deployment also depends on the runtime-model plan's follow-up B**. #272's tests and its loopback example do not: they feed the adapter directly or through a scripted `PollClient`.
 
-**The slower request.** A second, slower poll's funding values are merged into every message until the next (`spec.md:173-180`). Here it is a second polled `[[source]]` at its own `poll_interval`, reaching the same adapter, told apart by `Payload::connection`. The adapter holds the latest values, states them on every pass, and clears them in `on_disconnected`. Its role is `upstream-partition`, so a fatal error on it ends the process (`dz-venue-composition/src/config.rs:75-109`); otherwise three fields would go absent with nothing to say so. A deployment whose rate limit the fast request spends runs without it (open question 17).
+**The slower request.** A second, slower poll's funding values are merged into every message until the next (`spec.md:173-180`). Here it is a second polled input at its own `poll_interval`, reaching the same adapter, told apart by `Payload::connection`. The adapter holds the latest values, states them on every pass, and clears them in `on_disconnected`. Its role is `upstream-partition`, so a fatal error on it ends the process (`dz-venue-composition/src/config.rs:75-109`); otherwise three fields would go absent with nothing to say so. A deployment whose rate limit the fast request spends runs without it (open question 17).
 
 ### 3.5 Metrics (#272)
 
