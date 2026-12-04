@@ -3673,7 +3673,10 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
 
             // A variant a later boundary release adds. Counted and dropped
             // without being lowered, for the same reason the depth branches
-            // check first.
+            // check first. An `Event::Intent` lands here too until the
+            // order-intent feed exists: no shard carries one, so an intent
+            // has nowhere to go. That arrives with the order-intent runtime
+            // feed, which routes it by `Intent::instrument()`.
             _ => self.unroutable += 1,
         }
     }

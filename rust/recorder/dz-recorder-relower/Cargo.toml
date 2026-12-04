@@ -29,8 +29,10 @@ thiserror = { workspace = true }
 # no filesystem, no privileges, no network. `dz-recorder-replay` supplies the
 # datagram shape both sides of the recorder already speak, and the synthetic
 # publisher whose traffic this comparison must decline to decode.
-# `dz-edge-mbo` builds market-by-order datagrams, to pin that the walk counts
-# what it has no decoder for and reads on.
+# `dz-edge-mbo` and `dz-edge-order-intent` build market-by-order and
+# order-intent datagrams, to pin that the walk counts what it has no decoder
+# for and reads on.
 [dev-dependencies]
 dz-edge-mbo = { path = "../../codec/dz-edge-mbo" }
+dz-edge-order-intent = { path = "../../codec/dz-edge-order-intent" }
 dz-recorder-replay = { path = "../dz-recorder-replay" }
