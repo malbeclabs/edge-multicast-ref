@@ -72,7 +72,6 @@ fn every_small_survivor_subset() {
             let code = Code::new(k as u8, r as u8, 4).unwrap();
             let mut encoder = Encoder::new(code.clone()).unwrap();
             let mut decoder = Decoder::new(code.clone()).unwrap();
-            let mut scratch = vec![0; code.scratch_bytes()];
             for n in 1..=k {
                 let input_cells: Vec<[u8; 4]> = (0..n)
                     .map(|i| [i as u8, (170 + i) as u8, 255 - 13 * i as u8, 0])
@@ -117,7 +116,7 @@ fn every_small_survivor_subset() {
                     }
                     decoder.shorten(n as u8).unwrap();
                     let mut delivered = Vec::new();
-                    let result = decoder.recover_into(&mut scratch, |i, cell| {
+                    let result = decoder.recover_into(|i, cell| {
                         assert_eq!(cell, input_cells[usize::from(i)]);
                         delivered.push(usize::from(i));
                     });
@@ -128,10 +127,7 @@ fn every_small_survivor_subset() {
                         let missing: Vec<_> = (0..n).filter(|i| mask & (1 << i) == 0).collect();
                         assert_eq!(result, Ok(missing.len() as u8));
                         assert_eq!(delivered, missing);
-                        assert_eq!(
-                            decoder.recover_into(&mut scratch, |_, _| panic!("repeat")),
-                            Ok(0)
-                        );
+                        assert_eq!(decoder.recover_into(|_, _| panic!("repeat")), Ok(0));
                     }
                 }
             }
@@ -155,11 +151,11 @@ fn conflicting_inputs_leave_rows_and_extent_usable() {
     assert_eq!(decoder.insert(1, &[42], None), Ok(Insert::Duplicate));
     decoder.insert(0, &[41], None).unwrap();
     assert_eq!(
-        decoder.recover_into(&mut [0], |_, _| panic!()),
+        decoder.recover_into(|_, _| panic!()),
         Err(Error::InsufficientRank)
     );
     decoder.insert(2, &[43], None).unwrap();
-    assert_eq!(decoder.recover_into(&mut [0], |_, _| panic!()), Ok(0));
+    assert_eq!(decoder.recover_into(|_, _| panic!()), Ok(0));
     decoder.reset();
     assert!(decoder.shorten(0).is_err());
     assert!(decoder.shorten(5).is_err());
@@ -167,12 +163,11 @@ fn conflicting_inputs_leave_rows_and_extent_usable() {
 }
 
 #[test]
-fn short_scratch_does_not_consume_recovery() {
+fn recovered_cells_serve_duplicate_checks() {
     let mut decoder = Decoder::new(Code::new(2, 1, 1).unwrap()).unwrap();
     decoder.insert(2, &[3], Some(1)).unwrap();
-    assert!(decoder.recover_into(&mut [], |_, _| panic!()).is_err());
     assert_eq!(
-        decoder.recover_into(&mut [0], |i, bytes| {
+        decoder.recover_into(|i, bytes| {
             assert_eq!((i, bytes), (0, &[1][..]));
         }),
         Ok(1)
@@ -223,7 +218,7 @@ fn high_field_points_match_independent_polynomial() {
         }
         let mut recovered = Vec::new();
         assert_eq!(
-            decoder.recover_into(&mut [0], |index, bytes| {
+            decoder.recover_into(|index, bytes| {
                 assert_eq!(bytes, [evaluate(index)]);
                 recovered.push(index);
             }),

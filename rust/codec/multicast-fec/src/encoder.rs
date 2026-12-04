@@ -29,6 +29,16 @@ impl Encoder {
         Ok(index)
     }
 
+    /// Input cells pushed into the current block. Read it before `finish` to
+    /// frame each repair with the closed extent.
+    pub fn len(&self) -> u8 {
+        self.n
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
     /// Visits each transmitted repair synchronously, returns the input count,
     /// and opens a fresh block. An empty block yields no repair.
     pub fn finish(&mut self, mut repair: impl FnMut(u8, &[u8])) -> u8 {

@@ -57,11 +57,6 @@ impl Code {
         self.0.width
     }
 
-    /// Required caller-owned recovery scratch in bytes.
-    pub fn scratch_bytes(&self) -> usize {
-        self.0.width
-    }
-
     /// Bytes of cell storage reserved by each encoder.
     pub fn encoder_bytes(&self) -> usize {
         usize::from(self.r()) * self.cell_bytes()

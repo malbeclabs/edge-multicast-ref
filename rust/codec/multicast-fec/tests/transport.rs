@@ -28,6 +28,7 @@ fn send_rows(code: &Code) -> Vec<Vec<u8>> {
             let index = encoder.push(&input_cell).unwrap();
             rows.push(packet(block, index, n, &input_cell));
         }
+        let n = encoder.len();
         encoder.finish(|index, bytes| rows.push(packet(block, index, n, bytes)));
         // Present repair rows first. Omit input rows 2 and 5 and repeat row 0.
         for row in rows.into_iter().rev() {
@@ -87,7 +88,6 @@ fn kernel_and_xsk() {
             assert_eq!(observed, packets, "{tx} -> {rx}: received rows");
             for (block, n, missing) in [(0, 8, vec![2, 5]), (1, 5, vec![2]), (2, 8, vec![])] {
                 let mut decoder = Decoder::new(code.clone()).unwrap();
-                let mut scratch = vec![0; code.scratch_bytes()];
                 let mut duplicates = 0;
                 for p in observed.iter().filter(|p| p[0] == block) {
                     assert_eq!(p[2], n);
@@ -96,7 +96,7 @@ fn kernel_and_xsk() {
                 }
                 assert_eq!(duplicates, 1);
                 let mut recovered = vec![];
-                let result = decoder.recover_into(&mut scratch, |index, bytes| {
+                let result = decoder.recover_into(|index, bytes| {
                     assert_eq!(bytes, cell(block, index));
                     recovered.push(index);
                 });

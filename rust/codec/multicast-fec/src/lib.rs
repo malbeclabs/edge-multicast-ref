@@ -1,4 +1,5 @@
 #![doc = include_str!("../README.md")]
+#![forbid(unsafe_code)]
 mod code;
 mod decoder;
 mod encoder;
@@ -9,6 +10,7 @@ pub use decoder::{Decoder, Insert};
 pub use encoder::Encoder;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     InvalidProfile,
     SizeOverflow,
@@ -19,7 +21,6 @@ pub enum Error {
     InvalidExtent,
     Conflict,
     InsufficientRank,
-    ScratchLength,
 }
 
 impl std::fmt::Display for Error {
@@ -33,7 +34,6 @@ impl std::fmt::Display for Error {
             Self::InvalidExtent => "missing or invalid input count",
             Self::Conflict => "row or extent conflicts with the stored block",
             Self::InsufficientRank => "more independent rows are needed",
-            Self::ScratchLength => "recovery scratch is too short",
             Self::BlockFull => "encoder block is full",
         })
     }
@@ -47,13 +47,15 @@ fn zeroed(bytes: usize) -> Result<Vec<u8>, Error> {
         .try_reserve_exact(bytes)
         .map_err(|_| Error::Allocation)?;
     storage.resize(bytes, 0);
+    // Commit writable cell storage at construction, including lazy zero pages.
+    // An opaque value stops the optimizer from folding these stores into a
+    // zeroed allocation.
     for page in storage.chunks_mut(4096) {
-        // Commit writable cell storage at construction, including lazy zero pages.
-        unsafe { std::ptr::write_volatile(&mut page[0], 0) };
+        page[0] = std::hint::black_box(0);
     }
     // An unaligned allocation can end on a page beyond the last stride.
     if let Some(last) = storage.last_mut() {
-        unsafe { std::ptr::write_volatile(last, 0) };
+        *last = std::hint::black_box(0);
     }
     Ok(storage)
 }

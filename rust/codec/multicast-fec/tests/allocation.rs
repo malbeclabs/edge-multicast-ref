@@ -23,7 +23,6 @@ fn allocation_free_after_construction() {
     let code = Code::new(16, 2, 1152).unwrap();
     let mut encoder = Encoder::new(code.clone()).unwrap();
     let mut decoder = Decoder::new(code.clone()).unwrap();
-    let mut scratch = vec![0; code.scratch_bytes()];
     ALLOCATIONS.with(|count| count.set(Some(0)));
     for cycle in 0..100 {
         let n = [1, 9, 16][cycle % 3];
@@ -45,7 +44,7 @@ fn allocation_free_after_construction() {
             n
         );
         assert_eq!(
-            decoder.recover_into(&mut scratch, |i, cell| {
+            decoder.recover_into(|i, cell| {
                 assert_eq!(i, 0);
                 assert!(cell.iter().all(|&b| b == 1));
             }),

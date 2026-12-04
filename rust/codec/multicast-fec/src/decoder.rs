@@ -100,11 +100,7 @@ impl Decoder {
     /// Reconstructs and stores missing input cells, calling the sink in increasing
     /// index order. A second successful call yields zero cells. Insufficient
     /// rank leaves the block untouched and invokes no callbacks.
-    pub fn recover_into(
-        &mut self,
-        scratch: &mut [u8],
-        mut missing: impl FnMut(u8, &[u8]),
-    ) -> Result<u8, Error> {
+    pub fn recover_into(&mut self, mut missing: impl FnMut(u8, &[u8])) -> Result<u8, Error> {
         let k = self.code.k();
         let n = self.extent.unwrap_or(k);
         if self.count < n {
@@ -114,7 +110,6 @@ impl Decoder {
             return Ok(0);
         }
         let width = self.code.cell_bytes();
-        let output = scratch.get_mut(..width).ok_or(Error::ScratchLength)?;
 
         // Interpolate at the missing x coordinates using K distinct points:
         // all received input cells, the virtual zeros, and just enough repairs.
@@ -134,16 +129,25 @@ impl Decoder {
                 continue;
             }
             field::coefficients(points, &weights, i, &mut coefficients);
+            // A missing cell is never an interpolation point, so its slot is
+            // disjoint from every row read below.
+            let start = usize::from(i) * width;
+            let (before, rest) = self.cells.split_at_mut(start);
+            let (output, after) = rest.split_at_mut(width);
             output.fill(0);
             for (&point, &factor) in points.iter().zip(&coefficients) {
                 if (n..k).contains(&point) {
                     continue;
                 }
-                let start = usize::from(point) * width;
-                field::accumulate(output, factor, &self.cells[start..start + width]);
+                debug_assert_ne!(point, i);
+                let row = usize::from(point) * width;
+                let row = if row < start {
+                    &before[row..row + width]
+                } else {
+                    &after[row - start - width..][..width]
+                };
+                field::accumulate(output, factor, row);
             }
-            let start = usize::from(i) * width;
-            self.cells[start..start + width].copy_from_slice(output);
             self.present[usize::from(i)] = true;
             self.stored_inputs += 1;
             self.count += 1;

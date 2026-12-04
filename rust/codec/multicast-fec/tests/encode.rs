@@ -41,9 +41,11 @@ fn proportional_repairs_and_rejected_pushes() {
         if n == 16 {
             assert!(encoder.push(&[99; 4]).is_err());
         }
+        assert_eq!(encoder.len(), n);
         let mut indices = Vec::new();
         assert_eq!(encoder.finish(|i, _| indices.push(i)), n);
         assert_eq!(indices, (16..16 + repairs).collect::<Vec<_>>());
+        assert!(encoder.is_empty());
     }
 }
 

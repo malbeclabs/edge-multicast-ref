@@ -28,17 +28,17 @@ use multicast_fec::{Code, Decoder, Encoder, Error, Insert};
 
 let code = Code::new(2, 1, 1)?;
 let mut encoder = Encoder::new(code.clone())?;
-let mut decoder = Decoder::new(code.clone())?;
-let mut scratch = vec![0; code.scratch_bytes()];
+let mut decoder = Decoder::new(code)?;
 
 for block in [[1, 2], [8, 9]] {
     encoder.push(&block[..1])?; // input cell 0 lost in transit
     let index = encoder.push(&block[1..])?;
     decoder.insert(index, &block[1..], None)?;
+    let n = encoder.len(); // closed extent, framed with each repair
     encoder.finish(|index, repair| {
-        assert_eq!(decoder.insert(index, repair, Some(2)), Ok(Insert::New));
+        assert_eq!(decoder.insert(index, repair, Some(n)), Ok(Insert::New));
     });
-    decoder.recover_into(&mut scratch, |index, input_cell| {
+    decoder.recover_into(|index, input_cell| {
         assert_eq!(index, 0);
         assert_eq!(input_cell, &block[..1]);
     })?;
@@ -63,11 +63,9 @@ All codes share a 65,536-byte read-only field multiplication table and a
 fixed profile metadata. Its clones share that allocation. Encoder cell storage
 takes R×C bytes. Decoder cell storage takes (K+R)×C bytes plus 255 inline
 presence flags and fixed bookkeeping. The `encoder_bytes()` and
-`decoder_bytes()` methods report the cell storage only. Reserve
-`scratch_bytes()` (C bytes) separately for recovery. A single scratch buffer
-can service several decoders sequentially. Each recovery uses three inline
-255-byte interpolation arrays. Runtime stack and allocator overhead depend
-on the target.
+`decoder_bytes()` methods report the cell storage only. Recovery writes into
+the decoder's own cell storage and uses three inline 255-byte interpolation
+arrays. Runtime stack and allocator overhead depend on the target.
 
 Constructors check sizing before reserving cell storage. Push, finish, insert,
 shorten, recover and reset perform zero heap allocations. Reset retains storage
@@ -79,9 +77,10 @@ Run `cargo test --all-targets`, `cargo test --doc` and
 ## Using the same code with UDP and AF_XDP
 
 Feed each input cell to `Encoder::push` and transmit it immediately. On block
-close, `finish` supplies repair bytes. A UDP sender can submit the slice before
-the callback returns. An AF_XDP sender writes it into a TX UMEM frame and
-reuses that frame after completion. On receive, validate the enclosing
+close, read the extent from `Encoder::len`, then `finish` supplies repair
+bytes. A UDP sender can submit the slice before the callback returns. An
+AF_XDP sender writes it into a TX UMEM frame and reuses that frame after
+completion. On receive, validate the enclosing
 datagram and pass its cell slice, row index and closed extent (when known)
 to `Decoder::insert`. Once it returns, either backend can reuse the receive
 buffer. The decoder owns the bytes it needs to recover missing input cells.
