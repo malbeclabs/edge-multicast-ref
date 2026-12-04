@@ -396,6 +396,9 @@ pub fn carried(event: &Event<'_>) -> Result<InstrumentRef, ParseError> {
                 "the threaded model carries no order events: an order event is a delta",
             ))
         }
+        Event::Intent(_) => Err(ParseError::schema(
+            "the threaded model carries no intent: an intent borrows its struct, and a decoded event is owned",
+        )),
     }
 }
 
