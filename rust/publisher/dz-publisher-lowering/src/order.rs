@@ -42,6 +42,7 @@ use crate::seq::PerInstrumentSeq;
 #[derive(Debug)]
 pub struct OrderLowering {
     seq: PerInstrumentSeq,
+    next_snapshot_id: u32,
 }
 
 impl Default for OrderLowering {
@@ -51,7 +52,8 @@ impl Default for OrderLowering {
 }
 
 impl OrderLowering {
-    /// The order lowering, with its sequence at the start.
+    /// The order lowering, with its sequence at the start and its first
+    /// `Snapshot ID` 1.
     ///
     /// The `Source ID` is not bound here: every order message reads it off
     /// the instrument it names, where admission set it to the instrument's
@@ -60,6 +62,9 @@ impl OrderLowering {
     pub const fn new() -> Self {
         Self {
             seq: PerInstrumentSeq::new(),
+            // 1 rather than 0, so 0 never names a snapshot, as on the depth
+            // lowering.
+            next_snapshot_id: 1,
         }
     }
 
@@ -71,6 +76,22 @@ impl OrderLowering {
     /// The era is the process today, so nothing outside tests calls it.
     pub fn sequence_mut(&mut self) -> &mut PerInstrumentSeq {
         &mut self.seq
+    }
+
+    /// The sequence, read-only, for the framer's `Last Instrument Seq`.
+    pub(crate) const fn sequence(&self) -> &PerInstrumentSeq {
+        &self.seq
+    }
+
+    /// Mint the next `Snapshot ID`, for the framer.
+    ///
+    /// One counter for every instrument and shard this lowering serves, which
+    /// is monotonic per channel instance and instrument, all the wire asks. It
+    /// wraps at `u32::MAX`, as the depth lowering's does.
+    pub(crate) fn take_snapshot_id(&mut self) -> u32 {
+        let id = self.next_snapshot_id;
+        self.next_snapshot_id = self.next_snapshot_id.wrapping_add(1);
+        id
     }
 
     /// `Event::OrderAdd` to `0x10 OrderAdd`.

@@ -551,3 +551,60 @@ fn the_order_sequence_is_not_the_depth_sequence() {
         "the order messages' series"
     );
 }
+
+#[test]
+fn the_order_sequence_survives_a_snapshot_and_a_reset() {
+    // The series restarts only with the era. A snapshot reads it; a reset
+    // leaves it. So the recovery snapshot declares the current number, and
+    // the next order message takes one more, which is what a subscriber
+    // rebuilding from that snapshot expects.
+    let instruments = table();
+    let mut lowering = OrderLowering::new();
+    let mut buffer = Vec::new();
+
+    assert_eq!(
+        add(&mut lowering, &instruments, handle(), "1.00")
+            .expect("lowers")
+            .per_instrument_seq,
+        1
+    );
+    assert_eq!(
+        add(&mut lowering, &instruments, handle(), "1.00")
+            .expect("lowers")
+            .per_instrument_seq,
+        2
+    );
+
+    let periodic = lowering
+        .open_snapshot(&instruments, handle(), 100, 1, &mut buffer)
+        .expect("held")
+        .finish()
+        .expect("empty");
+    assert_eq!(periodic.begin.last_instrument_seq, 2);
+
+    assert_eq!(
+        cancel(&mut lowering, &instruments, handle())
+            .expect("lowers")
+            .per_instrument_seq,
+        3,
+        "the snapshot restarted the series"
+    );
+
+    lowering
+        .lower_instrument_reset(&instruments, handle(), 1, Desync::UpstreamGap, 101)
+        .expect("lowers");
+    let recovery = lowering
+        .open_snapshot(&instruments, handle(), 101, 2, &mut buffer)
+        .expect("held")
+        .finish()
+        .expect("empty");
+    assert_eq!(recovery.begin.last_instrument_seq, 3);
+
+    assert_eq!(
+        execute(&mut lowering, &instruments, handle(), "1")
+            .expect("lowers")
+            .per_instrument_seq,
+        4,
+        "the reset or its snapshot restarted the series"
+    );
+}
