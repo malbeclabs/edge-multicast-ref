@@ -3062,6 +3062,23 @@ mod tests {
         assert_eq!(calls.0, ["book_lost UpstreamGap"]);
     }
 
+    /// A boundary an adapter states from `on_payload` reaches the publisher
+    /// through the driver's `SharedSink`, and from there the wire.
+    ///
+    /// **The revert:** an empty `SharedSink::batch_boundary`. The depth feed
+    /// holds no `0x13`.
+    #[test]
+    fn the_shared_sink_forwards_a_batch_boundary() {
+        let crate::harness::Harness { publisher, mbo, .. } =
+            crate::harness::harness(crate::harness::order_feed());
+        let publisher = RefCell::new(publisher);
+
+        SharedSink(&publisher).batch_boundary(Some(7), 3);
+
+        let mktdata = mbo.expect("a market-by-order feed").mktdata;
+        assert_eq!(mktdata.type_ids(), [0x13]);
+    }
+
     /// A block closed by its grace states its boundary from the hook, so the
     /// hook's sink has to pass it on.
     #[test]

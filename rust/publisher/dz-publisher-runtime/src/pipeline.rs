@@ -55,7 +55,9 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dz_edge_core::{AppMessage, EndOfSession, Heartbeat, PortRole, ResetCount, MAX_DATAGRAM_SIZE};
+use dz_edge_core::{
+    AppMessage, BatchBoundary, EndOfSession, Heartbeat, PortRole, ResetCount, MAX_DATAGRAM_SIZE,
+};
 use dz_edge_mbo::{MarketByOrder, OrderAdd, OrderCancel, OrderExecute, SnapshotOrder};
 use dz_edge_mbp::{BookClear, InstrumentReset, LevelUpdate};
 use dz_edge_refdata::ManifestSummary;
@@ -236,6 +238,12 @@ pub struct FeedPipeline<F: EmittedFeed> {
     live_sent: Option<(u64, u64)>,
     /// Monotonic. When the manifest is next due.
     next_manifest_ns: Option<u64>,
+    /// The `Batch ID` this channel gives the next boundary an adapter states
+    /// without one. Beside the mktdata sequencer because it belongs to the
+    /// channel instance and its era as `Sequence Number` does: from 1 at
+    /// composition, one more per minted boundary, and never reset within the
+    /// process, because the era is the process. Read on depth feeds only.
+    next_batch_id: u32,
     /// The buffer an order snapshot is captured into, for the life of the
     /// process. Cleared at each capture with its capacity kept, so a capture
     /// allocates only while this channel's deepest book grows. Empty, and
@@ -320,6 +328,7 @@ impl<F: EmittedFeed> FeedPipeline<F> {
             resolved_tokens: Vec::new(),
             live_sent: None,
             next_manifest_ns: None,
+            next_batch_id: 1,
             capture: Vec::new(),
             feed: PhantomData,
         }
@@ -445,6 +454,49 @@ impl<F: EmittedFeed> FeedPipeline<F> {
         }
         self.live_packed_at(now_mono_ns);
         Ok(())
+    }
+
+    /// One `0x13 BatchBoundary`, then the open mktdata datagram, sent.
+    ///
+    /// Depth feeds only: top-of-book does not carry `0x13`, and the builder
+    /// refuses it there. The boundary closes the batch, so holding its last
+    /// datagram for [`MAX_LIVE_HOLD`](crate::publisher::MAX_LIVE_HOLD) or for
+    /// the next batch's events would delay the whole batch for nothing. The
+    /// flush is attempted even when the boundary is refused, so what was
+    /// packed before it still leaves.
+    ///
+    /// # Errors
+    ///
+    /// As [`send_quote`](Self::send_quote): the push's error first, else the
+    /// flush's.
+    pub fn send_batch_boundary(
+        &mut self,
+        boundary: &BatchBoundary,
+        now_mono_ns: u64,
+        send_ts_ns: u64,
+    ) -> Result<(), EgressError> {
+        let pushed = self.live_mktdata(
+            boundary,
+            EgressMessageType::BatchBoundary,
+            now_mono_ns,
+            send_ts_ns,
+        );
+        let flushed = self.flush_mktdata(now_mono_ns, send_ts_ns);
+        pushed.and(flushed)
+    }
+
+    /// This channel's own `Batch ID` for a boundary the adapter stated
+    /// without one, taken: 1 first, one more each call, wrapping at
+    /// `u32::MAX`.
+    ///
+    /// Per channel and not per process, because the wire mints `Batch ID` per
+    /// channel instance: one counter shared by two channels would give each
+    /// of them every other number. A boundary the adapter numbered does not
+    /// call this, so a stated ID never moves it.
+    pub fn next_batch_id(&mut self) -> u32 {
+        let id = self.next_batch_id;
+        self.next_batch_id = id.wrapping_add(1);
+        id
     }
 
     /// One `0x40 LevelUpdate`, packed.

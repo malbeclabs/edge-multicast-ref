@@ -82,7 +82,8 @@ use dz_edge_refdata::ManifestSummary;
 use dz_edge_tob::TopOfBook;
 use dz_publisher_egress::EgressError;
 use dz_publisher_lowering::{
-    DepthLowering, Lowering, LoweringError, OrderLowering, OrderSnapshot, Snapshot, SourceId,
+    lower_batch_boundary, DepthLowering, Lowering, LoweringError, OrderLowering, OrderSnapshot,
+    Snapshot, SourceId,
 };
 use dz_publisher_metrics::{
     EgressMessageType, EventKind, LoweringRefusalReason, PublisherMetrics, RefdataLoadErrorReason,
@@ -1760,9 +1761,10 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// Events no enabled feed carried.
     ///
     /// A `Quote` on a publisher that emits only depth, a `Level` on one that
-    /// emits only top-of-book, or an event variant a later boundary release
-    /// adds that this build does not know. **Refused before the lowering rather
-    /// than after**, which is the load-bearing part for the depth path:
+    /// emits only top-of-book, an order event on a shard with no
+    /// market-by-order feed, an event variant a later boundary release adds
+    /// that this build does not know, or a batch boundary in a process with
+    /// no depth feed. **Refused before the lowering rather than after**, which is the load-bearing part for the depth path:
     /// lowering a `Level` stamps `Per-Instrument Seq`, and a number spent on a
     /// message that never reached the wire is a gap every subscriber reads as
     /// packet loss.
@@ -2676,6 +2678,48 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
     /// The input has nothing more ready, so what is packed goes out now.
     fn drained(&mut self) {
         self.flush_live();
+    }
+
+    /// The adapter's batch is complete: one `0x13 BatchBoundary` on every
+    /// shard's depth feed, then that feed's open datagram, sent.
+    ///
+    /// **Every shard's**, because the boundary names no shard: it closes
+    /// everything the adapter emitted since its last one, across the
+    /// process. A shard the batch did not touch states an empty batch, which
+    /// reads correctly; tracking which shards a batch touched would cost
+    /// per-batch state to save one 16-byte message on a quiet channel.
+    /// Top-of-book does not carry `0x13`.
+    ///
+    /// `Some(id)` is the same low 32 bits on every channel. `None` takes each
+    /// channel's own next number, so each channel's series rises by one per
+    /// boundary however many channels there are. With no depth feed in the
+    /// process the boundary has nowhere to go and is counted unroutable.
+    ///
+    /// Market-by-price carries it too: the wire requires the boundary of a
+    /// publisher whose upstream batches. An adapter that states none sends
+    /// none, so its output does not change.
+    fn batch_boundary(&mut self, batch_id: Option<u64>, batch_ts_ns: u64) {
+        self.flush_expired_live();
+        if !self.feeds.carries_depth() {
+            self.unroutable += 1;
+            return;
+        }
+        let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
+        let now_unix = self.clock.unix_ns();
+        for shard in 0..self.feeds.shard_count() {
+            let Some(depth) = self.feeds.depth_on_mut(shard) else {
+                continue;
+            };
+            let id = match batch_id {
+                Some(id) => id,
+                None => u64::from(depth.next_batch_id()),
+            };
+            let boundary = lower_batch_boundary(id, batch_ts_ns);
+            let _ = timed(&self.metrics, EgressMessageType::BatchBoundary, || {
+                depth.send_batch_boundary(&boundary, now_mono, now_unix)
+            });
+            self.settle_live(Some(shard));
+        }
     }
 
     fn event(&mut self, event: Event<'_>) {
