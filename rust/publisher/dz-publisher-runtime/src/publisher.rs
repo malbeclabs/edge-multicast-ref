@@ -678,6 +678,17 @@ impl Captured {
     }
 }
 
+/// How a capture is sent from its channel's slot.
+#[derive(Debug, Clone, Copy)]
+enum SendRule {
+    /// Whole, in the capturing call, drawing nothing from the pacer: a
+    /// recovery.
+    Whole,
+    /// What the channel's pacer allows at this reading, the rest on later
+    /// ticks.
+    Paced(u64),
+}
+
 /// Why a pulled snapshot did not reach the wire.
 ///
 /// Four cases, because the caller does different things with them. An adapter
@@ -1201,7 +1212,15 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// **Sent whole, in this call.** If a recovery spread over ticks, an event
     /// for its instrument between the capture and the end could neither be
     /// sent, because the instrument is held, nor dropped, because the
-    /// captured book lacks it.
+    /// captured book lacks it. It draws nothing from the channel's pacer.
+    ///
+    /// **It waits for a snapshot in flight on its channel**, whichever
+    /// instrument's: groups never interleave on one channel, and an order
+    /// capture would overwrite the buffer the one in flight is sent from. The
+    /// debt stays owed at its anchor, the instrument stays held, and nothing
+    /// is counted; the call after that snapshot's end serves it. A periodic
+    /// snapshot of the same instrument completes first, and subscribers
+    /// discard it on its anchor, which is older than the reset's.
     ///
     /// A held instrument withdrawn before its recovery has its debt and its
     /// hold dropped: it has left the manifest, and the capture would refuse
@@ -1216,6 +1235,13 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             let shard = self.shard_of(instrument);
             if shard.is_none() && self.is_held(instrument) {
                 self.release(instrument);
+                continue;
+            }
+            let busy = shard
+                .and_then(|shard| self.feeds.depth_on(shard))
+                .is_some_and(DepthPipeline::snapshot_in_flight);
+            if busy {
+                self.owed.push((instrument, anchor));
                 continue;
             }
             let orders = shard.is_some_and(|shard| self.feeds.market_by_order_on(shard).is_some());
@@ -1455,9 +1481,20 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// snapshot carries the complete book. See
     /// [`DepthBound`].
     ///
-    /// The pacing is still the caller's, but there is now a rotation to call:
-    /// [`periodic_snapshot`](Self::periodic_snapshot) drives `[[feed]]
+    /// The cadence is still the caller's, but there is now a rotation to
+    /// call: [`periodic_snapshot`](Self::periodic_snapshot) drives `[[feed]]
     /// snapshot_cycle`.
+    ///
+    /// **Captured once, sent at the channel's rate.** The book is read now and
+    /// held in the channel's slot, and this call sends what the channel's
+    /// pacer allows on this publisher's clock: the whole of a snapshot of at
+    /// most one tick's worth of datagrams, 8 at the default rate. The rest is
+    /// sent by [`pace_snapshots`](Self::pace_snapshots) on later ticks. The
+    /// anchor, `Last Instrument Seq` and `Snapshot ID` are fixed here
+    /// however long the send takes. A capture that finds its channel's slot
+    /// busy sends the snapshot in flight whole first, so groups never
+    /// interleave; the tick body never asks for one, because the rotation
+    /// waits for the slot.
     ///
     /// **The shard's depth feed decides the shape.** Market-by-price pulls
     /// [`Adapter::snapshot`] and anchors at the next mktdata number, as it
@@ -1477,6 +1514,19 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         &mut self,
         adapter: &dyn Adapter,
         instrument: InstrumentRef,
+    ) -> Result<Captured, SnapshotError> {
+        let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
+        self.snapshot_paced(adapter, instrument, now_mono)
+    }
+
+    /// [`snapshot`](Self::snapshot), with the channel's pacer read at
+    /// `pace_ns`: the rotation's own timeline, which is recorded time in a
+    /// replay.
+    fn snapshot_paced(
+        &mut self,
+        adapter: &dyn Adapter,
+        instrument: InstrumentRef,
+        pace_ns: u64,
     ) -> Result<Captured, SnapshotError> {
         // The point in the live feed this book state is true as of, which is
         // what tells a subscriber which live messages to apply after it and
@@ -1506,7 +1556,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             })
             .unwrap_or(0);
         self.settle_live(shard);
-        self.snapshot_anchored_at(adapter, instrument, anchor)
+        self.capture_counted(adapter, instrument, anchor, SendRule::Paced(pace_ns))
     }
 
     /// The recovery snapshot an [`InstrumentReset`] obliged, at the anchor that
@@ -1520,6 +1570,10 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// [`owed_snapshots`](Self::owed_snapshots), which carries it for exactly
     /// this reason.
     ///
+    /// **Sent whole, in this call**, and drawing nothing from the channel's
+    /// pacer: a recovery's instrument is held until its end leaves. See
+    /// [`recover_owed`](Self::recover_owed).
+    ///
     /// # Errors
     ///
     /// As [`snapshot`](Self::snapshot).
@@ -1529,33 +1583,55 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         instrument: InstrumentRef,
         anchor: u64,
     ) -> Result<Captured, SnapshotError> {
-        // **Counted here rather than by the caller**, because both entry points
-        // reach this one and a count a caller has to remember to take is a count
-        // that is missing from whichever path was added last. See
-        // [`SnapshotRefusals`].
-        let outcome = self.capture_and_send(adapter, instrument, anchor);
+        self.capture_counted(adapter, instrument, anchor, SendRule::Whole)
+    }
+
+    /// [`capture_and_send`](Self::capture_and_send), counted.
+    ///
+    /// **Counted here rather than by the caller**, because every entry point
+    /// reaches this one and a count a caller has to remember to take is a
+    /// count that is missing from whichever path was added last. See
+    /// [`SnapshotRefusals`].
+    fn capture_counted(
+        &mut self,
+        adapter: &dyn Adapter,
+        instrument: InstrumentRef,
+        anchor: u64,
+        send: SendRule,
+    ) -> Result<Captured, SnapshotError> {
+        let outcome = self.capture_and_send(adapter, instrument, anchor, send);
         if let Err(error) = &outcome {
             self.snapshot_refusals.record(error);
         }
         outcome
     }
 
-    /// The capture, the framing and the send, with the counting left to
-    /// [`snapshot_anchored_at`](Self::snapshot_anchored_at).
+    /// The capture and the framing into the channel's slot, then the send
+    /// `send` asks for, with the counting left to
+    /// [`capture_counted`](Self::capture_counted).
     fn capture_and_send(
         &mut self,
         adapter: &dyn Adapter,
         instrument: InstrumentRef,
         anchor: u64,
+        send: SendRule,
     ) -> Result<Captured, SnapshotError> {
         let now_unix = self.clock.unix_ns();
         let shard = self.depth_shard(instrument)?;
-        let depth = shard.and_then(|shard| self.feeds.depth_on_mut(shard));
-        if let Some(DepthPipeline::MarketByOrder(pipeline)) = depth {
+        let mut depth = shard.and_then(|shard| self.feeds.depth_on_mut(shard));
+        // One snapshot in flight per channel. Whoever captured while the slot
+        // is busy gets the one in flight finished first, whole, so its group
+        // ends before this one begins and an order capture does not clear
+        // the buffer it is sent from.
+        if let Some(depth) = depth.as_mut() {
+            depth.finish_snapshot(now_unix)?;
+        }
+        let captured = if let Some(DepthPipeline::MarketByOrder(pipeline)) = depth {
             // Into the channel's own buffer, which the framer clears and
-            // fills and the send reads back. The capture is one call to the
+            // fills and the slot sends from. The capture is one call to the
             // adapter, in this body, so the book, the anchor and
-            // `Last Instrument Seq` describe one point.
+            // `Last Instrument Seq` describe one point, however many ticks
+            // the send then takes.
             let mut framer = self.orders.open_snapshot(
                 self.refdata.instruments(),
                 instrument,
@@ -1565,23 +1641,77 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             )?;
             adapter.snapshot_orders(instrument, &mut framer)?;
             let snapshot = framer.finish()?;
-            pipeline.send_order_snapshot(&snapshot, now_unix)?;
-            return Ok(Captured::orders(instrument, &snapshot));
+            pipeline.hold_order_snapshot(snapshot);
+            Captured::orders(instrument, &snapshot)
+        } else {
+            let mut framer = self.depth.open_snapshot(
+                self.refdata.instruments(),
+                instrument,
+                anchor,
+                now_unix,
+            )?;
+            // The adapter's refusal is carried through rather than folded
+            // into a lowering refusal; see `SnapshotError`. What it returns
+            // instead of a refusal is the depth the levels it just wrote were
+            // drawn from, which is the one field of the framing that is the
+            // venue's.
+            let depth_bound: DepthBound = adapter.snapshot(instrument, &mut framer)?;
+            let snapshot = framer.finish(depth_bound)?;
+            let captured = Captured::levels(instrument, &snapshot);
+            depth
+                .and_then(DepthPipeline::market_by_price_mut)
+                .expect(
+                    "the framing resolved this instrument, so it is on a shard with a depth feed",
+                )
+                .hold_snapshot(snapshot);
+            captured
+        };
+        let depth = shard
+            .and_then(|shard| self.feeds.depth_on_mut(shard))
+            .expect("a snapshot was captured, so its shard has a depth feed");
+        match send {
+            SendRule::Whole => depth.finish_snapshot(now_unix)?,
+            SendRule::Paced(now_ns) => depth.pace_snapshot(now_ns, now_unix)?,
+        };
+        Ok(captured)
+    }
+
+    /// Send what every channel's pacer allows of its snapshot in flight, on
+    /// this publisher's monotonic clock. Returns the refusals, each already
+    /// counted, for the caller to report.
+    ///
+    /// The tick body's last snapshot step, after the recoveries and the
+    /// periodic capture: each channel's slot leaves at its own rate, in
+    /// parallel with every other's. See [`crate::pacing`].
+    pub fn pace_snapshots(&mut self) -> Vec<SnapshotError> {
+        let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
+        self.pace_snapshots_at(now_mono)
+    }
+
+    /// [`pace_snapshots`](Self::pace_snapshots), with the pacers read at
+    /// `now_ns` rather than on this publisher's clock.
+    ///
+    /// For a replay, which paces on recorded time so that where each snapshot
+    /// datagram falls between the payloads is a property of the recording,
+    /// as [`periodic_snapshot_at`](Self::periodic_snapshot_at) is. The
+    /// datagrams are still stamped on this publisher's clock.
+    ///
+    /// A send that refuses abandons its snapshot and frees the slot; it is
+    /// counted as a refused snapshot.
+    pub fn pace_snapshots_at(&mut self, now_ns: u64) -> Vec<SnapshotError> {
+        let now_unix = self.clock.unix_ns();
+        let mut refused = Vec::new();
+        for shard in 0..self.feeds.shard_count() {
+            let Some(depth) = self.feeds.depth_on_mut(shard) else {
+                continue;
+            };
+            if let Err(error) = depth.pace_snapshot(now_ns, now_unix) {
+                let error = SnapshotError::Egress(error);
+                self.snapshot_refusals.record(&error);
+                refused.push(error);
+            }
         }
-        let mut framer =
-            self.depth
-                .open_snapshot(self.refdata.instruments(), instrument, anchor, now_unix)?;
-        // The adapter's refusal is carried through rather than folded into a
-        // lowering refusal; see `SnapshotError`. What it returns instead of a
-        // refusal is the depth the levels it just wrote were drawn from, which
-        // is the one field of the framing that is the venue's.
-        let depth_bound: DepthBound = adapter.snapshot(instrument, &mut framer)?;
-        let snapshot = framer.finish(depth_bound)?;
-        depth
-            .and_then(DepthPipeline::market_by_price_mut)
-            .expect("the framing resolved this instrument, so it is on a shard with a depth feed")
-            .send_snapshot(&snapshot, now_unix)?;
-        Ok(Captured::levels(instrument, &snapshot))
+        refused
     }
 
     /// Which shard's depth send path serves an instrument's snapshots.
@@ -1650,15 +1780,16 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// of the recording and not of the host. The rotation schedules each
     /// snapshot from the reading it was last handed, so a caller hands it
     /// readings from one timeline only: this one or the publisher's clock,
-    /// never both. The snapshot itself is still anchored and stamped on this
-    /// publisher's clock, as every datagram it sends is.
+    /// never both. The channel's pacer reads the same timeline. The snapshot
+    /// itself is still anchored and stamped on this publisher's clock, as
+    /// every datagram it sends is.
     pub fn periodic_snapshot_at(
         &mut self,
         adapter: &dyn Adapter,
         now_ns: u64,
     ) -> Option<Result<Captured, SnapshotError>> {
         let due = self.due_snapshot(now_ns)?;
-        Some(self.snapshot(adapter, due))
+        Some(self.snapshot_paced(adapter, due, now_ns))
     }
 
     /// Count this tick if the configured cycles ask for more than can be sent.
@@ -1732,6 +1863,10 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// and a search that always started at the first shard would let it take
     /// every call it is due for while the last shard's rotation waited behind
     /// it.
+    ///
+    /// A shard whose channel still has a snapshot in flight is passed over
+    /// without reading its rotation, so the instrument it would take is still
+    /// due once the slot is free: the rotation's debt is read off the clock.
     fn due_snapshot(&mut self, now_mono_ns: u64) -> Option<InstrumentRef> {
         let shards = self.snapshots.len();
         if shards == 0 {
@@ -1750,7 +1885,11 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             let Some(published) = self.refdata.published_on(name) else {
                 continue;
             };
-            let Some(rotation) = self.snapshots[shard].as_mut() else {
+            let busy = self
+                .feeds
+                .depth_on(shard)
+                .is_some_and(DepthPipeline::snapshot_in_flight);
+            let Some(rotation) = self.snapshots[shard].as_mut().filter(|_| !busy) else {
                 continue;
             };
             let held = &self.held;
@@ -1872,11 +2011,17 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         // one shard at a time: the steps are ordered against each other across
         // the whole publisher, so an `EndOfSession` must not be sent on one
         // shard while another shard's manifest is still unsent.
+        //
+        // A snapshot still in flight is sent to its end first. Its group has
+        // begun, and a group with no end is one the checker grades a
+        // violation; it is not a final snapshot, which this teardown never
+        // takes.
         for shard in self.feeds.shards_mut() {
             if let Some(pipeline) = shard.top_of_book_mut() {
                 let _ = pipeline.send_end_of_session(now_mono, now_unix);
             }
             if let Some(pipeline) = shard.depth_mut() {
+                let _ = pipeline.finish_snapshot(now_unix);
                 let _ = pipeline.send_end_of_session(now_mono, now_unix);
             }
         }

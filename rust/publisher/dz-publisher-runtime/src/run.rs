@@ -1576,16 +1576,19 @@ pub enum Listings {
     Skip,
 }
 
-/// Which clock a tick body's periodic snapshot rotation reads.
+/// Which clock a tick body's periodic snapshot rotation and snapshot pacers
+/// read.
 ///
 /// The rotation calls [`Adapter::snapshot`], and when it falls decides which
-/// payloads a snapshot comes between. Live, that is the publisher's own clock.
-/// In a replay of a recording it is recorded time, for the reason
-/// [`Listings`] is: on the publisher's clock, where the snapshots fell would be
-/// a property of how fast the host ran the replay.
+/// payloads a snapshot comes between. The pacers decide which tick each of
+/// its datagrams leaves on. Live, that is the publisher's own clock. In a
+/// replay of a recording it is recorded time, for the reason [`Listings`] is:
+/// on the publisher's clock, where the snapshots fell would be a property of
+/// how fast the host ran the replay.
 ///
 /// The recovery snapshots a reset obliged are not paced by a clock at all.
-/// They are taken on whichever tick follows the reset, whatever this says.
+/// They are taken on whichever tick follows the reset, whatever this says,
+/// and sent whole.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Snapshots {
     /// Due on [`Publisher::periodic_snapshot`]'s reading of the publisher's
@@ -1595,7 +1598,8 @@ pub enum Snapshots {
     /// Every reading the rotation is handed must come from one timeline, as
     /// it schedules each snapshot from the last.
     At(u64),
-    /// Not at all: the rotation is neither read nor advanced on this tick.
+    /// Not at all: the rotation is neither read nor advanced, and no
+    /// snapshot in flight is sent, on this tick.
     Skip,
 }
 
@@ -1740,11 +1744,14 @@ impl Ticker {
                 // older anchor. Whatever `tick.snapshots` says: a recovery is
                 // owed, not paced.
                 //
-                // Each is captured and sent whole. A market-by-price capture
-                // that refuses is not retried: the next consistency check will
-                // announce the instrument again with a fresh anchor. A
-                // market-by-order one is retried next tick at the same anchor,
-                // because its instrument stays held until it succeeds.
+                // Each is captured and sent whole, never paced. A
+                // market-by-price capture that refuses is not retried: the
+                // next consistency check will announce the instrument again
+                // with a fresh anchor. A market-by-order one is retried next
+                // tick at the same anchor, because its instrument stays held
+                // until it succeeds. One whose channel still has a snapshot in
+                // flight waits for it, held, and is served on the tick after
+                // its end.
                 //
                 // Every refusal is counted before it is printed, and printed on
                 // the decade schedule `worth_a_line` states — including
@@ -1756,7 +1763,8 @@ impl Ticker {
                 }
                 // The periodic rotation, which is what a subscriber joining
                 // mid-session bootstraps from. One instrument per tick, so this
-                // is O(1) in the published set; see `crate::rotation`.
+                // is O(1) in the published set; see `crate::rotation`. A shard
+                // whose channel still has a snapshot in flight captures none.
                 //
                 // A refusal is reported and the rotation has already stepped
                 // past the instrument, so a book that has not bootstrapped
@@ -1772,6 +1780,18 @@ impl Ticker {
                 };
                 if let Some(Err(error)) = periodic {
                     report_snapshot_refusal("a periodic", &error, &publisher);
+                }
+                // Then every channel's snapshot in flight, as far as its pacer
+                // allows: on the clock the rotation read, so a replay's
+                // snapshot datagrams fall on recorded time too, and not at all
+                // on a tick that skips the rotation. See `crate::pacing`.
+                let paced = match tick.snapshots {
+                    Snapshots::Clock => publisher.pace_snapshots(),
+                    Snapshots::At(now_ns) => publisher.pace_snapshots_at(now_ns),
+                    Snapshots::Skip => Vec::new(),
+                };
+                for error in paced {
+                    report_snapshot_refusal("a paced", &error, &publisher);
                 }
             }
             // A fan-out member that has been dropped is silent by design — the
