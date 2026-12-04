@@ -1,0 +1,809 @@
+//! Market-by-order, from the runtime to the specification's own rule set.
+//!
+//! The runtime is composed as `shared_channel_id.rs` composes it, over the
+//! recording sinks of its own test harness, and driven through the real tick
+//! body: the recoveries, the rotation and the paced sends, in that order, on
+//! the harness clock. The venue is the harness's fake adapter keeping order
+//! books, fed payloads of its own text through `Adapter::on_payload`, so every
+//! snapshot holds what the deltas before it built. Each scenario records the
+//! feed's three port roles into one archive.
+//!
+//! Behind the `conformance` feature, each archive is handed to
+//! `dz-conformance -feed mbo` on the ports it was sent on (design, Part 3,
+//! Decision 15). It must report no violation and no suspicion of any rule,
+//! and a pass for each rule of its scenario that reports one. A rule that
+//! passed over no opportunity says nothing, so the pass is asserted and not
+//! only the silence. Several rules report only what they find wrong; for
+//! those the evidence that the rule looked is the gate it shares with a rule
+//! that does pass, and the negative control that makes it fire.
+//!
+//! The reset scenario is the one the pinned checker cannot judge yet; its
+//! test says why and is ignored until the checker can.
+//!
+//! Without the tool, the suite still holds what needs none: each port role's
+//! series is dense, and a paced snapshot keeps to its rate and its anchor
+//! splits the deltas where its `Last Instrument Seq` does.
+
+#![forbid(unsafe_code)]
+
+mod common;
+// The runtime's own harness, included rather than copied, as
+// `strike_conformance.rs` includes it.
+#[path = "../../../publisher/dz-publisher-runtime/tests/harness/mod.rs"]
+mod harness;
+
+use std::cell::RefCell;
+use std::net::SocketAddrV4;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use common::{record_joined_as, Recorded, EGRESS_PORT, JOIN_INTERFACE, JOIN_SOURCE};
+use dz_adapter_core::{Adapter, ConnectionId, Payload};
+use dz_edge_core::{BatchBoundary, Datagram, DatagramHeader, Feed, PortRole};
+use dz_edge_mbo::{MarketByOrder, OrderAdd, OrderCancel, OrderExecute, MAGIC_MBO};
+use dz_publisher_refdata::MemoryStore;
+use dz_publisher_runtime::run::{Listings, Snapshots, Tick, Ticker, TICK};
+use dz_publisher_runtime::{Exit, ManualClock, Publisher};
+use dz_recorder_archive::writer::RoleJoin;
+use dz_recorder_core::{RecvTsKind, Sink};
+use dz_recorder_replay::OwnedDatagram;
+use harness::{FakeAdapter, Harness, OrderBooks, Recorder};
+
+const SYMBOLS: [&str; 3] = ["AAA", "BBB", "CCC"];
+
+/// One lap of the rotation over the three instruments, and one lap of the
+/// definition cycle: a snapshot and a definition a second.
+const CYCLE: Duration = Duration::from_secs(3);
+
+/// The connection every payload arrives on.
+const UPSTREAM: ConnectionId = ConnectionId::new("upstream");
+
+const TYPE_ORDER_ADD: u8 = 0x10;
+const TYPE_ORDER_CANCEL: u8 = 0x11;
+const TYPE_ORDER_EXECUTE: u8 = 0x12;
+#[cfg_attr(not(feature = "conformance"), allow(dead_code))]
+const TYPE_BATCH_BOUNDARY: u8 = 0x13;
+const TYPE_SNAPSHOT_BEGIN: u8 = 0x20;
+const TYPE_SNAPSHOT_END: u8 = 0x22;
+
+/// One port role of the feed: where the runtime sends it and what it sent.
+struct Tap {
+    role: PortRole,
+    port: u16,
+    recorder: Recorder,
+    taken: usize,
+}
+
+/// What the feed's recorder host would have received.
+struct FeedCapture {
+    taps: Vec<Tap>,
+    sent: Vec<OwnedDatagram>,
+}
+
+impl FeedCapture {
+    fn of(h: &Harness) -> Self {
+        let mbo = h.mbo.as_ref().expect("a market-by-order feed");
+        let taps = [
+            (
+                PortRole::Mktdata,
+                harness::DEPTH_MKTDATA_PORT,
+                mbo.mktdata.clone(),
+            ),
+            (
+                PortRole::Refdata,
+                harness::DEPTH_REFDATA_PORT,
+                mbo.refdata.clone(),
+            ),
+            (
+                PortRole::Snapshot,
+                harness::DEPTH_SNAPSHOT_PORT,
+                mbo.snapshot.clone().expect("a depth feed's snapshot port"),
+            ),
+        ];
+        Self {
+            taps: taps
+                .into_iter()
+                .map(|(role, port, recorder)| Tap {
+                    role,
+                    port,
+                    recorder,
+                    taken: 0,
+                })
+                .collect(),
+            sent: Vec::new(),
+        }
+    }
+
+    fn drain(&mut self, recv_ts_ns: &mut u64) {
+        for tap in &mut self.taps {
+            let all = tap.recorder.datagrams();
+            for payload in &all[tap.taken..] {
+                let wire_payload_len = u32::try_from(payload.len()).expect("a datagram is small");
+                self.sent.push(OwnedDatagram {
+                    payload: payload.clone(),
+                    src: SocketAddrV4::new(harness::SOURCE, EGRESS_PORT),
+                    dst: SocketAddrV4::new(harness::GROUP, tap.port),
+                    role: tap.role,
+                    recv_ts_ns: *recv_ts_ns,
+                    recv_ts_kind: RecvTsKind::KernelSoftware,
+                    drop_delta: 0,
+                    ttl: Some(4),
+                    link_headers: None,
+                    wire_payload_len,
+                });
+                *recv_ts_ns += 1_000;
+            }
+            tap.taken = all.len();
+        }
+    }
+
+    fn snapshot(&self) -> Recorder {
+        self.taps
+            .iter()
+            .find(|tap| tap.role == PortRole::Snapshot)
+            .expect("a snapshot tap")
+            .recorder
+            .clone()
+    }
+}
+
+/// What a recorder host joined to the feed's three port roles kept.
+struct Recording {
+    sent: Vec<OwnedDatagram>,
+}
+
+impl Recording {
+    // For the rule set, behind `conformance`.
+    #[cfg_attr(not(feature = "conformance"), allow(dead_code))]
+    fn joins() -> Vec<RoleJoin> {
+        [
+            (PortRole::Mktdata, harness::DEPTH_MKTDATA_PORT),
+            (PortRole::Refdata, harness::DEPTH_REFDATA_PORT),
+            (PortRole::Snapshot, harness::DEPTH_SNAPSHOT_PORT),
+        ]
+        .into_iter()
+        .map(|(role, port)| RoleJoin {
+            role,
+            group: harness::GROUP,
+            port,
+            interface: Some(JOIN_INTERFACE.to_owned()),
+            source: Some(JOIN_SOURCE),
+        })
+        .collect()
+    }
+
+    // For the rule set, behind `conformance`.
+    #[cfg_attr(not(feature = "conformance"), allow(dead_code))]
+    fn archive(&self) -> Recorded {
+        record_joined_as(Self::joins(), MarketByOrder::NAME, |writer| {
+            for dg in &self.sent {
+                Sink::write(writer, &dg.as_recorded())
+                    .expect("the write path never fails the caller");
+            }
+            self.sent.len() as u64
+        })
+    }
+
+    /// The datagrams sent on one port role, in order.
+    fn on(&self, role: PortRole) -> impl Iterator<Item = &OwnedDatagram> {
+        self.sent.iter().filter(move |dg| dg.role == role)
+    }
+
+    /// Every message on one port role, as `(type_id, bytes)`, in order.
+    fn messages(&self, role: PortRole) -> Vec<(u8, Vec<u8>)> {
+        self.on(role)
+            .flat_map(|dg| {
+                Datagram::decode(&dg.payload, MAGIC_MBO)
+                    .expect("a datagram of this feed")
+                    .messages()
+                    .map(|message| (message.type_id, message.bytes.to_vec()))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// How many messages of one type the feed sent on one port role.
+    fn count(&self, role: PortRole, type_id: u8) -> u64 {
+        self.messages(role)
+            .iter()
+            .filter(|(id, _)| *id == type_id)
+            .count() as u64
+    }
+
+    /// Every `Batch ID` on mktdata, in order.
+    // For the rule set, behind `conformance`.
+    #[cfg_attr(not(feature = "conformance"), allow(dead_code))]
+    fn batch_ids(&self) -> Vec<u32> {
+        self.messages(PortRole::Mktdata)
+            .into_iter()
+            .filter(|(id, _)| *id == TYPE_BATCH_BOUNDARY)
+            .map(|(_, bytes)| BatchBoundary::decode(&bytes).expect("composed").batch_id)
+            .collect()
+    }
+}
+
+/// The `(Instrument ID, Per-Instrument Seq)` of an order message.
+fn stamped(type_id: u8, bytes: &[u8]) -> Option<(u32, u32)> {
+    match type_id {
+        TYPE_ORDER_ADD => {
+            let add = OrderAdd::decode(bytes).expect("an add");
+            Some((add.instrument_id, add.per_instrument_seq))
+        }
+        TYPE_ORDER_CANCEL => {
+            let cancel = OrderCancel::decode(bytes).expect("a cancel");
+            Some((cancel.instrument_id, cancel.per_instrument_seq))
+        }
+        TYPE_ORDER_EXECUTE => {
+            let execute = OrderExecute::decode(bytes).expect("an execute");
+            Some((execute.instrument_id, execute.per_instrument_seq))
+        }
+        _ => None,
+    }
+}
+
+/// A publisher of market-by-order over the harness, the venue it reads, and
+/// what it sent, driven one tick body at a time.
+struct Session {
+    publisher: RefCell<Publisher<MemoryStore, ManualClock>>,
+    clock: ManualClock,
+    adapter: Arc<Mutex<Box<dyn Adapter>>>,
+    ticker: Ticker,
+    capture: FeedCapture,
+    recv_ts_ns: u64,
+}
+
+impl Session {
+    /// The harness's market-by-order feed, with a rotation, in the era
+    /// `restarts` restarts after the first, over the venue's `books`, its
+    /// clock at `at_ns` or later.
+    fn start(restarts: u8, books: &OrderBooks, at_ns: u64) -> Self {
+        let feed = dz_publisher_runtime::Feed {
+            // A definition a second, so the reference data is whole after
+            // one lap rather than the harness's thirty seconds.
+            definition_cycle: CYCLE,
+            ..harness::order_feed_with_rotation(CYCLE)
+        };
+        let h = harness::harness_restarted(&[feed], restarts);
+        let capture = FeedCapture::of(&h);
+        let clock = h.clock.clone();
+        let now = dz_publisher_refdata::Clock::unix_ns(&clock);
+        if at_ns > now {
+            clock.advance(Duration::from_nanos(at_ns - now));
+        }
+        let mut adapter = FakeAdapter::new(&SYMBOLS).with_order_books(books);
+        let mut publisher = h.publisher;
+        assert!(publisher.poll_listings(&mut adapter));
+        assert_eq!(adapter.handles().len(), SYMBOLS.len());
+        let mut session = Self {
+            publisher: RefCell::new(publisher),
+            clock,
+            adapter: Arc::new(Mutex::new(Box::new(adapter))),
+            ticker: Ticker::new(),
+            capture,
+            recv_ts_ns: 0,
+        };
+        session.drain();
+        session
+    }
+
+    fn now_ns(&self) -> u64 {
+        dz_publisher_refdata::Clock::unix_ns(&self.clock)
+    }
+
+    /// Called after every call into the publisher, so the capture's order is
+    /// the order the publisher sent in.
+    fn drain(&mut self) {
+        self.recv_ts_ns = self.recv_ts_ns.max(self.now_ns());
+        self.capture.drain(&mut self.recv_ts_ns);
+    }
+
+    /// One tick body, `TICK` after the last, as the live loop runs it.
+    fn tick(&mut self) -> Option<Exit> {
+        self.clock.advance(TICK);
+        let tick = Tick {
+            now_ns: Some(self.now_ns()),
+            late: Duration::ZERO,
+            listings: Listings::Gate,
+            snapshots: Snapshots::Clock,
+        };
+        let exit = self.ticker.tick(&self.publisher, &self.adapter, tick);
+        self.drain();
+        exit
+    }
+
+    /// Tick for `span`, every tick body passing.
+    fn run(&mut self, span: Duration) {
+        for _ in 0..span.as_nanos() / TICK.as_nanos() {
+            if let Some(exit) = self.tick() {
+                panic!("the publisher exited: {exit:?}");
+            }
+        }
+    }
+
+    /// Two laps: every definition and a manifest out, so the reference data
+    /// is ready, and every instrument's empty book snapshotted, so the
+    /// checker's book for it is seeded before the first delta.
+    fn warm_up(&mut self) {
+        self.run(CYCLE * 2);
+    }
+
+    /// One payload from the venue, through the adapter, and the input
+    /// drained after it.
+    fn send(&mut self, text: &str) {
+        let recv_ts_ns = self.now_ns();
+        {
+            let mut publisher = self.publisher.borrow_mut();
+            let mut adapter = self.adapter.lock().unwrap_or_else(|held| held.into_inner());
+            adapter
+                .on_payload(
+                    &Payload {
+                        bytes: text.as_bytes(),
+                        recv_ts_ns,
+                        connection: UPSTREAM,
+                    },
+                    &mut *publisher,
+                )
+                .unwrap_or_else(|e| panic!("the venue refused its own payload {text:?}: {e}"));
+            dz_adapter_core::EventSink::drained(&mut *publisher);
+        }
+        self.drain();
+    }
+
+    /// What was recorded.
+    fn recording(self) -> Recording {
+        Recording {
+            sent: self.capture.sent,
+        }
+    }
+}
+
+/// An order ID unique across eras, instruments and rounds.
+fn order_id(era: u64, instrument: usize, round: u64, k: u64) -> u64 {
+    100_000_000 * (era + 1) + 1_000_000 * (instrument as u64 + 1) + 10 * (round + 1) + k
+}
+
+/// The first statement for every instrument, alone in its payload: one add
+/// each, at `Per-Instrument Seq` 1, in a datagram before any other order
+/// message.
+fn opening(era: u64) -> String {
+    SYMBOLS
+        .iter()
+        .enumerate()
+        .map(|(n, symbol)| format!("add {symbol} {} bid 10010 100\n", order_id(era, n, 1000, 0)))
+        .collect()
+}
+
+/// One round on every instrument: three adds over both sides, a partial and
+/// a full execute in one trade with its summary, and, on later rounds, a
+/// cancel of an order an earlier round left resting, one of them partly
+/// filled.
+fn round(era: u64, round: u64) -> String {
+    let mut text = String::new();
+    for (n, symbol) in SYMBOLS.iter().enumerate() {
+        let id = |k| order_id(era, n, round, k);
+        let trade_id = id(0);
+        text.push_str(&format!("add {symbol} {} bid 10025 2500\n", id(1)));
+        text.push_str(&format!("add {symbol} {} bid 10020 1000\n", id(2)));
+        text.push_str(&format!("add {symbol} {} ask 10075 1250\n", id(3)));
+        text.push_str(&format!("exec {symbol} {} 500 {trade_id}\n", id(1)));
+        text.push_str(&format!("exec {symbol} {} 1000 {trade_id}\n", id(2)));
+        text.push_str(&format!("trade {symbol} {trade_id} 10025 1500\n"));
+        if round % 2 == 1 {
+            // The ask the round before rested.
+            text.push_str(&format!(
+                "cancel {symbol} {}\n",
+                order_id(era, n, round - 1, 3)
+            ));
+        }
+        if round % 3 == 2 {
+            // The bid the round before left partly filled.
+            text.push_str(&format!(
+                "cancel {symbol} {}\n",
+                order_id(era, n, round - 1, 1)
+            ));
+        }
+    }
+    text
+}
+
+/// How many rounds each scenario sends.
+const ROUNDS: u64 = 12;
+
+/// The opening adds, then `ROUNDS` rounds a quarter of a second apart, each
+/// closed by `close`.
+fn trade_rounds(session: &mut Session, era: u64, close: &str) {
+    session.send(&opening(era));
+    for n in 0..ROUNDS {
+        session.send(&format!("{}{close}", round(era, n)));
+        session.run(Duration::from_millis(250));
+    }
+}
+
+/// Adds, partial and full executes, cancels and trades on three instruments,
+/// then two laps so every instrument is snapshotted after its deltas.
+fn adds_executes_and_cancels() -> Recording {
+    let books = OrderBooks::new();
+    let mut session = Session::start(0, &books, 0);
+    session.warm_up();
+    trade_rounds(&mut session, 0, "");
+    session.run(CYCLE * 2);
+    session.recording()
+}
+
+/// The same, each round closed by a batch boundary the runtime numbers.
+// For the rule set, behind `conformance`.
+#[cfg_attr(not(feature = "conformance"), allow(dead_code))]
+fn batched() -> Recording {
+    let books = OrderBooks::new();
+    let mut session = Session::start(0, &books, 0);
+    session.warm_up();
+    trade_rounds(&mut session, 0, "batch\n");
+    session.run(CYCLE * 2);
+    session.recording()
+}
+
+/// A reset of one instrument, an add and a cancel for it during the hold,
+/// the recovery on the next tick, and the instrument resuming after it.
+/// Returns the recording and the order events the hold dropped.
+// For the rule set, behind `conformance`.
+#[cfg_attr(not(feature = "conformance"), allow(dead_code))]
+fn reset_and_recovery() -> (Recording, u64) {
+    let books = OrderBooks::new();
+    let mut session = Session::start(0, &books, 0);
+    session.warm_up();
+    session.send(&opening(0));
+    for n in 0..3 {
+        session.send(&round(0, n));
+        session.run(Duration::from_millis(250));
+    }
+    // The venue resynchronised AAA. What it does to AAA's book before the
+    // recovery is in the book the recovery captures, and not on mktdata.
+    session.send(&format!(
+        "reset AAA\nadd AAA {} bid 10030 700\ncancel AAA {}\n",
+        order_id(0, 0, 90, 1),
+        order_id(0, 0, 0, 1)
+    ));
+    session.run(Duration::from_millis(250));
+    for n in 3..6 {
+        session.send(&round(0, n));
+        session.run(Duration::from_millis(250));
+    }
+    session.run(CYCLE * 2);
+    let held = session.publisher.borrow().held_for_recovery();
+    (session.recording(), held)
+}
+
+/// Orders in the deep book: more than eight datagrams of snapshot, so its
+/// snapshot leaves over several ticks at the default rate.
+const DEEP: u64 = 500;
+
+/// What the cycle scenario observed of the pacing.
+struct Paced {
+    /// The most snapshot datagrams any one tick sent.
+    most: usize,
+    /// The most ticks one group's datagrams spanned.
+    longest: usize,
+    /// The laps the publisher counted late.
+    late: u64,
+}
+
+/// One instrument with a deep book and the others with a few orders, two
+/// full laps of the rotation, and an add and a cancel on the deep book on
+/// every tick, so they interleave with its snapshot in flight.
+fn full_cycle() -> (Recording, Paced) {
+    let books = OrderBooks::new();
+    let mut session = Session::start(0, &books, 0);
+    session.warm_up();
+    session.send(&opening(0));
+    let deep: String = (0..DEEP)
+        .map(|k| {
+            format!(
+                "add AAA {} bid {} 1000\n",
+                order_id(0, 0, 50, 0) * 1_000 + k,
+                9_000 + k
+            )
+        })
+        .collect();
+    session.send(&deep);
+    session.send(&round(0, 0));
+
+    let snapshot = session.capture.snapshot();
+    let mut paced = Paced {
+        most: 0,
+        longest: 0,
+        late: 0,
+    };
+    let mut open_for = 0;
+    let first_churn = order_id(0, 0, 60, 0) * 1_000;
+    let ticks = u64::try_from((CYCLE * 2).as_nanos() / TICK.as_nanos()).expect("two laps");
+    for churn in first_churn..first_churn + ticks {
+        let mut text = format!("add AAA {churn} ask 10100 300\n");
+        if churn > first_churn {
+            text.push_str(&format!("cancel AAA {}\n", churn - 1));
+        }
+        session.send(&text);
+        let before = snapshot.len();
+        if let Some(exit) = session.tick() {
+            panic!("the publisher exited: {exit:?}");
+        }
+        paced.most = paced.most.max(snapshot.len() - before);
+        // A group is open while the last snapshot message sent is not an end.
+        let open = snapshot
+            .type_ids()
+            .last()
+            .is_some_and(|id| *id != TYPE_SNAPSHOT_END);
+        open_for = if open { open_for + 1 } else { 0 };
+        paced.longest = paced.longest.max(open_for + 1);
+    }
+    paced.late = session.publisher.borrow().snapshot_laps_late();
+    (session.recording(), paced)
+}
+
+/// The capture holds every datagram the feed sent, on every port role, and
+/// each role's series is dense from 0.
+#[test]
+fn the_capture_holds_every_port_roles_series_dense() {
+    let recording = adds_executes_and_cancels();
+    for role in [PortRole::Mktdata, PortRole::Refdata, PortRole::Snapshot] {
+        let sequence: Vec<u64> = recording
+            .on(role)
+            .map(|dg| {
+                DatagramHeader::decode(&dg.payload)
+                    .expect("sent")
+                    .sequence_number
+            })
+            .collect();
+        assert!(sequence.len() > 3, "{}: {sequence:?}", role.as_str());
+        assert_eq!(
+            sequence,
+            (0..sequence.len() as u64).collect::<Vec<_>>(),
+            "{}",
+            role.as_str()
+        );
+    }
+    assert!(recording.count(PortRole::Mktdata, TYPE_ORDER_EXECUTE) > 0);
+    assert!(recording.count(PortRole::Snapshot, TYPE_SNAPSHOT_BEGIN) > 0);
+}
+
+/// Every order message on mktdata, as `(datagram Sequence Number, Instrument
+/// ID, Per-Instrument Seq)`, from the datagram at `from` in the capture on.
+fn order_messages(recording: &Recording, from: usize) -> Vec<(u64, u32, u32)> {
+    recording.sent[from..]
+        .iter()
+        .filter(|dg| dg.role == PortRole::Mktdata)
+        .flat_map(|dg| {
+            let datagram =
+                Datagram::decode(&dg.payload, MAGIC_MBO).expect("a datagram of this feed");
+            let sequence = datagram.header().sequence_number;
+            datagram
+                .messages()
+                .filter_map(|message| stamped(message.type_id, message.bytes))
+                .map(|(instrument, seq)| (sequence, instrument, seq))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// A paced snapshot of a deep book leaves at most one tick's worth of
+/// datagrams a tick and over more than one tick, no lap is late, and each
+/// snapshot's `Anchor Seq` splits the instrument's deltas where its `Last
+/// Instrument Seq` does: every order message in a datagram at or below the
+/// anchor is at or below `K`, and every one above it is above `K`.
+///
+/// The second half is what a subscriber's recovery rests on (design, Part 3,
+/// Decision 6), and the checker cannot see it while its mktdata reorder buffer
+/// holds a datagram, which it does until the capture ends.
+///
+/// **The revert:** anchor a market-by-order capture with `anchor_sequence`,
+/// the next datagram's number. The datagram at the anchor holds a delta
+/// above `K`.
+#[test]
+fn a_paced_cycle_stays_under_the_rate_and_anchors_split_the_deltas() {
+    let (recording, paced) = full_cycle();
+    assert!(
+        paced.most <= 8,
+        "a tick sent {} snapshot datagrams",
+        paced.most
+    );
+    assert!(paced.longest > 1, "no snapshot was paced over ticks");
+    assert_eq!(paced.late, 0, "a lap was counted late");
+
+    let orders = order_messages(&recording, 0);
+    let mut groups = 0;
+    for (type_id, bytes) in recording.messages(PortRole::Snapshot) {
+        if type_id != TYPE_SNAPSHOT_BEGIN {
+            continue;
+        }
+        let begin = dz_edge_mbo::SnapshotBegin::decode(&bytes).expect("composed");
+        for (sequence, instrument, seq) in &orders {
+            if *instrument != begin.instrument_id {
+                continue;
+            }
+            assert_eq!(
+                *sequence <= begin.anchor_seq,
+                *seq <= begin.last_instrument_seq,
+                "instrument {instrument}: seq {seq} in datagram {sequence}, against a snapshot \
+                 anchored at {} with K = {}",
+                begin.anchor_seq,
+                begin.last_instrument_seq
+            );
+        }
+        groups += 1;
+    }
+    assert!(groups > SYMBOLS.len(), "{groups} snapshot groups");
+}
+
+#[cfg(feature = "conformance")]
+mod by_the_rule_set {
+    use super::*;
+    use dz_recorder_conformance::tool::PortRoles;
+
+    fn rules(report: &serde_json::Value) -> &Vec<serde_json::Value> {
+        report["rules"]
+            .as_array()
+            .unwrap_or_else(|| panic!("the report has no `rules` array: {report}"))
+    }
+
+    /// How many findings of one status a rule stated, by the tool's own report.
+    fn count(report: &serde_json::Value, rule: &str, status: &str) -> u64 {
+        rules(report)
+            .iter()
+            .find(|entry| entry["rule_id"] == rule)
+            .and_then(|entry| entry["counts"][status].as_u64())
+            .unwrap_or(0)
+    }
+
+    /// Every rule that stated a violation or a suspicion, with its counts.
+    fn flagged(report: &serde_json::Value) -> Vec<String> {
+        rules(report)
+            .iter()
+            .filter(|entry| {
+                ["violation", "suspected"]
+                    .iter()
+                    .any(|status| entry["counts"][status].as_u64().unwrap_or(0) > 0)
+            })
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    /// The tool's report over a recording, on the feed's own ports.
+    fn reported(recording: &Recording) -> (common::conformance::Verdict, serde_json::Value) {
+        let ports = PortRoles::none()
+            .with(PortRole::Mktdata, harness::DEPTH_MKTDATA_PORT)
+            .with(PortRole::Refdata, harness::DEPTH_REFDATA_PORT)
+            .with(PortRole::Snapshot, harness::DEPTH_SNAPSHOT_PORT);
+        let (verdict, report) = common::conformance::conformance_reported(
+            &recording.archive(),
+            "mbo",
+            harness::GROUP,
+            ports,
+        );
+        assert_ne!(
+            verdict.code, 2,
+            "dz-conformance could not run at all:\n{}",
+            verdict.stderr
+        );
+        for entry in rules(&report) {
+            eprintln!("{entry}");
+        }
+        (verdict, report)
+    }
+
+    /// The suite's judgment of one recording: everything the tool read, no
+    /// rule flagged, and at least `passes` passes of each named rule.
+    fn judgment(recording: &Recording, passes: &[(&str, u64)]) -> Result<(), String> {
+        let (verdict, report) = reported(recording);
+        if report["read_error"] != "" {
+            return Err(format!(
+                "the tool stopped reading before the capture ended:\n{}",
+                verdict.stderr
+            ));
+        }
+        if report["capture_drops"] != 0 {
+            return Err("nothing was lost on the way to the tool".to_owned());
+        }
+        let flagged = flagged(&report);
+        if !flagged.is_empty() {
+            return Err(format!(
+                "the rule set flagged:\n{}\n{}",
+                flagged.join("\n"),
+                verdict.stderr
+            ));
+        }
+        for (rule, at_least) in passes {
+            let passed = count(&report, rule, "pass");
+            if passed < *at_least {
+                return Err(format!(
+                    "{rule} passed {passed} times, not at least {at_least}: {report}"
+                ));
+            }
+        }
+        if verdict.code != 0 {
+            return Err(format!(
+                "the tool exited {}:\n{}",
+                verdict.code, verdict.stderr
+            ));
+        }
+        Ok(())
+    }
+
+    fn judge(recording: &Recording, passes: &[(&str, u64)]) {
+        if let Err(why) = judgment(recording, passes) {
+            panic!("{why}");
+        }
+    }
+
+    #[test]
+    fn adds_executes_and_cancels_pass_the_checker() {
+        let recording = adds_executes_and_cancels();
+        judge(
+            &recording,
+            &[
+                (
+                    "FIELD.ORDERADD_PRICE_BOUND",
+                    recording.count(PortRole::Mktdata, TYPE_ORDER_ADD),
+                ),
+                (
+                    "REF.EXEC_PRICE_BOUND",
+                    recording.count(PortRole::Mktdata, TYPE_ORDER_EXECUTE),
+                ),
+                ("SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT", 3),
+            ],
+        );
+    }
+
+    #[test]
+    fn batch_boundaries_pass_the_checker() {
+        let recording = batched();
+        assert_eq!(
+            recording.batch_ids(),
+            (1..=ROUNDS as u32).collect::<Vec<_>>()
+        );
+        judge(
+            &recording,
+            &[("SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT", 3)],
+        );
+    }
+
+    /// **Stopped on a checker question.** The runtime sends the reset, the
+    /// recovery anchored at it, and then AAA's next delta at `K + 1`, in that
+    /// order by send time and in the capture (`order_recovery.rs` holds the
+    /// same order on the recorders). The pinned checker classifies each
+    /// port's datagrams only once its reorder window behind them has filled,
+    /// so on this capture it reads the resumed delta while the recovery is
+    /// still in the snapshot port's buffer, and reports
+    /// `RESET.SNAPSHOT_FOLLOWS` and `DELTA.PERINSTR_FIRST_VALUE` as
+    /// violations. With `-reorder-window 1` the same capture passes.
+    /// `SNAP.ANCHOR_IS_MKTDATA_SEQ` waits for the mktdata buffer
+    /// (`mktdataPending`); this rule has no counterpart for the snapshot
+    /// buffer.
+    #[test]
+    #[ignore = "the pinned dz-conformance judges RESET.SNAPSHOT_FOLLOWS before the snapshot \
+                port's reorder buffer releases the recovery"]
+    fn a_reset_and_its_recovery_pass_the_checker() {
+        let (recording, held) = reset_and_recovery();
+        assert_eq!(held, 2, "the add and the cancel during the hold");
+        judge(
+            &recording,
+            &[
+                ("RESET.SNAPSHOT_FOLLOWS", 1),
+                ("RESET.RECOVERY_SNAPSHOT_ANCHOR_MATCHES_RESET", 1),
+                ("RESET.NO_DANGLING_DELTAS_AT_OR_BELOW_ANCHOR", 1),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_full_paced_cycle_passes_the_checker() {
+        let (recording, _) = full_cycle();
+        judge(
+            &recording,
+            &[
+                ("SNAP.ROUND_ROBIN_COVERS_MANIFEST", SYMBOLS.len() as u64),
+                ("SNAP.SNAPSHOT_ID_MONOTONIC", 3),
+                ("SNAP.ANCHOR_MONOTONIC_PER_INSTRUMENT", 3),
+                ("SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT", 3),
+            ],
+        );
+    }
+}
