@@ -1005,7 +1005,8 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         idle_guard: std::time::Duration,
     ) -> Self {
         // One per shard, in the send paths' own order, so that the rotation at
-        // an index and the shard at that index are the same channel instance. A
+        // an index and the shard at that index are the same channel instance,
+        // whichever depth feed the shard carries. A
         // shard that carries no depth block, or one whose block states no
         // cycle, holds `None` rather than being left out: leaving it out would
         // shift every later shard's rotation onto another shard's instruments.
@@ -1013,8 +1014,8 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             .shards()
             .map(|shard| {
                 shard
-                    .market_by_price()
-                    .and_then(FeedPipeline::snapshot_cycle)
+                    .depth()
+                    .and_then(DepthPipeline::snapshot_cycle)
                     .map(SnapshotRotation::new)
             })
             .collect();
