@@ -317,7 +317,7 @@ Tasks 1 to 4 land in order. Task 5 (docs) lands in the same PR.
 ### 1. `on_tick`, `TICK_INTERVAL` and `RecordedTicks` in `dz-adapter-core`
 
 - [x] `src/tick.rs`: `TICK_INTERVAL`, `RECORDED_TICK_TAIL`, `RecordedTicks` with `new`, `up_to` and `tail`, per "Replay" rules 1 to 5. Saturating arithmetic throughout. Re-export from `src/lib.rs`.
-- [x] `src/adapter.rs`: `fn on_tick(&mut self, now_ns: u64, out: &mut dyn EventSink)`, defaulted to nothing, after `on_disconnected`. Its docs state when it is called, the clock, the sink table, the threaded model and offline runs, and tell an adapter to compute a deadline as `max(recv_ts_ns, the last now_ns it was handed) + grace`, because receive stamps are not clamped after a clock step. The trait note at `:19-29` names both pure functions.
+- [x] `src/adapter.rs`: `fn on_tick(&mut self, now_ns: u64, out: &mut dyn EventSink)`, defaulted to nothing, after `on_disconnected`. Its docs state when it is called, the clock, the sink table, the threaded model and offline runs, and tell an adapter to compute a deadline as `recv_ts_ns + grace`, clamped to the last `now_ns` it was handed only when the stamp sits more than a step threshold below it, because receive stamps are not clamped after a clock step and a clamp on every payload would differ between a live and an offline run. The trait note at `:19-29` names both pure functions.
 - [x] `src/sink.rs`: `payload_scope`'s doc widened as in "Docs to update".
 - [x] `src/threaded.rs`: `Decoder`'s doc says a decoder is never ticked.
 - [x] `tests/adapter_is_usable.rs`: an adapter that does not implement `on_tick` still compiles and the default emits nothing.

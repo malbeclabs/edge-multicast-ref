@@ -124,11 +124,17 @@ first case is a payload. The second is `on_tick(now_ns, out)`, which the runtime
 calls on every tick, every `dz_adapter_core::TICK_INTERVAL` (10 ms), whether a
 payload arrived or not. `now_ns` is the wall clock, the same timeline as
 `Payload::recv_ts_ns`, so hold a deadline and release the unit once `now_ns`
-reaches it. Compute the deadline as `max(recv_ts_ns, last now_ns) + grace`,
-where the last `now_ns` is the one the hook was last handed. The runtime never
-lets `now_ns` go back, but it does not clamp receive stamps: after a backward
-step of the host clock a fresh stamp sits below the hook's time, and
-`recv_ts_ns + grace` alone would close the unit on the next tick. The hook may
+reaches it. Compute the deadline as `recv_ts_ns + grace`, and clamp it to the
+last `now_ns` the hook was handed, plus the grace, only when the stamp sits
+more than a step threshold below that `now_ns`. Pick the threshold well above
+`TICK_INTERVAL` plus the longest a payload waits to be read; one second suits a
+loop that keeps up. That case is a backward step of the host clock: the runtime
+never lets `now_ns` go back, but it does not clamp receive stamps, so without
+the clamp a unit opened after the step would close on the next tick. Do not
+clamp on every payload. Live, a tick can fall while a payload waits on a queue
+or in a buffer, and offline it cannot, so a clamp on every payload groups rows
+into units differently in the two runs. A step shorter than the threshold is
+not corrected and closes a unit up to the step's length early. The hook may
 emit events, say
 `desynchronised`, and scope a released event to the payload that opened it with
 `payload_scope`. It may not list, block, sleep or do I/O, and an
@@ -139,8 +145,8 @@ unit is due. A threaded adapter holds the unit in its loop half, fed by
 
 **Close a unit on payload stamps too.** At the top of `on_payload`, release
 every unit whose deadline is at or before `payload.recv_ts_ns`. Then a busy
-market closes units from stamps alone, the same way live and offline, and the
-tick only matters when nothing arrives. Live, a tick can fall between a
+market closes units from stamps alone, the same way live and offline unless a
+backward step was clamped, and the tick only matters when nothing arrives. Live, a tick can fall between a
 payload's receipt and its read; offline it cannot, so an adapter that closes
 units only on ticks can differ between the two runs.
 
