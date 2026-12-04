@@ -687,8 +687,8 @@ Further tests:
 
 ### 1. The event and its values
 
-- [ ] `dz-adapter-core/src/event.rs`: `PerpStats<'a>` (`#[non_exhaustive]`, `fetched_at`) and `Event::PerpStats { instrument, stats: &'a PerpStats<'a> }`, per Part 3, Decision 4. The variant's doc carries what a venue may lack, that a stated zero publishes as unavailable, and that a rate goes in as the venue's text.
-- [ ] `src/lib.rs`: re-export `PerpStats`.
+- [x] `dz-adapter-core/src/event.rs`: `PerpStats<'a>` (`#[non_exhaustive]`, `fetched_at`) and `Event::PerpStats { instrument, stats: &'a PerpStats<'a> }`, per Part 3, Decision 4. The variant's doc carries what a venue may lack, that a stated zero publishes as unavailable, and that a rate goes in as the venue's text.
+- [x] `src/lib.rs`: re-export `PerpStats`.
 
 **Test** (`event_does_not_grow`, from #267): `size_of::<Event<'_>>()` is still 152.
 
@@ -702,7 +702,7 @@ Further tests:
 
 ### 2. `carried()` refuses perp-stats
 
-- [ ] `dz-adapter-core/src/threaded.rs:351-400`: the `Event::PerpStats` branch of Part 3, Decision 6. The doc at `:331-350` names it.
+- [x] `dz-adapter-core/src/threaded.rs:351-400`: the `Event::PerpStats` branch of Part 3, Decision 6. The doc at `:331-350` names it.
 
 **Test** (`tests/threaded.rs`, `perp_stats_are_refused_at_push_and_never_reach_on_decoded`): the `Fixture` decoder gains a kind that pushes a perp-stats event. Through `Inline::on_payload`, a payload with a quote and that kind returns `Err(ParseError::Schema { .. })`, and `on_decoded` sees the quote only.
 
@@ -712,9 +712,9 @@ Further tests:
 
 ### 3. The lowering
 
-- [ ] `dz-publisher-lowering/src/perp_stats.rs`: `lower_perp_stats`, `LoweredPerpStats`, `FieldRefusals`, per Part 3, Decisions 7 and 8.
-- [ ] `Cargo.toml`: `dz-edge-perp-stats` as a dependency. `src/lib.rs`: the module, the exports, the scope note. `src/error.rs:52-56`: "at the field's exponent".
-- [ ] `tests/golden.rs`: the `lowered_from` assertions for both vectors.
+- [x] `dz-publisher-lowering/src/perp_stats.rs`: `lower_perp_stats`, `LoweredPerpStats`, `FieldRefusals`, per Part 3, Decisions 7 and 8.
+- [x] `Cargo.toml`: `dz-edge-perp-stats` as a dependency. `src/lib.rs`: the module, the exports, the scope note. `src/error.rs:52-56`: "at the field's exponent".
+- [x] `tests/golden.rs`: the `lowered_from` assertions for both vectors.
 
 **Test** (`tests/golden.rs`, `perp_stats_lowers_to_the_golden_vector`): with the file's table (price exponent `-4`, quantity `-2`), an event stating `mark_px` `"1000.025"`, `oracle_px` `"1000.01"`, `mid_px` `"1000.00"`, `prev_day_px` `"980.00"`, `impact_bid_px` `"999.90"`, `impact_ask_px` `"1000.10"`, `open_interest` `"12345.67"`, `day_base_volume` `"76543.21"`, `day_notional_volume` `"987654321.01"`, `funding` `"0.0000125"`, `predicted_funding` `"-0.00000625"`, `premium` `"-0.00031"`, the interval 1, the fetch time and the next funding time lowers to `perp-stats-v3.bin`'s message, with `refused` empty.
 
@@ -733,9 +733,9 @@ Further tests (`tests/perp_stats.rs`):
 
 ### 4. The UDS record kind
 
-- [ ] `dz-adapter-uds/src/record.rs`: `KIND_PERP_STATS` (16), its reader and writer, per Part 3, "The UDS record kind". A zero behind the presence tag of the interval or the next funding time is `Malformed`.
-- [ ] `Record::PerpStats { instrument, stats }`, by value. `RecordWriter::write` covers `Event::PerpStats`.
-- [ ] `dz-adapter-uds/src/lib.rs:206-240`: `on_payload` emits `Event::PerpStats { instrument, stats: &stats }` from it.
+- [x] `dz-adapter-uds/src/record.rs`: `KIND_PERP_STATS` (16), its reader and writer, per Part 3, "The UDS record kind". A zero behind the presence tag of the interval or the next funding time is `Malformed`.
+- [x] `Record::PerpStats { instrument, stats }`, by value. `RecordWriter::write` covers `Event::PerpStats`.
+- [x] `dz-adapter-uds/src/lib.rs:206-240`: `on_payload` emits `Event::PerpStats { instrument, stats: &stats }` from it.
 
 **Test** (`tests/lossless_through_the_lowering.rs`, `a_perp_stats_record_round_trips_with_every_value_present_and_with_none`): an event with every value set, and one from `fetched_at` alone, each written and read back through `UdsAdapter` into a recording sink, equal what was written, and each lowers to the same message as the original.
 
@@ -749,8 +749,8 @@ Further tests:
 
 ### 5. Docs
 
-- [ ] `event.rs`, `lib.rs`, `threaded.rs`, `record.rs`, the lowering's `lib.rs` and `error.rs`, as Part 3's "Docs to update" lists for the boundary and the lowering.
-- [ ] `BRINGING-UP-A-FEED.md`, "1. Implement the adapter": one event per perpetual per poll, `fetched_ts_ns` from the payload, text for rates, the slow request's values held and cleared on disconnect, and a market-data payload under the allocation rule.
+- [x] `event.rs`, `lib.rs`, `threaded.rs`, `record.rs`, the lowering's `lib.rs` and `error.rs`, as Part 3's "Docs to update" lists for the boundary and the lowering.
+- [x] `BRINGING-UP-A-FEED.md`, "1. Implement the adapter": one event per perpetual per poll, `fetched_ts_ns` from the payload, text for rates, the slow request's values held and cleared on disconnect, and a market-data payload under the allocation rule.
 
 ## Pull request 7: perp-stats as a runtime feed (#272)
 
