@@ -9,7 +9,10 @@ mod harness;
 
 use dz_adapter_core::Side;
 use dz_edge_mbo::{SnapshotBegin, SnapshotEnd, SnapshotOrder};
-use harness::{harness, order_add, order_feed, Arrive as _, FakeAdapter};
+use std::time::Duration;
+
+use dz_publisher_runtime::run::TICK;
+use harness::{harness, order_add, order_feed, order_feed_with_rotation, Arrive as _, FakeAdapter};
 
 /// Header `Flags` bit 0, transcribed from the specification.
 const FLAG_SNAPSHOT: u16 = 0x0001;
@@ -162,4 +165,64 @@ fn the_next_delta_after_a_capture_is_above_the_anchor() {
     let end = SnapshotEnd::decode(&messages[3].2).expect("composed");
     assert_eq!(end.anchor_seq, captured.anchor_seq);
     assert_eq!(end.snapshot_id, captured.snapshot_id);
+}
+
+/// The rotation laps a market-by-order feed: over one lap each instrument
+/// has one begin, its orders and one end on the snapshot port, the groups
+/// never interleave, and every message carries the snapshot flag.
+///
+/// **The revert:** select the rotation from `market_by_price()` only. No
+/// snapshot is sent.
+#[test]
+fn a_rotation_laps_the_order_feed_and_each_snapshot_is_one_group() {
+    let mut h = harness(order_feed_with_rotation(Duration::from_millis(300)));
+    let mut adapter = FakeAdapter::new(&["A-B", "C-D", "E-F"]).with_orders(&[
+        (101, Side::Bid, "100.25", "2.500"),
+        (102, Side::Ask, "100.75", "1.250"),
+    ]);
+    h.publisher.poll_listings(&mut adapter);
+    assert_eq!(
+        h.publisher.snapshot_cycle(),
+        Some(Duration::from_millis(300))
+    );
+
+    // One lap and the tick that schedules the first: 300 ms over three
+    // instruments is one every 100 ms.
+    let mut captured = Vec::new();
+    for _ in 0..(400 / TICK.as_millis()) {
+        h.clock.advance(TICK);
+        if let Some(outcome) = h.publisher.periodic_snapshot(&adapter) {
+            captured.push(outcome.expect("the adapter holds an order book"));
+        }
+    }
+    let instruments: Vec<u32> = captured.iter().map(|c| c.instrument_id).collect();
+    assert_eq!(
+        instruments,
+        [1, 2, 3],
+        "one snapshot per instrument per lap"
+    );
+
+    let messages = h.snapshot().messages_with_flags();
+    let mut groups: Vec<Vec<u8>> = Vec::new();
+    for (type_id, flags, bytes) in &messages {
+        assert_eq!(flags & FLAG_SNAPSHOT, FLAG_SNAPSHOT, "{type_id:#04x}");
+        match *type_id {
+            TYPE_SNAPSHOT_BEGIN => {
+                let begin = SnapshotBegin::decode(bytes).expect("composed");
+                assert_eq!(begin.total_orders, 2);
+                groups.push(vec![*type_id]);
+            }
+            _ => groups
+                .last_mut()
+                .expect("nothing before the first begin")
+                .push(*type_id),
+        }
+    }
+    let group = vec![
+        TYPE_SNAPSHOT_BEGIN,
+        TYPE_SNAPSHOT_ORDER,
+        TYPE_SNAPSHOT_ORDER,
+        TYPE_SNAPSHOT_END,
+    ];
+    assert_eq!(groups, [group.clone(), group.clone(), group]);
 }
