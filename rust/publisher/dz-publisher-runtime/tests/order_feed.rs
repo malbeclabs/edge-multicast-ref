@@ -7,18 +7,24 @@
 
 mod harness;
 
+use std::time::Duration;
+
 use dz_adapter_core::{
-    Aggressor, Event, LiquidatedSide, Liquidation, LiquidationMethod, Scalar, TradeFlags,
+    Adapter, Aggressor, Event, EventSink, LiquidatedSide, Liquidation, LiquidationMethod,
+    ListingSink, ParseError, Payload, Scalar, Strike, StrikeBound, TradeFlags,
 };
 use dz_edge_mbo::{OrderAdd, OrderCancel, OrderExecute};
+use dz_edge_refdata::InstrumentDefinition;
 use harness::{
-    harness_both, harness_with_orders, order_add, order_cancel, order_execute, quote, Arrive as _,
-    FakeAdapter,
+    harness_both, harness_with_orders, order_add, order_cancel, order_execute, quote, spec,
+    Arrive as _, FakeAdapter,
 };
 
+const TYPE_DEFINITION: u8 = 0x02;
 const TYPE_QUOTE: u8 = 0x03;
 const TYPE_TRADE: u8 = 0x04;
 const TYPE_LIQUIDATION: u8 = 0x08;
+const TYPE_STRIKE: u8 = 0x09;
 const TYPE_ORDER_ADD: u8 = 0x10;
 const TYPE_ORDER_CANCEL: u8 = 0x11;
 const TYPE_ORDER_EXECUTE: u8 = 0x12;
@@ -168,5 +174,87 @@ fn an_order_event_on_a_shard_with_no_order_feed_is_unroutable_and_spends_nothing
     assert!(
         !mbp.mktdata.type_ids().contains(&TYPE_ORDER_ADD),
         "an order message reached the market-by-price feed"
+    );
+}
+
+/// One instrument that pays on a strike the venue has fixed, and one that
+/// pays on none.
+struct Struck;
+
+impl Adapter for Struck {
+    fn message_types(&self) -> &[&'static str] {
+        &[]
+    }
+
+    fn poll_listings(&mut self, out: &mut dyn ListingSink) {
+        if let Some(handle) = out.list(&spec("WINDOW")) {
+            out.strike(
+                handle,
+                &Strike::Fixed {
+                    lower: Some(StrikeBound::inclusive(Scalar::text("82506.23"))),
+                    upper: None,
+                    fixing_time_ns: None,
+                },
+            );
+        }
+        out.list(&spec("PLAIN"));
+    }
+
+    fn on_payload(
+        &mut self,
+        _payload: &Payload<'_>,
+        _out: &mut dyn EventSink,
+    ) -> Result<(), ParseError> {
+        Ok(())
+    }
+}
+
+/// The symbols of every definition on a refdata port, in order.
+fn defined(recorder: &harness::Recorder) -> Vec<String> {
+    recorder
+        .messages()
+        .into_iter()
+        .filter(|(type_id, _)| *type_id == TYPE_DEFINITION)
+        .map(|(_, bytes)| {
+            let definition = InstrumentDefinition::decode(&bytes, 3).expect("composed");
+            String::from_utf8_lossy(&definition.symbol)
+                .trim_end_matches('\0')
+                .to_owned()
+        })
+        .collect()
+}
+
+/// Market-by-order does not carry `0x09`, so an instrument with a strike has
+/// its definition sent alone there, while top-of-book sends the pair.
+///
+/// **The revert:** always push the pair. Market-by-order's refdata holds no
+/// definition for the instrument with a strike, and the egress counts the
+/// refused pair as not carried.
+#[test]
+fn a_definition_with_a_strike_goes_out_alone_on_market_by_order() {
+    let mut h = harness_with_orders();
+    let mut adapter = Struck;
+    h.publisher.poll_listings(&mut adapter);
+    // One lap of the definition cycle.
+    for _ in 0..30 {
+        h.clock.advance(Duration::from_secs(1));
+        let _ = h.publisher.tick();
+    }
+
+    let tob = &h.tob.as_ref().expect("top-of-book").refdata;
+    let mbo = &h.mbo.as_ref().expect("market-by-order").refdata;
+    for symbol in ["WINDOW", "PLAIN"] {
+        assert!(
+            defined(mbo).iter().any(|defined| defined == symbol),
+            "market-by-order has no definition of {symbol}"
+        );
+    }
+    assert!(
+        !mbo.type_ids().contains(&TYPE_STRIKE),
+        "market-by-order carries no strike"
+    );
+    assert!(
+        tob.type_ids().contains(&TYPE_STRIKE),
+        "top-of-book still sends the pair"
     );
 }
