@@ -47,6 +47,12 @@ pub trait Feed {
     /// A feed that lists sizes lists every Type ID it carries, so a test can
     /// hold the keys equal to `CARRIES` and a message added to one table and
     /// not the other fails there.
+    ///
+    /// It does not separate two payloads of one size under one number. `0x30`
+    /// is `OrderNew` in order-intent and `PerpStats` in perp-stats, both 124
+    /// bytes, so both tables agree and both messages pass. Each of those
+    /// messages states [`AppMessage::FEED_MAGIC`](crate::AppMessage::FEED_MAGIC)
+    /// instead, and the builder checks it after this table.
     const SIZES: &'static [(u8, usize)] = &[];
 
     /// Whether this feed's specification carries a Type ID.

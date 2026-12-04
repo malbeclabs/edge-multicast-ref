@@ -58,6 +58,21 @@ independently against the same specification. `batch-boundary-v3.bin` and
 market-by-price carries both byte for byte. Each manifest entry names the spec
 revision it was written from in its own `spec_revision`.
 
+**The order-intent vectors were transcribed the same way**, by
+`dz-edge-order-intent`'s `tests/generate_golden.rs`, from `order-intent/spec.md`
+at `3.2.0`, with `Flags` 0 as the feed always sends it. **They are read by Rust
+only**: no Go parser for the order-intent feed exists, so the cross-language
+check the other vectors get waits for one. `dz-edge-order-intent`'s
+`tests/golden.rs` holds its encoder, its decoder and its reader accessors to all
+eight. `OrderNew` and `OrderModify` each have two files, one with every
+conditional field present and one with every one absent, so an implementation
+is held to the absent encoding (zeroed arrays with their flag bits clear, a
+trigger price of 0) as well as to the layout. `ScheduleCancel` has the switch
+set and cleared. Every file takes the feed's name as a prefix, because
+`order-cancel-v3.bin` already names market-by-order's `0x11`. The byte arrays
+(`signer`, `vault` and the client order IDs) are stated in the manifest as `0x`
+and lowercase hex, as `liquidated_user` is.
+
 **A codec vector is the message on the wire, not the encoder's output.** The
 three snapshot vectors carry `Flags` bit 0, which the builder stamps at push —
 after the body is encoded — because every message travelling the snapshot port
@@ -75,8 +90,8 @@ by the manifest's name for each field and in both directions: a value the
 manifest states differently fails, and so does a field named on one side and
 not the other. In Go that is `TestGoldenManifestStatesWhatTheseCasesAssert` in
 each of the three parsers; in Rust it is `the_manifest_states_*` in
-`dz-edge-tob`, `dz-edge-refdata`, `dz-edge-mbp`, `dz-edge-mbo` and
-`dz-publisher-lowering`.
+`dz-edge-tob`, `dz-edge-refdata`, `dz-edge-mbp`, `dz-edge-mbo`,
+`dz-edge-order-intent` and `dz-publisher-lowering`.
 Each also checks the `size`, `type_id`, `flags_on_wire` and `schema_version` the
 manifest records. So the manifest cannot drift from the bytes, and an assertion
 cannot drift from the manifest, in either language and either direction.
@@ -95,12 +110,13 @@ about the fixture rather than a value the lowering read.
 Who reads what is worth stating exactly, because a vector no suite reads and no
 document mentions is invisible rather than merely unbound — which is how the
 five `-from-event-` vectors below stayed bound in one language only. Every
-vector in the two tables is read by `go/marketbyprice-parser` except six:
+vector in the two tables is read by `go/marketbyprice-parser` except fourteen:
 `quote-v3.bin`, which that feed has no message type for and which
-`go/topofbook-parser` reads, and the five only market-by-order carries, which
+`go/topofbook-parser` reads; the five only market-by-order carries, which
 `go/marketbyorder-parser` reads: `order-add-v3.bin`, `order-cancel-v3.bin`,
 `order-execute-v3.bin`, `snapshot-begin-market-by-order-v3.bin` and
-`snapshot-order-v3.bin`. That parser also reads the two depth payloads
+`snapshot-order-v3.bin`; and the eight `order-intent-` files, which no Go
+parser reads and `dz-edge-order-intent` does. That parser also reads the two depth payloads
 the feeds share, `batch-boundary-v3.bin` and `instrument-reset-v3.bin`, and
 `snapshot-end-v3.bin`. `liquidation-v3.bin` is read by
 `go/marketbyprice-parser` alone.
@@ -131,6 +147,14 @@ than sitting unnoticed.
 | `instrument-reset-v3.bin` | InstrumentReset | `0x14` | 28 | 3 |
 | `snapshot-begin-market-by-order-v3.bin` | SnapshotBegin | `0x20` | 36 | 3 |
 | `snapshot-order-v3.bin` | SnapshotOrder | `0x21` | 44 | 3 |
+| `order-intent-order-new-v3.bin` | OrderNew | `0x30` | 124 | 3 |
+| `order-intent-order-new-absent-v3.bin` | OrderNew | `0x30` | 124 | 3 |
+| `order-intent-order-cancel-v3.bin` | OrderCancel | `0x31` | 88 | 3 |
+| `order-intent-order-cancel-by-client-id-v3.bin` | OrderCancelByClientId | `0x32` | 96 | 3 |
+| `order-intent-order-modify-v3.bin` | OrderModify | `0x33` | 148 | 3 |
+| `order-intent-order-modify-absent-v3.bin` | OrderModify | `0x33` | 148 | 3 |
+| `order-intent-schedule-cancel-v3.bin` | ScheduleCancel | `0x34` | 88 | 3 |
+| `order-intent-schedule-cancel-clear-v3.bin` | ScheduleCancel | `0x34` | 88 | 3 |
 
 The five market-by-price vectors are the depth-grain messages — the ones the
 top-of-book feed does not have. Its `Heartbeat`, `Trade` and
@@ -148,6 +172,11 @@ feed's adds the feed's name. The canonical values join across files:
 `order-execute-v3.bin` carries `trade-v3.bin`'s `Trade ID`, `Instrument ID`,
 `Source ID`, buy `Aggressor Side`, price and quantity, and fully fills the ask
 `order-add-v3.bin` adds at that same price and quantity.
+
+The eight order-intent vectors close the table. `0x30` is also perp-stats'
+`PerpStats` at the same size, which the magic on the wire separates; these
+files are the order-intent payload. The files share `source_id`, `action_tag`,
+`nonce` and `source_timestamp_ns`, and the byte arrays where they are present.
 
 `instrument-definition-v1.bin` and `instrument-definition-v3.bin` carry the
 same logical field values apart from `source_id`, which schema 1 has no field
