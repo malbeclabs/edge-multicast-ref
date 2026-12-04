@@ -153,7 +153,7 @@ up or ended.
 | 1 | Record kind (`u8`): `0` message, `1` connected, `2` disconnected |
 | 2 | Connection index (`u16`) into the header's table |
 | 8 | Receive stamp, nanoseconds since the Unix epoch (`u64`) |
-| then, for kind `0` | 4: message length in bytes (`u32`), at most 8,388,608; *n*: the message, verbatim |
+| then, for kind `0` | 4: message length in bytes (`u32`), at most 1,073,741,824; *n*: the message, verbatim |
 | then, for kind `1` | nothing |
 | then, for kind `2` | 1: reason (`u8`), the position in `DisconnectReason::ALL` |
 
@@ -167,7 +167,8 @@ The reason codes:
 | `3` | `auth_expired` |
 
 A version 1 record has no kind byte. It is always a message: the connection
-index, the stamp, the length and the bytes, as in kind `0` above.
+index, the stamp, the length and the bytes, as in kind `0` above, except that
+the length is at most 8,388,608.
 
 **Version 2 exists so a replay can reproduce a connection that closes and
 reopens mid-window.** Version 1 cannot state one. A silent gap is not the same
