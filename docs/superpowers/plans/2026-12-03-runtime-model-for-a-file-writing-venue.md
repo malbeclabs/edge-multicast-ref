@@ -59,6 +59,7 @@ Five pull requests, each based on the one before it:
 - [ ] `state.rs`: `RecordSourceIds`; `Entry::source_id`; layout 5 in `encode`, `encode_line`, `encode_keyed_line`, `decode` and `load`; layouts 1 to 4 fill `Entry::source_id` from the header and encode exactly as today. `Loaded::needs_rewrite` is also true when the map must change. In layout 5, `hold` keys on `(source_id, symbol | key)` and `starts_an_appended_line` reads the `Source ID` field.
 - [ ] `Registry::open` (`registry.rs:586-596`): the table in the design, and a recall space for every `Source ID` the record holds, configured or not. `error.rs`: `ShardServedUnderAnotherSourceId`, `StateBelongsToNoConfiguredSourceId`.
 - [ ] `seed.rs`: the `PerShard` rule and `SeedError::SourceIdNotInRecord`.
+- [ ] `seed.rs`: `seed_engines(store, &[Seed])`, with `seed` its one-seed case; a seed retires only its own engine's entries; `SeedError::SourceIdSeededTwice` and `SeedError::VenueKeysDiffer`.
 - [ ] Every `RegistryConfig` and `ShardConfig` literal in `dz-publisher-refdata/tests/`, `dz-publisher-runtime/tests/harness/mod.rs:719-741`, `examples/loopback_publisher.rs`, and `run.rs:577-591` (one ID, from `identity`, until task 4).
 
 **Test** (`dz-publisher-refdata/tests/source_ids.rs`, `a_shard_restated_under_another_source_id_is_refused_naming_it`): open a registry on a `MemoryStore` with shards `alpha` (32768) and `beta` (32769); admit one instrument on each; reopen the same store with `beta` at 32770. `Registry::open` returns `ShardServedUnderAnotherSourceId { shard: "beta", persisted: 32769, configured: 32770 }`. Reopened with both IDs as first stated, it opens and recalls both IDs.
@@ -71,6 +72,9 @@ Further tests, each with its mutation found and listed in the PR:
 - `a_one_source_id_record_is_written_as_before`: a one-ID registry's stored bytes equal a committed layout 2 literal.
 - `a_one_source_id_record_is_continued_by_several`: a layout 2 record under 32768 opened with `alpha` 32768 and `beta` 32769 keeps `alpha`'s IDs, mints `beta`'s above `next_id`, and is stored as layout 5. Opened with 32769 and 32770 only, it is refused as `StateBelongsToNoConfiguredSourceId`.
 - `a_seed_names_a_source_id_the_record_holds`: a seed under 32770 into a layout 5 record mapping 32768 and 32769 is refused as `SourceIdNotInRecord`.
+- `an_unkeyed_two_engine_record_moves_to_stated_keys_in_one_call`: one engine's seed alone, with or without `retire_unmapped`, is refused as `Unresolved` naming the other engine's entry and writes nothing; both seeds in one `seed_engines` call write one keyed base, and each engine recalls its ID by key. Mutation: let `retire_unmapped` retire another engine's entries, and the lone seed goes through.
+- `one_call_seeds_each_engine_once_under_one_declaration`: two seeds under one `Source ID` are `SourceIdSeededTwice`, two `venue_keys` are `VenueKeysDiffer`, and an empty slice; each writes nothing.
+- `a_second_engine_seeded_with_the_first_engines_key_keeps_both`: beta seeded with a key alpha holds, under its own ID, keeps both; beta claiming alpha's `Instrument ID` is refused and writes nothing.
 - `a_torn_layout_5_append_is_dropped`: a final line cut after the `Source ID` (`17 32768 ab12`) or inside it (`17 327`) is dropped and the record loads. Mutation: read the per-shard tail as an older layout's.
 - `one_symbol_under_two_source_ids_survives_a_reload`: a layout 5 record holding one `Symbol` (and, keyed, one venue key) under 32768 and 32769 loads. Mutation: drop the `Source ID` from `hold`'s key.
 - `a_shard_dropped_and_restored_recalls_its_ids`: `alpha` and `beta` each admit one instrument; a start with `alpha` alone rewrites the base; a start with both recalls `beta`'s old ID. Under `"derived"`, while `beta` is away, an `alpha` offer deriving `beta`'s ID is declined. Mutation: skip entries under an unconfigured `Source ID` in `Registry::open`.
@@ -242,13 +246,14 @@ Second test, `two_engines_on_one_group_may_not_share_a_port_whatever_their_chann
 
 ### 5. Stall, jump, oversize line and the reconnect rule
 
-- [ ] `src/tail.rs`: the stall clock, restarted at each connect and at the live edge, on `steady_ns`; `recv` step 2 sets the restart flag to jump; the jump in `connect` step 4 as a flagged restart, with `jumps` and `skipped_bytes`; the restart flag for truncation, replacement and oversize; the discard state for an oversize line and a mid-line start; the oversize ending; one stderr line per jump.
+- [ ] `src/tail.rs`: the stall clock on `steady_ns`, counting connected time behind the live edge, carried across reconnects and reset only at the live edge and after a jump; `recv` step 2 sets the restart flag to jump; the jump in `connect` step 4 as a flagged restart, with `jumps` and `skipped_bytes`; the restart flag for truncation, replacement and oversize; the discard state for an oversize line and a mid-line start; the oversize ending; one stderr line per jump.
 - [ ] `src/buffer.rs`: a buffer grown past `INITIAL_BUFFER` shrinks back when its file closes and when its line is dropped as oversize.
 - [ ] `tests/reconnect.rs`:
   - a reconnect after a read error resumes at the cursor with no line lost or repeated;
   - an oversize line: `max_line_bytes = 1024`, a 2,000-byte line then `"next"`: `Ended { RemoteClose }` with the file and byte in the detail, `oversize_lines` is 1, the next connect's first payload is `"next"`;
   - `jump_after = "off"` reads an hour-long backlog to the end with no jump;
   - `a_reconnect_after_a_backoff_longer_than_jump_after_resumes_at_the_cursor`: the connection ends, the clock passes `jump_after` twice over while disconnected and lines are appended, and the next connect delivers every one of them, with `jumps` 0. Mutation: count time disconnected toward the stall;
+  - `short_connections_while_behind_add_up_to_a_jump`: connections shorter than `jump_after` each, ending while behind, with the clock also passing between them; once their connected time totals `jump_after` the stall fires and the next connect jumps. Mutation: reset the carried time at connect;
   - `an_oversize_lines_newline_after_the_reconnect_still_ends_it`: the oversize line has no `\n` when the connection ends; its rest and `\n` are appended after the reconnect, then `"next"`; the first payload is `"next"`;
   - in `buffer.rs`, `a_grown_buffer_shrinks_back_when_released`: after a line of 4 MiB and a release, the capacity is `INITIAL_BUFFER`;
   - a driver-level test with `dz_ingress_core::Driver`, a recording adapter and the `TestClock`: the stall shows as `on_disconnected(RemoteClose)` then `on_connected`, and `reconnects_total{reason="remote_close"}` moves once.
@@ -495,6 +500,7 @@ Further tests: a document stating the keys once in `[ingress]` and two blocks re
 - [ ] `replay.rs`: `RecordedTickSource` implements #255's `TickSource` from the cursor, as the design's overview states. Its `Tick` steps come from `dz_adapter_core::RecordedTicks`, tail included.
 - [ ] The tick body calls `Adapter::on_tick` with the tick's adapter time when it has one, and skips the hook when it has none.
 - [ ] `Tick` gains `listings: Listings` (`Gate`, `Now`, `Skip`) and `Publisher` gains `poll_listings_now`. `WallTicks` says `Gate`. `RecordedTickSource` says `Now` on a recorded tick `LISTING_POLL` after the last poll, `Skip` on other recorded ticks, and `Skip` on every wall tick.
+- [ ] `Tick` gains `snapshots: Snapshots` (`Clock`, `At(ns)`, `Skip`): which clock the periodic snapshot rotation reads. `WallTicks` says `Clock`. `RecordedTickSource` says `At` with the step's time on a recorded tick, and `Skip` on every wall tick. Recovery snapshots go out on the next tick whatever it says.
 - [ ] Unit tests in `replay.rs`, paused tokio clock, an adapter that logs every call (`poll_listings`, `on_connected`, `on_payload` with connection and `recv_ts_ns`, `on_disconnected` with reason, `poll_upstream`), driven by `inline::publish` with the real tick body (`Ticker::tick` on a harness `Publisher`), so the listings gate is the one a run uses.
 
 **Test:** `the_adapter_sees_the_recordings_order`: two connections, interleaved payloads, one stamp shared by both and one that goes backwards. The log, after the startup poll the test makes and the settle ticks (collapsed), is: `on_connected(a)`, `on_connected(b)`, then payloads in record order with their recorded stamps, then `poll_listings` exactly at the recorded ticks `LISTING_POLL` apart, then `on_disconnected(a)`, `on_disconnected(b)`. Beside it:
@@ -504,6 +510,7 @@ Further tests: a document stating the keys once in `[ingress]` and two blocks re
 - `a_refused_connect_passes_the_connection_over`: `on_connected(b)` errs once; `b`'s payloads until its next recorded connect are not delivered, and the stderr count names them.
 - `every_close_is_delivered_before_the_process_ends`: the run returns the consistency guard only after both closing `on_disconnected` calls.
 - `two_replays_at_different_host_speeds_log_the_same_calls`: the harness `Publisher`'s clock gains 0 ms per payload in one run and 300 ms in the other, and the adapter call logs are equal.
+- `a_replays_periodic_snapshots_fall_on_recorded_time`: a depth feed of one admitted instrument with a snapshot due every 100 ms, replayed with the harness clock gaining 0 ms and 300 ms per payload: the snapshots come between the same payloads in both runs, and none comes before the first connect. Mutation: have recorded ticks say `Snapshots::Clock`, and the settle ticks take about fourteen snapshots before the first connect.
 - `the_time_hook_sees_recorded_times`: the hook is called at `t0 + k * TICK`, between the same payloads, and never during the settle ticks.
 
 **Mutation:** let `RecordingInput::recv` take the next payload step whoever owns it, and `the_adapter_sees_the_recordings_order` fails. Return as soon as no `Connected` remains in `connect`, without waiting for the cursor to be spent, and `every_close_is_delivered_before_the_process_ends` fails. Make recorded ticks say `Listings::Gate`, and the #152 test and `two_replays_at_different_host_speeds_log_the_same_calls` fail.
@@ -619,9 +626,9 @@ These tasks belong to later issues, not to this stack. Each issue cites the sect
 
 - [ ] `go/marketbyorder-bot/shard.go:599`: mark an instrument dirty when the event is instrument-scoped, not when its ID is not 0.
 - [ ] Every parser and bot record: drop `omitempty` from `instrument_id` (`marketbyorder-parser/parser.go:21`, `marketbyprice-parser/parser.go:28`, `topofbook-parser/tob/parser.go:21`, and the rest a search for `instrument_id,omitempty` finds).
-- [ ] `go/marketbyorder-bot/events_writer.go`: `events` rows gain a `scope` column, `channel` or `instrument`; `buildChannelScopedEventRow` writes `channel`. The ClickHouse migration adds the column with `instrument` as its default, so existing rows read as before.
+- [ ] `go/marketbyorder-bot/events_writer.go` and `go/marketbyprice-bot/events_writer.go`: `events` rows gain a `scope` column, `channel` or `instrument`; each bot's `buildChannelScopedEventRow` writes `channel`. Each table's migration adds the column with `DEFAULT if(instrument_id = 0, 'channel', 'instrument')`, so rows written before it read right with no backfill.
 
-**Test:** `TestInstrumentZeroIsAnInstrument`: an applied delta for instrument 0 marks it dirty and its snapshot is written; its parser record carries `"instrument_id":0`; its `events` row has scope `instrument`, and a batch boundary's has scope `channel`.
+**Test:** `TestInstrumentZeroIsAnInstrument`: an applied delta for instrument 0 marks it dirty and its snapshot is written; its parser record carries `"instrument_id":0`; its `events` row has scope `instrument`, and a batch boundary's has scope `channel`, in both bots. A migration test inserts a channel-scoped and an instrument row before `ADD COLUMN` and reads `channel` and `instrument` after it.
 
 **Mutation:** restore the `!= 0` check, and the snapshot is never written.
 
