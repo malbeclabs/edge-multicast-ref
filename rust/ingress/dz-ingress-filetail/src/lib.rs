@@ -53,10 +53,10 @@
 //!
 //! The ingress crates start no threads and take tokio without `rt`, so
 //! `spawn_blocking` is not available here, and `tokio::fs` would be a hop to
-//! that same blocking pool for every read. A helper thread with a channel
-//! would be the first thread in the family, a second buffer hand-off and a
-//! join on shutdown, and its only gain is on a cold or remote filesystem this
-//! transport does not support. The wake follows the same rule: inotify on
+//! that same blocking pool for every read. A helper thread with a message
+//! queue would be the first thread in the family, a second buffer hand-off
+//! and a join on shutdown, and its only gain is on a cold or remote
+//! filesystem this transport does not support. The wake follows the same rule: inotify on
 //! Linux through `AsyncFd`, not the `notify` crate, which starts a thread.
 //!
 //! # Vocabulary

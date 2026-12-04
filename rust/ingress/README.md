@@ -56,10 +56,10 @@ Reads run on whichever task polls the driver, as plain `pread` calls of at most
 256 KiB: the writer's newest data is in the page cache, so a read is a short
 memory copy. The transport yields after 1 MiB or 1,024 lines, so a backlog
 cannot hold the task that also runs every other connection and the tick. No
-thread: the ingress crates start none, a helper thread would add a channel and
-a second buffer hand-off, and what it would buy is only on a cold or remote
-filesystem this transport does not support. inotify wakes it on Linux; a 10 ms
-wait does elsewhere.
+thread: the ingress crates start none, a helper thread would add a message
+queue and a second buffer hand-off, and what it would buy is only on a cold or
+remote filesystem this transport does not support. inotify wakes it on Linux; a
+10 ms wait does elsewhere.
 
 ## Two HTTP clients in this workspace, and why they stay two
 
