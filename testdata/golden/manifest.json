@@ -41,6 +41,25 @@
       "flags_on_wire": 0
     },
     {
+      "file": "liquidation-v3.bin",
+      "message": "Liquidation",
+      "type_id": "0x08",
+      "size": 48,
+      "schema_version": 3,
+      "spec_revision": "edge-feed-spec 79b2ed8; top-of-book 3.3.0",
+      "note": "Transcribed field by field from the top-of-book table, not taken from an encoder. Annotates trade-v3.bin: the same trade_id, instrument_id and source_id, and sent in the same datagram as that Trade. liquidated_user is the 20 raw bytes as 0x and 40 lowercase hex digits.",
+      "fields": {
+        "instrument_id": 1,
+        "source_id": 2,
+        "liquidation_flags": 3,
+        "method": 1,
+        "trade_id": 987654321,
+        "mark_price": 10000250,
+        "liquidated_user": "0x0102030405060708090a0b0c0d0e0f1011121314"
+      },
+      "flags_on_wire": 0
+    },
+    {
       "file": "instrument-definition-v3.bin",
       "message": "InstrumentDefinition",
       "type_id": "0x02",

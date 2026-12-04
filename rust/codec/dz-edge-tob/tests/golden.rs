@@ -6,7 +6,7 @@
 //! match code that started failing.
 
 use dz_edge_core::AppMessage;
-use dz_edge_tob::{Quote, Trade};
+use dz_edge_tob::{LiquidatedSide, Liquidation, LiquidationFlags, LiquidationMethod, Quote, Trade};
 use std::path::PathBuf;
 
 fn golden(name: &str) -> Vec<u8> {
@@ -52,6 +52,25 @@ fn canonical_trade() -> Trade {
     }
 }
 
+/// The canonical Liquidation: the annotation of [`canonical_trade`], so it
+/// carries that trade's `Trade ID`, `Instrument ID` and `Source ID`. Both flag
+/// bits are set and `Method` is backstop, so neither byte reads as its zero.
+fn canonical_liquidation() -> Liquidation {
+    let mut liquidated_user = [0u8; 20];
+    for (i, b) in liquidated_user.iter_mut().enumerate() {
+        *b = i as u8 + 1;
+    }
+    Liquidation {
+        instrument_id: 1,
+        source_id: 2,
+        flags: LiquidationFlags::new(LiquidatedSide::Short, true),
+        method: LiquidationMethod::BACKSTOP,
+        trade_id: 987_654_321,
+        mark_price: 10_000_250,
+        liquidated_user,
+    }
+}
+
 #[test]
 fn quote_matches_its_golden_vector() {
     let mut b = [0u8; Quote::SIZE];
@@ -67,6 +86,23 @@ fn trade_matches_its_golden_vector() {
 }
 
 #[test]
+fn liquidation_matches_its_golden_vector() {
+    // `liquidation-v3.bin` was written from the specification's table by
+    // `tests/generate_golden.rs`, which never calls the encoder. So this is
+    // the encoder held to the table, not to itself.
+    let bytes = golden("liquidation-v3.bin");
+    assert_eq!(bytes.len(), Liquidation::SIZE);
+    let mut b = [0u8; Liquidation::SIZE];
+    canonical_liquidation().encode_into(&mut b);
+    assert_eq!(b.to_vec(), bytes);
+}
+
+#[test]
+fn the_canonical_liquidation_annotates_the_canonical_trade() {
+    assert!(canonical_liquidation().annotates(&canonical_trade()));
+}
+
+#[test]
 fn golden_vectors_decode_back_to_their_values() {
     assert_eq!(
         Quote::decode(&golden("quote-v3.bin")).unwrap(),
@@ -75,6 +111,10 @@ fn golden_vectors_decode_back_to_their_values() {
     assert_eq!(
         Trade::decode(&golden("trade-v3.bin")).unwrap(),
         canonical_trade()
+    );
+    assert_eq!(
+        Liquidation::decode(&golden("liquidation-v3.bin")).unwrap(),
+        canonical_liquidation()
     );
 }
 
@@ -272,5 +312,39 @@ fn the_manifest_states_the_canonical_trade() {
         SCHEMA_VERSION,
         &trade_rows(&canonical_trade()),
         &[],
+    );
+}
+
+fn liquidation_rows(l: &Liquidation) -> Vec<(&'static str, i64)> {
+    vec![
+        ("instrument_id", i64::from(l.instrument_id)),
+        ("source_id", i64::from(l.source_id)),
+        ("liquidation_flags", i64::from(l.flags.get())),
+        ("method", i64::from(l.method.get())),
+        ("trade_id", l.trade_id as i64),
+        ("mark_price", l.mark_price),
+    ]
+}
+
+/// `liquidated_user` as the manifest states it: `0x` and forty lowercase hex
+/// digits, since the manifest's fields hold integers or strings and twenty raw
+/// bytes are neither. Go formats it the same way and compares it as text.
+fn liquidated_user_hex(l: &Liquidation) -> String {
+    let mut out = String::from("0x");
+    for b in l.liquidated_user {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+#[test]
+fn the_manifest_states_the_canonical_liquidation() {
+    let l = canonical_liquidation();
+    let user = liquidated_user_hex(&l);
+    manifest_states::<Liquidation>(
+        "liquidation-v3.bin",
+        SCHEMA_VERSION,
+        &liquidation_rows(&l),
+        &[("liquidated_user", user.as_str())],
     );
 }
