@@ -42,9 +42,14 @@
 //!
 //! [`DecodedSink::push`] carries [`Event::Quote`] and [`Event::Trade`], a
 //! trade's liquidation with it, as one event. A
-//! [`Event::Level`] or [`Event::Clear`] is a delta, and two connections' deltas
-//! reordered on a queue corrupt a book while every per-connection check passes,
-//! which no first-copy floor can prevent. A [`Scalar::Text`] is the expensive
+//! [`Event::Level`] or [`Event::Clear`] is a delta, and so is each order event,
+//! [`Event::OrderAdd`], [`Event::OrderCancel`] and [`Event::OrderExecute`]. Two
+//! connections' deltas reordered on a queue corrupt a book while every
+//! per-connection check passes, which no first-copy floor can prevent, and no
+//! [`Order`] applies a delta exactly once and in order: a dropped add is a lost
+//! order, and a redundant upstream under [`Order::None`] adds each order twice.
+//! The loop half still may emit order events, from `on_decoded` or `on_tick`,
+//! because nothing reorders them there; only the queue refuses them. A [`Scalar::Text`] is the expensive
 //! half of the decode left undone, and an owned event cannot borrow the payload
 //! it came from anyway. Both are refused at `push`: the event is dropped and the
 //! payload is counted as a parse error. See [`carried`].
@@ -257,8 +262,8 @@ pub trait DecodedSink {
     /// Emit one event, and say how the runtime dedupes it across connections.
     ///
     /// Only [`Event::Quote`] and [`Event::Trade`], and no [`Scalar::Text`] in
-    /// either. Anything else is dropped and the payload is counted as a parse
-    /// error: see [`carried`] for why.
+    /// either. Anything else, a level, a clear or an order event, is dropped
+    /// and the payload is counted as a parse error: see [`carried`] for why.
     fn push(&mut self, event: Event<'static>, order: Order);
 
     /// A copy dropped by a lost claim, before it was fully decoded.
@@ -332,7 +337,11 @@ pub struct Decoded {
 ///
 /// [`ParseError::Schema`] for an [`Event::Level`] or an [`Event::Clear`]: a
 /// delta, and two connections' deltas reordered on a queue corrupt a book with
-/// every per-connection check passing. And for a [`Scalar::Text`] anywhere in a
+/// every per-connection check passing. For an [`Event::OrderAdd`],
+/// [`Event::OrderCancel`] or [`Event::OrderExecute`], for the same reason: an
+/// order event is a delta, and no [`Order`] applies one exactly once, in
+/// order. An adapter emits them from the loop half instead. And for a
+/// [`Scalar::Text`] anywhere in a
 /// quote or a trade, a liquidation's mark price included: the decode stage
 /// exists to parse the decimal, and a text scalar is that work handed back to
 /// the loop.
@@ -382,6 +391,11 @@ pub fn carried(event: &Event<'_>) -> Result<InstrumentRef, ParseError> {
         Event::Level { .. } | Event::Clear { .. } => Err(ParseError::schema(
             "the threaded model carries only quotes and trades",
         )),
+        Event::OrderAdd { .. } | Event::OrderCancel { .. } | Event::OrderExecute { .. } => {
+            Err(ParseError::schema(
+                "the threaded model carries no order events: an order event is a delta",
+            ))
+        }
     }
 }
 

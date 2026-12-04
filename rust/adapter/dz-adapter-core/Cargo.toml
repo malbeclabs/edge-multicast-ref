@@ -17,6 +17,7 @@ thiserror = { workspace = true }
 # reach them. These exist so the enumerations this crate mirrors can be held to
 # the originals rather than kept in step by hand.
 [dev-dependencies]
+dz-edge-mbo = { path = "../../codec/dz-edge-mbo" }
 dz-edge-mbp = { path = "../../codec/dz-edge-mbp" }
 dz-edge-refdata = { path = "../../codec/dz-edge-refdata" }
 dz-edge-tob = { path = "../../codec/dz-edge-tob" }

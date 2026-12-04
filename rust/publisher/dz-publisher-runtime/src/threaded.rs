@@ -58,8 +58,8 @@ use std::time::Duration;
 use dz_adapter_core::threaded::{carried, Admission, Dedupe};
 use dz_adapter_core::{
     Adapter, AdapterError, ConnectionId, Decoded, DecodedSink, Decoder, DepthBound, Desync,
-    DisconnectReason, Event, EventSink, InstrumentRef, ListingSink, Order, ParseError, Payload,
-    SnapshotSink, ThreadedAdapter, UpstreamSink, VenueTimestampKind,
+    DisconnectReason, Event, EventSink, InstrumentRef, ListingSink, Order, OrderSnapshotSink,
+    ParseError, Payload, SnapshotSink, ThreadedAdapter, UpstreamSink, VenueTimestampKind,
 };
 use dz_ingress_core::{
     BoxFuture, Driver, IngressError, IngressObserver, Input, Policy, Received, StampSource,
@@ -321,6 +321,16 @@ impl<O: IngressObserver + Send + Sync> Adapter for ConnectionAdapter<O> {
     ) -> Result<DepthBound, AdapterError> {
         self.held().snapshot(instrument, out)
     }
+
+    /// Written out for the rule, and never called: the runtime snapshots the
+    /// shared box, on the publisher loop, and never a connection.
+    fn snapshot_orders(
+        &self,
+        instrument: InstrumentRef,
+        out: &mut dyn OrderSnapshotSink,
+    ) -> Result<(), AdapterError> {
+        self.held().snapshot_orders(instrument, out)
+    }
 }
 
 /// What a decoder writes into, for one payload.
@@ -383,6 +393,10 @@ impl EventSink for QueueSink {
     /// Unreachable: the delegate adapter emits through the queue.
     fn event(&mut self, _event: Event<'_>) {}
 
+    /// Unreachable: a decoder has no way to say it, and the queue carries
+    /// events only.
+    fn batch_boundary(&mut self, _batch_id: Option<u64>, _batch_ts_ns: u64) {}
+
     /// The stamp travels with each event, in [`Decoded::recv_ts_ns`].
     fn payload_scope(&mut self, _recv_ts_ns: Option<u64>) {}
 
@@ -391,6 +405,9 @@ impl EventSink for QueueSink {
 
     /// Unreachable: a decoder has no way to say it.
     fn desynchronised(&mut self, _instrument: InstrumentRef, _reason: Desync) {}
+
+    /// Unreachable: a decoder has no way to say it.
+    fn book_lost(&mut self, _reason: Desync) {}
 }
 
 /// One connection task's result, as a future the loop can poll beside the
@@ -685,6 +702,12 @@ impl EventSink for Applied<'_> {
         self.out.event(event);
     }
 
+    /// Forwarded: `on_decoded` is where a threaded adapter closes a batch,
+    /// since a decoder cannot.
+    fn batch_boundary(&mut self, batch_id: Option<u64>, batch_ts_ns: u64) {
+        self.out.batch_boundary(batch_id, batch_ts_ns);
+    }
+
     /// Forwarded, so an event the adapter held from an earlier payload is
     /// measured from that payload's receipt. The loop states each event's own
     /// stamp before `on_decoded` and puts it back after. Under the threaded
@@ -699,6 +722,10 @@ impl EventSink for Applied<'_> {
 
     fn desynchronised(&mut self, instrument: InstrumentRef, reason: Desync) {
         self.out.desynchronised(instrument, reason);
+    }
+
+    fn book_lost(&mut self, reason: Desync) {
+        self.out.book_lost(reason);
     }
 }
 
@@ -1137,6 +1164,109 @@ mod tests {
 
     fn forward() -> SharedThreadedAdapter {
         Arc::new(Mutex::new(Box::new(Forward)))
+    }
+
+    /// Forwards each decoded event, then states what the loop half of a venue
+    /// with blocks states: the batch is over.
+    struct ClosesABatch;
+    impl Adapter for ClosesABatch {
+        fn message_types(&self) -> &[&'static str] {
+            &[]
+        }
+        fn poll_listings(&mut self, _out: &mut dyn ListingSink) {}
+        fn on_payload(
+            &mut self,
+            _payload: &Payload<'_>,
+            _out: &mut dyn EventSink,
+        ) -> Result<(), ParseError> {
+            Ok(())
+        }
+    }
+    impl ThreadedAdapter for ClosesABatch {
+        fn decoder(
+            &self,
+            _conn: ConnectionId,
+            _claims: dz_adapter_core::ClaimTable,
+        ) -> Box<dyn Decoder> {
+            unreachable!("no connection runs here")
+        }
+        fn on_decoded(&mut self, decoded: &Decoded, out: &mut dyn EventSink) {
+            out.event(decoded.event);
+            out.batch_boundary(Some(3), 4);
+        }
+    }
+
+    /// Finds its whole book gone on the first decoded event, and says so.
+    struct LosesItsBook;
+    impl Adapter for LosesItsBook {
+        fn message_types(&self) -> &[&'static str] {
+            &[]
+        }
+        fn poll_listings(&mut self, _out: &mut dyn ListingSink) {}
+        fn on_payload(
+            &mut self,
+            _payload: &Payload<'_>,
+            _out: &mut dyn EventSink,
+        ) -> Result<(), ParseError> {
+            Ok(())
+        }
+    }
+    impl ThreadedAdapter for LosesItsBook {
+        fn decoder(
+            &self,
+            _conn: ConnectionId,
+            _claims: dz_adapter_core::ClaimTable,
+        ) -> Box<dyn Decoder> {
+            unreachable!("no connection runs here")
+        }
+        fn on_decoded(&mut self, _decoded: &Decoded, out: &mut dyn EventSink) {
+            out.book_lost(Desync::VenueResync);
+        }
+    }
+
+    /// Every event and boundary that reaches it, in order.
+    #[derive(Default)]
+    struct Calls(Vec<String>);
+    impl EventSink for Calls {
+        fn upstream_message(&mut self, _message_type: &'static str) {}
+        fn event(&mut self, _event: Event<'_>) {
+            self.0.push("event".to_owned());
+        }
+        fn batch_boundary(&mut self, batch_id: Option<u64>, batch_ts_ns: u64) {
+            self.0
+                .push(format!("batch_boundary {batch_id:?} {batch_ts_ns}"));
+        }
+        fn book_lost(&mut self, reason: Desync) {
+            self.0.push(format!("book_lost {reason:?}"));
+        }
+    }
+
+    /// One queued event, applied through the loop stage with `adapter`.
+    fn apply_one(adapter: Box<dyn ThreadedAdapter>) -> Vec<String> {
+        let (mut drain, queue) = drain_with(1);
+        drop(queue);
+        let first = drain.queue.try_recv().expect("one event is queued");
+        drain.batch.push(first);
+        let mut calls = Calls::default();
+        drain.apply(&Arc::new(Mutex::new(adapter)), &mut calls);
+        calls.0
+    }
+
+    #[test]
+    fn on_decoded_may_state_a_batch_boundary() {
+        // A decoder cannot state a boundary, so the loop half is where a
+        // threaded venue closes a batch. The loop's sink has to pass it on.
+        assert_eq!(
+            apply_one(Box::new(ClosesABatch)),
+            ["event", "batch_boundary Some(3) 4"]
+        );
+    }
+
+    #[test]
+    fn on_decoded_may_state_a_lost_book() {
+        // The loop half holds the book, so it is where a threaded venue finds
+        // the whole of it gone. The runtime ends the session on it.
+        assert_eq!(apply_one(Box::new(LosesItsBook)), ["book_lost VenueResync"]);
     }
 
     #[test]

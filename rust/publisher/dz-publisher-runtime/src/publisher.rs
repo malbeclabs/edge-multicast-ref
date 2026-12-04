@@ -2650,9 +2650,10 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
                 }
             }
 
-            // A variant a later boundary release adds — the market-by-order
-            // ones, when `dz-edge-mbo` lands. Counted and dropped without being
-            // lowered, for the same reason the depth branches check first.
+            // The order events, whose branches arrive with market-by-order as
+            // a runtime feed (#262), and any variant a later boundary release
+            // adds. Counted and dropped without being lowered, for the same
+            // reason the depth branches check first.
             _ => self.unroutable += 1,
         }
     }

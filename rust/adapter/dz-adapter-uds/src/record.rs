@@ -38,10 +38,25 @@
 //! against the handles it holds. That is the same conclusion the offline
 //! re-lowering reached for the same reason: the symbol is the only identity two
 //! sides can both state.
+//!
+//! # Except the batch boundary, which names none
+//!
+//! A batch boundary closes everything emitted since the one before, on every
+//! instrument, so it has no symbol to name. Its record still carries one, empty,
+//! in the place every other record carries its symbol. That keeps the envelope
+//! every reader already deployed walks: version, kind, symbol. Such a reader
+//! reads the symbol before it looks at the kind, so a boundary record with no
+//! symbol would have it take the batch ID's bytes as a symbol length, report
+//! the record truncated, and fail the whole payload, losing every record after
+//! it. With the empty symbol it resolves `""` to no instrument and skips the
+//! record, as it skips any record for an instrument it did not admit.
+//!
+//! [`decode`] returns a [`Record`] rather than an [`Event`], because a boundary
+//! is not an event, and it never resolves the boundary's empty symbol.
 
 use dz_adapter_core::{
-    Aggressor, ClearScope, Event, InstrumentRef, LiquidatedSide, Liquidation, LiquidationMethod,
-    Presence, Scalar, Side, SideUpdate, TradeFlags,
+    Aggressor, CancelReason, ClearScope, Event, ExecFlags, InstrumentRef, LiquidatedSide,
+    Liquidation, LiquidationMethod, OrderFlags, Presence, Scalar, Side, SideUpdate, TradeFlags,
 };
 
 /// This encoding's version. Bumped when a body changes shape, never when a new
@@ -86,6 +101,63 @@ const KIND_QUOTE_UPDATE_ID: u8 = 5;
 /// codes are this encoding's own, as its aggressor codes are, so a writer in
 /// another language names our variants rather than a wire byte.
 const KIND_TRADE_LIQUIDATION: u8 = 6;
+/// An order that rests in the book.
+///
+/// ```text
+/// str     symbol
+/// u64     timestamp     the time the order entered the book
+/// u64     order ID
+/// u8      side          0 bid, 1 ask
+/// scalar  price
+/// scalar  quantity
+/// u8      order flags   bit 0 post-only, 1 reduce-only, 2 hidden, 3 stop,
+///                       4 TWAP child; bits 5 to 7 are malformed
+/// ```
+const KIND_ORDER_ADD: u8 = 7;
+/// An order that left the book without a further execution.
+///
+/// ```text
+/// str     symbol
+/// u64     timestamp
+/// u64     order ID
+/// u8      reason        0 unknown, 1 user cancel, 2 venue expire,
+///                       3 self-trade, 4 margin, 5 risk limit,
+///                       6 sibling filled, 7 other
+/// ```
+///
+/// The reason codes are this encoding's own, as its aggressor codes are: the
+/// wire's 255 for `Other` is 7 here, so the table is dense and a writer in
+/// another language names our variants rather than a wire byte.
+const KIND_ORDER_CANCEL: u8 = 8;
+/// A resting order that was hit.
+///
+/// ```text
+/// str     symbol
+/// u64     timestamp
+/// u64     order ID
+/// scalar  price
+/// scalar  quantity
+/// u8      aggressor     0 unknown, 1 buy, 2 sell
+/// opt     trade ID      presence tag, then a u64
+/// u8      exec flags    bit 0 full fill, 1 self-match; bits 2 to 7 are
+///                       malformed
+/// ```
+const KIND_ORDER_EXECUTE: u8 = 9;
+/// The end of an atomic batch.
+///
+/// ```text
+/// str     symbol        always empty
+/// opt     batch ID      presence tag, then a u64
+/// u64     batch time
+/// ```
+///
+/// **An empty symbol.** A boundary spans every instrument, so there is none to
+/// name, but the field stays where every other kind carries it. A version-1
+/// reader that predates this kind reads the symbol before the kind, resolves
+/// `""` to no instrument and skips the record. Without the field it would read
+/// the batch ID as a symbol length and fail the payload as truncated. A
+/// non-empty symbol here is malformed.
+const KIND_BATCH_BOUNDARY: u8 = 10;
 
 /// The width of a liquidated account.
 const ACCOUNT_LEN: usize = 20;
@@ -153,6 +225,27 @@ pub enum RecordWriteError {
     /// do with a message a feed does not carry.
     #[error("this encoding does not cover the {kind} event")]
     UnsupportedEvent { kind: String },
+}
+
+/// One record, read.
+///
+/// Most records are an [`Event`]. A batch boundary is not one, because every
+/// event names an instrument and a boundary names none.
+///
+/// `#[non_exhaustive]`, so a record shape added later is not a break for a
+/// caller that matches on this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Record<'a> {
+    /// A market event, its symbol resolved to the reader's handle.
+    Event(Event<'a>),
+    /// The events since the previous boundary are one atomic batch: what
+    /// [`EventSink::batch_boundary`](dz_adapter_core::EventSink::batch_boundary)
+    /// states.
+    BatchBoundary {
+        batch_id: Option<u64>,
+        batch_ts_ns: u64,
+    },
 }
 
 /// A reader over one record's bytes.
@@ -351,6 +444,51 @@ impl<'a> Reader<'a> {
         })
     }
 
+    fn order_flags(&mut self) -> Result<OrderFlags, RecordError> {
+        let byte = self.u8()?;
+        if byte & 0xE0 != 0 {
+            return Err(RecordError::Malformed {
+                detail: "an order flags byte sets a bit nobody defined",
+            });
+        }
+        Ok(OrderFlags {
+            post_only: byte & 0x01 != 0,
+            reduce_only: byte & 0x02 != 0,
+            hidden: byte & 0x04 != 0,
+            stop: byte & 0x08 != 0,
+            twap_child: byte & 0x10 != 0,
+        })
+    }
+
+    fn exec_flags(&mut self) -> Result<ExecFlags, RecordError> {
+        let byte = self.u8()?;
+        if byte & 0xFC != 0 {
+            return Err(RecordError::Malformed {
+                detail: "an exec flags byte sets a bit nobody defined",
+            });
+        }
+        Ok(ExecFlags {
+            full_fill: byte & 0x01 != 0,
+            self_match: byte & 0x02 != 0,
+        })
+    }
+
+    fn cancel_reason(&mut self) -> Result<CancelReason, RecordError> {
+        match self.u8()? {
+            0 => Ok(CancelReason::Unknown),
+            1 => Ok(CancelReason::UserCancel),
+            2 => Ok(CancelReason::VenueExpire),
+            3 => Ok(CancelReason::SelfTrade),
+            4 => Ok(CancelReason::Margin),
+            5 => Ok(CancelReason::RiskLimit),
+            6 => Ok(CancelReason::SiblingFilled),
+            7 => Ok(CancelReason::Other),
+            _ => Err(RecordError::Malformed {
+                detail: "a cancel reason is outside its range",
+            }),
+        }
+    }
+
     fn clear_scope(&mut self) -> Result<ClearScope<'a>, RecordError> {
         match self.u8()? {
             SCOPE_ENTIRE_SIDE => Ok(ClearScope::EntireSide(self.side()?)),
@@ -383,7 +521,12 @@ pub fn record_len(bytes: &[u8]) -> Option<usize> {
 /// `resolve` is how the reader's own admitted set enters: the record names a
 /// symbol and only the reader knows what it admitted it as. `Ok(None)` is a
 /// record for an instrument this reader holds no handle for, which is ordinary
-/// — a source may offer more than a runtime's selection policy admits.
+/// — an upstream source may offer more than a runtime's selection policy
+/// admits. A batch boundary names no instrument, so it is never `None`: its
+/// symbol is empty and is not resolved.
+///
+/// The kind is read before the symbol, so a kind this reader does not know is
+/// reported as `Kind` whatever follows it.
 ///
 /// # Errors
 ///
@@ -392,7 +535,7 @@ pub fn record_len(bytes: &[u8]) -> Option<usize> {
 pub fn decode<'a>(
     bytes: &'a [u8],
     mut resolve: impl FnMut(&str) -> Option<InstrumentRef>,
-) -> Result<Option<Event<'a>>, RecordError> {
+) -> Result<Option<Record<'a>>, RecordError> {
     if bytes.len() < HEADER {
         return Err(RecordError::Truncated);
     }
@@ -405,10 +548,57 @@ pub fn decode<'a>(
         return Err(RecordError::Version { found: version });
     }
     let kind = r.u8()?;
-    let symbol = r.str()?;
-    let Some(instrument) = resolve(symbol) else {
-        return Ok(None);
+    let record = match kind {
+        KIND_BATCH_BOUNDARY => {
+            // The empty symbol that keeps the envelope an older reader walks.
+            // Anything in it is a writer that thinks a boundary belongs to an
+            // instrument, which this encoding has no way to state.
+            if !r.str()?.is_empty() {
+                return Err(RecordError::Malformed {
+                    detail: "a batch boundary names a symbol",
+                });
+            }
+            Record::BatchBoundary {
+                batch_id: r.optional_u64()?,
+                batch_ts_ns: r.u64()?,
+            }
+        }
+        KIND_QUOTE
+        | KIND_QUOTE_UPDATE_ID
+        | KIND_TRADE
+        | KIND_TRADE_LIQUIDATION
+        | KIND_LEVEL
+        | KIND_CLEAR
+        | KIND_ORDER_ADD
+        | KIND_ORDER_CANCEL
+        | KIND_ORDER_EXECUTE => {
+            let symbol = r.str()?;
+            let Some(instrument) = resolve(symbol) else {
+                return Ok(None);
+            };
+            Record::Event(event(&mut r, kind, instrument)?)
+        }
+        found => return Err(RecordError::Kind { found }),
     };
+
+    // A body with bytes left over is a writer and a reader that disagree about
+    // this record's shape, which is exactly what the version exists to catch —
+    // so it is malformed rather than tolerated. Tolerating it would let a
+    // writer add a field silently and have half the fleet ignore it.
+    if r.at != body.len() {
+        return Err(RecordError::Malformed {
+            detail: "the body carries more bytes than this event's shape",
+        });
+    }
+    Ok(Some(record))
+}
+
+/// The body of a record that names an instrument, after its symbol.
+fn event<'a>(
+    r: &mut Reader<'a>,
+    kind: u8,
+    instrument: InstrumentRef,
+) -> Result<Event<'a>, RecordError> {
     let source_ts_ns = r.u64()?;
 
     let event = match kind {
@@ -455,19 +645,34 @@ pub fn decode<'a>(
             source_ts_ns,
             scope: r.clear_scope()?,
         },
+        KIND_ORDER_ADD => Event::OrderAdd {
+            instrument,
+            source_ts_ns,
+            order_id: r.u64()?,
+            side: r.side()?,
+            px: r.scalar()?,
+            qty: r.scalar()?,
+            flags: r.order_flags()?,
+        },
+        KIND_ORDER_CANCEL => Event::OrderCancel {
+            instrument,
+            source_ts_ns,
+            order_id: r.u64()?,
+            reason: r.cancel_reason()?,
+        },
+        KIND_ORDER_EXECUTE => Event::OrderExecute {
+            instrument,
+            source_ts_ns,
+            order_id: r.u64()?,
+            px: r.scalar()?,
+            qty: r.scalar()?,
+            aggressor: r.aggressor()?,
+            trade_id: r.optional_u64()?,
+            flags: r.exec_flags()?,
+        },
         found => return Err(RecordError::Kind { found }),
     };
-
-    // A body with bytes left over is a writer and a reader that disagree about
-    // this event's shape, which is exactly what the version exists to catch —
-    // so it is malformed rather than tolerated. Tolerating it would let a
-    // writer add a field silently and have half the fleet ignore it.
-    if r.at != body.len() {
-        return Err(RecordError::Malformed {
-            detail: "the body carries more bytes than this event's shape",
-        });
-    }
-    Ok(Some(event))
+    Ok(event)
 }
 
 /// Writes records, for the reference stream and for a source written in Rust.
@@ -629,8 +834,95 @@ impl RecordWriter {
                     }
                 }
             }
+            Event::OrderAdd {
+                source_ts_ns,
+                order_id,
+                side,
+                px,
+                qty,
+                flags,
+                ..
+            } => {
+                self.body.push(KIND_ORDER_ADD);
+                self.str(symbol);
+                self.body.extend_from_slice(&source_ts_ns.to_le_bytes());
+                self.body.extend_from_slice(&order_id.to_le_bytes());
+                self.side(*side);
+                self.scalar(px);
+                self.scalar(qty);
+                let mut byte = 0u8;
+                if flags.post_only {
+                    byte |= 0x01;
+                }
+                if flags.reduce_only {
+                    byte |= 0x02;
+                }
+                if flags.hidden {
+                    byte |= 0x04;
+                }
+                if flags.stop {
+                    byte |= 0x08;
+                }
+                if flags.twap_child {
+                    byte |= 0x10;
+                }
+                self.body.push(byte);
+            }
+            Event::OrderCancel {
+                source_ts_ns,
+                order_id,
+                reason,
+                ..
+            } => {
+                self.body.push(KIND_ORDER_CANCEL);
+                self.str(symbol);
+                self.body.extend_from_slice(&source_ts_ns.to_le_bytes());
+                self.body.extend_from_slice(&order_id.to_le_bytes());
+                self.body.push(match reason {
+                    CancelReason::Unknown => 0,
+                    CancelReason::UserCancel => 1,
+                    CancelReason::VenueExpire => 2,
+                    CancelReason::SelfTrade => 3,
+                    CancelReason::Margin => 4,
+                    CancelReason::RiskLimit => 5,
+                    CancelReason::SiblingFilled => 6,
+                    CancelReason::Other => 7,
+                });
+            }
+            Event::OrderExecute {
+                source_ts_ns,
+                order_id,
+                px,
+                qty,
+                aggressor,
+                trade_id,
+                flags,
+                ..
+            } => {
+                self.body.push(KIND_ORDER_EXECUTE);
+                self.str(symbol);
+                self.body.extend_from_slice(&source_ts_ns.to_le_bytes());
+                self.body.extend_from_slice(&order_id.to_le_bytes());
+                self.scalar(px);
+                self.scalar(qty);
+                self.body.push(match aggressor {
+                    Aggressor::Unknown => 0,
+                    Aggressor::Buy => 1,
+                    Aggressor::Sell => 2,
+                });
+                self.optional_u64(*trade_id);
+                let mut byte = 0u8;
+                if flags.full_fill {
+                    byte |= 0x01;
+                }
+                if flags.self_match {
+                    byte |= 0x02;
+                }
+                self.body.push(byte);
+            }
             // `Event` is `#[non_exhaustive]`, so a variant added upstream lands
-            // here rather than being written as something else. Refused rather
+            // here rather than being written as something else. No variant
+            // this release defines reaches it. Refused rather
             // than skipped, because a reference stream missing an event kind
             // reports the publisher dropping every one of them — and rather
             // than panicked, because a recorder that goes down over one event
@@ -645,10 +937,48 @@ impl RecordWriter {
             }
         }
 
-        let len = u32::try_from(self.body.len()).expect("one event is far below 4 GiB");
+        self.finish(out);
+        Ok(())
+    }
+
+    /// Encode a batch boundary, appending the whole record to `out`.
+    ///
+    /// The symbol is empty: a boundary closes everything emitted since the one
+    /// before, on every instrument. It is written at all so that a reader
+    /// that predates this kind skips the record rather than failing the
+    /// payload. What
+    /// [`EventSink::batch_boundary`](dz_adapter_core::EventSink::batch_boundary)
+    /// states, written down for a reader on the other side.
+    pub fn write_batch_boundary(
+        &mut self,
+        batch_id: Option<u64>,
+        batch_ts_ns: u64,
+        out: &mut Vec<u8>,
+    ) {
+        self.body.clear();
+        self.body.push(VERSION);
+        self.body.push(KIND_BATCH_BOUNDARY);
+        self.str("");
+        self.optional_u64(batch_id);
+        self.body.extend_from_slice(&batch_ts_ns.to_le_bytes());
+        self.finish(out);
+    }
+
+    /// Append the length and the buffered body to `out`.
+    fn finish(&self, out: &mut Vec<u8>) {
+        let len = u32::try_from(self.body.len()).expect("one record is far below 4 GiB");
         out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(&self.body);
-        Ok(())
+    }
+
+    fn optional_u64(&mut self, value: Option<u64>) {
+        match value {
+            None => self.body.push(ABSENT),
+            Some(value) => {
+                self.body.push(PRESENT);
+                self.body.extend_from_slice(&value.to_le_bytes());
+            }
+        }
     }
 
     fn str(&mut self, text: &str) {

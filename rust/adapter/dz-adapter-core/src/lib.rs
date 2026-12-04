@@ -138,15 +138,18 @@ pub use adapter::Adapter;
 pub use depth::DepthBound;
 pub use error::{AdapterError, ParseError};
 pub use event::{
-    Aggressor, ClearScope, Desync, Event, LiquidatedSide, Liquidation, LiquidationMethod, Presence,
-    Side, SideUpdate, TradeFlags,
+    Aggressor, CancelReason, ClearScope, Desync, Event, ExecFlags, LiquidatedSide, Liquidation,
+    LiquidationMethod, OrderFlags, Presence, Side, SideUpdate, TradeFlags,
 };
 pub use instrument::{
     AssetClass, InstrumentRef, InstrumentSpec, MarketModel, PriceBound, SettleType,
 };
 pub use payload::{ConnectionId, DisconnectReason, Payload};
 pub use scalar::Scalar;
-pub use sink::{EventSink, ListingSink, SnapshotSink, UpstreamSink, DEFAULT_SHARD};
+pub use sink::{
+    EventSink, ListingSink, OrderSnapshotSink, RestingOrder, SnapshotSink, UpstreamSink,
+    DEFAULT_SHARD,
+};
 pub use strike::{Strike, StrikeBound};
 pub use threaded::{
     Admission, Claim, ClaimTable, CounterGenerations, Decoded, DecodedSink, Decoder, Order,
