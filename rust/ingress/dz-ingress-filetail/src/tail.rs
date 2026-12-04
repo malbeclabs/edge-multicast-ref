@@ -674,12 +674,23 @@ impl FileTailInput {
     /// old file would join them: one more would be past the cap, and closing
     /// the oldest early could lose a line without the adapter being told. The
     /// next connect resumes at the cursor, with no file in grace.
+    ///
+    /// `Ended` too when the next file cannot be opened, whether it vanished
+    /// since the walk listed it or a permission refuses it. Passing over it
+    /// to the file after would lose its lines silently: once that file is
+    /// current, the walk lists only files newer than it. The next connect
+    /// resumes at the cursor and walks again.
     fn rotate(&mut self, now: u64) -> Result<bool, IngressError> {
-        while let Some(next) = self.pending.pop_front() {
-            // Gone since the walk listed it: the next rescan says what is
-            // there now.
-            let Ok((found, file)) = open_path(&next.path, next.key) else {
-                continue;
+        if let Some(next) = self.pending.pop_front() {
+            let (found, file) = match open_path(&next.path, next.key) {
+                Ok(opened) => opened,
+                Err(error) => {
+                    let detail = format!(
+                        "{}: {error}; the next connect resumes at the cursor",
+                        next.path.display()
+                    );
+                    return Err(self.end(detail));
+                }
             };
             let wall_ns = self.clock.wall_ns();
             let enters_grace = self

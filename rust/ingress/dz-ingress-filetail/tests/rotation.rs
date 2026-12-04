@@ -397,3 +397,38 @@ fn a_line_written_to_a_caught_up_file_is_delivered_without_the_clock_advancing()
     });
     assert_eq!(line, b"woken");
 }
+
+#[test]
+fn a_next_file_that_cannot_be_opened_ends_the_connection_and_is_not_passed_over() {
+    // Passing over it to the file after would lose every line in it: once
+    // the later file is current, the walk lists only files newer than that.
+    let series = Series::new();
+    if !common::permissions_bind(&series) {
+        return;
+    }
+    series.append("20261203/14", b"a\n");
+    series.append("20261203/15", b"b\n");
+    series.append("20261203/16", b"c\n");
+    let closed = common::Chmod::new(&series.file("20261203/15"), 0o000);
+    let clock = TestClock::new();
+    let mut harness = Harness::new();
+    let mut input = series.input(&clock, &from_start_of(&series, "20261203/14", ""));
+    connect(&mut harness, &mut input).expect("connects");
+    assert_eq!(next_line(&mut harness, &mut input), "a");
+    match common::recv(&mut harness, &mut input, None) {
+        Err(IngressError::Ended {
+            reason: DisconnectReason::RemoteClose,
+            detail,
+        }) => {
+            assert!(detail.contains("20261203/15"), "{detail}");
+            assert!(detail.contains("Permission denied"), "{detail}");
+        }
+        other => panic!("expected the connection to end, got {other:?}"),
+    }
+    shutdown(&mut harness, &mut input);
+
+    drop(closed);
+    connect(&mut harness, &mut input).expect("reconnects");
+    assert_eq!(next_line(&mut harness, &mut input), "b");
+    assert_eq!(next_line(&mut harness, &mut input), "c");
+}
