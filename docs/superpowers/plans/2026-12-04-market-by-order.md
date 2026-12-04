@@ -45,11 +45,11 @@ Eight pull requests on top of the design's own, each based on the one before it:
 
 ### 1. A feed states the size of each Type ID
 
-- [ ] `rust/codec/dz-edge-core/src/feed.rs`: the defaulted `const SIZES: &'static [(u8, usize)] = &[];`, documented as in Part 1, Decision 2.
-- [ ] `src/encode_error.rs`: `NotCarriedAtSize { feed, type_id, size, carried }`.
-- [ ] `src/datagram.rs`: in `push`, after the `carries` check (`:253-258`) and before `validate`, refuse a Type ID that `F::SIZES` lists at another `M::SIZE`.
-- [ ] `rust/publisher/dz-publisher-egress/src/error.rs:212`: `NotCarriedAtSize { .. }` maps to `EgressErrorReason::NotCarriedByFeed`.
-- [ ] `rust/codec/dz-edge-mbp/src/lib.rs`: `MarketByPrice::SIZES` for its fourteen Type IDs, from `market-by-price/spec.md:169-186`.
+- [x] `rust/codec/dz-edge-core/src/feed.rs`: the defaulted `const SIZES: &'static [(u8, usize)] = &[];`, documented as in Part 1, Decision 2.
+- [x] `src/encode_error.rs`: `NotCarriedAtSize { feed, type_id, size, carried }`.
+- [x] `src/datagram.rs`: in `push`, after the `carries` check (`:253-258`) and before `validate`, refuse a Type ID that `F::SIZES` lists at another `M::SIZE`.
+- [x] `rust/publisher/dz-publisher-egress/src/error.rs:212`: `NotCarriedAtSize { .. }` maps to `EgressErrorReason::NotCarriedByFeed`.
+- [x] `rust/codec/dz-edge-mbp/src/lib.rs`: `MarketByPrice::SIZES` for its fourteen Type IDs, from `market-by-price/spec.md:169-186`.
 
 **Test** (`rust/codec/dz-edge-core/tests/datagram.rs`, `a_type_id_the_feed_carries_at_another_size_is_refused`): a test feed carrying `0x7F` with `SIZES = [(0x7F, 8)]`, and two test messages at `0x7F`, of 8 and 12 bytes. The 8-byte one pushes. The 12-byte one returns `NotCarriedAtSize { type_id: 0x7F, size: 12, carried: 8, .. }` and leaves the builder empty.
 
@@ -64,10 +64,10 @@ Further tests:
 
 ### 2. The shared depth payloads move to core
 
-- [ ] `rust/codec/dz-edge-core/src/instrument_reset.rs` and `snapshot_end.rs`, moved from `rust/codec/dz-edge-mbp/src/instrument_reset.rs` and `snapshot.rs:139-183`, their docs no longer linking `LevelUpdate`. `batch_boundary.rs`, new: `BatchBoundary { batch_id: u32, batch_time_ns: u64 }`, `0x13`, 16, mktdata, at the offsets of `market-by-order/spec.md:468-472`.
-- [ ] `src/lib.rs` exports the three and the `RESET_*` constants. `src/constants.rs:35-37` and `src/port_role.rs:7-13` say what core now holds.
-- [ ] `rust/codec/dz-edge-mbp/src/lib.rs`: re-export as in Part 1, Decision 1, at the crate root, and keep `pub mod instrument_reset` re-exporting `InstrumentReset` and the `RESET_*` constants from core, and `snapshot::SnapshotEnd` likewise, so every path `main` exposes still resolves. `snapshot.rs` keeps `SnapshotBegin` and `SnapshotLevel`.
-- [ ] A compile test names `dz_edge_mbp::instrument_reset::InstrumentReset` and `dz_edge_mbp::snapshot::SnapshotEnd`. Mutation: drop a module re-export, and it fails to compile.
+- [x] `rust/codec/dz-edge-core/src/instrument_reset.rs` and `snapshot_end.rs`, moved from `rust/codec/dz-edge-mbp/src/instrument_reset.rs` and `snapshot.rs:139-183`, their docs no longer linking `LevelUpdate`. `batch_boundary.rs`, new: `BatchBoundary { batch_id: u32, batch_time_ns: u64 }`, `0x13`, 16, mktdata, at the offsets of `market-by-order/spec.md:468-472`.
+- [x] `src/lib.rs` exports the three and the `RESET_*` constants. `src/constants.rs:35-37` and `src/port_role.rs:7-13` say what core now holds.
+- [x] `rust/codec/dz-edge-mbp/src/lib.rs`: re-export as in Part 1, Decision 1, at the crate root, and keep `pub mod instrument_reset` re-exporting `InstrumentReset` and the `RESET_*` constants from core, and `snapshot::SnapshotEnd` likewise, so every path `main` exposes still resolves. `snapshot.rs` keeps `SnapshotBegin` and `SnapshotLevel`.
+- [x] A compile test names `dz_edge_mbp::instrument_reset::InstrumentReset` and `dz_edge_mbp::snapshot::SnapshotEnd`. Mutation: drop a module re-export, and it fails to compile.
 
 **Test** (`rust/codec/dz-edge-core/tests/depth_messages.rs`, `a_batch_boundary_puts_every_field_where_the_spec_says`): `BatchBoundary { batch_id: 0x0102_0304, batch_time_ns: 0x1112_1314_1516_1718 }` encoded into a `0xFF` buffer: 0 Type `0x13`, 1 Length 16, 4 to 7 `Batch ID`, 8 to 15 `Batch Time`.
 
@@ -83,9 +83,9 @@ Further tests:
 
 ### 3. The crate, its feed and its value sets
 
-- [ ] `rust/codec/dz-edge-mbo/Cargo.toml` (dependency `dz-edge-core`; dev-dependencies `dz-edge-tob`, `dz-edge-mbp`, `dz-edge-refdata`, `serde_json`), added to `rust/Cargo.toml` members after `dz-edge-mbp`.
-- [ ] `src/lib.rs`: `#![forbid(unsafe_code)]`, the crate doc, `MAGIC_MBO`, `MarketByOrder` with `CARRIES` and `SIZES` (Part 1, Decision 3), the private read helpers, and the re-exports of Decision 1.
-- [ ] `src/vocabulary.rs`: `Side`, `Aggressor`, `CancelReason` (with `or_unknown`), `OrderFlags`, `ExecFlags`, as Part 1, Decision 4 states them.
+- [x] `rust/codec/dz-edge-mbo/Cargo.toml` (dependency `dz-edge-core`; dev-dependencies `dz-edge-tob`, `dz-edge-mbp`, `dz-edge-refdata`, `serde_json`), added to `rust/Cargo.toml` members after `dz-edge-mbp`.
+- [x] `src/lib.rs`: `#![forbid(unsafe_code)]`, the crate doc, `MAGIC_MBO`, `MarketByOrder` with `CARRIES` and `SIZES` (Part 1, Decision 3), the private read helpers, and the re-exports of Decision 1.
+- [x] `src/vocabulary.rs`: `Side`, `Aggressor`, `CancelReason` (with `or_unknown`), `OrderFlags`, `ExecFlags`, as Part 1, Decision 4 states them.
 
 **Test** (`rust/codec/dz-edge-mbo/tests/wire_layout.rs`, `the_feeds_tables_are_the_specifications`): `MAGIC_MBO == 0x4444`, `NAME == "market-by-order"`, and `CARRIES` and `SIZES` equal lists transcribed by hand from `market-by-order/spec.md:155-172`. The keys of `SIZES` equal `CARRIES`.
 
@@ -101,8 +101,8 @@ Further tests, in `rust/codec/dz-edge-mbo/tests/vocabulary.rs`:
 
 ### 4. The five messages
 
-- [ ] `src/order_add.rs`, `order_cancel.rs`, `order_execute.rs`, `snapshot.rs` (`SnapshotBegin`, `SnapshotOrder`): fields, offsets and roles from Part 1, Decision 3; `encode_into` zeroing each reserved byte; `decode` refusing framing only; `defect` with Decision 5's rules; `validate` refusing what `defect` names; `OrderExecute::UNGROUPED`.
-- [ ] Doc comments state each field's absent value, or that it has none (Part 1, "Absent values on the wire").
+- [x] `src/order_add.rs`, `order_cancel.rs`, `order_execute.rs`, `snapshot.rs` (`SnapshotBegin`, `SnapshotOrder`): fields, offsets and roles from Part 1, Decision 3; `encode_into` zeroing each reserved byte; `decode` refusing framing only; `defect` with Decision 5's rules; `validate` refusing what `defect` names; `OrderExecute::UNGROUPED`.
+- [x] Doc comments state each field's absent value, or that it has none (Part 1, "Absent values on the wire").
 
 **Test** (`rust/codec/dz-edge-mbo/tests/wire_layout.rs`, `an_order_execute_puts_every_field_where_the_spec_says`): encode an `OrderExecute` with `aggressor = SELL`, `exec_flags = FULL_FILL | SELF_MATCH` and distinct values elsewhere into a `0xFF` buffer. Assert 0 Type `0x12`, 1 Length 56, 4 `Instrument ID`, 8 `Source ID`, 10 `Aggressor Side` = 2, 11 `Exec Flags` = 3, 12 `Per-Instrument Seq`, 16 `Order ID`, 24 `Trade ID`, 32 `Timestamp`, 40 `Exec Price`, 48 `Exec Quantity`.
 
@@ -121,7 +121,7 @@ Further tests:
 
 ### 5. Datagrams of this feed
 
-- [ ] `rust/codec/dz-edge-mbo/tests/datagram.rs`, after `rust/codec/dz-edge-mbp/tests/datagram.rs`.
+- [x] `rust/codec/dz-edge-mbo/tests/datagram.rs`, after `rust/codec/dz-edge-mbp/tests/datagram.rs`.
 
 **Test** (`a_market_by_price_snapshot_begin_is_refused_by_a_market_by_order_datagram`): a `DatagramBuilder<MarketByOrder>` on snapshot. `dz_edge_mbp::SnapshotBegin` returns `NotCarriedAtSize { feed: "market-by-order", type_id: 0x20, size: 40, carried: 36 }`. `dz_edge_mbo::SnapshotBegin` pushes.
 
@@ -138,8 +138,8 @@ Further tests:
 
 ### 6. Golden vectors in both languages
 
-- [ ] `rust/codec/dz-edge-mbo/tests/generate_golden.rs`, `#[ignore]`d: writes the seven #258 files of Part 1, Decision 7 field by field from the spec's tables with its own little-endian writer, `Flags` from the port role. It never calls `encode_into`.
-- [ ] Canonical values, distinct within each message; `Trade ID`, `Instrument ID` and `Source ID` shared with `trade-v3.bin`:
+- [x] `rust/codec/dz-edge-mbo/tests/generate_golden.rs`, `#[ignore]`d: writes the seven #258 files of Part 1, Decision 7 field by field from the spec's tables with its own little-endian writer, `Flags` from the port role. It never calls `encode_into`.
+- [x] Canonical values, distinct within each message; `Trade ID`, `Instrument ID` and `Source ID` shared with `trade-v3.bin`:
 
 | File | Values |
 |---|---|
@@ -151,10 +151,10 @@ Further tests:
 | `snapshot-begin-market-by-order-v3.bin` | `instrument_id` 1, `anchor_seq` 918273645, `total_orders` 2, `snapshot_id` 78, `last_instrument_seq` 4243, `timestamp_ns` 1700000000000000011 |
 | `snapshot-order-v3.bin` | `snapshot_id` 78, `order_id` 5000000003, `side` 0 (bid), `order_flags` 20 (hidden, TWAP child), `enter_timestamp_ns` 1700000000000000012, `price_raw` 9999500, `qty_raw` 12500 |
 
-- [ ] `testdata/golden/manifest.json`: seven entries with `feed`, `flags_on_wire` (1 for the two snapshot files), and `spec_revision` naming edge-feed-spec `79b2ed8`, market-by-order `3.4.0`.
-- [ ] `rust/codec/dz-edge-mbo/tests/golden.rs`, on the shape of `rust/codec/dz-edge-mbp/tests/golden.rs`: the encoder reproduces each file through `on_the_wire`; the decoder reads each back; each length is its size; the snapshot flag as the role requires; `manifest_states` both ways.
-- [ ] `go/marketbyorder-parser/golden_test.go`: seven `goldenVectors` entries and `TestGoldenOrderAdd`, `TestGoldenOrderCancel`, `TestGoldenOrderExecute`, `TestGoldenBatchBoundary`, `TestGoldenInstrumentReset`, `TestGoldenSnapshotBeginMarketByOrder`, `TestGoldenSnapshotOrder`. The header at `:13-41` gives the new count.
-- [ ] `go/marketbyprice-parser/golden_test.go`: entries and cases for `batch-boundary-v3.bin` and `instrument-reset-v3.bin`; the five files only market-by-order carries go in `goldenVectorsReadElsewhere` (`:574-576`), each naming its `go/marketbyorder-parser` test.
+- [x] `testdata/golden/manifest.json`: seven entries with `feed`, `flags_on_wire` (1 for the two snapshot files), and `spec_revision` naming edge-feed-spec `79b2ed8`, market-by-order `3.4.0`.
+- [x] `rust/codec/dz-edge-mbo/tests/golden.rs`, on the shape of `rust/codec/dz-edge-mbp/tests/golden.rs`: the encoder reproduces each file through `on_the_wire`; the decoder reads each back; each length is its size; the snapshot flag as the role requires; `manifest_states` both ways.
+- [x] `go/marketbyorder-parser/golden_test.go`: seven `goldenVectors` entries and `TestGoldenOrderAdd`, `TestGoldenOrderCancel`, `TestGoldenOrderExecute`, `TestGoldenBatchBoundary`, `TestGoldenInstrumentReset`, `TestGoldenSnapshotBeginMarketByOrder`, `TestGoldenSnapshotOrder`. The header at `:13-41` gives the new count.
+- [x] `go/marketbyprice-parser/golden_test.go`: entries and cases for `batch-boundary-v3.bin` and `instrument-reset-v3.bin`; the five files only market-by-order carries go in `goldenVectorsReadElsewhere` (`:574-576`), each naming its `go/marketbyorder-parser` test.
 
 **Test** (`go/marketbyorder-parser/golden_test.go`, `TestGoldenOrderExecute`): the header is `0x12`, 56, flags 0, and every field equals the manifest's.
 
@@ -170,8 +170,8 @@ Further tests:
 
 ### 7. Docs
 
-- [ ] `rust/codec/dz-edge-mbo/README.md`, new.
-- [ ] `rust/codec/README.md`, `rust/codec/dz-edge-mbp/README.md` and `src/lib.rs:10-14`, `rust/codec/dz-edge-core/src/constants.rs:35-37` and `src/port_role.rs:7-13`, `rust/publisher/README.md:103`, `README.md:41-46`, `RELEASING.md:60`, `testdata/golden/README.md`, and the two Go test headers, as Part 1's "Docs to update" lists, leaving `Liquidation` to #259.
+- [x] `rust/codec/dz-edge-mbo/README.md`, new.
+- [x] `rust/codec/README.md`, `rust/codec/dz-edge-mbp/README.md` and `src/lib.rs:10-14`, `rust/codec/dz-edge-core/src/constants.rs:35-37` and `src/port_role.rs:7-13`, `rust/publisher/README.md:103`, `README.md:41-46`, `RELEASING.md:60`, `testdata/golden/README.md`, and the two Go test headers, as Part 1's "Docs to update" lists, leaving `Liquidation` to #259.
 
 ## Pull request 2: `Liquidation`, end to end on top-of-book (#259)
 
