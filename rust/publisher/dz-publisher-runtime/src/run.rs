@@ -1491,6 +1491,8 @@ pub struct Tick {
     pub late: Duration,
     /// Whether the body polls the adapter's listings.
     pub listings: Listings,
+    /// Which clock the body's periodic snapshot rotation reads.
+    pub snapshots: Snapshots,
 }
 
 /// How a tick body polls the adapter's listings.
@@ -1510,6 +1512,29 @@ pub enum Listings {
     /// clock says.
     Now,
     /// Not at all: the adapter's `poll_listings` is not called on this tick.
+    Skip,
+}
+
+/// Which clock a tick body's periodic snapshot rotation reads.
+///
+/// The rotation calls [`Adapter::snapshot`], and when it falls decides which
+/// payloads a snapshot comes between. Live, that is the publisher's own clock.
+/// In a replay of a recording it is recorded time, for the reason
+/// [`Listings`] is: on the publisher's clock, where the snapshots fell would be
+/// a property of how fast the host ran the replay.
+///
+/// The recovery snapshots a reset obliged are not paced by a clock at all.
+/// They are taken on whichever tick follows the reset, whatever this says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Snapshots {
+    /// Due on [`Publisher::periodic_snapshot`]'s reading of the publisher's
+    /// own monotonic clock. The live rule, and the inline loop's live ticks'.
+    Clock,
+    /// Due on this reading instead, in nanoseconds: a replay's recorded time.
+    /// Every reading the rotation is handed must come from one timeline, as
+    /// it schedules each snapshot from the last.
+    At(u64),
+    /// Not at all: the rotation is neither read nor advanced on this tick.
     Skip,
 }
 
@@ -1677,7 +1702,16 @@ impl Ticker {
                 // A refusal is reported and the rotation has already stepped
                 // past the instrument, so a book that has not bootstrapped
                 // costs one slot of one lap rather than the rotation.
-                if let Some(Err(error)) = publisher.periodic_snapshot(&**held) {
+                //
+                // Live, on the publisher's own clock. A replay of a recording
+                // states recorded time, or skips the rotation on a tick the
+                // host timed: see `Snapshots`.
+                let periodic = match tick.snapshots {
+                    Snapshots::Clock => publisher.periodic_snapshot(&**held),
+                    Snapshots::At(now_ns) => publisher.periodic_snapshot_at(&**held, now_ns),
+                    Snapshots::Skip => None,
+                };
+                if let Some(Err(error)) = periodic {
                     report_snapshot_refusal("a periodic", &error, &publisher);
                 }
             }

@@ -1303,7 +1303,25 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         adapter: &dyn Adapter,
     ) -> Option<Result<Snapshot, SnapshotError>> {
         let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
-        let due = self.due_snapshot(now_mono)?;
+        self.periodic_snapshot_at(adapter, now_mono)
+    }
+
+    /// [`periodic_snapshot`](Self::periodic_snapshot), due on `now_ns` rather
+    /// than on this publisher's own clock.
+    ///
+    /// For a replay of a recording, which paces the rotation on recorded time
+    /// so that where each snapshot falls between the payloads is a property
+    /// of the recording and not of the host. The rotation schedules each
+    /// snapshot from the reading it was last handed, so a caller hands it
+    /// readings from one timeline only: this one or the publisher's clock,
+    /// never both. The snapshot itself is still anchored and stamped on this
+    /// publisher's clock, as every datagram it sends is.
+    pub fn periodic_snapshot_at(
+        &mut self,
+        adapter: &dyn Adapter,
+        now_ns: u64,
+    ) -> Option<Result<Snapshot, SnapshotError>> {
+        let due = self.due_snapshot(now_ns)?;
         Some(self.snapshot(adapter, due))
     }
 

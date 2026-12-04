@@ -397,7 +397,8 @@ and the tick take their turn from one cursor over these steps:
 | Payloads across connections in wake order | Merged by receive stamp; each connection keeps its own order, and a tie goes to the record written first |
 | `on_disconnected(c, reason)` and a reconnect | At the recorded `disconnected` and `connected` records |
 | `poll_upstream` every 5 s after a payload | Every 5 s of recorded time |
-| Runs until a guard or a signal | Ticks through one second after the last stamp, closing disconnects in document order, then wall ticks calling no adapter method until the failing exit below |
+| A periodic snapshot rotation on the publisher's clock | The same rotation on recorded time, from the first tick that carries it; none on a wall tick |
+| Runs until a guard or a signal | Ticks through one second after the last stamp, closing disconnects in document order, then wall ticks with no hook, no listings poll and no periodic snapshot until the failing exit below |
 
 A tick at exactly a payload's stamp comes before it, and `on_tick` is handed the
 tick's recorded time, so an adapter that closes units by time gives one output

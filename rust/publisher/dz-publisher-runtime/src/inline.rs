@@ -68,7 +68,9 @@ use dz_publisher_refdata::StateStore;
 use crate::clock::Clock;
 use crate::guard::{Exit, Inconsistency};
 use crate::publisher::Publisher;
-use crate::run::{poll_run, Listings, RunStep, SharedAdapter, SharedSink, Tick, Ticker, TICK};
+use crate::run::{
+    poll_run, Listings, RunStep, SharedAdapter, SharedSink, Snapshots, Tick, Ticker, TICK,
+};
 
 /// Where the inline loop's ticks come from.
 ///
@@ -146,6 +148,7 @@ impl<C: dz_ingress_core::Clock + ?Sized> TickSource for WallTicks<'_, C> {
             now_ns: Some(self.clock.wall_ns()),
             late: Duration::from_nanos(now_ns - self.due_ns),
             listings: Listings::Gate,
+            snapshots: Snapshots::Clock,
         })
     }
 

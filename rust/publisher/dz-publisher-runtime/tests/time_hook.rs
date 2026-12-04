@@ -19,7 +19,7 @@ use dz_adapter_core::{
 };
 use dz_edge_tob::Quote;
 use dz_publisher_refdata::MemoryStore;
-use dz_publisher_runtime::run::{Listings, Tick, Ticker};
+use dz_publisher_runtime::run::{Listings, Snapshots, Tick, Ticker};
 use dz_publisher_runtime::{Exit, ManualClock, Publisher};
 use harness::{feed, harness};
 
@@ -93,6 +93,7 @@ fn on_the_clock(publisher: &RefCell<Publisher<MemoryStore, ManualClock>>) -> Tic
         now_ns: Some(publisher.borrow().unix_ns()),
         late: Duration::ZERO,
         listings: Listings::Gate,
+        snapshots: Snapshots::Clock,
     }
 }
 
@@ -266,6 +267,7 @@ fn a_tick_with_no_time_calls_no_hook() {
                     now_ns: None,
                     late: Duration::ZERO,
                     listings: Listings::Gate,
+                    snapshots: Snapshots::Clock,
                 }
             )
             .is_none());
@@ -286,6 +288,7 @@ fn a_tick_with_no_time_calls_no_hook() {
                 now_ns: Some(now_ns),
                 late: Duration::ZERO,
                 listings: Listings::Gate,
+                snapshots: Snapshots::Clock,
             },
         )
         .is_none());

@@ -81,7 +81,7 @@ use tokio::time::{Instant, Sleep};
 
 use crate::inline::TickSource;
 use crate::publisher::LISTING_POLL;
-use crate::run::{Listings, Tick};
+use crate::run::{Listings, Snapshots, Tick};
 
 /// One recorded upstream payload.
 struct Recorded {
@@ -1067,11 +1067,12 @@ impl Future for YieldOnce {
 /// The ticks of a replay, for the inline loop.
 ///
 /// - **Before the settle deadline:** a tick every `TICK` of wall time that
-///   calls no adapter method: no hook, no listings poll. How many run is the
-///   host's, so an adapter call from one would make the adapter's sequence of
-///   calls the host's too. They run the publisher's own upkeep, so the
-///   definitions of what the startup poll admitted go out before any market
-///   data, which is what the window is for.
+///   calls no adapter method: no hook, no listings poll, no periodic
+///   snapshot. How many run is the host's, so an adapter call from one would
+///   make the adapter's sequence of calls the host's too. They run the
+///   publisher's own upkeep, so the definitions of what the startup poll
+///   admitted go out before any market data, which is what the window is
+///   for.
 /// - **From the deadline until every step is taken:** one tick per `Tick`
 ///   step, taken from the cursor, the hook handed that step's recorded time.
 ///   **The listings are polled on recorded time**, as a live run polls them
@@ -1081,8 +1082,13 @@ impl Future for YieldOnce {
 ///   first step, the object's smallest stamp. On the publisher's own clock,
 ///   how many polls fell inside the recording, and so which payloads found
 ///   their instrument admitted, would depend on how fast the host ran it.
+///   **The periodic snapshot rotation is paced on recorded time too**, so a
+///   snapshot falls between the same payloads on every host.
 /// - **After every step is taken:** a tick every `TICK` of wall time again,
-///   calling no adapter method, until the process exits.
+///   with no hook, no listings poll and no periodic snapshot, until the
+///   process exits. A recovery snapshot that the last steps obliged is
+///   taken on the first of them, as it is on whichever tick follows a reset;
+///   how many there are is the recording's, not the host's.
 pub struct RecordedTickSource {
     cursor: Arc<Mutex<Cursor>>,
     /// When the next wall tick is due, in the two wall phases.
@@ -1116,6 +1122,7 @@ impl TickSource for RecordedTickSource {
                         now_ns: Some(at_ns),
                         late: Duration::ZERO,
                         listings,
+                        snapshots: Snapshots::At(at_ns),
                     });
                 }
                 // A driver's step is next: the tick waits for it.
@@ -1128,12 +1135,13 @@ impl TickSource for RecordedTickSource {
         (now >= due).then(|| {
             self.last_was_wall = true;
             // Timed by the host, so how many of these run varies from one
-            // run to the next: they call no adapter method at all, and run
-            // the publisher's own upkeep only.
+            // run to the next: no hook, no listings poll, no periodic
+            // snapshot. They run the publisher's own upkeep only.
             Tick {
                 now_ns: None,
                 late: now - due,
                 listings: Listings::Skip,
+                snapshots: Snapshots::Skip,
             }
         })
     }
@@ -2119,7 +2127,7 @@ mod recording_tests {
 mod replay_tests {
     use super::{RecordedClock, Recording};
     use crate::guard::Exit;
-    use crate::harness::{feed, harness};
+    use crate::harness::{depth_feed_with_rotation, feed, harness, Harness};
     use crate::inline::publish_with;
     use crate::run::{SharedSink, Ticker};
     use crate::ManualClock;
@@ -2130,9 +2138,9 @@ mod replay_tests {
     use std::time::Duration;
 
     use dz_adapter_core::{
-        Adapter, AdapterError, AssetClass, ConnectionId, DisconnectReason, Event, EventSink,
-        InstrumentRef, InstrumentSpec, ListingSink, MarketModel, ParseError, Payload, PriceBound,
-        Scalar, SettleType, SideUpdate, UpstreamSink, TICK_INTERVAL,
+        Adapter, AdapterError, AssetClass, ConnectionId, DepthBound, DisconnectReason, Event,
+        EventSink, InstrumentRef, InstrumentSpec, ListingSink, MarketModel, ParseError, Payload,
+        PriceBound, Scalar, SettleType, SideUpdate, SnapshotSink, UpstreamSink, TICK_INTERVAL,
     };
     use dz_ingress_core::{BackoffPolicy, ConnectFailureReason, IngressObserver, Input, Policy};
     use dz_recorder_upstream::{
@@ -2290,6 +2298,19 @@ mod replay_tests {
         fn on_tick(&mut self, now_ns: u64, _out: &mut dyn EventSink) {
             line(&self.log, format!("on_tick {}", now_ns - T0));
         }
+
+        /// Logged and refused as a book not yet built, which the rotation
+        /// steps past: what a test reads is when the call came.
+        fn snapshot(
+            &self,
+            _instrument: InstrumentRef,
+            _out: &mut dyn SnapshotSink,
+        ) -> Result<DepthBound, AdapterError> {
+            line(&self.log, "snapshot".to_owned());
+            Err(AdapterError::NotReady {
+                detail: "no book in this test adapter",
+            })
+        }
     }
 
     struct NoMetrics;
@@ -2384,10 +2405,20 @@ mod replay_tests {
     /// recording does not.
     async fn replay_on_a_host(
         recording: Recording,
+        adapter: Logs,
+        per_payload: Duration,
+    ) -> Replayed {
+        replay_through(harness(feed()), recording, adapter, per_payload).await
+    }
+
+    /// [`replay_on_a_host`] through the publisher `h` builds, for a test
+    /// that needs a feed the top-of-book harness does not carry.
+    async fn replay_through(
+        h: Harness,
+        recording: Recording,
         mut adapter: Logs,
         per_payload: Duration,
     ) -> Replayed {
-        let h = harness(feed());
         let host = h.clock.clone();
         let refdata = h.refdata().clone();
         let publisher = RefCell::new(h.publisher);
@@ -2818,6 +2849,60 @@ mod replay_tests {
                 "quoted X-Y",
             ]
         );
+    }
+
+    /// **A replay's periodic snapshots fall on recorded time**, so they come
+    /// between the same payloads on every host, and none comes before the
+    /// first connect. The rotation is on a depth feed of one admitted
+    /// instrument, a snapshot due every 100 ms. On the publisher's clock,
+    /// which is the host's, the settle ticks would take one about every
+    /// 100 ms of the 1.5 s window, and the slow host's 300 ms per payload
+    /// would move the rest between different payloads.
+    #[tokio::test(start_paused = true)]
+    async fn a_replays_periodic_snapshots_fall_on_recorded_time() {
+        const MS: u64 = 1_000_000;
+        let records = || {
+            vec![
+                message("book", 0, b"X-Y"),
+                message("book", 150 * MS, b"X-Y"),
+                message("book", 300 * MS, b"X-Y"),
+                message("book", 450 * MS, b"X-Y"),
+            ]
+        };
+        let declared = [ConnectionId::new("book")];
+        let on_a_host = |per_payload| {
+            replay_through(
+                harness(depth_feed_with_rotation(Duration::from_millis(100))),
+                recording(&declared, records()),
+                Logs {
+                    catalogue: vec!["X-Y".to_owned()],
+                    ..Logs::default()
+                },
+                per_payload,
+            )
+        };
+        let quick = on_a_host(Duration::ZERO).await.log;
+        let slow = on_a_host(Duration::from_millis(300)).await.log;
+
+        let first_connect = quick
+            .iter()
+            .position(|l| l.starts_with("on_connected"))
+            .expect("a connect");
+        assert!(
+            !quick[..first_connect].iter().any(|l| l == "snapshot"),
+            "a periodic snapshot came before the first connect: {quick:?}"
+        );
+        // The first recorded tick, one tick after the first stamp, schedules
+        // the first snapshot 100 ms on, and the hook runs before it in that
+        // tick's body. The ticks run to a second after the last stamp.
+        let taken = quick.iter().filter(|l| *l == "snapshot").count();
+        assert_eq!(taken, 14, "{quick:?}");
+        let first = quick
+            .iter()
+            .position(|l| l == "snapshot")
+            .expect("a snapshot");
+        assert_eq!(quick[first - 1], "on_tick 110000000");
+        assert_eq!(quick, slow);
     }
 
     /// **The time hook sees recorded times**: at `t_payload + k * TICK`,
