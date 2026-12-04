@@ -3,10 +3,13 @@
 
 mod common;
 
+use std::io::Write;
+use std::sync::Arc;
 use std::time::Duration;
 
 use dz_adapter_core::DisconnectReason;
-use dz_ingress_core::{ConnectFailureReason, IngressError, Input, UpstreamMessage};
+use dz_ingress_core::{Clock, ConnectFailureReason, IngressError, Input, UpstreamMessage};
+use dz_ingress_filetail::{FileTailConfig, FileTailInput};
 
 use common::{
     connect, next_line, recv, recv_stamped, shutdown, truncate, Got, Harness, Series, TestClock,
@@ -295,4 +298,36 @@ fn lines_of_one_read_share_its_stamp_and_a_line_another_read_completes_carries_t
         third_stamp > first_stamp,
         "the line `thr` began in the first read carries the read that finished it"
     );
+}
+
+#[test]
+fn a_fixed_file_with_no_field_connects_and_delivers_its_lines() {
+    // A `path` with no field is one file whose directory is the root. Taking
+    // the file name into the root would list the file as a directory, and
+    // the series would never connect.
+    let series = Series::new();
+    let path = series.dir.path().join("current.log");
+    std::fs::write(&path, b"one\n").expect("written");
+    let config: FileTailConfig = toml::from_str(&format!(
+        "path = \"{}\"\nstart = \"beginning\"",
+        path.display()
+    ))
+    .expect("the table parses");
+    let clock = TestClock::new();
+    let mut harness = Harness::new();
+    let mut input = FileTailInput::new(
+        common::CONNECTION,
+        &config,
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    )
+    .expect("the table is valid");
+    connect(&mut harness, &mut input).expect("connects");
+    assert_eq!(next_line(&mut harness, &mut input), "one");
+
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .and_then(|mut file| file.write_all(b"two\n"))
+        .expect("appended");
+    assert_eq!(next_line(&mut harness, &mut input), "two");
 }
