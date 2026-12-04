@@ -859,7 +859,7 @@ pub(crate) fn replay_plan(
     if path.is_dir() {
         let connection = primary_connection(config, venue);
         let replaying = crate::ReplayInput::open(connection, path)
-            .map_err(|source| StartupError::Replay { source })?;
+            .map_err(|cause| StartupError::Replay { source: cause })?;
         return Ok(Some(ReplayPlan::Directory(replaying)));
     }
     let declared: Vec<ConnectionId> = if config.sources.is_empty() {
@@ -3243,7 +3243,7 @@ mod tests {
 
     /// The document [`document`] states, with three `[[source]]` blocks in the
     /// order `book`, `trades`, `catalogue`, and `[adapter.replay]` on `path`.
-    fn three_sources_replaying(state_dir: &std::path::Path, path: &std::path::Path) -> Config {
+    fn three_connections_replaying(state_dir: &std::path::Path, path: &std::path::Path) -> Config {
         let text = document(state_dir).replace("[ingress]\nkind = \"uds\"\n", "[ingress]\n")
             + &format!(
                 "\n[adapter.replay]\nenabled = true\npath = \"{}\"\n\n\
@@ -3359,7 +3359,7 @@ mod tests {
     fn a_recording_is_replayed_under_the_documents_names() {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let path = object(dir.path(), &["catalogue", "book", "trades"]);
-        let config = three_sources_replaying(&state_dir_that_cannot_be_created("plan"), &path);
+        let config = three_connections_replaying(&state_dir_that_cannot_be_created("plan"), &path);
         let Some(ReplayPlan::Recording(recording)) =
             replay_plan(&config, &three_transports()).expect("the object replays")
         else {
@@ -3395,7 +3395,8 @@ mod tests {
     fn a_replay_directory_is_one_input_named_after_the_primary() {
         let dir = tempfile::tempdir().expect("a temporary directory");
         std::fs::write(dir.path().join("1.json"), b"{}").expect("a payload");
-        let config = three_sources_replaying(&state_dir_that_cannot_be_created("dir"), dir.path());
+        let config =
+            three_connections_replaying(&state_dir_that_cannot_be_created("dir"), dir.path());
         match replay_plan(&config, &three_transports()).expect("the directory replays") {
             Some(ReplayPlan::Directory(input)) => assert_eq!(input.connection().as_str(), "book"),
             _ => panic!("a directory is the directory replay"),
@@ -3408,7 +3409,7 @@ mod tests {
     fn a_recorded_name_the_document_does_not_declare_is_refused() {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let path = object(dir.path(), &["catalogue", "book", "fills"]);
-        let config = three_sources_replaying(&state_dir_that_cannot_be_created("names"), &path);
+        let config = three_connections_replaying(&state_dir_that_cannot_be_created("names"), &path);
         let error = match replay_plan(&config, &three_transports()) {
             Err(error) => error,
             Ok(_) => panic!("an undeclared name was accepted"),
@@ -3432,7 +3433,7 @@ mod tests {
     fn a_threaded_venue_under_a_recording_takes_the_inline_branch() {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let path = object(dir.path(), &["catalogue", "book", "trades"]);
-        let config = three_sources_replaying(&state_dir_that_cannot_be_created("model"), &path);
+        let config = three_connections_replaying(&state_dir_that_cannot_be_created("model"), &path);
         let plan = replay_plan(&config, &three_transports()).expect("the object replays");
         assert!(matches!(plan, Some(ReplayPlan::Recording(_))));
         assert!(!runs_threaded(true, plan.as_ref()));
@@ -3441,7 +3442,7 @@ mod tests {
 
         std::fs::write(dir.path().join("1.json"), b"{}").expect("a payload");
         let config =
-            three_sources_replaying(&state_dir_that_cannot_be_created("model"), dir.path());
+            three_connections_replaying(&state_dir_that_cannot_be_created("model"), dir.path());
         let plan = replay_plan(&config, &three_transports()).expect("the directory replays");
         assert!(runs_threaded(true, plan.as_ref()));
     }
