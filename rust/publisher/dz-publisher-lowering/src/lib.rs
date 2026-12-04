@@ -23,8 +23,14 @@
 //!   nothing else can be. See [`DepthLowering::lower_level`], and the shipped
 //!   defect it is aimed at.
 //! - **`Per-Instrument Seq`.** The runtime's counter, stamped here and nowhere
-//!   else, which is also the join key an offline re-lowering diffs on. See
-//!   [`PerInstrumentSeq`].
+//!   else, which is also the join key an offline re-lowering diffs on. Each
+//!   depth feed's lowering owns its own series: market by price stamps
+//!   `LevelUpdate` and `BookClear`, market by order stamps `OrderAdd`,
+//!   `OrderCancel` and `OrderExecute`, and nothing else takes a number. See
+//!   [`PerInstrumentSeq`] and [`OrderLowering`].
+//! - **Order flags, cancel reasons and execution flags**, from the boundary's
+//!   booleans and enums, each through an exhaustive mapping to the codec's
+//!   constants, so a reserved bit has no input that reaches it.
 //! - **Trade qualifiers and the aggressor byte**, from the boundary's booleans
 //!   and its three-case enum, so a bit nobody defined has no way to be set.
 //! - **The `Source ID`**, the instrument's shard's, checked once against the
@@ -43,9 +49,9 @@
 //!
 //! # Scope
 //!
-//! Top-of-book (`0x03`, `0x04`, `0x08`) and market by price (`0x40`, `0x41`,
-//! and the three snapshot messages) are here. Market-by-order follows its
-//! codec crate.
+//! Top-of-book (`0x03`, `0x04`, `0x08`), market by price (`0x40`, `0x41`, and
+//! the three snapshot messages) and market by order (`0x10`, `0x11`, `0x12`)
+//! are here.
 
 #![forbid(unsafe_code)]
 
@@ -55,6 +61,7 @@ pub mod error;
 mod flags;
 pub mod instrument;
 pub mod liquidation;
+pub mod order;
 mod reset;
 pub mod scale;
 pub mod seq;
@@ -67,6 +74,7 @@ pub use contract::ContractSize;
 pub use depth::DepthLowering;
 pub use error::LoweringError;
 pub use instrument::{Instrument, InstrumentTable};
+pub use order::OrderLowering;
 pub use scale::{price_at, price_for, qty_at, qty_for};
 pub use seq::PerInstrumentSeq;
 pub use snapshot::{Snapshot, SnapshotFramer};
