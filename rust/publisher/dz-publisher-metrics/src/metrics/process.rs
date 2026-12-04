@@ -83,8 +83,9 @@ impl ProcessMetrics {
              started, observed once per tick. A proposed addition to the normative set, not yet \
              in the governing playbook: the tick sends heartbeats, manifests, definitions and \
              snapshots, and an input that stays ready can delay it. Under the inline model it \
-             stays within about a millisecond; a tail beyond that is an input or a tick body \
-             holding the loop.",
+             stays within about a millisecond; a tail beyond that is an input holding the loop. \
+             It measures the start only: the next tick is due one tick after the last body \
+             ends, so a slow body lengthens the period and is not counted here.",
             labels,
             TICK_LATENESS_BUCKETS,
         ))

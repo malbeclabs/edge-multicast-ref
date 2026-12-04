@@ -48,7 +48,7 @@ Every field names a set whose series are created at 0 up front, so an `== 0` ale
 
 Thirty-six names across `ingress_*`, `book_*`, `refdata_*`, `egress_*`, latency histograms and process metrics; the source is the authority. Declared normative in the Feed Publisher Playbook, Phase 6.5.
 
-Five further families, two label values, one label and one form of `source_id` are **proposals the playbook does not yet carry**. Each exists because work in this workspace produced a number with nowhere to go and refused to invent a series for it. They say so in their own `HELP` text and are listed separately from the normative set in `tests/normative_names.rs`:
+Eleven further families, two label values, one label and one form of `source_id` are **proposals the playbook does not yet carry**. Each exists because work in this workspace produced a number with nowhere to go and refused to invent a series for it. They say so in their own `HELP` text and are listed separately from the normative set in `tests/normative_names.rs`:
 
 | Proposal | Counts what no existing family could |
 | --- | --- |
@@ -57,6 +57,10 @@ Five further families, two label values, one label and one form of `source_id` a
 | `dz_publisher_ingress_adapter_errors_total{reason}` | An adapter method that failed when the driver called it. Neither a parse error nor a reconnect. |
 | `dz_publisher_channel_last_published_timestamp_seconds{feed, channel_id}` | One channel's own silence. `dz_publisher_idle_guard_last_update_timestamp_seconds` is process-wide, so a busy feed holds it at *now* while a sibling is dead; the heartbeat gauge is per channel and paced by this publisher, so it is exactly what stays fresh on a dead one. |
 | `feed` on `dz_publisher_egress_sequence_current`, `dz_publisher_egress_heartbeat_last_sent_timestamp_seconds` and `dz_publisher_channel_last_published_timestamp_seconds` | Which of a shard's two feeds a series is, when both share a `Channel ID`. Without it the two channel instances write one series. A publisher whose feeds have distinct IDs gains no series from it. |
+| `dz_publisher_ingress_queue_depth`, `dz_publisher_ingress_batch_size` and `dz_publisher_ingress_queue_wait_seconds` | The queue between the connections and the publisher loop under the threaded model: how full it is, how many events each drain took, and how long an event waited in it. `recv_to_send` includes the queue and cannot say how much of it the queue is. A publisher that maps every payload inline has no queue and leaves all three at 0 or empty. |
+| `dz_publisher_egress_messages_per_datagram{port_role}` | How full each datagram that left the host was. Messages over datagrams gives only the mean, and only a distribution separates a feed that fills its datagrams from one that sends most of them nearly empty. |
+| `dz_publisher_ingress_late_identities_total` | A point event dropped because its identity, such as a trade ID, fell below its instrument's dedupe window. Above zero, one connection lags another by more than the window on a busy instrument. |
+| `dz_publisher_ingress_claims_lost_to_newer_generation_total` | A claim a decoder lost to a key from a newer counter generation. A few around an upstream counter restart are expected; a steady rate is a decoder stuck a generation behind. |
 | `dz_publisher_tick_lateness_seconds` | How late the tick body started: from the moment it was due to the moment it ran, once per tick. The tick sends heartbeats, manifests, definitions and snapshots, and an input that stays ready can delay all four together. No existing series measures the loop itself. |
 | `not_carried_by_feed`, `malformed_message` on `dz_publisher_egress_errors_total` | The two codec refusals that had no reason. Values rather than families, because both are per-message send failures on the same `port_role` as the other five. |
 | `source_id` per series on the six per-channel families, and on no other, in a process with several `Source ID`s | Which matching engine a channel's series is, when one process publishes several and two of them share a `Channel ID`. The playbook states `source_id` constant on every series; a constant cannot name two engines, and the process-wide families sum both. A one-ID process renders as before. |
@@ -107,6 +111,8 @@ That guard is also the whole of this rule's coverage, and it buys the silence at
 histogram_quantile(0.99, rate(dz_publisher_tick_lateness_seconds_bucket[5m])) > 0.005
 ```
 
-It reads *more than one tick in a hundred started over five milliseconds late*. A firing is an input or a tick body holding the loop, and heartbeats, manifests and snapshots are late by that much. Under the threaded model the bound is one batch of `on_decoded` calls rather than a millisecond, so set the threshold from what that batch costs.
+It reads *more than one tick in a hundred started over five milliseconds late*. A firing is an input holding the loop, and heartbeats, manifests and snapshots are late by that much.
+
+**It measures when a body starts, not how long one runs.** Both input models schedule the next tick one `TICK` after the last body ends, so a body that takes 100 ms stretches the period to 110 ms and records no lateness at all. A slow tick body, such as one serving a large snapshot, does not show here and needs its own measure. Under the threaded model the bound is one batch of `on_decoded` calls rather than a millisecond, so set the threshold from what that batch costs.
 
 Use `LATENCY_BUCKETS` and `REFDATA_LOAD_DURATION_BUCKETS` rather than local buckets, or two venues' percentiles will not compare.
