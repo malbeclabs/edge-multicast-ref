@@ -6,6 +6,7 @@ mod common;
 use common::{
     pack, payloads, refdata_datagrams, DatagramLog, Framing, LineAdapter, Listed, Msg, SOURCE_ID,
 };
+use dz_adapter_core::DEFAULT_SHARD;
 use dz_edge_core::PortRole;
 use dz_edge_mbp::{LevelUpdate, MarketByPrice, MAGIC_MBP};
 use dz_edge_tob::{TopOfBook, Trade, MAGIC_TOB};
@@ -70,8 +71,14 @@ fn a_key_absent_from_the_wire_is_one_finding_and_never_a_pairing_with_its_neighb
         "l AAA 1000000003 bid 99.70 12 new",
     ]);
 
-    let report = compare_archives(&mut adapter, &mut upstream, &mut archive, MAGIC_MBP)
-        .expect("both archives are complete");
+    let report = compare_archives(
+        &mut adapter,
+        &mut upstream,
+        &mut archive,
+        MAGIC_MBP,
+        &[DEFAULT_SHARD],
+    )
+    .expect("both archives are complete");
 
     assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
     assert_eq!(
@@ -109,8 +116,14 @@ fn a_key_the_wire_carries_twice_pairs_one_copy_and_declares_the_ambiguity() {
         "l AAA 1000000002 bid 99.60 12 new",
     ]);
 
-    let report = compare_archives(&mut adapter, &mut upstream, &mut archive, MAGIC_MBP)
-        .expect("both archives are complete");
+    let report = compare_archives(
+        &mut adapter,
+        &mut upstream,
+        &mut archive,
+        MAGIC_MBP,
+        &[DEFAULT_SHARD],
+    )
+    .expect("both archives are complete");
 
     assert_eq!(report.summary.identical, 2);
     assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
@@ -158,8 +171,14 @@ fn a_key_both_sides_carry_twice_is_paired_in_order_and_stays_clean() {
         "t AAA 1000000005 100.25 2 buy 0",
     ]);
 
-    let report = compare_archives(&mut adapter, &mut upstream, &mut archive, MAGIC_TOB)
-        .expect("both archives are complete");
+    let report = compare_archives(
+        &mut adapter,
+        &mut upstream,
+        &mut archive,
+        MAGIC_TOB,
+        &[DEFAULT_SHARD],
+    )
+    .expect("both archives are complete");
 
     assert!(report.is_clean(), "{:?}", report.findings);
     assert_eq!(report.summary.identical, 2);
@@ -185,8 +204,14 @@ fn a_key_neither_side_carries_is_not_in_the_report_at_all() {
     let mut adapter = LineAdapter::over(&[AAA]);
     let mut upstream = payloads(&["l AAA 1000000001 bid 99.50 12 new"]);
 
-    let report = compare_archives(&mut adapter, &mut upstream, &mut archive, MAGIC_MBP)
-        .expect("both archives are complete");
+    let report = compare_archives(
+        &mut adapter,
+        &mut upstream,
+        &mut archive,
+        MAGIC_MBP,
+        &[DEFAULT_SHARD],
+    )
+    .expect("both archives are complete");
 
     assert!(report.is_clean());
     assert_eq!(report.summary.keys, 1);
@@ -235,8 +260,14 @@ fn a_quote_and_a_trade_the_venue_stamped_at_one_instant_do_not_join_to_each_othe
         "t AAA 1000000005 100.25 2 buy 7788",
     ]);
 
-    let report = compare_archives(&mut adapter, &mut upstream, &mut archive, MAGIC_TOB)
-        .expect("both archives are complete");
+    let report = compare_archives(
+        &mut adapter,
+        &mut upstream,
+        &mut archive,
+        MAGIC_TOB,
+        &[DEFAULT_SHARD],
+    )
+    .expect("both archives are complete");
 
     assert!(report.is_clean(), "{:?}", report.findings);
     assert_eq!(report.summary.keys, 2);
@@ -283,8 +314,14 @@ fn the_two_windows_can_be_read_from_separate_archives_and_their_overlap_reported
         "l AAA 1000000002 bid 99.60 12 new",
         "l AAA 1000000003 bid 99.70 12 new",
     ]);
-    let re_lowered = relower(&mut adapter, &mut upstream, capture.refdata(), source_id)
-        .expect("the payload archive is complete");
+    let re_lowered = relower(
+        &mut adapter,
+        &mut upstream,
+        capture.refdata(),
+        source_id,
+        &[DEFAULT_SHARD],
+    )
+    .expect("the payload archive is complete");
 
     let (on_wire, produced, shared) = key_overlap(&capture, &re_lowered);
     assert_eq!((on_wire, produced, shared), (2, 3, 2));

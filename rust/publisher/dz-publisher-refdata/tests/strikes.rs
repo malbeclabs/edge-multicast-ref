@@ -49,7 +49,6 @@ fn spec(symbol: &str) -> InstrumentSpec<'_> {
 fn registry(shards: Vec<ShardConfig>, cap: usize) -> (TestRegistry, ManualClock) {
     let clock = ManualClock::new();
     let config = RegistryConfig {
-        source_id: SourceId::new(7).expect("7 is an assigned production id"),
         shards,
         selection: SelectionPolicy::from_seed(cap).expect("a seed"),
         schedule: CycleSchedule::new(CYCLE, MTU, 1),
@@ -64,7 +63,13 @@ fn registry(shards: Vec<ShardConfig>, cap: usize) -> (TestRegistry, ManualClock)
 }
 
 fn one_shard(cap: usize) -> (TestRegistry, ManualClock) {
-    registry(vec![ShardConfig::default_shard(3)], cap)
+    registry(
+        vec![ShardConfig::default_shard(
+            3,
+            SourceId::new(7).expect("7 is an assigned production id"),
+        )],
+        cap,
+    )
 }
 
 fn at_or_above(value: &str) -> Strike<'_> {
@@ -379,10 +384,12 @@ fn a_changed_strike_is_owed_on_its_own_shard_only() {
         ShardConfig {
             name: ALPHA.to_string(),
             channel_id: 3,
+            source_id: SourceId::new(7).expect("7 is an assigned production id"),
         },
         ShardConfig {
             name: BETA.to_string(),
             channel_id: 4,
+            source_id: SourceId::new(7).expect("7 is an assigned production id"),
         },
     ];
     let (mut registry, clock) = registry(shards, 4);

@@ -5,8 +5,15 @@
 //! grades `source_id == 0` a **must** and refuses it unconditionally, so a
 //! publisher that reached the wire with one would fail conformance on every
 //! quote and every trade it ever sent.
+//!
+//! And whose `Source ID` a message carries: its instrument's, which is its
+//! shard's, so one process can publish two matching engines through one
+//! lowering.
 
-use dz_publisher_lowering::SourceId;
+use dz_adapter_core::{
+    Aggressor, ClearScope, InstrumentRef, Presence, Scalar, Side, SideUpdate, TradeFlags,
+};
+use dz_publisher_lowering::{DepthLowering, Instrument, InstrumentTable, Lowering, SourceId};
 
 #[test]
 fn zero_is_refused_because_the_wire_forbids_it() {
@@ -59,4 +66,99 @@ fn the_boundaries_are_where_the_table_puts_them() {
     assert_eq!(SourceId::new(1024), None);
     assert_eq!(SourceId::new(32_767), None);
     assert!(SourceId::new(32_768).is_some());
+}
+
+fn private(value: u16) -> SourceId {
+    SourceId::new(value).expect("in the private range")
+}
+
+#[test]
+fn each_message_carries_its_own_instruments_source_id() {
+    // Two instruments on two matching engines, in one table, as one process
+    // whose shards publish two engines holds them. The first admitted is the
+    // one a lowering that stamped a process-wide value would copy.
+    let mut instruments = InstrumentTable::new();
+    let engines = [(41, private(32_768)), (42, private(32_769))];
+    let handles: Vec<InstrumentRef> = engines
+        .iter()
+        .map(|&(instrument_id, source_id)| {
+            instruments.admit(Instrument {
+                instrument_id,
+                source_id,
+                price_exponent: -4,
+                qty_exponent: -2,
+                quoted_per_contract: None,
+            })
+        })
+        .collect();
+
+    let tob = Lowering::new();
+    let mut depth = DepthLowering::new();
+    let present = || SideUpdate::Present {
+        px: Scalar::text("0.41"),
+        qty: Scalar::text("5"),
+        source_count: None,
+    };
+
+    for (&(instrument_id, source_id), &handle) in engines.iter().zip(&handles) {
+        let expected = source_id.get();
+        let quote = tob
+            .lower_quote(&instruments, handle, 1, present(), present(), None)
+            .expect("lowers");
+        let tob_trade = tob
+            .lower_trade(
+                &instruments,
+                handle,
+                2,
+                Scalar::text("0.41"),
+                Scalar::text("2"),
+                Aggressor::Buy,
+                Some(9),
+                None,
+                TradeFlags::NONE,
+            )
+            .expect("lowers");
+        let depth_trade = depth
+            .lower_trade(
+                &instruments,
+                handle,
+                2,
+                Scalar::text("0.41"),
+                Scalar::text("2"),
+                Aggressor::Buy,
+                Some(9),
+                None,
+                TradeFlags::NONE,
+            )
+            .expect("lowers");
+        let level = depth
+            .lower_level(
+                &instruments,
+                handle,
+                3,
+                Side::Bid,
+                Scalar::text("0.41"),
+                Scalar::text("5"),
+                None,
+                Presence::New,
+            )
+            .expect("lowers");
+        let clear = depth
+            .lower_clear(&instruments, handle, 4, ClearScope::BothSides)
+            .expect("lowers");
+
+        assert_eq!(quote.instrument_id, instrument_id);
+        assert_eq!(quote.source_id, expected, "quote on {instrument_id}");
+        assert_eq!(tob_trade.source_id, expected, "trade on {instrument_id}");
+        assert_eq!(
+            depth_trade.source_id, expected,
+            "depth trade on {instrument_id}"
+        );
+        assert_eq!(level.source_id, expected, "level on {instrument_id}");
+        assert_eq!(clear.source_id, expected, "clear on {instrument_id}");
+        assert_eq!(
+            tob_trade, depth_trade,
+            "one execution is one set of bytes on both feeds, engine included"
+        );
+    }
 }

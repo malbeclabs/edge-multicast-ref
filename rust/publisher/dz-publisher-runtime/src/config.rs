@@ -45,6 +45,7 @@ use dz_edge_tob::TopOfBook;
 use dz_ingress_core::{IngressConfig, Kind, Policy};
 use dz_publisher_egress::{EgressPolicy, Ipv4Prefix};
 use dz_publisher_lowering::SourceId;
+use dz_publisher_metrics::ChannelLabels;
 use dz_publisher_refdata::{IdAllocation, Identity, SelectionPolicy, VenueKeys};
 use dz_venue_composition::AdapterSection;
 use serde::Deserialize;
@@ -336,9 +337,10 @@ pub struct FeedSection {
     #[serde(default)]
     pub shard: Option<String>,
 
-    /// This publisher's registered identity. Checked against the source
-    /// registry's reserved ranges at startup rather than per message; see
-    /// [`SourceId`].
+    /// The registered identity of the matching engine this block's shard
+    /// publishes. Every block of one shard states the same one, and two shards
+    /// may state different ones. Checked against the Source ID Registry's
+    /// reserved ranges at startup rather than per message; see [`SourceId`].
     pub source_id: u16,
 
     /// **One group.** The supplement specifies one multicast group with two
@@ -1055,6 +1057,21 @@ impl Document {
                     shard: feed.shard.as_str().to_owned(),
                 });
             }
+            // A shard publishes one matching engine, so every block of it
+            // states one `Source ID`. Checked before the `Channel ID` claim, so
+            // a block with a wrong `source_id` is told about that and not
+            // about a channel conflict the wrong value caused.
+            if let Some(first) = feeds.iter().find(|earlier| earlier.shard == feed.shard) {
+                if first.source_id != feed.source_id {
+                    return Err(StartupError::ShardSourceIdsDisagree {
+                        shard: feed.shard.as_str().to_owned(),
+                        first_spec: first.spec.as_str().to_owned(),
+                        second_spec: feed.spec.as_str().to_owned(),
+                        one: first.source_id.get(),
+                        another: feed.source_id.get(),
+                    });
+                }
+            }
             // Against every earlier block on this ID, not the first: the rule
             // is pairwise, and with a third specification a block could pass
             // the first comparison and fail the second.
@@ -1066,19 +1083,6 @@ impl Document {
             return Err(StartupError::NoEnabledFeed);
         }
         check_shards_carry_the_same_specifications(&feeds)?;
-        // One `Source ID` per process, because that is what a `Source ID` is:
-        // the lowering takes it once and every message a process sends carries
-        // it, so there is no per-message decision and no per-feed one either.
-        // Two feeds naming different ids is a configuration that cannot be
-        // obeyed, and picking one of them would put an identity on one feed's
-        // wire that its own block did not ask for.
-        let first = feeds[0].source_id;
-        if let Some(other) = feeds.iter().find(|feed| feed.source_id != first) {
-            return Err(StartupError::SeveralSourceIds {
-                one: first.get(),
-                another: other.source_id.get(),
-            });
-        }
 
         if let Some(horizon) = self.refdata.forget_delisted_after {
             if horizon.as_secs() == 0 {
@@ -1189,23 +1193,29 @@ impl Config {
         Document::parse(&text)?.resolve()
     }
 
-    /// Every `(feed, Channel ID)` this publisher sends on, one per enabled
-    /// block in the document's order, so the sequence, heartbeat,
-    /// last-published and manifest gauges exist from startup rather than
-    /// appearing once something has already gone wrong.
+    /// Every channel this publisher sends on, one per enabled block in the
+    /// document's order, so the sequence, heartbeat, last-published and
+    /// manifest gauges exist from startup rather than appearing once something
+    /// has already gone wrong.
     ///
     /// The feed is the specification's token, the codec's `Feed::NAME`, and it
     /// is what tells a shard's two feeds apart when they share a `Channel ID`.
-    /// Not deduplicated: each pair is a channel this process sends on.
+    /// The `Source ID` is the block's shard's, and it is what tells two engines
+    /// apart when they share one. Not deduplicated: each entry is a channel
+    /// this process sends on.
     ///
     /// The one list of them. The composed send paths are grouped by shard, and
     /// a second list read off them would be in a different order; nothing
     /// needs one.
     #[must_use]
-    pub fn channels(&self) -> Vec<(&'static str, u8)> {
+    pub fn channels(&self) -> Vec<ChannelLabels<'static>> {
         self.feeds
             .iter()
-            .map(|feed| (feed.spec.as_str(), feed.channel_id))
+            .map(|feed| ChannelLabels {
+                source_id: feed.source_id.get(),
+                feed: feed.spec.as_str(),
+                channel_id: feed.channel_id,
+            })
             .collect()
     }
 
@@ -1227,6 +1237,23 @@ impl Config {
             }
         }
         specs
+    }
+
+    /// Every distinct `Source ID` the enabled blocks state, in document order.
+    ///
+    /// One for a document whose shards publish one matching engine, which is
+    /// every document a one-engine process states. More than one changes how
+    /// the metrics label `source_id`; see
+    /// [`PublisherMetricsConfig::source_ids`](dz_publisher_metrics::PublisherMetricsConfig::source_ids).
+    #[must_use]
+    pub fn source_ids(&self) -> Vec<SourceId> {
+        let mut ids: Vec<SourceId> = Vec::new();
+        for feed in &self.feeds {
+            if !ids.contains(&feed.source_id) {
+                ids.push(feed.source_id);
+            }
+        }
+        ids
     }
 
     /// The distinct shards this publisher carries, in the document's own order.
@@ -1496,8 +1523,9 @@ impl FeedSection {
     }
 }
 
-/// What the `Channel ID` rule reads of one block: its specification's token,
-/// its shard, its ID and its three destination ports by key.
+/// What the `Channel ID` and port rules read of one block: its
+/// specification's token, its shard, its `Source ID`, its `Channel ID`, its
+/// group and its three destination ports by key.
 ///
 /// The specification is a token and not a [`FeedSpec`] so the rule can be
 /// tested on a specification this build has no codec for. With two
@@ -1507,7 +1535,9 @@ impl FeedSection {
 pub(crate) struct ChannelClaim<'a> {
     pub(crate) spec: &'a str,
     pub(crate) shard: &'a str,
+    pub(crate) source_id: u16,
     pub(crate) channel_id: u8,
+    pub(crate) group: Ipv4Addr,
     pub(crate) ports: [(&'static str, Option<u16>); 3],
 }
 
@@ -1516,7 +1546,9 @@ impl<'a> ChannelClaim<'a> {
         Self {
             spec: feed.spec.as_str(),
             shard: feed.shard.as_str(),
+            source_id: feed.source_id.get(),
             channel_id: feed.channel_id,
+            group: feed.group,
             ports: [
                 ("mktdata_port", Some(feed.mktdata_port)),
                 ("refdata_port", Some(feed.refdata_port)),
@@ -1526,19 +1558,37 @@ impl<'a> ChannelClaim<'a> {
     }
 }
 
-/// Two blocks may share a `Channel ID` only as one shard's two feeds.
+/// Two blocks may share a `Channel ID` as one shard's two feeds, or as two
+/// matching engines' channels on distinct ports.
 ///
 /// Checked against every earlier block on the ID, in this order for each:
 ///
-/// 1. one specification: [`StartupError::DuplicateChannelId`], two blocks
-///    writing one feed's channel;
-/// 2. two shards: [`StartupError::ChannelIdOnTwoShards`], one ID naming two
-///    instrument sets;
-/// 3. a destination port in common: [`StartupError::ChannelInstancePortShared`],
-///    one channel instance carrying two `Sequence Number` series.
+/// 1. one `Source ID` and one specification: [`StartupError::DuplicateChannelId`],
+///    two blocks writing one feed's channel;
+/// 2. one `Source ID` and two shards: [`StartupError::ChannelIdOnTwoShards`],
+///    one ID naming two instrument sets of one engine;
+/// 3. a destination port in common, whatever the shard or `Source ID`:
+///    [`StartupError::ChannelInstancePortShared`], one channel instance
+///    carrying two `Sequence Number` series.
+///
+/// Then against every earlier block on the group, whatever its `Channel ID`:
+///
+/// 4. another `Source ID` and a destination port in common:
+///    [`StartupError::SourceIdsShareAPort`], two matching engines in what one
+///    recorder feed archives and one parser reads.
+///
+/// Rules 1 to 3 go first, so a port shared on one `Channel ID` is named as
+/// the one channel instance it is, which is the worse of the two failures.
 ///
 /// Anything else is a shard's two feeds on one ID, which the specification
-/// allows: one ID names one instrument set, carried by both.
+/// allows (one ID names one instrument set, carried by both), or two engines
+/// on one ID with ports of their own. The second is safe on the wire because
+/// a channel instance is keyed `(source IP address, Channel ID, destination
+/// port)`, which rule 3 keeps apart, and because one registry mints one
+/// `Instrument ID` space for the process, so no two instruments on the ID
+/// share one. The metric series that would collide carry `source_id` per
+/// series in a process with several; within one `Source ID` they cannot tell
+/// two series apart, which is why rules 1 and 2 hold there.
 pub(crate) fn check_channel_claim(
     earlier: &[ChannelClaim<'_>],
     claim: &ChannelClaim<'_>,
@@ -1547,41 +1597,75 @@ pub(crate) fn check_channel_claim(
         .iter()
         .filter(|first| first.channel_id == claim.channel_id)
     {
-        if first.spec == claim.spec {
+        let one_source_id = first.source_id == claim.source_id;
+        if one_source_id && first.spec == claim.spec {
             return Err(StartupError::DuplicateChannelId {
                 channel_id: claim.channel_id,
+                source_id: claim.source_id,
                 first_spec: first.spec.to_owned(),
                 first_shard: first.shard.to_owned(),
                 second_spec: claim.spec.to_owned(),
                 second_shard: claim.shard.to_owned(),
             });
         }
-        if first.shard != claim.shard {
+        if one_source_id && first.shard != claim.shard {
             return Err(StartupError::ChannelIdOnTwoShards {
                 channel_id: claim.channel_id,
+                source_id: claim.source_id,
                 first_spec: first.spec.to_owned(),
                 first_shard: first.shard.to_owned(),
                 second_spec: claim.spec.to_owned(),
                 second_shard: claim.shard.to_owned(),
             });
         }
-        for (first_key, first_port) in first.ports {
-            let Some(port) = first_port else { continue };
-            for (second_key, second_port) in claim.ports {
-                if second_port == Some(port) {
-                    return Err(StartupError::ChannelInstancePortShared {
-                        channel_id: claim.channel_id,
-                        port,
-                        first_spec: first.spec.to_owned(),
-                        first_key,
-                        second_spec: claim.spec.to_owned(),
-                        second_key,
-                    });
-                }
-            }
+        if let Some((port, first_key, second_key)) = shared_port(first, claim) {
+            return Err(StartupError::ChannelInstancePortShared {
+                channel_id: claim.channel_id,
+                port,
+                first_spec: first.spec.to_owned(),
+                first_shard: first.shard.into(),
+                first_key,
+                second_spec: claim.spec.to_owned(),
+                second_shard: claim.shard.into(),
+                second_key,
+            });
+        }
+    }
+    for first in earlier
+        .iter()
+        .filter(|first| first.group == claim.group && first.source_id != claim.source_id)
+    {
+        if let Some((port, _, _)) = shared_port(first, claim) {
+            return Err(StartupError::SourceIdsShareAPort {
+                group: claim.group,
+                port,
+                first_spec: first.spec.to_owned(),
+                first_shard: first.shard.to_owned(),
+                one: first.source_id,
+                second_spec: claim.spec.to_owned(),
+                second_shard: claim.shard.to_owned(),
+                another: claim.source_id,
+            });
         }
     }
     Ok(())
+}
+
+/// The first destination port two blocks have in common, with the key each
+/// states it under.
+fn shared_port(
+    first: &ChannelClaim<'_>,
+    claim: &ChannelClaim<'_>,
+) -> Option<(u16, &'static str, &'static str)> {
+    for (first_key, first_port) in first.ports {
+        let Some(port) = first_port else { continue };
+        for (second_key, second_port) in claim.ports {
+            if second_port == Some(port) {
+                return Some((port, first_key, second_key));
+            }
+        }
+    }
+    None
 }
 
 /// Every shard carries the same specifications, or the publisher refuses.
@@ -1894,7 +1978,9 @@ mod tests {
         ChannelClaim {
             spec,
             shard: "default",
+            source_id: 7,
             channel_id: 1,
+            group: std::net::Ipv4Addr::new(233, 252, 0, 1),
             ports: [
                 ("mktdata_port", Some(ports[0])),
                 ("refdata_port", Some(ports[1])),

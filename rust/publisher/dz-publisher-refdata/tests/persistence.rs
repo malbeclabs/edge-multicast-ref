@@ -45,8 +45,10 @@ fn spec(symbol: &str) -> InstrumentSpec<'_> {
 
 fn config(forget_delisted_after: Option<Duration>) -> RegistryConfig {
     RegistryConfig {
-        source_id: SourceId::new(SOURCE_ID).expect("7 is an assigned production id"),
-        shards: vec![ShardConfig::default_shard(3)],
+        shards: vec![ShardConfig::default_shard(
+            3,
+            SourceId::new(SOURCE_ID).expect("7 is an assigned production id"),
+        )],
         selection: SelectionPolicy::from_seed(8).expect("8 is a seed"),
         schedule: CycleSchedule::new(Duration::from_secs(30), 1232, 8),
         forget_delisted_after,
@@ -132,7 +134,7 @@ fn a_mint_appends_one_line_and_rewrites_nothing() {
         assert_eq!(&after[..before.len()], &before[..]);
         assert_eq!(
             &after[before.len()..],
-            &encode_line(id, &symbol_field(symbol).0)[..]
+            &encode_line(None, id, &symbol_field(symbol).0)[..]
         );
     }
 
@@ -381,7 +383,7 @@ fn header(next_id: u32, entries: usize) -> String {
 }
 
 fn line(id: u32, symbol: &str) -> String {
-    String::from_utf8(encode_line(id, &symbol_field(symbol).0)).expect("ASCII")
+    String::from_utf8(encode_line(None, id, &symbol_field(symbol).0)).expect("ASCII")
 }
 
 #[test]
@@ -397,7 +399,13 @@ fn a_record_folds_its_appended_lines_into_its_base() {
 
     assert_eq!(loaded.record.next_id, 3, "the minting line advanced it");
     assert_eq!((loaded.base, loaded.appended), (1, 2));
-    assert!(!loaded.torn && !loaded.needs_rewrite(dz_publisher_refdata::Identity::Symbol));
+    assert!(
+        !loaded.torn
+            && !loaded.needs_rewrite(
+                dz_publisher_refdata::Identity::Symbol,
+                &dz_publisher_refdata::RecordSourceIds::One(SOURCE_ID),
+            )
+    );
     assert_eq!(loaded.record.entries.len(), 2);
     assert!(
         loaded
@@ -435,7 +443,10 @@ fn a_version_1_record_reads_as_published_and_is_rewritten_on_open() {
     drop(registry);
     let loaded = StateRecord::load(&store.record().expect("persisted")).expect("our own bytes");
     assert!(
-        !loaded.needs_rewrite(dz_publisher_refdata::Identity::Symbol),
+        !loaded.needs_rewrite(
+            dz_publisher_refdata::Identity::Symbol,
+            &dz_publisher_refdata::RecordSourceIds::One(SOURCE_ID),
+        ),
         "rewritten as the current layout"
     );
     assert_eq!(loaded.record.next_id, 3);

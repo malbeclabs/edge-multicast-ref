@@ -49,6 +49,7 @@ fn table() -> InstrumentTable {
     let mut instruments = InstrumentTable::new();
     instruments.admit(Instrument {
         instrument_id: INSTRUMENT_ID,
+        source_id: source_id(),
         price_exponent: PRICE_EXPONENT,
         qty_exponent: QTY_EXPONENT,
         quoted_per_contract: None,
@@ -67,7 +68,7 @@ fn a_normalized_quote_lowers_to_the_canonical_quote_vector() {
     // which is a venue that states them; the asymmetry is deliberate in the
     // vector so a transposed pair cannot pass, and it survives the lowering.
     let instruments = table();
-    let lowering = Lowering::new(source_id());
+    let lowering = Lowering::new();
 
     let quote = lowering
         .lower_quote(
@@ -109,7 +110,7 @@ fn a_normalized_trade_lowers_to_the_canonical_trade_vector() {
     // `aggressor_side = 1` is the buy value and `trade_flags = 2` is the sweep
     // bit alone, which is the one qualifier this vector sets.
     let instruments = table();
-    let lowering = Lowering::new(source_id());
+    let lowering = Lowering::new();
 
     let trade = lowering
         .lower_trade(
@@ -148,7 +149,7 @@ fn the_venues_own_integers_reach_the_canonical_bytes_too() {
     // that equality is what lets it keep its integers instead of rendering them
     // to decimal for this interface to re-parse.
     let instruments = table();
-    let lowering = Lowering::new(source_id());
+    let lowering = Lowering::new();
 
     let quote = lowering
         .lower_quote(
@@ -302,7 +303,7 @@ fn generate_depth_vectors() {
     // drives it. A shared one would leave the snapshot's `Last Instrument Seq`
     // carrying the deltas generated before it, and the vector would then only
     // be reproducible by replaying this generator's whole order.
-    let mut depth = DepthLowering::new(source_id());
+    let mut depth = DepthLowering::new();
     let level = lowered_level(&instruments, &mut depth);
     let mut buf = [0u8; LevelUpdate::SIZE];
     level.encode_into(&mut buf);
@@ -313,7 +314,7 @@ fn generate_depth_vectors() {
     clear.encode_into(&mut buf);
     write("book-clear-from-event-v3.bin", &buf);
 
-    let mut depth = DepthLowering::new(source_id());
+    let mut depth = DepthLowering::new();
     let (begin, levels, end) = lowered_snapshot(&instruments, &mut depth);
     let mut buf = [0u8; SnapshotBegin::SIZE];
     begin.encode_into(&mut buf);
@@ -329,7 +330,7 @@ fn generate_depth_vectors() {
 #[test]
 fn a_normalized_level_and_clear_lower_to_their_committed_vectors() {
     let instruments = table();
-    let mut depth = DepthLowering::new(source_id());
+    let mut depth = DepthLowering::new();
 
     let level = lowered_level(&instruments, &mut depth);
     let mut buf = [0u8; LevelUpdate::SIZE];
@@ -369,7 +370,7 @@ fn a_normalized_level_and_clear_lower_to_their_committed_vectors() {
 #[test]
 fn a_pulled_snapshot_lowers_to_its_committed_vectors() {
     let instruments = table();
-    let mut depth = DepthLowering::new(source_id());
+    let mut depth = DepthLowering::new();
     let (begin, levels, end) = lowered_snapshot(&instruments, &mut depth);
 
     let mut buf = [0u8; SnapshotBegin::SIZE];
@@ -613,7 +614,7 @@ fn snapshot_end_rows(m: &SnapshotEnd) -> Vec<(&'static str, i64)> {
 fn the_manifest_states_what_the_lowering_produces() {
     let instruments = table();
 
-    let mut depth = DepthLowering::new(source_id());
+    let mut depth = DepthLowering::new();
     let level = lowered_level(&instruments, &mut depth);
     manifest_states::<LevelUpdate>("level-update-from-event-v3.bin", &level_update_rows(&level));
     let clear = lowered_clear(&instruments, &mut depth);
@@ -622,7 +623,7 @@ fn the_manifest_states_what_the_lowering_produces() {
     // A lowering of its own, for the reason the generator gives: a shared one
     // would leave the snapshot's `Last Instrument Seq` carrying the deltas
     // above it.
-    let mut depth = DepthLowering::new(source_id());
+    let mut depth = DepthLowering::new();
     let (begin, levels, end) = lowered_snapshot(&instruments, &mut depth);
     manifest_states::<SnapshotBegin>(
         "snapshot-begin-from-event-v3.bin",

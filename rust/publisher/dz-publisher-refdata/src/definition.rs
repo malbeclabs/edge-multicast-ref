@@ -130,8 +130,12 @@ pub fn compose(
         None => None,
         Some(stated) => Some(ContractSize::from_scalar(stated).ok_or(Refusal::ContractSize)?),
     };
+    // The `Source ID` goes into the `Instrument` the lowering's table admits as
+    // well as into the definition below, so the market data an instrument
+    // carries and the definition that describes it name one engine.
     let instrument = Instrument {
         instrument_id,
+        source_id,
         price_exponent: spec.price_exponent,
         qty_exponent: spec.qty_exponent,
         quoted_per_contract,

@@ -182,10 +182,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let clock = SystemClock::default();
     let metrics = Arc::new(PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "loopback",
-        source_id: SOURCE_ID,
+        source_ids: &[SOURCE_ID],
         port_roles: &[PortRole::Mktdata, PortRole::Refdata],
         connections: &["fixture"],
-        channels: &[(<TopOfBook as dz_edge_core::Feed>::NAME, CHANNEL_ID)],
+        channels: &[dz_publisher_metrics::ChannelLabels {
+            source_id: SOURCE_ID,
+            feed: <TopOfBook as dz_edge_core::Feed>::NAME,
+            channel_id: CHANNEL_ID,
+        }],
         ingress_message_types: &["fixture"],
     }));
 
@@ -282,10 +286,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let registry = Registry::open(
         RegistryConfig {
-            source_id,
             // The shard a document naming none resolves to, and the only one
             // this example carries.
-            shards: vec![ShardConfig::default_shard(CHANNEL_ID)],
+            shards: vec![ShardConfig::default_shard(CHANNEL_ID, source_id)],
             selection: SelectionPolicy::new(8, 16, 8)?,
             schedule: CycleSchedule::new(feed.definition_cycle, 1232, 1),
             forget_delisted_after: None,
@@ -301,7 +304,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&metrics),
         registry,
         clock.clone(),
-        source_id,
         feeds,
         feed.idle_guard,
     );

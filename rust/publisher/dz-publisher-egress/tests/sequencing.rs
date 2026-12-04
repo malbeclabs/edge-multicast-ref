@@ -31,6 +31,7 @@ fn egress_on(
         EgressEndpoint::new(PortRole::Mktdata, doc_source(), MKTDATA_PORT),
         sink.clone(),
         Arc::clone(&metrics),
+        common::SOURCE_ID,
         era,
         MTU,
     );

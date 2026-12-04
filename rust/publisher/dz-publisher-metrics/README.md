@@ -3,14 +3,17 @@
 The normative Prometheus set every DoubleZero Edge publisher emits, so one dashboard and one alert set work across the fleet.
 
 ```rust
-use dz_publisher_metrics::{PortRole, PublisherMetrics, PublisherMetricsConfig, serve};
+use dz_publisher_metrics::{ChannelLabels, PortRole, PublisherMetrics, PublisherMetricsConfig, serve};
 
 let metrics = Arc::new(PublisherMetrics::new(&PublisherMetricsConfig {
     venue: "example",
-    source_id: 7,
+    source_ids: &[7],
     port_roles: &[PortRole::Mktdata, PortRole::Refdata],
     connections: &["primary", "backup"],
-    channels: &[("top-of-book", 0), ("market-by-price", 0)],
+    channels: &[
+        ChannelLabels { source_id: 7, feed: "top-of-book", channel_id: 0 },
+        ChannelLabels { source_id: 7, feed: "market-by-price", channel_id: 0 },
+    ],
     ingress_message_types: &["trade", "book_delta"],
 }));
 
@@ -28,20 +31,24 @@ Every field names a set whose series are created at 0 up front, so an `== 0` ale
 
 `ingress_message_types` is the one open vocabulary; anything undeclared is counted under `other`, which is what bounds it.
 
-`channels` is the set that can get long, and it should be sized rather than discovered. It holds one `(feed, Channel ID)` pair per `[[feed]]` block, the feed being the codec's `Feed::NAME` (`top-of-book`, `market-by-price`). A shard's two feeds may share a `Channel ID`, and each is still a channel instance of its own, so the pair and not the ID is the unit. The sequence gauge pre-creates a series per pair and port role, the heartbeat and last-published gauges once per pair, and the manifest and instrument-count gauges once per distinct `Channel ID`, because the published set behind one ID is one shard's whichever feed carries it — all before a single datagram is sent. Nothing else grows with them: the port-role and message-type families carry no `channel_id`, and a label value costs nothing, since the decimal string for every `Channel ID` is interned at first use rather than formatted per call.
+`channels` is the set that can get long, and it should be sized rather than discovered. It holds one `ChannelLabels` per `[[feed]]` block: the block's `Source ID`, its feed (the codec's `Feed::NAME`, `top-of-book` or `market-by-price`) and its `Channel ID`. A shard's two feeds may share a `Channel ID`, and so may two shards publishing two matching engines; each is still a channel instance of its own, so the entry and not the ID is the unit. The sequence gauge pre-creates a series per entry and port role, the heartbeat and last-published gauges once per entry, and the manifest and instrument-count gauges once per distinct `(Source ID, Channel ID)`, because the published set behind one is one shard's whichever feed carries it — all before a single datagram is sent. Nothing else grows with them: the port-role and message-type families carry no `channel_id`, and a label value costs nothing, since the decimal string for every `Channel ID` is interned at first use and every configured `Source ID` at construction, rather than formatted per call.
+
+`source_ids` is every distinct `Source ID` the process stamps. With one, `source_id` is a constant label on every series and the exposition is what it was before a process could hold several. With more than one, `source_id` labels the six per-channel families per series (the sequence, heartbeat and last-published gauges, and the manifest sequence, manifest validity and instrument-count gauges) and no other family carries it. A per-connection, per-port-role or per-process count is the sum of every engine's traffic over one upstream stream and one set of sockets, and no single `Source ID` describes it. A per-channel panel selecting `{source_id="7"}` shows engine 7's channels either way. A process panel selecting `{source_id="7"}` matches nothing for a process with several; select by `venue` and the scrape target.
+
+**A new `dz_publisher_*` family follows the same rule.** One that is per channel declares `source_id` as a variable label and is set with its channel's `Source ID`. Every other family takes the process's constant labels, which carry `source_id` only when the process stamps one. A `dz_ingress_*` family registered through `venue_registry` takes that registry's constant labels, which are the process's.
 
 ## Constraints
 
 - No method accepts an `instrument_id`.
 - Every `reason`, `kind` and `outcome` is an enum, not a string.
-- `venue` and `source_id` are constant labels on every series.
-- [`venue_registry`](src/venue_registry.rs) takes venue-specific series but refuses the `dz_publisher_` prefix and the two constant label names; `render` re-checks what collectors gather, since a duplicate label or unencodable family would make Prometheus reject the whole scrape.
+- `venue` is a constant label on every series. `source_id` is one too in a process that stamps one `Source ID`; in a process with several it labels the six per-channel families per series and nothing else.
+- [`venue_registry`](src/venue_registry.rs) takes venue-specific series but refuses the `dz_publisher_` prefix and the two label names `venue` and `source_id`, whether or not the process applies `source_id` as a constant; `render` re-checks what collectors gather, since a duplicate label or unencodable family would make Prometheus reject the whole scrape.
 
 ## Metrics
 
 Thirty-six names across `ingress_*`, `book_*`, `refdata_*`, `egress_*`, latency histograms and process metrics; the source is the authority. Declared normative in the Feed Publisher Playbook, Phase 6.5.
 
-Four further families, two label values and one label are **proposals the playbook does not yet carry**. Each exists because work in this workspace produced a number with nowhere to go and refused to invent a series for it. They say so in their own `HELP` text and are listed separately from the normative set in `tests/normative_names.rs`:
+Four further families, two label values, one label and one form of `source_id` are **proposals the playbook does not yet carry**. Each exists because work in this workspace produced a number with nowhere to go and refused to invent a series for it. They say so in their own `HELP` text and are listed separately from the normative set in `tests/normative_names.rs`:
 
 | Proposal | Counts what no existing family could |
 | --- | --- |
@@ -51,6 +58,7 @@ Four further families, two label values and one label are **proposals the playbo
 | `dz_publisher_channel_last_published_timestamp_seconds{feed, channel_id}` | One channel's own silence. `dz_publisher_idle_guard_last_update_timestamp_seconds` is process-wide, so a busy feed holds it at *now* while a sibling is dead; the heartbeat gauge is per channel and paced by this publisher, so it is exactly what stays fresh on a dead one. |
 | `feed` on `dz_publisher_egress_sequence_current`, `dz_publisher_egress_heartbeat_last_sent_timestamp_seconds` and `dz_publisher_channel_last_published_timestamp_seconds` | Which of a shard's two feeds a series is, when both share a `Channel ID`. Without it the two channel instances write one series. A publisher whose feeds have distinct IDs gains no series from it. |
 | `not_carried_by_feed`, `malformed_message` on `dz_publisher_egress_errors_total` | The two codec refusals that had no reason. Values rather than families, because both are per-message send failures on the same `port_role` as the other five. |
+| `source_id` per series on the six per-channel families, and on no other, in a process with several `Source ID`s | Which matching engine a channel's series is, when one process publishes several and two of them share a `Channel ID`. The playbook states `source_id` constant on every series; a constant cannot name two engines, and the process-wide families sum both. A one-ID process renders as before. |
 
 Only the upstream's own activity sets the last-published gauge: a quote, a trade, a level update, a book clear or an instrument reset. Heartbeats, definitions, manifests and snapshots do not — all four are paced here, so all four go on being sent by a channel whose upstream has died.
 
@@ -63,7 +71,13 @@ A channel whose instruments are dormant is silent and healthy, so the rule for *
 > 900
 ```
 
-It reads *this channel is fifteen minutes staler than the freshest channel of the same publisher*, whichever feed either one is. `feed` is dropped on both sides along with `channel_id`: a publisher with one channel per feed, such as a single shard's Top-of-Book and Market-by-Price, has no second channel of either feed, so a per-feed comparison would measure each channel against itself and never fire. Across feeds, a dead Market-by-Price channel beside a live Top-of-Book one is stale relative to it.
+It reads *this channel is fifteen minutes staler than the freshest channel of the same publisher*, whichever feed either one is. In a process with several `Source ID`s, `source_id` stays in both sides' keys, so it compares a channel with the freshest channel **of the same engine**. That is the right comparison: engines open, halt and reset on their own schedules, and comparing across them would page for an engine that halted legitimately while another traded. An engine with one channel is compared with itself and never fires, and once it has published, nothing else here covers it either: the never-published rule below matches only a 0, and `dz_publisher_egress_messages_total` carries no `source_id`, so another engine's traffic keeps that rate healthy. Give such an engine an age rule of its own, with a threshold set from its trading calendar:
+
+```promql
+time() - (dz_publisher_channel_last_published_timestamp_seconds{source_id="32769"} > 0) > 3600
+```
+
+`feed` is dropped on both sides along with `channel_id`: a publisher with one channel per feed, such as a single shard's Top-of-Book and Market-by-Price, has no second channel of either feed, so a per-feed comparison would measure each channel against itself and never fire. Across feeds, a dead Market-by-Price channel beside a live Top-of-Book one is stale relative to it.
 
 **The fifteen minutes is the operator's number and the rule is a heuristic.** What separates a dead channel from a dormant one is whether its instruments would have traded, and no series a publisher emits knows that: a genuinely quiet instrument set on a busy venue meets this rule too, and the only thing the comparison buys is that it is not defeated by the venue being closed — when every channel goes quiet together, none of them is stale relative to the others. Set the threshold from the venue's calendar, at longer than the quietest channel's longest legitimate gap between prints, and read a firing as *go and look* rather than as proof.
 
@@ -75,10 +89,10 @@ A channel that has published nothing at all is the other half of the condition a
 
 ```promql
   dz_publisher_channel_last_published_timestamp_seconds == 0
-and ignoring(channel_id, feed) dz_publisher_uptime_seconds > 3600
+and ignoring(channel_id, feed, source_id) dz_publisher_uptime_seconds > 3600
 ```
 
-`ignoring(channel_id, feed)` and not `ignoring(channel_id)` alone: `dz_publisher_uptime_seconds` is the process's and carries no `feed`, so a join that kept `feed` in its key would match nothing.
+`ignoring(channel_id, feed, source_id)` and not `ignoring(channel_id)` alone: `dz_publisher_uptime_seconds` is the process's and carries no `feed`, and in a process with several `Source ID`s no `source_id` either, so a join that kept either in its key would match nothing. On a one-ID publisher both sides carry the same `source_id`, so ignoring it changes nothing there.
 
 `dz_publisher_egress_sequence_current` carries `feed` for the same reason it carries `port_role`: each value is one channel instance's own series. `sum by (channel_id)` over it adds a shard's two feeds' sequence numbers together, which is a number no datagram carries.
 

@@ -14,7 +14,6 @@ use crate::error::LoweringError;
 use crate::instrument::InstrumentTable;
 use crate::scale::{price_for, qty_for};
 use crate::seq::PerInstrumentSeq;
-use crate::source::SourceId;
 
 /// The depth feed's lowering, and the sequence it stamps.
 ///
@@ -29,17 +28,25 @@ use crate::source::SourceId;
 /// sequence it carries.
 #[derive(Debug)]
 pub struct DepthLowering {
-    source_id: SourceId,
     seq: PerInstrumentSeq,
     next_snapshot_id: u32,
 }
 
+impl Default for DepthLowering {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl DepthLowering {
-    /// Bind the publisher's own `Source ID`.
+    /// The depth lowering, with its sequence at the start.
+    ///
+    /// The `Source ID` is not bound here: every message reads it off the
+    /// instrument it names, where admission set it to the instrument's shard's.
+    /// See [`Lowering::new`](crate::Lowering::new).
     #[must_use]
-    pub const fn new(source_id: SourceId) -> Self {
+    pub const fn new() -> Self {
         Self {
-            source_id,
             seq: PerInstrumentSeq::new(),
             // Snapshot ids tie a begin, its levels and its end together, so
             // that two overlapping snapshots for one instrument cannot be
@@ -117,7 +124,7 @@ impl DepthLowering {
 
         Ok(LevelUpdate {
             instrument_id: inst.instrument_id,
-            source_id: self.source_id.get(),
+            source_id: inst.source_id.get(),
             side: side_byte(side),
             action: action_byte(qty_raw, presence),
             per_instrument_seq: self.seq.stamp(instrument),
@@ -175,7 +182,7 @@ impl DepthLowering {
 
         Ok(BookClear {
             instrument_id: inst.instrument_id,
-            source_id: self.source_id.get(),
+            source_id: inst.source_id.get(),
             clear_side,
             scope: wire_scope,
             // The same series as `LevelUpdate`, because both mutate the book
@@ -225,7 +232,6 @@ impl DepthLowering {
         flags: TradeFlags,
     ) -> Result<dz_edge_tob::Trade, LoweringError> {
         crate::trade::lower(
-            self.source_id,
             instruments,
             instrument,
             source_ts_ns,

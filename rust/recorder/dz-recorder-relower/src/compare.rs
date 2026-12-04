@@ -215,6 +215,10 @@ pub fn compare(wire: &WireCapture, re_lowered: &ReLowered) -> RelowerReport {
 /// datagram misrouted from another feed in the family being parsed at the wrong
 /// layout.
 ///
+/// `shards` are the shards the multicast archive's feed carries, as the
+/// publisher document names them and as [`relower`] takes them: `&["default"]`
+/// for a document that names none.
+///
 /// # Errors
 ///
 /// [`RelowerError`], every variant of which means there is no comparison to
@@ -224,6 +228,7 @@ pub fn compare_archives<A, P, S>(
     payloads: &mut P,
     multicast: &mut S,
     expected_magic: u16,
+    shards: &[&str],
 ) -> Result<RelowerReport, RelowerError>
 where
     A: Adapter + ?Sized,
@@ -233,7 +238,7 @@ where
     let mut wire = WireCapture::new();
     wire.absorb(multicast, expected_magic)?;
     let source_id = wire.source_id()?;
-    let re_lowered = relower(adapter, payloads, wire.refdata(), source_id)?;
+    let re_lowered = relower(adapter, payloads, wire.refdata(), source_id, shards)?;
     Ok(compare(&wire, &re_lowered))
 }
 

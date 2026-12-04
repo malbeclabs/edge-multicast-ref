@@ -47,7 +47,7 @@ fn assert_zero(rendered: &str, metric: &str, labels: &[(&str, &str)]) {
 fn every_closed_label_family_renders_zero_at_construction() {
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
-        source_id: 1,
+        source_ids: &[1],
         port_roles: &[PortRole::Mktdata, PortRole::Refdata],
         connections: &[],
         channels: &[],
@@ -200,7 +200,7 @@ fn every_closed_label_family_renders_zero_at_construction() {
 fn egress_datagrams_total_only_covers_the_supplied_port_roles() {
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
-        source_id: 1,
+        source_ids: &[1],
         port_roles: &[PortRole::Mktdata, PortRole::Refdata],
         connections: &[],
         channels: &[],
@@ -234,10 +234,14 @@ fn the_only_open_label_family_is_absent_until_touched_then_present() {
 
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
-        source_id: 1,
+        source_ids: &[1],
         port_roles: &[PortRole::Mktdata],
         connections: &["primary"],
-        channels: &[("top-of-book", 1)],
+        channels: &[dz_publisher_metrics::ChannelLabels {
+            source_id: 1,
+            feed: "top-of-book",
+            channel_id: 1,
+        }],
         ingress_message_types: &["trade"],
     });
 
@@ -267,7 +271,7 @@ fn declared_ingress_message_types_render_at_zero_and_the_rest_fall_to_other() {
     // subscription that carried it would give one series per instrument.
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
-        source_id: 1,
+        source_ids: &[1],
         port_roles: &[PortRole::Mktdata],
         connections: &["primary"],
         channels: &[],
@@ -317,7 +321,7 @@ fn declared_connections_render_at_zero_from_startup() {
     // not fire in the one case it exists for.
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
-        source_id: 1,
+        source_ids: &[1],
         port_roles: &[PortRole::Mktdata],
         connections: &["primary", "backup"],
         channels: &[],
@@ -338,10 +342,21 @@ fn declared_connections_render_at_zero_from_startup() {
 fn declared_channel_ids_render_at_zero_from_startup() {
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
-        source_id: 1,
+        source_ids: &[1],
         port_roles: &[PortRole::Mktdata, PortRole::Refdata],
         connections: &[],
-        channels: &[("top-of-book", 0), ("top-of-book", 7)],
+        channels: &[
+            dz_publisher_metrics::ChannelLabels {
+                source_id: 1,
+                feed: "top-of-book",
+                channel_id: 0,
+            },
+            dz_publisher_metrics::ChannelLabels {
+                source_id: 1,
+                feed: "top-of-book",
+                channel_id: 7,
+            },
+        ],
         ingress_message_types: &[],
     });
     let rendered = metrics.render();
@@ -412,10 +427,10 @@ fn channel_keyed_series(rendered: &str) -> BTreeMap<&str, usize> {
 fn precreated_channel_keyed(channels: &[(&str, u8)]) -> BTreeMap<&'static str, usize> {
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
-        source_id: 1,
+        source_ids: &[1],
         port_roles: &[PortRole::Mktdata, PortRole::Refdata, PortRole::Snapshot],
         connections: &[],
-        channels,
+        channels: &labelled(channels),
         ingress_message_types: &[],
     });
     // The keys borrow the rendered exposition, which does not outlive this
@@ -524,13 +539,24 @@ fn the_instrument_count_is_per_channel_and_a_write_to_one_leaves_the_others_alon
     // it as the channel's would see a number no datagram carries.
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
-        source_id: 1,
+        source_ids: &[1],
         port_roles: &[PortRole::Mktdata, PortRole::Refdata],
         connections: &[],
-        channels: &[("top-of-book", 4), ("top-of-book", 9)],
+        channels: &[
+            dz_publisher_metrics::ChannelLabels {
+                source_id: 1,
+                feed: "top-of-book",
+                channel_id: 4,
+            },
+            dz_publisher_metrics::ChannelLabels {
+                source_id: 1,
+                feed: "top-of-book",
+                channel_id: 9,
+            },
+        ],
         ingress_message_types: &[],
     });
-    metrics.refdata().set_instruments_current(4, 3);
+    metrics.refdata().set_instruments_current(1, 4, 3);
 
     let rendered = metrics.render();
     let line = find_sample(
@@ -550,7 +576,7 @@ fn the_instrument_count_is_per_channel_and_a_write_to_one_leaves_the_others_alon
 fn egress_message_types_are_precreated_only_on_the_port_roles_that_permit_them() {
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
-        source_id: 1,
+        source_ids: &[1],
         port_roles: &[PortRole::Mktdata, PortRole::Refdata],
         connections: &[],
         channels: &[],
@@ -594,7 +620,7 @@ fn egress_message_types_are_precreated_only_on_the_port_roles_that_permit_them()
 fn every_egress_message_type_precreates_an_encode_duration_series() {
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
-        source_id: 1,
+        source_ids: &[1],
         port_roles: &[PortRole::Mktdata],
         connections: &[],
         channels: &[],
@@ -623,7 +649,7 @@ fn every_egress_message_type_precreates_an_encode_duration_series() {
 fn set_build_info_renders_the_gauge_at_one_with_its_labels() {
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
-        source_id: 1,
+        source_ids: &[1],
         port_roles: &[],
         connections: &[],
         channels: &[],
@@ -663,10 +689,14 @@ fn the_heartbeat_gauge_is_precreated_only_where_a_heartbeat_is_permitted() {
     // when a depth feed permits heartbeats on the snapshot role.
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
-        source_id: 1,
+        source_ids: &[1],
         port_roles: &[PortRole::Mktdata, PortRole::Refdata, PortRole::Snapshot],
         connections: &[],
-        channels: &[("top-of-book", 1)],
+        channels: &[dz_publisher_metrics::ChannelLabels {
+            source_id: 1,
+            feed: "top-of-book",
+            channel_id: 1,
+        }],
         ingress_message_types: &[],
     });
     let rendered = metrics.render();
@@ -700,10 +730,14 @@ fn the_manifest_gauges_are_absent_without_a_refdata_port() {
     // about.
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
-        source_id: 1,
+        source_ids: &[1],
         port_roles: &[PortRole::Mktdata],
         connections: &[],
-        channels: &[("top-of-book", 3)],
+        channels: &[dz_publisher_metrics::ChannelLabels {
+            source_id: 1,
+            feed: "top-of-book",
+            channel_id: 3,
+        }],
         ingress_message_types: &[],
     });
     let rendered = metrics.render();
@@ -728,7 +762,7 @@ fn the_proposed_egress_reasons_are_precreated_only_on_the_supplied_port_roles() 
     // nobody can find.
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
-        source_id: 1,
+        source_ids: &[1],
         port_roles: &[PortRole::Mktdata],
         connections: &[],
         channels: &[],
@@ -767,7 +801,7 @@ fn the_proposed_families_carry_no_port_role_or_connection_label() {
     // same way.
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
-        source_id: 1,
+        source_ids: &[1],
         port_roles: &[PortRole::Mktdata],
         connections: &["primary"],
         channels: &[],
@@ -792,4 +826,17 @@ fn the_proposed_families_carry_no_port_role_or_connection_label() {
             }
         }
     }
+}
+
+/// The pairs as the per-channel families label them, under the one
+/// `Source ID` these tests configure.
+fn labelled<'a>(channels: &[(&'a str, u8)]) -> Vec<dz_publisher_metrics::ChannelLabels<'a>> {
+    channels
+        .iter()
+        .map(|&(feed, channel_id)| dz_publisher_metrics::ChannelLabels {
+            source_id: 1,
+            feed,
+            channel_id,
+        })
+        .collect()
 }

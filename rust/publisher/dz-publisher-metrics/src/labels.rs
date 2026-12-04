@@ -598,6 +598,35 @@ impl EgressMessageType {
     }
 }
 
+/// Decimal label values for the `Source ID`s a process stamps, built once at
+/// construction, as [`channel_id_label`] interns its values.
+///
+/// `source_id` is a label on the per-channel families, which a send path sets
+/// per datagram. Formatting it per call would put a heap allocation there. An
+/// ID outside the configured set is formatted on the call; the runtime never
+/// passes one.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SourceIdLabels(Vec<(u16, String)>);
+
+impl SourceIdLabels {
+    pub(crate) fn new(source_ids: impl IntoIterator<Item = u16>) -> Self {
+        let mut labels: Vec<(u16, String)> = Vec::new();
+        for id in source_ids {
+            if !labels.iter().any(|(seen, _)| *seen == id) {
+                labels.push((id, id.to_string()));
+            }
+        }
+        Self(labels)
+    }
+
+    pub(crate) fn get(&self, source_id: u16) -> std::borrow::Cow<'_, str> {
+        self.0.iter().find(|(id, _)| *id == source_id).map_or_else(
+            || std::borrow::Cow::Owned(source_id.to_string()),
+            |(_, label)| std::borrow::Cow::Borrowed(label.as_str()),
+        )
+    }
+}
+
 /// Decimal label values for every `u8` Channel ID, built once.
 ///
 /// `channel_id` is a label on per-datagram code paths this crate measures in

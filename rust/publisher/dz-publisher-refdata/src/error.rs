@@ -98,6 +98,22 @@ pub enum RefdataError {
     #[error("the shard `{shard}` was configured twice, and a name resolves to one published set")]
     ShardConfiguredTwice { shard: String },
 
+    /// A shard name a state record cannot carry.
+    ///
+    /// A record serving several `Source ID`s maps each shard by name in its
+    /// header, and reads back only lowercase ASCII letters, digits and
+    /// hyphens. A registry that wrote any other name would write a record the
+    /// next open refuses as damaged, and the only way back is an empty
+    /// `state_dir`, which loses the ID history it exists to keep. The document
+    /// check refuses such a name first; this is the line for a caller that
+    /// composes the configuration itself. It is refused under one `Source ID`
+    /// too, because adding a second rewrites the record in that layout.
+    #[error(
+        "the shard name `{shard}` is not lowercase letters, digits and hyphens, so the state \
+         record could not carry it"
+    )]
+    ShardNameNotRecordable { shard: String },
+
     /// The record was minted under a different `Source ID`.
     ///
     /// What this catches is two feeds configured to share one `state_dir` — the
@@ -107,6 +123,39 @@ pub enum RefdataError {
     /// would find two publishers claiming the same instrument identity.
     #[error("the persisted state was minted under Source ID {persisted}, not {configured}")]
     StateBelongsToAnotherSource { persisted: u16, configured: u16 },
+
+    /// A shard the record served under one `Source ID`, configured now under
+    /// another.
+    ///
+    /// Every `Instrument ID` minted for that shard's instruments was published
+    /// under the old ID. Opening anyway would restate each of them under the new
+    /// one, and a subscriber holding a book keyed on the ID would see one engine's
+    /// instrument claimed by another.
+    #[error(
+        "the state record served shard `{shard}` under Source ID {persisted}, and the \
+         configuration now states {configured}. Restore `source_id = {persisted}` on that \
+         shard's blocks, or start it from an empty `state_dir`"
+    )]
+    ShardServedUnderAnotherSourceId {
+        shard: String,
+        persisted: u16,
+        configured: u16,
+    },
+
+    /// A one-ID record opened by a configuration that names several IDs, none of
+    /// them the record's.
+    ///
+    /// The record is another publisher's, as
+    /// [`StateBelongsToAnotherSource`](Self::StateBelongsToAnotherSource) says
+    /// of a configuration with one ID.
+    #[error(
+        "the persisted state was minted under Source ID {persisted}, and no shard states it \
+         (the configuration states {configured:?})"
+    )]
+    StateBelongsToNoConfiguredSourceId {
+        persisted: u16,
+        configured: Vec<u16>,
+    },
 
     /// Derived allocation was configured together with a horizon for
     /// forgetting delisted instruments.

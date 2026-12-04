@@ -4,11 +4,16 @@ use dz_edge_core::PortRole;
 use prometheus::{Gauge, Histogram, IntCounter, IntCounterVec, IntGaugeVec, Registry};
 
 use crate::buckets::REFDATA_LOAD_DURATION_BUCKETS;
-use crate::labels::channel_id_label;
 use crate::labels::RefdataLoadErrorReason;
+use crate::labels::{channel_id_label, SourceIdLabels};
 use crate::opts::{histogram_opts, opts};
 
 /// Metrics for the reference-data load-and-distribution path.
+///
+/// The three gauges keyed by `Channel ID` describe one shard's published set,
+/// and carry `source_id` per series: two matching engines may each publish on
+/// one `Channel ID`, and each has a set of its own. The counters are the
+/// process's.
 pub struct RefdataMetrics {
     definitions_emitted_total: IntCounter,
     instruments_current: IntGaugeVec,
@@ -19,14 +24,20 @@ pub struct RefdataMetrics {
     delistings_total: IntCounter,
     manifest_seq: IntGaugeVec,
     manifest_valid: IntGaugeVec,
+    source_ids: SourceIdLabels,
 }
 
 impl RefdataMetrics {
+    /// `channels` is every distinct `(Source ID, Channel ID)` this publisher
+    /// sends on. `labels` are the process's constant labels and
+    /// `channel_labels` the per-channel ones.
     pub(crate) fn new(
         registry: &Registry,
         labels: &HashMap<String, String>,
-        channel_ids: &[u8],
+        channel_labels: &HashMap<String, String>,
+        channels: &[(u16, u8)],
         port_roles: &[PortRole],
+        source_ids: SourceIdLabels,
     ) -> Self {
         // The manifest gauges belong to the refdata port. On a publisher
         // that does not operate one there is no manifest to report, and
@@ -52,9 +63,9 @@ impl RefdataMetrics {
                  the published set per channel; one process-wide total would report the whole \
                  process against a channel whose subscribers will only ever get messages for \
                  their own.",
-                labels,
+                channel_labels,
             ),
-            &["channel_id"],
+            &["source_id", "channel_id"],
         )
         .expect("static metric definition");
         registry
@@ -67,8 +78,9 @@ impl RefdataMetrics {
         // channel no instrument was ever admitted to is one whose subscribers
         // wait forever, and a series that only appears on first use cannot
         // carry an alert for the thing never happening.
-        for channel_id in channel_ids {
-            instruments_current.with_label_values(&[channel_id_label(*channel_id)]);
+        for &(source_id, channel_id) in channels {
+            instruments_current
+                .with_label_values(&[&*source_ids.get(source_id), channel_id_label(channel_id)]);
         }
 
         let load_duration_seconds = Histogram::with_opts(histogram_opts(
@@ -138,17 +150,20 @@ impl RefdataMetrics {
             opts(
                 "dz_publisher_refdata_manifest_seq",
                 "Current manifest sequence number, by Channel ID.",
-                labels,
+                channel_labels,
             ),
-            &["channel_id"],
+            &["source_id", "channel_id"],
         )
         .expect("static metric definition");
         registry
             .register(Box::new(manifest_seq.clone()))
             .expect("static metric registration");
         if serves_refdata {
-            for channel_id in channel_ids {
-                manifest_seq.with_label_values(&[channel_id_label(*channel_id)]);
+            for &(source_id, channel_id) in channels {
+                manifest_seq.with_label_values(&[
+                    &*source_ids.get(source_id),
+                    channel_id_label(channel_id),
+                ]);
             }
         }
 
@@ -156,17 +171,20 @@ impl RefdataMetrics {
             opts(
                 "dz_publisher_refdata_manifest_valid",
                 "Whether the current manifest for a Channel ID is valid: 1 valid, 0 not.",
-                labels,
+                channel_labels,
             ),
-            &["channel_id"],
+            &["source_id", "channel_id"],
         )
         .expect("static metric definition");
         registry
             .register(Box::new(manifest_valid.clone()))
             .expect("static metric registration");
         if serves_refdata {
-            for channel_id in channel_ids {
-                manifest_valid.with_label_values(&[channel_id_label(*channel_id)]);
+            for &(source_id, channel_id) in channels {
+                manifest_valid.with_label_values(&[
+                    &*source_ids.get(source_id),
+                    channel_id_label(channel_id),
+                ]);
             }
         }
 
@@ -180,6 +198,7 @@ impl RefdataMetrics {
             delistings_total,
             manifest_seq,
             manifest_valid,
+            source_ids,
         }
     }
 
@@ -195,14 +214,18 @@ impl RefdataMetrics {
         self.definitions_emitted_total.inc();
     }
 
-    /// Sets the `Instrument Count` one Channel ID's published set carries.
+    /// Sets the `Instrument Count` one Channel ID's published set carries,
+    /// under the `Source ID` of the shard that set is.
     ///
     /// The count is a `usize` here and a `u32` on the wire, and a Prometheus
     /// gauge is `i64`; the saturating conversion is done here so the lossy step
     /// is not repeated as an `as i64` at every call site.
-    pub fn set_instruments_current(&self, channel_id: u8, count: usize) {
+    pub fn set_instruments_current(&self, source_id: u16, channel_id: u8, count: usize) {
         self.instruments_current
-            .with_label_values(&[channel_id_label(channel_id)])
+            .with_label_values(&[
+                &*self.source_ids.get(source_id),
+                channel_id_label(channel_id),
+            ])
             .set(i64::try_from(count).unwrap_or(i64::MAX));
     }
 
@@ -245,20 +268,28 @@ impl RefdataMetrics {
         self.delistings_total.inc();
     }
 
-    /// Sets the current manifest sequence number for a Channel ID.
+    /// Sets the current manifest sequence number for a Channel ID, under the
+    /// `Source ID` of the shard it describes.
     /// `Sequence Number` is a `u64` on the wire and a Prometheus gauge is
     /// `i64`; the saturating conversion is done here so the lossy step is
     /// not repeated as an `as i64` at every call site.
-    pub fn set_manifest_seq(&self, channel_id: u8, seq: u64) {
+    pub fn set_manifest_seq(&self, source_id: u16, channel_id: u8, seq: u64) {
         self.manifest_seq
-            .with_label_values(&[channel_id_label(channel_id)])
+            .with_label_values(&[
+                &*self.source_ids.get(source_id),
+                channel_id_label(channel_id),
+            ])
             .set(i64::try_from(seq).unwrap_or(i64::MAX));
     }
 
-    /// Sets whether the current manifest for a Channel ID is valid.
-    pub fn set_manifest_valid(&self, channel_id: u8, valid: bool) {
+    /// Sets whether the current manifest for a Channel ID is valid, under the
+    /// `Source ID` of the shard it describes.
+    pub fn set_manifest_valid(&self, source_id: u16, channel_id: u8, valid: bool) {
         self.manifest_valid
-            .with_label_values(&[channel_id_label(channel_id)])
+            .with_label_values(&[
+                &*self.source_ids.get(source_id),
+                channel_id_label(channel_id),
+            ])
             .set(i64::from(valid));
     }
 }

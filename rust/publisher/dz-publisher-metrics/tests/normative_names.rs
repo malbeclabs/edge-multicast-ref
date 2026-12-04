@@ -84,10 +84,14 @@ const PROPOSED_FEED_LABEL_ON: &[&str] = &[
 fn the_proposed_feed_label_is_on_exactly_its_three_families() {
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
-        source_id: 7,
+        source_ids: &[7],
         port_roles: &[PortRole::Mktdata, PortRole::Refdata],
         connections: &[],
-        channels: &[("top-of-book", 1)],
+        channels: &[dz_publisher_metrics::ChannelLabels {
+            source_id: 7,
+            feed: "top-of-book",
+            channel_id: 1,
+        }],
         ingress_message_types: &[],
     });
     let rendered = metrics.render();
@@ -99,6 +103,49 @@ fn the_proposed_feed_label_is_on_exactly_its_three_families() {
     assert_eq!(
         carrying,
         PROPOSED_FEED_LABEL_ON.iter().copied().collect(),
+        "{rendered}"
+    );
+}
+
+/// The families that carry `source_id` per series in a process that stamps
+/// several `Source ID`s: the six per-channel ones. The playbook states
+/// `source_id` constant on every series, so this form is a proposal until it
+/// carries it. In a one-ID process `source_id` is constant on every series, as
+/// the playbook states.
+const PROPOSED_SOURCE_ID_LABEL_ON: &[&str] = &[
+    "dz_publisher_egress_sequence_current",
+    "dz_publisher_egress_heartbeat_last_sent_timestamp_seconds",
+    "dz_publisher_channel_last_published_timestamp_seconds",
+    "dz_publisher_refdata_manifest_seq",
+    "dz_publisher_refdata_manifest_valid",
+    "dz_publisher_refdata_instruments_current",
+];
+
+#[test]
+fn with_several_source_ids_the_label_is_on_exactly_its_six_families() {
+    let channel = |source_id| dz_publisher_metrics::ChannelLabels {
+        source_id,
+        feed: "top-of-book",
+        channel_id: 1,
+    };
+    let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
+        venue: "test-venue",
+        source_ids: &[32_768, 32_769],
+        port_roles: &[PortRole::Mktdata, PortRole::Refdata, PortRole::Snapshot],
+        connections: &["primary"],
+        channels: &[channel(32_768), channel(32_769)],
+        ingress_message_types: &["trade"],
+    });
+    touch_every_family(&metrics);
+    let rendered = metrics.render();
+    let carrying: std::collections::BTreeSet<&str> = rendered
+        .lines()
+        .filter(|line| !line.starts_with('#') && line.contains("source_id=\""))
+        .filter_map(|line| line.split_once('{').map(|(family, _)| family))
+        .collect();
+    assert_eq!(
+        carrying,
+        PROPOSED_SOURCE_ID_LABEL_ON.iter().copied().collect(),
         "{rendered}"
     );
 }
@@ -130,14 +177,14 @@ fn touch_every_family(m: &PublisherMetrics) {
     m.book().set_instruments_published(1);
 
     m.refdata().definition_emitted();
-    m.refdata().set_instruments_current(1, 1);
+    m.refdata().set_instruments_current(7, 1, 1);
     m.refdata().observe_load_duration(0.5);
     m.refdata().load_error(RefdataLoadErrorReason::Timeout);
     m.refdata().set_last_refresh_timestamp(1.0);
     m.refdata().new_listing();
     m.refdata().delisting();
-    m.refdata().set_manifest_seq(1, 1);
-    m.refdata().set_manifest_valid(1, true);
+    m.refdata().set_manifest_seq(7, 1, 1);
+    m.refdata().set_manifest_valid(7, 1, true);
 
     m.egress().datagram(PortRole::Mktdata);
     m.egress()
@@ -146,11 +193,11 @@ fn touch_every_family(m: &PublisherMetrics) {
     m.egress()
         .error(PortRole::Mktdata, EgressErrorReason::SocketError);
     m.egress()
-        .set_sequence(PortRole::Mktdata, "top-of-book", 1, 1);
+        .set_sequence(7, PortRole::Mktdata, "top-of-book", 1, 1);
     m.egress()
-        .set_heartbeat_last_sent(PortRole::Mktdata, "top-of-book", 1, 1.0);
+        .set_heartbeat_last_sent(7, PortRole::Mktdata, "top-of-book", 1, 1.0);
 
-    m.channel().set_last_published("top-of-book", 1, 1.0);
+    m.channel().set_last_published(7, "top-of-book", 1, 1.0);
 
     m.latency()
         .observe_venue_to_recv(TimestampKind::ExchangeRecv, 0.001);
@@ -171,7 +218,7 @@ fn touch_every_family(m: &PublisherMetrics) {
 fn every_normative_family_renders_under_its_exact_name() {
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
-        source_id: 7,
+        source_ids: &[7],
         port_roles: &[PortRole::Mktdata],
         connections: &[],
         channels: &[],
@@ -192,7 +239,7 @@ fn every_normative_family_renders_under_its_exact_name() {
 fn every_proposed_family_renders_under_its_exact_name() {
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
-        source_id: 7,
+        source_ids: &[7],
         port_roles: &[PortRole::Mktdata],
         connections: &[],
         channels: &[],
@@ -222,10 +269,14 @@ fn every_proposed_family_says_in_its_help_that_it_is_a_proposal() {
     // declared set the way the manifest gauges are.
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
-        source_id: 7,
+        source_ids: &[7],
         port_roles: &[PortRole::Mktdata],
         connections: &[],
-        channels: &[("top-of-book", 1)],
+        channels: &[dz_publisher_metrics::ChannelLabels {
+            source_id: 7,
+            feed: "top-of-book",
+            channel_id: 1,
+        }],
         ingress_message_types: &[],
     });
     let rendered = metrics.render();

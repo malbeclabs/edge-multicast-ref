@@ -47,8 +47,10 @@ fn config(
     id_allocation: IdAllocation,
 ) -> RegistryConfig {
     RegistryConfig {
-        source_id: SourceId::new(SOURCE_ID).expect("7 is an assigned production id"),
-        shards: vec![ShardConfig::default_shard(3)],
+        shards: vec![ShardConfig::default_shard(
+            3,
+            SourceId::new(SOURCE_ID).expect("7 is an assigned production id"),
+        )],
         selection: SelectionPolicy::from_seed(4096).expect("4096 is a seed"),
         schedule: CycleSchedule::new(Duration::from_secs(30), 1232, 8),
         forget_delisted_after: None,
@@ -563,7 +565,7 @@ fn a_seed_a_mint_an_export_and_a_reseed_leave_no_id_naming_two_keys() {
     // The export, on a rollback: the record's own entries, with their keys.
     let record = record_of(&runtime);
     let exported = Seed {
-        source_id: record.source_id,
+        source_id: record.source_ids.source_ids()[0],
         next_id: record.next_id,
         entries: record
             .entries

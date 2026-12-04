@@ -249,7 +249,7 @@ impl SnapshotRotation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dz_publisher_lowering::{Instrument, InstrumentTable};
+    use dz_publisher_lowering::{Instrument, InstrumentTable, SourceId};
 
     /// A table of `n` admitted instruments. Nothing here reads their fields;
     /// what a rotation walks is slots.
@@ -275,6 +275,7 @@ mod tests {
     fn instrument(instrument_id: u32) -> Instrument {
         Instrument {
             instrument_id,
+            source_id: SourceId::new(7).expect("7 is an assigned production id"),
             price_exponent: -2,
             qty_exponent: -2,
             quoted_per_contract: None,

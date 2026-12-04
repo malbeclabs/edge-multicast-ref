@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 
 use dz_edge_core::{AppMessage, EncodeError, Feed, PortRole};
 use dz_publisher_egress::{DatagramSink, DatagramSocket, FailureScope, RouteLookup, SinkError};
-use dz_publisher_metrics::{PublisherMetrics, PublisherMetricsConfig};
+use dz_publisher_metrics::{ChannelLabels, PublisherMetrics, PublisherMetricsConfig};
 
 // ---------------------------------------------------------------- wire offsets
 
@@ -387,16 +387,23 @@ impl RouteLookup for FakeRoute {
 
 // -------------------------------------------------------------------- metrics
 
+/// The `Source ID` the test channels stamp.
+pub const SOURCE_ID: u16 = 1;
+
 /// The normative metric set, as a publisher would build it.
 #[must_use]
 pub fn metrics(port_roles: &[PortRole], channel_ids: &[u8]) -> Arc<PublisherMetrics> {
-    let channels: Vec<(&str, u8)> = channel_ids
+    let channels: Vec<ChannelLabels<'_>> = channel_ids
         .iter()
-        .map(|&channel_id| (TestFeed::NAME, channel_id))
+        .map(|&channel_id| ChannelLabels {
+            source_id: SOURCE_ID,
+            feed: TestFeed::NAME,
+            channel_id,
+        })
         .collect();
     Arc::new(PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
-        source_id: 1,
+        source_ids: &[SOURCE_ID],
         port_roles,
         connections: &[],
         channels: &channels,

@@ -2,8 +2,9 @@ use std::collections::HashMap;
 
 use prometheus::{GaugeVec, Registry};
 
-use crate::labels::channel_id_label;
+use crate::labels::{channel_id_label, SourceIdLabels};
 use crate::opts::opts;
+use crate::ChannelLabels;
 
 /// Per-channel liveness: when each Channel ID last carried a message the
 /// upstream's activity put there, rather than one this publisher paced.
@@ -56,17 +57,22 @@ use crate::opts::opts;
 /// and alert on them separately. The crate `README` carries both rules.
 pub struct ChannelMetrics {
     last_published_timestamp_seconds: GaugeVec,
+    source_ids: SourceIdLabels,
 }
 
 impl ChannelMetrics {
-    /// `channels` is every `(feed, Channel ID)` this publisher sends on, so
-    /// the gauge exists at 0 for each of them from startup rather than
+    /// `channels` is every `[[feed]]` block's channel this publisher sends on,
+    /// so the gauge exists at 0 for each of them from startup rather than
     /// appearing only once a channel has published something — which is the
     /// case the series most exists for.
+    ///
+    /// `labels` are the per-channel constant labels: `source_id` is a variable
+    /// label here, set per series.
     pub(crate) fn new(
         registry: &Registry,
         labels: &HashMap<String, String>,
-        channels: &[(&str, u8)],
+        channels: &[ChannelLabels<'_>],
+        source_ids: SourceIdLabels,
     ) -> Self {
         let last_published_timestamp_seconds = GaugeVec::new(
             opts(
@@ -84,27 +90,42 @@ impl ChannelMetrics {
                  this` alone.",
                 labels,
             ),
-            &["feed", "channel_id"],
+            &["source_id", "feed", "channel_id"],
         )
         .expect("static metric definition");
         registry
             .register(Box::new(last_published_timestamp_seconds.clone()))
             .expect("static metric registration");
-        for &(feed, channel_id) in channels {
-            last_published_timestamp_seconds
-                .with_label_values(&[feed, channel_id_label(channel_id)]);
+        for channel in channels {
+            last_published_timestamp_seconds.with_label_values(&[
+                &*source_ids.get(channel.source_id),
+                channel.feed,
+                channel_id_label(channel.channel_id),
+            ]);
         }
 
         Self {
             last_published_timestamp_seconds,
+            source_ids,
         }
     }
 
     /// Sets the Unix timestamp the upstream's activity last put a message on
-    /// `feed`'s channel `channel_id`.
-    pub fn set_last_published(&self, feed: &str, channel_id: u8, unix_seconds: f64) {
+    /// `feed`'s channel `channel_id`, under the `Source ID` that channel
+    /// stamps.
+    pub fn set_last_published(
+        &self,
+        source_id: u16,
+        feed: &str,
+        channel_id: u8,
+        unix_seconds: f64,
+    ) {
         self.last_published_timestamp_seconds
-            .with_label_values(&[feed, channel_id_label(channel_id)])
+            .with_label_values(&[
+                &*self.source_ids.get(source_id),
+                feed,
+                channel_id_label(channel_id),
+            ])
             .set(unix_seconds);
     }
 }

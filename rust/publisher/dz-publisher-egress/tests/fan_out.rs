@@ -175,6 +175,7 @@ fn every_live_member_receives_the_same_bytes() {
         EgressEndpoint::new(PortRole::Mktdata, doc_source(), 13_000),
         tee,
         Arc::clone(&metrics),
+        common::SOURCE_ID,
         ResetCount(1),
         MTU,
     );
@@ -204,6 +205,7 @@ fn a_fan_out_collapse_reaches_the_composer_as_a_countable_error() {
         EgressEndpoint::new(PortRole::Mktdata, doc_source(), 13_000),
         tee,
         Arc::clone(&metrics),
+        common::SOURCE_ID,
         ResetCount(1),
         MTU,
     );
@@ -310,6 +312,7 @@ fn a_datagram_an_absorbed_would_block_lost_is_not_a_packed_datagram() {
         EgressEndpoint::new(PortRole::Mktdata, doc_source(), 30001),
         tee,
         Arc::clone(&metrics),
+        common::SOURCE_ID,
         ResetCount(1),
         MTU,
     );

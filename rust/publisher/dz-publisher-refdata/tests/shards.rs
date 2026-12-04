@@ -50,7 +50,6 @@ fn spec(symbol: &str) -> InstrumentSpec<'_> {
 
 fn config(shards: Vec<ShardConfig>) -> RegistryConfig {
     RegistryConfig {
-        source_id: SourceId::new(7).expect("7 is an assigned production id"),
         shards,
         selection: SelectionPolicy::from_seed(8).expect("8 is a seed"),
         schedule: CycleSchedule::new(Duration::from_secs(30), 1232, 8),
@@ -66,10 +65,12 @@ fn two_shards() -> Vec<ShardConfig> {
         ShardConfig {
             name: ALPHA.to_string(),
             channel_id: 3,
+            source_id: SourceId::new(7).expect("7 is an assigned production id"),
         },
         ShardConfig {
             name: BETA.to_string(),
             channel_id: 4,
+            source_id: SourceId::new(7).expect("7 is an assigned production id"),
         },
     ]
 }
@@ -361,10 +362,12 @@ fn a_shard_configured_twice_does_not_start() {
         ShardConfig {
             name: ALPHA.to_string(),
             channel_id: 3,
+            source_id: SourceId::new(7).expect("7 is an assigned production id"),
         },
         ShardConfig {
             name: ALPHA.to_string(),
             channel_id: 4,
+            source_id: SourceId::new(7).expect("7 is an assigned production id"),
         },
     ];
     let refused = Registry::open(config(twice), MemoryStore::new(), ManualClock::new());

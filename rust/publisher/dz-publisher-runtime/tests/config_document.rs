@@ -230,7 +230,7 @@ fn a_valid_document_resolves_end_to_end() {
             dz_edge_core::PortRole::Refdata
         ]
     );
-    assert_eq!(config.channels(), [("top-of-book", CHANNEL_ID)]);
+    assert_eq!(feed_channels(&config), [("top-of-book", CHANNEL_ID)]);
 }
 
 #[test]
@@ -296,7 +296,7 @@ fn a_depth_feed_resolves_with_the_three_port_roles_it_operates() {
         [PortRole::Mktdata, PortRole::Refdata, PortRole::Snapshot]
     );
     assert_eq!(
-        config.channels(),
+        feed_channels(&config),
         [("market-by-price", harness::DEPTH_CHANNEL_ID)]
     );
 }
@@ -377,7 +377,7 @@ fn both_feeds_in_one_document_resolve() {
         [PortRole::Mktdata, PortRole::Refdata, PortRole::Snapshot]
     );
     assert_eq!(
-        config.channels(),
+        feed_channels(&config),
         [
             ("top-of-book", harness::CHANNEL_ID),
             ("market-by-price", harness::DEPTH_CHANNEL_ID)
@@ -385,12 +385,187 @@ fn both_feeds_in_one_document_resolve() {
     );
 }
 
+/// Two matching engines, each on `Channel ID` 0 with ports of their own,
+/// resolve; a port in common between them, the two `Channel ID` rules within
+/// one `Source ID`, and a shard stating two `Source ID`s are each refused.
+#[test]
+fn two_engines_on_one_channel_id_resolve_and_a_shared_port_between_them_is_refused() {
+    let resolve = |blocks: String| {
+        Document::parse(&Doc::valid().feed(blocks).render())
+            .expect("parses")
+            .resolve()
+    };
+    let blocks = harness::two_source_id_blocks();
+
+    let config = resolve(blocks.clone()).expect("two engines on Channel ID 0 resolve");
+    assert_eq!(config.feeds.len(), 4);
+    let ids: Vec<u16> = config.source_ids().iter().map(|id| id.get()).collect();
+    assert_eq!(
+        ids,
+        [harness::ENGINE_A_SOURCE_ID, harness::ENGINE_B_SOURCE_ID]
+    );
+
+    // `engine-b`'s Top-of-Book market-data port is `engine-a`'s. The group
+    // differs, and does not help: it is not in a channel instance's key.
+    let shared = blocks.replacen(
+        &format!("mktdata_port = {}", harness::ENGINE_B_MKTDATA_PORT),
+        &format!("mktdata_port = {}", harness::ENGINE_A_MKTDATA_PORT),
+        1,
+    );
+    match resolve(shared) {
+        Err(StartupError::ChannelInstancePortShared {
+            channel_id,
+            port,
+            first_shard,
+            second_shard,
+            ..
+        }) => {
+            assert_eq!(channel_id, harness::ENGINE_CHANNEL_ID);
+            assert_eq!(port, harness::ENGINE_A_MKTDATA_PORT);
+            assert_eq!(&*first_shard, harness::ENGINE_A);
+            assert_eq!(&*second_shard, harness::ENGINE_B);
+        }
+        other => panic!("expected the shared port, got {other:?}"),
+    }
+
+    // Both shards on 32768: one engine's two instrument sets on one ID. As
+    // the blocks are ordered, `engine-b`'s Top-of-Book meets `engine-a`'s
+    // first, one feed written twice; with `engine-b`'s depth block first, it
+    // meets `engine-a`'s Top-of-Book, two shards on one ID. Both carry the
+    // `Source ID` they share.
+    let one_engine = |blocks: String| {
+        blocks.replace(
+            &format!("source_id = {}", harness::ENGINE_B_SOURCE_ID),
+            &format!("source_id = {}", harness::ENGINE_A_SOURCE_ID),
+        )
+    };
+    match resolve(one_engine(blocks.clone())) {
+        Err(StartupError::DuplicateChannelId { source_id, .. }) => {
+            assert_eq!(source_id, harness::ENGINE_A_SOURCE_ID);
+        }
+        other => panic!("expected one feed's channel written twice, got {other:?}"),
+    }
+    let mut reordered = harness::two_source_id_block_list();
+    reordered.swap(2, 3);
+    match resolve(one_engine(reordered.join("\n"))) {
+        Err(StartupError::ChannelIdOnTwoShards { source_id, .. }) => {
+            assert_eq!(source_id, harness::ENGINE_A_SOURCE_ID);
+        }
+        other => panic!("expected two shards on one Channel ID, got {other:?}"),
+    }
+
+    // `engine-b`'s two blocks on 32769 and 32770.
+    let last = blocks
+        .rfind(&format!("source_id = {}", harness::ENGINE_B_SOURCE_ID))
+        .expect("engine-b's depth block");
+    let mut disagreeing = blocks.clone();
+    disagreeing.replace_range(
+        last..last + "source_id = 32769".len(),
+        &format!("source_id = {}", harness::ENGINE_B_SOURCE_ID + 1),
+    );
+    match resolve(disagreeing) {
+        Err(StartupError::ShardSourceIdsDisagree {
+            shard,
+            one,
+            another,
+            ..
+        }) => {
+            assert_eq!(shard, harness::ENGINE_B);
+            assert_eq!((one, another), (32_769, 32_770));
+        }
+        other => panic!("expected a shard stating two Source IDs, got {other:?}"),
+    }
+}
+
+/// Two engines on one group, each a Top-of-Book block on a `Channel ID` of
+/// its own, with one port in common, are refused; one engine's two shards so
+/// placed, and two engines on distinct ports, resolve.
+///
+/// The wire tells the two apart by `Channel ID`. The recorder feed and the
+/// in-repo parsers take one group and one port per role, so a shared port
+/// would put both engines in one archive and one subscriber's state.
+///
+/// **The revert:** drop the group check, and the shared port resolves.
+/// Check it before the `Channel ID` rules, and a port shared on one ID is
+/// misnamed.
+#[test]
+fn two_engines_on_one_group_may_not_share_a_port_whatever_their_channel_id() {
+    use harness::{ENGINE_A, ENGINE_A_SOURCE_ID, ENGINE_B, ENGINE_B_SOURCE_ID};
+
+    let block = |shard: &str, source_id: u16, channel_id: u8, ports: [u16; 2]| {
+        format!(
+            "[[feed]]\n\
+             spec = \"top-of-book\"\n\
+             enabled = true\n\
+             shard = \"{shard}\"\n\
+             channel_id = {channel_id}\n\
+             source_id = {source_id}\n\
+             multicast_group = \"{GROUP}\"\n\
+             mktdata_port = {}\n\
+             refdata_port = {}\n",
+            ports[0], ports[1]
+        )
+    };
+    let on = |b_channel_id: u8, b_source_id: u16, b_ports: [u16; 2]| {
+        let blocks = format!(
+            "{}\n{}",
+            block(ENGINE_A, ENGINE_A_SOURCE_ID, 0, [30_101, 30_102]),
+            block(ENGINE_B, b_source_id, b_channel_id, b_ports),
+        );
+        Document::parse(&Doc::valid().feed(blocks).render())
+            .expect("parses")
+            .resolve()
+    };
+    let resolve = |b_source_id: u16, b_ports: [u16; 2]| on(1, b_source_id, b_ports);
+
+    // `engine-b`'s refdata port is `engine-a`'s market-data port.
+    let shared = [30_201, 30_101];
+    let error = resolve(ENGINE_B_SOURCE_ID, shared).expect_err("two engines on one port");
+    let message = error.to_string();
+    match error {
+        StartupError::SourceIdsShareAPort {
+            group,
+            port,
+            first_shard,
+            one,
+            second_shard,
+            another,
+            ..
+        } => {
+            assert_eq!(group, GROUP);
+            assert_eq!(port, 30_101);
+            assert_eq!(first_shard, ENGINE_A);
+            assert_eq!(second_shard, ENGINE_B);
+            assert_eq!((one, another), (ENGINE_A_SOURCE_ID, ENGINE_B_SOURCE_ID));
+        }
+        other => panic!("expected two engines sharing a port, got {other:?}"),
+    }
+    assert!(
+        message.contains("give one of them its own ports"),
+        "{message}"
+    );
+
+    // One engine may put two shards on one port set: one archive, one engine.
+    resolve(ENGINE_A_SOURCE_ID, shared).expect("one engine's two shards share a port");
+    // Two engines on one group, each on ports of its own.
+    resolve(ENGINE_B_SOURCE_ID, [30_201, 30_202]).expect("two engines on distinct ports");
+
+    // On one `Channel ID` the shared port is one channel instance, the worse
+    // failure, and is named as that.
+    assert!(
+        matches!(
+            on(0, ENGINE_B_SOURCE_ID, shared),
+            Err(StartupError::ChannelInstancePortShared { port: 30_101, .. })
+        ),
+        "a port shared on one Channel ID is a channel instance's"
+    );
+}
+
 #[test]
 fn two_feeds_naming_different_source_ids_are_refused() {
-    // A `Source ID` is the publisher's registered identity and is the same for
-    // every message a process sends - the lowering takes it once, for that
-    // reason. Obeying either of two would put an identity on one feed's wire
-    // that its own block did not ask for.
+    // Two blocks of the default shard. A shard publishes one matching engine,
+    // so obeying either of two would put one engine's instruments under
+    // another engine's identity on one of its feeds.
     let doc = Doc::valid();
     let other = Doc::depth_feed_block().replace(
         &format!("source_id = {SOURCE_ID}"),
@@ -402,7 +577,10 @@ fn two_feeds_naming_different_source_ids_are_refused() {
         .resolve()
         .unwrap_err();
     assert!(
-        matches!(error, StartupError::SeveralSourceIds { .. }),
+        matches!(
+            &error,
+            StartupError::ShardSourceIdsDisagree { shard, .. } if shard == "default"
+        ),
         "{error}"
     );
 }
@@ -608,7 +786,7 @@ fn channels_are_one_pair_per_block_in_document_order() {
         .resolve()
         .expect("two shards of one specification resolve");
     assert_eq!(
-        config.channels(),
+        feed_channels(&config),
         [("top-of-book", CHANNEL_ID), ("top-of-book", CHANNEL_ID - 1)]
     );
 }
@@ -1858,14 +2036,14 @@ fn a_shards_two_feeds_on_one_channel_id_resolve() {
         .resolve()
         .expect("a shard's two feeds may share a Channel ID");
     assert_eq!(
-        config.channels(),
+        feed_channels(&config),
         [("top-of-book", CHANNEL_ID), ("market-by-price", CHANNEL_ID)]
     );
 
     let metrics = dz_publisher_metrics::PublisherMetrics::new(
         &dz_publisher_metrics::PublisherMetricsConfig {
             venue: "a-venue",
-            source_id: SOURCE_ID,
+            source_ids: &[SOURCE_ID],
             port_roles: &config.port_roles(),
             connections: &[],
             channels: &config.channels(),
@@ -2019,4 +2197,14 @@ fn two_shards_of_one_specification_sharing_a_channel_id_are_refused_naming_both_
     // identifies neither block.
     assert!(message.contains("`default`"), "{message}");
     assert!(message.contains("`beta`"), "{message}");
+}
+
+/// `Config::channels` as `(feed, Channel ID)` pairs, which is what these
+/// documents state and these assertions compare.
+fn feed_channels(config: &dz_publisher_runtime::Config) -> Vec<(&'static str, u8)> {
+    config
+        .channels()
+        .iter()
+        .map(|channel| (channel.feed, channel.channel_id))
+        .collect()
 }

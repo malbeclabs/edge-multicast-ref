@@ -30,6 +30,7 @@ fn contract() -> ContractSize {
 fn per_contract(size: ContractSize) -> Instrument {
     Instrument {
         instrument_id: 41,
+        source_id: source_id(),
         price_exponent: -8,
         qty_exponent: -8,
         quoted_per_contract: Some(size),
@@ -59,6 +60,7 @@ fn a_venue_whose_units_are_the_wires_converts_nothing() {
     // factor existed - every other instrument in the fleet goes through here.
     let inst = Instrument {
         instrument_id: 41,
+        source_id: source_id(),
         price_exponent: -4,
         qty_exponent: -2,
         quoted_per_contract: None,
@@ -91,6 +93,7 @@ fn a_decimal_loss_stays_a_decimal_loss_even_with_a_contract_in_play() {
     // anything refused here is refused for the exponent.
     let inst = Instrument {
         instrument_id: 41,
+        source_id: source_id(),
         price_exponent: -4,
         qty_exponent: -2,
         quoted_per_contract: Some(ContractSize::new(1, 0).expect("one")),
@@ -153,7 +156,7 @@ fn a_quote_for_a_per_contract_instrument_reaches_the_wire_in_underlying_units() 
     // the units its `InstrumentDefinition` declared.
     let mut instruments = InstrumentTable::new();
     instruments.admit(per_contract(contract()));
-    let lowering = Lowering::new(source_id());
+    let lowering = Lowering::new();
 
     let quote = lowering
         .lower_quote(

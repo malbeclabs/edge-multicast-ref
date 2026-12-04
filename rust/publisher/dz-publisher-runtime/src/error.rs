@@ -377,15 +377,26 @@ pub enum StartupError {
     )]
     SourceCredentialsShared { one: String, another: String },
 
-    /// Two enabled feeds naming different `source_id`s.
+    /// Two enabled blocks of one shard naming different `source_id`s.
     ///
-    /// A `Source ID` is the publisher's registered identity and is the same for
-    /// every message a process sends — the lowering takes it once, for that
-    /// reason. Two feeds asking for different ones is a configuration that
-    /// cannot be obeyed, and obeying either would put an identity on one feed's
-    /// wire that its own block did not ask for.
-    #[error("two enabled `[[feed]]` blocks name different source ids, {one} and {another}")]
-    SeveralSourceIds { one: u16, another: u16 },
+    /// A shard is one matching engine's partition of the instrument set: its
+    /// instruments are admitted together, published under one `Manifest Seq`,
+    /// and stamped with one `Source ID`. Two blocks of it asking for two would put
+    /// one engine's instruments under another engine's identity on one of its
+    /// feeds. Two shards may state two, and publish two engines from one
+    /// process.
+    #[error(
+        "the `[[feed]]` blocks for `{first_spec}` and `{second_spec}` on shard `{shard}` state \
+         `source_id = {one}` and `source_id = {another}`. A shard publishes one matching \
+         engine, so every block of it states the same `Source ID`."
+    )]
+    ShardSourceIdsDisagree {
+        shard: String,
+        first_spec: String,
+        second_spec: String,
+        one: u16,
+        another: u16,
+    },
 
     /// Two `[[feed]]` blocks name one specification **on one shard**.
     ///
@@ -468,7 +479,8 @@ pub enum StartupError {
     )]
     ReservedShardName { spec: String, shard: String },
 
-    /// Two enabled blocks of **one specification** claiming one `Channel ID`.
+    /// Two enabled blocks of **one specification** and **one `Source ID`**
+    /// claiming one `Channel ID`.
     ///
     /// Two blocks of one feed on one ID are two writers of one feed's channel:
     /// every series keyed on `(feed, Channel ID)` — `sequence_current`,
@@ -483,62 +495,119 @@ pub enum StartupError {
     /// shards sharing a `Channel ID` is the likely shape of this mistake — and
     /// naming only the specification would print the same word twice and leave
     /// an operator looking for a duplicate that reads as one block.
+    ///
+    /// **Scoped to one `Source ID`.** Two engines' blocks of one feed may
+    /// share an ID on ports of their own: their series differ by `source_id`,
+    /// and [`ChannelInstancePortShared`](Self::ChannelInstancePortShared)
+    /// keeps their channel instances apart.
     #[error(
         "the `[[feed]]` blocks for `{first_spec}` on shard `{first_shard}` and `{second_spec}` \
-         on shard `{second_shard}` both claim `channel_id = {channel_id}`. A `Channel ID` \
-         identifies a channel instance on the wire and in every series keyed on one, so two \
-         blocks of one feed sharing it publish into one set of numbers."
+         on shard `{second_shard}` both claim `channel_id = {channel_id}` under \
+         `source_id = {source_id}`. A `Channel ID` names one logical shard of the instrument \
+         set, on the wire and in every series keyed on one, so two blocks of one feed and one \
+         matching engine sharing it publish into one set of numbers."
     )]
     DuplicateChannelId {
         channel_id: u8,
+        source_id: u16,
         first_spec: String,
         first_shard: String,
         second_spec: String,
         second_shard: String,
     },
 
-    /// Two blocks of different specifications on **different shards** claiming
-    /// one `Channel ID`.
+    /// Two blocks of different specifications on **different shards** of
+    /// **one `Source ID`** claiming one `Channel ID`.
     ///
     /// The ID a shard's two feeds share names one instrument set, carried by
     /// both: an `Instrument ID` on the channel means the same instrument on
-    /// either feed. Two shards are two instrument sets, so one ID across them
-    /// would name two, and a subscriber joining the two feeds on the ID would
-    /// join instruments that are not the same.
+    /// either feed. Two shards of one engine are two instrument sets, so one ID
+    /// across them would name two, and the reference-data gauges keyed on it
+    /// would be one series for two sets.
+    ///
+    /// Two shards of two engines may share an ID. Their instruments never
+    /// share an `Instrument ID`, because the process mints one space, and
+    /// their series differ by `source_id`.
     #[error(
         "the `[[feed]]` blocks for `{first_spec}` on shard `{first_shard}` and `{second_spec}` \
-         on shard `{second_shard}` both claim `channel_id = {channel_id}`. Two feeds may share \
-         a `Channel ID` only on one shard, where it names one instrument set; across two \
-         shards it would name two."
+         on shard `{second_shard}` both claim `channel_id = {channel_id}` under \
+         `source_id = {source_id}`. Two shards of one matching engine may not share a \
+         `Channel ID`: on one shard it names one instrument set, and across two it would name \
+         two. Two engines may share one, on ports of their own."
     )]
     ChannelIdOnTwoShards {
         channel_id: u8,
+        source_id: u16,
         first_spec: String,
         first_shard: String,
         second_spec: String,
         second_shard: String,
     },
 
-    /// A shard's two feeds on one `Channel ID` sharing a destination port.
+    /// Two blocks on one `Channel ID` sharing a destination port: a shard's
+    /// two feeds, or two engines' channels.
     ///
     /// A channel instance is keyed `(source IP address, Channel ID,
-    /// destination port)`. With the ID shared, the port is all that separates
-    /// the two feeds' instances, so a port in common is one instance carrying
-    /// two `Sequence Number` series, which a subscriber reads as one series
-    /// that goes backwards on every alternation.
+    /// destination port)`, with no group and no `Source ID` in it. One process
+    /// sends from one source IP address, so with the ID shared the port is all
+    /// that separates the two instances, and a port in common is one instance
+    /// carrying two `Sequence Number` series, which a subscriber reads as one
+    /// series that goes backwards on every alternation. Checked whatever the
+    /// two blocks' shards and `Source ID`s, and a different group does not
+    /// help, because the group is not in the key.
+    ///
+    /// Each block is named by its specification and its shard, because two
+    /// engines' blocks may be one specification on two shards. The shards are
+    /// `Box<str>` rather than `String` to keep this enum under the size at
+    /// which every `Result` carrying it is flagged as too large to return.
     #[error(
-        "`{first_key}` of the `{first_spec}` block and `{second_key}` of the `{second_spec}` \
-         block are both port {port}, on the `channel_id = {channel_id}` they share. With one \
-         `Channel ID`, the destination port is what keeps the two feeds' channel instances \
-         apart."
+        "`{first_key}` of the `{first_spec}` block on shard `{first_shard}` and `{second_key}` \
+         of the `{second_spec}` block on shard `{second_shard}` are both port {port}, on the \
+         `channel_id = {channel_id}` they share. A channel instance is keyed by source IP \
+         address, `Channel ID` and destination port, with no group and no `Source ID`, so with \
+         one `Channel ID` the destination port is what keeps the two channel instances apart."
     )]
     ChannelInstancePortShared {
         channel_id: u8,
         port: u16,
         first_spec: String,
+        first_shard: Box<str>,
         first_key: &'static str,
         second_spec: String,
+        second_shard: Box<str>,
         second_key: &'static str,
+    },
+
+    /// Two blocks of **different `Source ID`s** on **one group** sharing a
+    /// destination port, whatever their `Channel ID`s.
+    ///
+    /// The wire tells them apart: their `Channel ID`s differ, or
+    /// [`ChannelInstancePortShared`](Self::ChannelInstancePortShared) would
+    /// have refused them first. What reads a feed does not. The recorder's
+    /// feed and the parser in front of each in-repo subscriber take one group
+    /// and one port per port role, so a port in common puts two matching
+    /// engines into one archive and into one subscriber's state, and both
+    /// key on `Channel ID`, not `Source ID`. The re-lowering refuses such an
+    /// archive as holding two `Source ID`s, so the feed could never be
+    /// compared with what its venue sent.
+    ///
+    /// One engine's two shards may share a port set on two `Channel ID`s:
+    /// one archive then holds one engine, which is what it can compare.
+    #[error(
+        "the `[[feed]]` blocks for `{first_spec}` on shard `{first_shard}` (Source ID {one}) \
+         and `{second_spec}` on shard `{second_shard}` (Source ID {another}) both send to port \
+         {port} on group {group}. Two matching engines may share a group but not a port on it: \
+         give one of them its own ports."
+    )]
+    SourceIdsShareAPort {
+        group: Ipv4Addr,
+        port: u16,
+        first_spec: String,
+        first_shard: String,
+        one: u16,
+        second_spec: String,
+        second_shard: String,
+        another: u16,
     },
 
     /// Every `[[feed]]` block is disabled, or there are none.

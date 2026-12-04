@@ -210,4 +210,6 @@ pub use publisher::{
 };
 pub use replay::ReplayInput;
 pub use rotation::SnapshotRotation;
-pub use run::{check_sources, compose_feeds, run, run_with_version, KernelPorts, PortOpener};
+pub use run::{
+    check_sources, compose_feeds, run, run_with_version, shard_configs, KernelPorts, PortOpener,
+};

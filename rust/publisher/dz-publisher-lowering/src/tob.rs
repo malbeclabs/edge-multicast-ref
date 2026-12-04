@@ -8,7 +8,6 @@ use dz_edge_tob::{
 use crate::error::LoweringError;
 use crate::instrument::{Instrument, InstrumentTable};
 use crate::scale::{price_for, qty_for};
-use crate::source::SourceId;
 
 /// Everything the lowering needs that is not in the event.
 ///
@@ -22,24 +21,24 @@ use crate::source::SourceId;
 /// carries the per-instrument sequence, rebuilding it to release the borrow
 /// would restart that sequence, which no subscriber can be told apart from a
 /// channel reset.
-#[derive(Debug, Clone, Copy)]
-pub struct Lowering {
-    source_id: SourceId,
-}
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Lowering;
 
 impl Lowering {
-    /// Bind the publisher's own `Source ID`.
+    /// The top-of-book lowering. It holds nothing.
     ///
-    /// The `Source ID` is the publisher's registered identity and is the same
-    /// for every message a process sends, which is why it is here and not in
-    /// any event: there is no per-event decision to make about it, so there is
-    /// no per-event parameter for one. It arrives as a [`SourceId`] rather than
-    /// a `u16` because the registry reserves most of that space, and a value it
-    /// does not admit is a startup error rather than something to discover one
-    /// message at a time.
+    /// The `Source ID` is not bound here. It is the instrument's shard's, set
+    /// once at admission on [`Instrument::source_id`], and every message reads
+    /// it off the instrument it names. So there is no per-event decision to
+    /// make about it and no per-event parameter for one, and two shards
+    /// publishing two matching engines share this one lowering. It arrives as
+    /// a [`SourceId`](crate::SourceId) rather than a `u16` because the
+    /// registry reserves most of that space, and a value it does not admit is
+    /// a startup error rather than something to discover one message at a
+    /// time.
     #[must_use]
-    pub const fn new(source_id: SourceId) -> Self {
-        Self { source_id }
+    pub const fn new() -> Self {
+        Self
     }
 
     /// `Event::Quote` to `0x03 Quote`.
@@ -87,7 +86,7 @@ impl Lowering {
 
         Ok(Quote {
             instrument_id: inst.instrument_id,
-            source_id: self.source_id.get(),
+            source_id: inst.source_id.get(),
             update_flags: bid.flag | ask.flag,
             source_timestamp_ns: source_ts_ns,
             bid_price: bid.price,
@@ -127,7 +126,6 @@ impl Lowering {
         flags: TradeFlags,
     ) -> Result<Trade, LoweringError> {
         crate::trade::lower(
-            self.source_id,
             instruments,
             instrument,
             source_ts_ns,

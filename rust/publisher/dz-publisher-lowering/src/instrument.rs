@@ -5,13 +5,14 @@ use dz_adapter_core::InstrumentRef;
 
 use crate::contract::ContractSize;
 use crate::error::LoweringError;
+use crate::source::SourceId;
 
-/// The three things about an admitted instrument that lowering an event needs.
+/// What lowering an event needs to know about an admitted instrument.
 ///
 /// The `Instrument ID` is the reference-data owner's to mint, persist and
-/// publish; the exponents are what it published in that instrument's
-/// `InstrumentDefinition`. All three arrive here from that owner and are read
-/// on the hot path.
+/// publish; the exponents and the `Source ID` are what it published in that
+/// instrument's `InstrumentDefinition`. All of them arrive here from that
+/// owner and are read on the hot path.
 ///
 /// Both existing publishers are covered by holding the exponents per
 /// instrument. One carries them per instrument already; the other fixes them as
@@ -21,6 +22,14 @@ use crate::error::LoweringError;
 pub struct Instrument {
     /// As minted and published by the reference-data owner.
     pub instrument_id: u32,
+    /// The matching engine this instrument trades on: its shard's `Source ID`,
+    /// stamped on every message the lowering composes for it.
+    ///
+    /// Set once, at admission, by the same call that stamps the instrument's
+    /// `InstrumentDefinition`, so the two cannot disagree. A per-message
+    /// parameter would ask every call site to look the shard up per event, and
+    /// a wrong lookup would stamp a valid but wrong ID.
+    pub source_id: SourceId,
     /// The exponent every price for this instrument is carried at.
     pub price_exponent: i8,
     /// The exponent every quantity for this instrument is carried at.

@@ -207,6 +207,17 @@ impl ReLowered {
 /// Neither has a live counterpart in this signature, which is the enforcement of
 /// Mode C's third requirement rather than a note about it.
 ///
+/// `shards` are the shards the archived feed carries, as the publisher
+/// document names them: `&[DEFAULT_SHARD]` for a document that names none.
+/// An archive is one group and one port set, which one matching engine may
+/// give two of its shards on two `Channel ID`s, so it may carry several. An
+/// adapter fronting several engines may list one symbol on each of them.
+/// Only the offers on a listed shard are resolved against the archive; the
+/// others are declined, because admitting them would lower another engine's
+/// events as this archive's instrument.
+///
+/// [`DEFAULT_SHARD`]: dz_adapter_core::DEFAULT_SHARD
+///
 /// # Errors
 ///
 /// [`RelowerError::PayloadArchive`] if the archive fails before it is
@@ -218,12 +229,13 @@ pub fn relower<A: Adapter + ?Sized, P: PayloadArchive + ?Sized>(
     payloads: &mut P,
     refdata: &ArchivedRefdata,
     source_id: SourceId,
+    shards: &[&str],
 ) -> Result<ReLowered, RelowerError> {
-    let mut admissions = Admissions::new(refdata);
-    let tob = Lowering::new(source_id);
+    let mut admissions = Admissions::new(refdata, source_id, shards);
+    let tob = Lowering::new();
     // One for the whole window: it carries `Per-Instrument Seq`, and rebuilding
     // it would restart the series the depth join key *is*.
-    let mut depth = DepthLowering::new(source_id);
+    let mut depth = DepthLowering::new();
     let mut out = ReLowered::default();
 
     // Before the first payload, because an adapter that has already loaded its
@@ -281,6 +293,11 @@ fn parse_detail(error: &ParseError) -> String {
 /// capture states**, and a symbol the capture did not define is declined.
 struct Admissions<'a> {
     refdata: &'a ArchivedRefdata,
+    /// The archive's `Source ID`, stamped on every instrument admitted here.
+    source_id: SourceId,
+    /// The shards the archived feed carries. An offer on any other shard is
+    /// another matching engine's instrument and is declined.
+    shards: &'a [&'a str],
     table: InstrumentTable,
     handles: BTreeMap<[u8; SYMBOL_LEN], InstrumentRef>,
     missing: BTreeMap<String, u64>,
@@ -291,9 +308,11 @@ struct Admissions<'a> {
 }
 
 impl<'a> Admissions<'a> {
-    fn new(refdata: &'a ArchivedRefdata) -> Self {
+    fn new(refdata: &'a ArchivedRefdata, source_id: SourceId, shards: &'a [&'a str]) -> Self {
         Self {
             refdata,
+            source_id,
+            shards,
             table: InstrumentTable::new(),
             handles: BTreeMap::new(),
             missing: BTreeMap::new(),
@@ -319,15 +338,22 @@ impl<'a> Admissions<'a> {
 }
 
 impl ListingSink for Admissions<'_> {
-    /// The shard is read and discarded, which is the honest answer here.
+    /// Only an offer on a shard the archive carries is resolved.
     ///
-    /// A shard says which channel instance an instrument would be *published*
-    /// on, and this sink publishes nothing: it resolves an offer against the
-    /// definitions the archive already carries. Which channel carried them is
-    /// the archive's own record, so honouring the adapter's opinion of it would
-    /// be re-deciding reference data the capture has already settled — which is
-    /// the one thing a re-lowering must not do.
-    fn list_on(&mut self, _shard: &str, spec: &InstrumentSpec<'_>) -> Option<InstrumentRef> {
+    /// Two matching engines may list one symbol, each on its own shard, and
+    /// their events are two different books. The archive holds one engine's
+    /// shards, so an offer on any other shard is declined. It is not a missing
+    /// definition: the archive was never meant to carry it. Resolving it by
+    /// symbol instead would hand both engines one handle, and the other
+    /// engine's events would be lowered as this archive's instrument.
+    ///
+    /// The shard does not choose the definitions. Which channel carried them
+    /// is the archive's own record, and re-deciding it here would be
+    /// re-deciding reference data the capture has already settled.
+    fn list_on(&mut self, shard: &str, spec: &InstrumentSpec<'_>) -> Option<InstrumentRef> {
+        if !self.shards.contains(&shard) {
+            return None;
+        }
         let (field, _fit) = dz_edge_core::pad_text::<SYMBOL_LEN>(spec.symbol);
 
         // Already admitted, and still admitted: the same handle, so an adapter
@@ -352,7 +378,7 @@ impl ListingSink for Admissions<'_> {
         // they differ, the archive wins — that is what "reference data comes
         // from the archive" means — and the difference itself is a finding for
         // the reference-data tier rather than for this join.
-        let handle = self.table.admit(archived.as_instrument());
+        let handle = self.table.admit(archived.as_instrument(self.source_id));
         self.handles.insert(field, handle);
         if self.at_payload > 0 {
             let caveat = Caveat::InstrumentAdmittedInsideWindow {

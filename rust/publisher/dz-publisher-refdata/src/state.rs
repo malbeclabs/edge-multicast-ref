@@ -1,6 +1,6 @@
 //! What is persisted, and what refusing to read it prevents.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use dz_edge_refdata::SYMBOL_LEN;
 
@@ -57,6 +57,22 @@ pub(crate) const MAX_VENUE_KEY_LEN: usize = 256;
 /// and the one to three bytes it gives up become padding. Four bytes of
 /// padding is more than any cut leaves.
 const WHOLE_SYMBOL_PADDING: usize = 4;
+
+/// The record layout a registry writes once it has been opened with more than
+/// one distinct `Source ID`, whatever the allocation and the identity.
+///
+/// The version-4 header with the process-wide `Source ID` replaced by a map of
+/// each shard to the `Source ID` it was served under, and a `Source ID` on
+/// every line after the `Instrument ID`. Only a process with several IDs writes
+/// it, so one that never states two keeps writing what an older build reads.
+/// It is never written back down to an older layout: the map is what refuses a
+/// shard restated under another `Source ID`, and an older layout cannot hold
+/// it.
+const FORMAT_VERSION_PER_SHARD: u32 = 5;
+
+/// How a version-5 header says the record keys on the `Symbol`, where a
+/// keyed one names its [`VenueKeys`] declaration.
+const UNKEYED_TAG: &str = "-";
 
 /// The layout before appended lines, which this build still reads.
 ///
@@ -197,10 +213,12 @@ impl VenueKeys {
     }
 }
 
-/// The record layout a record with this allocation and this keying is written
-/// in.
-const fn layout_version(allocation: IdAllocation, keyed: bool) -> u32 {
-    if keyed {
+/// The record layout a record with this allocation, this keying and these
+/// `Source ID`s is written in.
+const fn layout_version(allocation: IdAllocation, keyed: bool, per_shard: bool) -> u32 {
+    if per_shard {
+        FORMAT_VERSION_PER_SHARD
+    } else if keyed {
         FORMAT_VERSION_KEYED
     } else {
         allocation.version()
@@ -243,11 +261,29 @@ pub(crate) fn symbol_is_whole(symbol: &[u8; SYMBOL_LEN]) -> bool {
     !kept.is_empty() && SYMBOL_LEN - kept.len() >= WHOLE_SYMBOL_PADDING && !kept.contains(&0)
 }
 
+/// Whether `name` can be a shard in a version-5 header: lowercase letters,
+/// digits and hyphens, as the document's own shard names are, so neither `=`
+/// nor `,` nor a space can occur in one.
+pub(crate) fn is_shard_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
 /// One instrument's persisted identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     /// The `Instrument ID` minted for this symbol, once, ever.
     pub instrument_id: u32,
+    /// The `Source ID` this entry was minted under: the matching engine whose
+    /// instrument it is.
+    ///
+    /// What an entry is recalled by is scoped to it, so two engines may each
+    /// hold an entry for one ticker, under two `Instrument ID`s. Written on the
+    /// line in version 5 only. Versions 1 to 4 carry one `Source ID` in the
+    /// header, and every entry read from one takes it.
+    pub source_id: u16,
     /// The wire's `Symbol` field, NUL-padded, exactly as it was published.
     ///
     /// The venue's own ticker is *not* what is keyed on. The field is 64 bytes
@@ -267,13 +303,20 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// An entry for a venue key, with the `Symbol` the wire carries for it and
-    /// the key written as `-` wherever that says the same thing.
+    /// An entry for a venue key, minted under `source_id`, with the `Symbol`
+    /// the wire carries for it and the key written as `-` wherever that says
+    /// the same thing.
     #[must_use]
-    pub fn keyed(instrument_id: u32, venue_key: &str, delisted_at: Option<u64>) -> Self {
+    pub fn keyed(
+        instrument_id: u32,
+        source_id: u16,
+        venue_key: &str,
+        delisted_at: Option<u64>,
+    ) -> Self {
         let symbol = dz_edge_core::pad_ascii::<SYMBOL_LEN>(venue_key).0;
         Self {
             instrument_id,
+            source_id,
             symbol,
             venue_key: venue_key_field(venue_key.as_bytes(), &symbol),
             delisted_at,
@@ -316,9 +359,11 @@ pub(crate) fn venue_key_field(key: &[u8], symbol: &[u8; SYMBOL_LEN]) -> Option<B
 ///   forgotten, and a `next_id` computed from what is left would hand a retired
 ///   ID to a new instrument. `next_id` is the only thing standing between the
 ///   two.
-/// - The **`Source ID`** is what makes the other two checkable. A state
-///   directory belongs to one publisher identity, and reading another
-///   publisher's ID map would publish its IDs under our own `Source ID`.
+/// - The **`Source ID`**, or in a process with several the `Source ID` each
+///   shard was served under, is what makes the other two checkable. A state
+///   directory belongs to one publisher, and reading another publisher's ID
+///   map would publish its IDs under our own `Source ID`. See
+///   [`RecordSourceIds`].
 ///
 /// `Manifest Seq` is **not** here. It could be, and carrying it would be worse
 /// than useless: a restart cannot honour the continuity that would imply, since
@@ -347,6 +392,18 @@ pub(crate) fn venue_key_field(key: &[u8], symbol: &[u8; SYMBOL_LEN]) -> Option<B
 /// <instrument_id> <symbol, 128 hex digits> <venue key, hex | -> <unix seconds>
 /// ```
 ///
+/// Version 5, which a registry opened with more than one distinct `Source ID`
+/// writes, names the allocation as version 4 does, then the [`VenueKeys`]
+/// declaration or `-` for a record keyed on the `Symbol`, then each shard with
+/// the `Source ID` it was served under, sorted by shard name. Every line carries
+/// its entry's `Source ID` after the `Instrument ID`, and the venue key field
+/// is present exactly when the header names a declaration:
+///
+/// ```text
+/// dz-refdata-state 5 <next_id> <base entries> <allocation> <venue keys | -> <shard>=<source_id>[,<shard>=<source_id>...]
+/// <instrument_id> <source_id> <symbol, 128 hex digits> [<venue key, hex | ->] [<unix seconds>]
+/// ```
+///
 /// A **base** — the header and as many entries as it counts — followed by
 /// **appended lines**. [`encode`](Self::encode) writes a base and
 /// [`encode_line`] writes one appended line, which is what makes a mint cost a
@@ -354,7 +411,9 @@ pub(crate) fn venue_key_field(key: &[u8], symbol: &[u8; SYMBOL_LEN]) -> Option<B
 /// folds the appended lines into the entries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateRecord {
-    pub source_id: u16,
+    /// Which `Source ID` the record's entries were minted under. Decides
+    /// whether it is written in version 5.
+    pub source_ids: RecordSourceIds,
     /// Under [`IdAllocation::Derived`], the **floor**: no derived ID below it
     /// is ever minted, and it never advances. It is the `next_id` of the
     /// sequential record the allocation was switched on over, which is what
@@ -369,6 +428,52 @@ pub struct StateRecord {
     pub keyed: Option<VenueKeys>,
 }
 
+/// The `Source ID`s a record was minted under.
+///
+/// One `Instrument ID` space either way: an ID is never held by two entries,
+/// whatever their `Source ID`. What is scoped to the `Source ID` is what an
+/// entry is recalled by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordSourceIds {
+    /// Layouts 1 to 4: every entry was minted under this one.
+    One(u16),
+    /// Layout 5: each shard the record has served, with the `Source ID` it was
+    /// served under. A shard the configuration no longer names is kept, so
+    /// naming it again under another ID is still refused.
+    PerShard(BTreeMap<String, u16>),
+}
+
+impl RecordSourceIds {
+    /// Whether `source_id` is one the record's entries may be minted under:
+    /// the one, or a value of the shard map.
+    #[must_use]
+    pub fn holds(&self, source_id: u16) -> bool {
+        match self {
+            Self::One(one) => *one == source_id,
+            Self::PerShard(map) => map.values().any(|&value| value == source_id),
+        }
+    }
+
+    /// Every distinct `Source ID` the record names, in ascending order.
+    #[must_use]
+    pub fn source_ids(&self) -> Vec<u16> {
+        let mut ids: Vec<u16> = match self {
+            Self::One(one) => vec![*one],
+            Self::PerShard(map) => map.values().copied().collect(),
+        };
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    /// Whether the record is written in version 5, with a `Source ID` on
+    /// every line.
+    #[must_use]
+    pub const fn is_per_shard(&self) -> bool {
+        matches!(self, Self::PerShard(_))
+    }
+}
+
 /// A record as read back, and what reading it found besides the entries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Loaded {
@@ -376,7 +481,8 @@ pub struct Loaded {
     pub record: StateRecord,
     /// The layout it was written in. Anything but the layout of the record's
     /// own [`allocation`](StateRecord::allocation) is rewritten when the
-    /// registry opens, and so is a record opened under another allocation.
+    /// registry opens, and so is a record opened under another allocation or
+    /// whose [`RecordSourceIds`] the configuration changes.
     pub version: u32,
     /// How many entries the base held.
     pub base: usize,
@@ -392,14 +498,24 @@ pub struct Loaded {
 
 impl Loaded {
     /// Whether the record has to be rewritten before a line can be appended to
-    /// it under `identity`: a layout this build does not append to, or an
-    /// unkeyed record opened by a keyed publisher.
+    /// it under `identity`, by a registry that will write `source_ids`: a layout
+    /// this build does not append to, an unkeyed record opened by a keyed
+    /// publisher, or a shard map that must change.
+    ///
+    /// The last is a one-ID record first opened with several `Source ID`s,
+    /// which becomes version 5, or a version-5 record opened with a shard it
+    /// does not map yet. Both are rewritten before the first mint, so no line
+    /// is appended under a `Source ID` the header does not name.
     ///
     /// A torn final line is not one. Cutting it off is enough, and needs no
     /// free space, where a rewrite needs room for the whole record.
     #[must_use]
-    pub fn needs_rewrite(&self, identity: Identity) -> bool {
-        self.version != layout_version(self.record.allocation, identity == Identity::VenueKey)
+    pub fn needs_rewrite(&self, identity: Identity, source_ids: &RecordSourceIds) -> bool {
+        let keyed = identity == Identity::VenueKey;
+        self.version != layout_version(self.record.allocation, keyed, source_ids.is_per_shard())
+            // Version 5 is one number for a keyed record and an unkeyed one.
+            || self.record.keyed.is_some() != keyed
+            || self.record.source_ids != *source_ids
     }
 }
 
@@ -614,24 +730,33 @@ fn derivation(allocation: IdAllocation, entry: &Entry) -> Option<u32> {
 ///
 /// Used both to mint an ID and to restate one the record holds with a
 /// timestamp, which the reader tells apart by whether the ID is already known.
+///
+/// `source_id` is `Some` only in a version-5 record, where every line names
+/// the `Source ID` its entry was minted under. `None` writes the line of
+/// versions 2 and 3, byte for byte.
 #[must_use]
-pub fn encode_line(instrument_id: u32, symbol: &[u8; SYMBOL_LEN]) -> Vec<u8> {
-    let mut out = String::with_capacity(12 + SYMBOL_LEN * 2);
-    push_entry(&mut out, instrument_id, symbol);
+pub fn encode_line(
+    source_id: Option<u16>,
+    instrument_id: u32,
+    symbol: &[u8; SYMBOL_LEN],
+) -> Vec<u8> {
+    let mut out = String::with_capacity(18 + SYMBOL_LEN * 2);
+    push_entry(&mut out, instrument_id, source_id, symbol);
     out.push('\n');
     out.into_bytes()
 }
 
-/// One appended line of a keyed record: [`encode_line`] with the venue key as
-/// its third field, `-` for `None`.
+/// One appended line of a keyed record: [`encode_line`] with the venue key
+/// after the `Symbol`, `-` for `None`.
 #[must_use]
 pub fn encode_keyed_line(
+    source_id: Option<u16>,
     instrument_id: u32,
     symbol: &[u8; SYMBOL_LEN],
     venue_key: Option<&[u8]>,
 ) -> Vec<u8> {
-    let mut out = String::with_capacity(16 + SYMBOL_LEN * 2);
-    push_entry(&mut out, instrument_id, symbol);
+    let mut out = String::with_capacity(22 + SYMBOL_LEN * 2);
+    push_entry(&mut out, instrument_id, source_id, symbol);
     push_venue_key(&mut out, venue_key);
     out.push('\n');
     out.into_bytes()
@@ -649,9 +774,18 @@ fn push_venue_key(out: &mut String, venue_key: Option<&[u8]>) {
     }
 }
 
-fn push_entry(out: &mut String, instrument_id: u32, symbol: &[u8; SYMBOL_LEN]) {
+fn push_entry(
+    out: &mut String,
+    instrument_id: u32,
+    source_id: Option<u16>,
+    symbol: &[u8; SYMBOL_LEN],
+) {
     out.push_str(&instrument_id.to_string());
     out.push(' ');
+    if let Some(source_id) = source_id {
+        out.push_str(&source_id.to_string());
+        out.push(' ');
+    }
     for byte in symbol {
         // Hexadecimal rather than the symbol's own text. `Symbol` is a
         // fixed-width NUL-padded field, and the specification's own
@@ -669,7 +803,7 @@ impl StateRecord {
     #[must_use]
     pub const fn empty(source_id: u16) -> Self {
         Self {
-            source_id,
+            source_ids: RecordSourceIds::One(source_id),
             next_id: FIRST_INSTRUMENT_ID,
             entries: Vec::new(),
             allocation: IdAllocation::Sequential,
@@ -687,25 +821,56 @@ impl StateRecord {
         let mut entries = self.entries.clone();
         entries.sort_unstable_by_key(|entry| entry.instrument_id);
 
-        let mut out = format!(
-            "{FORMAT_TAG} {} {} {} {}",
-            layout_version(self.allocation, self.keyed.is_some()),
-            self.source_id,
-            self.next_id,
-            entries.len()
+        let version = layout_version(
+            self.allocation,
+            self.keyed.is_some(),
+            self.source_ids.is_per_shard(),
         );
-        if let Some(venue_keys) = self.keyed {
-            out.push(' ');
-            out.push_str(self.allocation.tag());
-            out.push(' ');
-            out.push_str(venue_keys.tag());
-        } else if self.allocation == IdAllocation::Derived {
-            out.push(' ');
-            out.push_str(DERIVED_TAG);
-        }
+        let (mut out, per_shard) = match &self.source_ids {
+            RecordSourceIds::One(source_id) => {
+                let mut out = format!(
+                    "{FORMAT_TAG} {version} {source_id} {} {}",
+                    self.next_id,
+                    entries.len()
+                );
+                if let Some(venue_keys) = self.keyed {
+                    out.push(' ');
+                    out.push_str(self.allocation.tag());
+                    out.push(' ');
+                    out.push_str(venue_keys.tag());
+                } else if self.allocation == IdAllocation::Derived {
+                    out.push(' ');
+                    out.push_str(DERIVED_TAG);
+                }
+                (out, false)
+            }
+            RecordSourceIds::PerShard(map) => {
+                let mut out = format!(
+                    "{FORMAT_TAG} {version} {} {} {} {}",
+                    self.next_id,
+                    entries.len(),
+                    self.allocation.tag(),
+                    self.keyed.map_or(UNKEYED_TAG, VenueKeys::tag),
+                );
+                // Sorted by name, because the map is a `BTreeMap`: the same
+                // shards give the same header whatever order they were added.
+                for (index, (shard, source_id)) in map.iter().enumerate() {
+                    out.push(if index == 0 { ' ' } else { ',' });
+                    out.push_str(shard);
+                    out.push('=');
+                    out.push_str(&source_id.to_string());
+                }
+                (out, true)
+            }
+        };
         out.push('\n');
         for entry in &entries {
-            push_entry(&mut out, entry.instrument_id, &entry.symbol);
+            push_entry(
+                &mut out,
+                entry.instrument_id,
+                per_shard.then_some(entry.source_id),
+                &entry.symbol,
+            );
             if self.keyed.is_some() {
                 // Canonical whatever the entry says: a key that is its whole
                 // Symbol is `-`, and every other key is written out.
@@ -762,6 +927,7 @@ impl StateRecord {
             && version != FORMAT_VERSION_V1
             && version != FORMAT_VERSION_DERIVED
             && version != FORMAT_VERSION_KEYED
+            && version != FORMAT_VERSION_PER_SHARD
         {
             return Err(RecordError::UnsupportedVersion { found: version });
         }
@@ -771,14 +937,18 @@ impl StateRecord {
                 what: "the header is not a complete line",
             });
         }
-        let source_id: u16 =
-            fields
-                .next()
-                .and_then(|field| field.parse().ok())
-                .ok_or(RecordError::Malformed {
+        let per_shard = version == FORMAT_VERSION_PER_SHARD;
+        // Version 5 names its `Source ID`s at the end of the header, per shard.
+        let header_source_id: Option<u16> = if per_shard {
+            None
+        } else {
+            Some(fields.next().and_then(|field| field.parse().ok()).ok_or(
+                RecordError::Malformed {
                     line: 1,
                     what: "the header has no readable Source ID",
-                })?;
+                },
+            )?)
+        };
         let next_id: u32 =
             fields
                 .next()
@@ -822,9 +992,34 @@ impl StateRecord {
                     },
                 )?);
                 allocation
+            } else if per_shard {
+                let allocation = fields.next().and_then(IdAllocation::from_tag).ok_or(
+                    RecordError::Malformed {
+                        line: 1,
+                        what: "a version 5 header does not name its allocation",
+                    },
+                )?;
+                keyed = match fields.next() {
+                    Some(UNKEYED_TAG) => None,
+                    Some(tag) => Some(VenueKeys::from_tag(tag).ok_or(RecordError::Malformed {
+                        line: 1,
+                        what: "a version 5 header names venue keys this build does not know",
+                    })?),
+                    None => {
+                        return Err(RecordError::Malformed {
+                            line: 1,
+                            what: "a version 5 header does not name its venue keys",
+                        })
+                    }
+                };
+                allocation
             } else {
                 IdAllocation::Sequential
             };
+        let source_ids = match header_source_id {
+            Some(source_id) => RecordSourceIds::One(source_id),
+            None => RecordSourceIds::PerShard(decode_shard_map(fields.next())?),
+        };
         let derived = allocation.is_derived();
         if fields.next().is_some() {
             return Err(RecordError::Malformed {
@@ -838,9 +1033,12 @@ impl StateRecord {
         // has ever had listed, and a linear scan per entry would make startup
         // quadratic in the venue's whole history.
         let mut ids: HashMap<u32, usize> = HashMap::new();
-        let mut symbols: HashMap<[u8; SYMBOL_LEN], u32> = HashMap::new();
-        // Under version 4 two entries may share a Symbol and never a key.
-        let mut keys: HashMap<Box<[u8]>, u32> = HashMap::new();
+        // Scoped to the entry's `Source ID`: two matching engines may each
+        // hold an entry for one ticker. Under versions 1 to 4 every entry has
+        // the header's, so the scope is the whole record, as it always was.
+        let mut symbols: HashMap<(u16, [u8; SYMBOL_LEN]), u32> = HashMap::new();
+        // Under versions 4 and 5 two entries may share a Symbol and never a key.
+        let mut keys: HashMap<(u16, Box<[u8]>), u32> = HashMap::new();
         let mut running_next = next_id;
         let mut read = 0usize;
         let mut appended = 0usize;
@@ -857,7 +1055,7 @@ impl StateRecord {
                 if in_base {
                     return Err(malformed("a base entry is not a complete line"));
                 }
-                if !starts_an_appended_line(raw, keyed.is_some()) {
+                if !starts_an_appended_line(raw, keyed.is_some(), per_shard) {
                     return Err(malformed(
                         "a final line with no newline is not the start of an appended line",
                     ));
@@ -869,6 +1067,21 @@ impl StateRecord {
             complete += raw.len();
             let mut fields = line.split(' ');
             let id = fields.next().unwrap_or_default();
+            let source_id: u16 = match header_source_id {
+                Some(source_id) => source_id,
+                None => {
+                    let source_id = fields
+                        .next()
+                        .and_then(|field| field.parse().ok())
+                        .ok_or_else(|| malformed("a version 5 entry has no readable Source ID"))?;
+                    if !source_ids.holds(source_id) {
+                        return Err(malformed(
+                            "a version 5 entry names a Source ID the header maps no shard to",
+                        ));
+                    }
+                    source_id
+                }
+            };
             let symbol = fields
                 .next()
                 .ok_or_else(|| malformed("an entry is not `Instrument ID` then `Symbol`"))?;
@@ -922,6 +1135,7 @@ impl StateRecord {
             };
             let entry = Entry {
                 instrument_id,
+                source_id,
                 symbol,
                 venue_key,
                 delisted_at,
@@ -969,6 +1183,11 @@ impl StateRecord {
                         line: line_number,
                         instrument_id,
                     });
+                }
+                if entries[at].source_id != entry.source_id {
+                    return Err(malformed(
+                        "an appended line restates an Instrument ID under another Source ID",
+                    ));
                 }
                 entries[at].delisted_at = None;
             } else if derived {
@@ -1018,7 +1237,7 @@ impl StateRecord {
 
         Ok(Loaded {
             record: Self {
-                source_id,
+                source_ids,
                 next_id: running_next,
                 entries,
                 allocation,
@@ -1034,21 +1253,24 @@ impl StateRecord {
 }
 
 /// Record an entry's `Symbol` and, in a keyed record, its venue key, refusing
-/// whichever of the two the record already holds under another ID.
+/// whichever of the two the record already holds under another ID with the
+/// same `Source ID`.
 fn hold(
     keyed: bool,
-    symbols: &mut HashMap<[u8; SYMBOL_LEN], u32>,
-    keys: &mut HashMap<Box<[u8]>, u32>,
+    symbols: &mut HashMap<(u16, [u8; SYMBOL_LEN]), u32>,
+    keys: &mut HashMap<(u16, Box<[u8]>), u32>,
     entry: &Entry,
 ) -> Result<(), RecordError> {
     if keyed {
-        if let Some(first) = keys.insert(entry.key().into(), entry.instrument_id) {
+        if let Some(first) = keys.insert((entry.source_id, entry.key().into()), entry.instrument_id)
+        {
             return Err(RecordError::DuplicateVenueKey {
                 first,
                 second: entry.instrument_id,
             });
         }
-    } else if let Some(first) = symbols.insert(entry.symbol, entry.instrument_id) {
+    } else if let Some(first) = symbols.insert((entry.source_id, entry.symbol), entry.instrument_id)
+    {
         return Err(RecordError::DuplicateSymbol {
             first,
             second: entry.instrument_id,
@@ -1060,17 +1282,43 @@ fn hold(
 /// Whether `tail` is what [`encode_line`] or, in a keyed record,
 /// [`encode_keyed_line`] writes, cut short before its newline: digits, then a
 /// space and at most `SYMBOL_LEN * 2` lowercase hexadecimal digits, and in a
-/// keyed record after all of them a space and a prefix of the venue key.
+/// keyed record after all of them a space and a prefix of the venue key. In a
+/// version-5 record the digits are the `Instrument ID`, a space and the
+/// `Source ID`.
 ///
 /// Only a prefix of a line this build appends can be an append that never
 /// completed. Anything else with no newline was written by something else, and
 /// cutting it off would hide the damage rather than refuse it.
-fn starts_an_appended_line(tail: &str, keyed: bool) -> bool {
+fn starts_an_appended_line(tail: &str, keyed: bool, per_shard: bool) -> bool {
+    let digits = |text: &str| text.bytes().all(|byte| byte.is_ascii_digit());
+    if per_shard {
+        let (id, rest) = tail.split_once(' ').unwrap_or((tail, ""));
+        let id_fits = !id.is_empty() && id.len() <= u32::MAX.to_string().len() && digits(id);
+        if !id_fits {
+            return false;
+        }
+        let (source_id, rest) = rest.split_once(' ').unwrap_or((rest, ""));
+        if source_id.len() > u16::MAX.to_string().len() || !digits(source_id) {
+            return false;
+        }
+        // Cut inside the `Source ID`, or right after it: nothing of the
+        // `Symbol` was written, and the prefix so far is a line's.
+        if rest.is_empty() {
+            return true;
+        }
+        // A `Symbol` after an empty `Source ID` is two spaces in a row, which
+        // no line this build appends holds.
+        if source_id.is_empty() {
+            return false;
+        }
+        // The rest is a line of an older layout from the `Symbol` on, which
+        // the check below reads with a stand-in `Instrument ID`.
+        return starts_an_appended_line(&format!("0 {rest}"), keyed, false);
+    }
     let mut fields = tail.splitn(3, ' ');
     let id = fields.next().unwrap_or_default();
     let symbol = fields.next().unwrap_or_default();
     let key = fields.next();
-    let digits = |text: &str| text.bytes().all(|byte| byte.is_ascii_digit());
     let hex = |text: &str| text.bytes().all(|byte| nibble(byte).is_some());
     let id_fits = !id.is_empty() && id.len() <= u32::MAX.to_string().len() && digits(id);
     let symbol_fits = symbol.len() <= SYMBOL_LEN * 2 && hex(symbol);
@@ -1080,6 +1328,31 @@ fn starts_an_appended_line(tail: &str, keyed: bool) -> bool {
         Some(key) => key == SYMBOL_IS_KEY || (key.len() <= MAX_VENUE_KEY_LEN * 2 && hex(key)),
     };
     id_fits && symbol_fits && key_fits
+}
+
+/// A version-5 header's shard map: `<shard>=<source_id>` pairs joined by `,`,
+/// each name one [`is_shard_name`] admits and none twice.
+fn decode_shard_map(field: Option<&str>) -> Result<BTreeMap<String, u16>, RecordError> {
+    let malformed = |what| RecordError::Malformed { line: 1, what };
+    let field = field.ok_or_else(|| malformed("a version 5 header does not map its shards"))?;
+    let mut map = BTreeMap::new();
+    for pair in field.split(',') {
+        let (shard, source_id) = pair
+            .split_once('=')
+            .ok_or_else(|| malformed("a version 5 header's shard map is not `shard=Source ID`"))?;
+        if !is_shard_name(shard) {
+            return Err(malformed(
+                "a version 5 header maps a shard name that is not lowercase letters, digits and hyphens",
+            ));
+        }
+        let source_id: u16 = source_id
+            .parse()
+            .map_err(|_| malformed("a version 5 header maps a shard to no readable Source ID"))?;
+        if map.insert(shard.to_owned(), source_id).is_some() {
+            return Err(malformed("a version 5 header maps one shard twice"));
+        }
+    }
+    Ok(map)
 }
 
 /// The bytes behind a venue key's hexadecimal digits, or `None` for anything

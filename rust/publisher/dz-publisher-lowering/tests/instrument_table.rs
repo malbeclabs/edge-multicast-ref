@@ -12,6 +12,7 @@ use dz_publisher_lowering::{Instrument, InstrumentTable, Lowering, LoweringError
 fn instrument(instrument_id: u32) -> Instrument {
     Instrument {
         instrument_id,
+        source_id: source_id(),
         price_exponent: -4,
         qty_exponent: -2,
         quoted_per_contract: None,
@@ -52,7 +53,7 @@ fn a_handle_the_table_never_held_is_refused_rather_than_resolved() {
         LoweringError::UnknownInstrument
     );
 
-    let lowering = Lowering::new(source_id());
+    let lowering = Lowering::new();
     let error = lowering
         .lower_quote(&instruments, forged, 7, present(), SideUpdate::Gone, None)
         .expect_err("an unheld handle cannot be lowered");
@@ -138,6 +139,7 @@ fn a_restated_instrument_keeps_the_handle_the_adapter_is_carrying() {
         held,
         Instrument {
             instrument_id: 41,
+            source_id: source_id(),
             price_exponent: -6,
             qty_exponent: -2,
             quoted_per_contract: None,
@@ -170,7 +172,7 @@ fn a_publisher_can_admit_an_instrument_while_it_is_lowering() {
 
     let mut instruments = InstrumentTable::new();
     let first = instruments.admit(instrument(41));
-    let mut lowering = DepthLowering::new(source_id());
+    let mut lowering = DepthLowering::new();
 
     let one = lowering
         .lower_clear(&instruments, first, 1, ClearScope::BothSides)

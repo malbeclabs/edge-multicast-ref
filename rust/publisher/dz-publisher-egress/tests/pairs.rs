@@ -69,6 +69,7 @@ fn egress(sink: &FakeSink) -> ChannelEgress<TestFeed, FakeSink> {
         EgressEndpoint::new(PortRole::Refdata, doc_source(), 13_001),
         sink.clone(),
         metrics(&[PortRole::Refdata], &[7]),
+        common::SOURCE_ID,
         ResetCount(1),
         u16::MAX,
     );
@@ -224,6 +225,7 @@ fn a_pair_is_counted_as_its_two_messages_once_it_is_sent() {
         EgressEndpoint::new(PortRole::Refdata, doc_source(), 13_001),
         sink.clone(),
         Arc::clone(&metrics),
+        common::SOURCE_ID,
         ResetCount(1),
         u16::MAX,
     );
@@ -256,6 +258,7 @@ fn a_strike_that_may_not_be_sent_takes_its_definition_with_it() {
         EgressEndpoint::new(PortRole::Refdata, doc_source(), 13_001),
         sink.clone(),
         Arc::clone(&metrics),
+        common::SOURCE_ID,
         ResetCount(1),
         u16::MAX,
     );

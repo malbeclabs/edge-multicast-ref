@@ -107,13 +107,14 @@ fn one_trade_lowers_to_the_same_bytes_on_a_top_of_book_and_a_depth_channel() {
     let mut instruments = InstrumentTable::new();
     let instrument = instruments.admit(Instrument {
         instrument_id: 41,
+        source_id: source_id(),
         price_exponent: -4,
         qty_exponent: -2,
         quoted_per_contract: None,
     });
 
-    let tob = Lowering::new(source_id());
-    let depth = DepthLowering::new(source_id());
+    let tob = Lowering::new();
+    let depth = DepthLowering::new();
 
     for Case {
         state,
@@ -168,6 +169,7 @@ fn the_two_channels_agree_for_a_venue_that_quotes_a_contract_too() {
     let mut instruments = InstrumentTable::new();
     let instrument = instruments.admit(Instrument {
         instrument_id: 41,
+        source_id: source_id(),
         price_exponent: -8,
         qty_exponent: -8,
         quoted_per_contract: Some(
@@ -175,8 +177,8 @@ fn the_two_channels_agree_for_a_venue_that_quotes_a_contract_too() {
         ),
     });
 
-    let tob = Lowering::new(source_id());
-    let depth = DepthLowering::new(source_id());
+    let tob = Lowering::new();
+    let depth = DepthLowering::new();
 
     let args = (
         Scalar::fixed(631_910_000, -8),
@@ -226,13 +228,14 @@ fn the_two_channels_refuse_the_same_trade_for_the_same_reason() {
     let mut instruments = InstrumentTable::new();
     let instrument = instruments.admit(Instrument {
         instrument_id: 41,
+        source_id: source_id(),
         price_exponent: -4,
         qty_exponent: -2,
         quoted_per_contract: None,
     });
 
-    let tob = Lowering::new(source_id());
-    let depth = DepthLowering::new(source_id());
+    let tob = Lowering::new();
+    let depth = DepthLowering::new();
     let forged = InstrumentRef::from_admission(9_999);
 
     for (state, handle, px) in [
@@ -288,11 +291,12 @@ fn a_trade_spends_no_per_instrument_sequence_number() {
     let mut instruments = InstrumentTable::new();
     let instrument = instruments.admit(Instrument {
         instrument_id: 41,
+        source_id: source_id(),
         price_exponent: -4,
         qty_exponent: -2,
         quoted_per_contract: None,
     });
-    let mut depth = DepthLowering::new(source_id());
+    let mut depth = DepthLowering::new();
 
     let first = depth
         .lower_clear(&instruments, instrument, 1, ClearScope::BothSides)

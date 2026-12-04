@@ -4,7 +4,7 @@ use dz_publisher_metrics::{PortRole, PublisherMetrics, PublisherMetricsConfig};
 fn a_counter_incremented_twice_renders_the_value_two() {
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
-        source_id: 1,
+        source_ids: &[1],
         port_roles: &[],
         connections: &[],
         channels: &[],
@@ -34,17 +34,21 @@ fn a_sequence_number_beyond_i64_saturates_rather_than_wrapping() {
     // silently into a negative sequence.
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
-        source_id: 1,
+        source_ids: &[1],
         port_roles: &[PortRole::Mktdata],
         connections: &[],
-        channels: &[("top-of-book", 1)],
+        channels: &[dz_publisher_metrics::ChannelLabels {
+            source_id: 1,
+            feed: "top-of-book",
+            channel_id: 1,
+        }],
         ingress_message_types: &[],
     });
 
     metrics
         .egress()
-        .set_sequence(PortRole::Mktdata, "top-of-book", 1, u64::MAX);
-    metrics.refdata().set_manifest_seq(1, u64::MAX);
+        .set_sequence(1, PortRole::Mktdata, "top-of-book", 1, u64::MAX);
+    metrics.refdata().set_manifest_seq(1, 1, u64::MAX);
 
     let rendered = metrics.render();
     for name in [

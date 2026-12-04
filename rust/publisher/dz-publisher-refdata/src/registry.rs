@@ -1,7 +1,7 @@
 //! The reference-data owner: who an instrument is, and how a subscriber comes
 //! to know it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use dz_adapter_core::{InstrumentRef, InstrumentSpec, ListingSink, Strike, DEFAULT_SHARD};
@@ -17,8 +17,8 @@ use crate::policy::{Phase, SelectionPolicy};
 use crate::refusal::Refusal;
 use crate::state::{
     derive_instrument_id, derive_instrument_id_from_key, encode_keyed_line, encode_line,
-    is_venue_key, symbol_is_whole, venue_key_field, Entry, IdAllocation, Identity, StateRecord,
-    VenueKeys,
+    is_shard_name, is_venue_key, symbol_is_whole, venue_key_field, Entry, IdAllocation, Identity,
+    RecordSourceIds, StateRecord, VenueKeys,
 };
 use crate::store::{StateError, StateStore};
 use crate::strike;
@@ -33,13 +33,18 @@ type SymbolKey = [u8; SYMBOL_LEN];
 /// with no allocation, and the two identities share one set of maps.
 type RecallKey = Box<[u8]>;
 
-/// One shard, and the `Channel ID` its reference data is published on.
+/// One shard, the `Channel ID` its reference data is published on, and the
+/// `Source ID` it publishes under.
 ///
 /// A shard is the partition the venue names at admission; a `Channel ID` is the
 /// configuration's, and the mapping between the two is the operator's. Both are
 /// here because a manifest composed without a datagram builder still has to
 /// state a truthful `Channel ID`, and the only truthful one is the channel that
 /// carries this shard's reference data.
+///
+/// The `Source ID` is the shard's because a shard is one matching engine's
+/// partition of the instrument set: every definition and every message for an
+/// instrument admitted to it carries this one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShardConfig {
     /// What the venue names in
@@ -54,6 +59,14 @@ pub struct ShardConfig {
     /// stamps the header's `Channel ID` at push, so the copy in the message
     /// body cannot disagree with the port it left by.
     pub channel_id: u8,
+    /// The matching engine this shard publishes: stamped on every
+    /// `InstrumentDefinition` and `StrikeInterval` composed for its
+    /// instruments, and on the instrument the lowering's table admits.
+    ///
+    /// Checked at startup against the `Source ID` the persisted state served
+    /// this shard under. Two shards may state one ID, and then recall one
+    /// another's instruments as one engine's.
+    pub source_id: SourceId,
 }
 
 impl ShardConfig {
@@ -62,10 +75,11 @@ impl ShardConfig {
     /// Spelled from [`DEFAULT_SHARD`] rather than typed, here and in the
     /// configuration, so that the one token cannot become two.
     #[must_use]
-    pub fn default_shard(channel_id: u8) -> Self {
+    pub fn default_shard(channel_id: u8, source_id: SourceId) -> Self {
         Self {
             name: DEFAULT_SHARD.to_string(),
             channel_id,
+            source_id,
         }
     }
 }
@@ -73,9 +87,6 @@ impl ShardConfig {
 /// What this publisher is, on the wire.
 #[derive(Debug, Clone)]
 pub struct RegistryConfig {
-    /// Checked once at startup against the ranges the source registry reserves,
-    /// and against the `Source ID` the persisted state was minted under.
-    pub source_id: SourceId,
     /// Every shard an adapter may admit to, in the order the document states
     /// them.
     ///
@@ -150,6 +161,39 @@ pub struct UnavailableId {
 /// makes a mint pay for at most one rewritten line. The floor is so that a
 /// record of a handful of entries is not rewritten every handful of mints.
 pub const COMPACTION_FLOOR: usize = 1_024;
+
+/// One matching engine's recall maps. `Instrument ID`s stay one space for the
+/// process; what an offer is recalled by is scoped to its engine.
+///
+/// Two engines may list one ticker. With one map for the process, the second
+/// engine's offer would find the first engine's handle and be refused as
+/// [`Refusal::ShardRestated`], and which engine published the ticker would
+/// depend on the order of the first poll.
+#[derive(Debug)]
+struct RecallSpace {
+    /// The `Source ID` every entry here was minted under. A `u16` rather than
+    /// a `SourceId`, because a space is also kept for an ID the record holds
+    /// and no configured shard states.
+    source_id: u16,
+    /// Every retained `Instrument ID` of this engine, by what it is recalled
+    /// by. A delisting leaves the entry, which is what lets a relisted
+    /// instrument come back as itself; only the horizon removes one. What
+    /// makes an ID unreusable is `next_id`.
+    minted: HashMap<RecallKey, Minted>,
+    /// The live handle for each published instrument of this engine, by what
+    /// it is recalled by, so a re-offer is one lookup.
+    handles: HashMap<RecallKey, InstrumentRef>,
+}
+
+impl RecallSpace {
+    fn new(source_id: u16) -> Self {
+        Self {
+            source_id,
+            minted: HashMap::new(),
+            handles: HashMap::new(),
+        }
+    }
+}
 
 /// One minted `Instrument ID`, and what the forgetting needs to know about it.
 #[derive(Debug, Clone, Copy)]
@@ -419,11 +463,16 @@ pub struct Registry<S: StateStore, C: Clock> {
     config: RegistryConfig,
     store: S,
     clock: C,
-    /// Every retained `Instrument ID`, by what it is recalled by. A delisting
-    /// leaves the entry, which is what lets a relisted instrument come back as
-    /// itself; only the horizon removes one. What makes an ID unreusable is
-    /// `next_id`.
-    minted: HashMap<RecallKey, Minted>,
+    /// One per distinct `Source ID` the shards state, in the order
+    /// [`RegistryConfig::shards`] first states each, then one per `Source ID`
+    /// the record holds entries under and no shard states, so a base keeps
+    /// those entries and their IDs stay taken.
+    spaces: Vec<RecallSpace>,
+    /// Indexed as [`RegistryConfig::shards`] is: the space each shard's offers
+    /// are recalled in.
+    shard_space: Vec<usize>,
+    /// The `Source ID`s the record is written under: one, or each shard's.
+    source_ids: RecordSourceIds,
     next_id: u32,
     /// Whether the directory holds a base that lines can be appended to.
     /// False only before the first mint of a publisher that has never minted.
@@ -438,16 +487,14 @@ pub struct Registry<S: StateStore, C: Clock> {
     /// written, so a full disk is not asked to take the whole record again on
     /// every mint.
     compaction_at: usize,
-    /// The live handle for each published instrument, by what it is recalled
-    /// by, so a re-offer is one lookup.
-    handles: HashMap<RecallKey, InstrumentRef>,
     /// Parallel to the instrument table's slots, so the definition cycle walks
     /// the published set in admission order and a withdrawn instrument leaves
     /// the same hole in both.
     slots: Vec<Option<Published>>,
-    /// Parallel to `slots`: what each published instrument is recalled by,
-    /// kept apart so that a published entry stays `Copy` for the cycle.
-    slot_keys: Vec<Option<RecallKey>>,
+    /// Parallel to `slots`: the space each published instrument is recalled
+    /// in and what it is recalled by, kept apart so that a published entry
+    /// stays `Copy` for the cycle.
+    slot_keys: Vec<Option<(usize, RecallKey)>>,
     /// What is published across every shard, which is what the selection
     /// policy's caps are measured against. `max_published` is a cap on what
     /// this publisher publishes and not on what a channel carries, so the
@@ -472,8 +519,9 @@ pub struct Registry<S: StateStore, C: Clock> {
     /// what holds it, so a derived ID already taken is one lookup and the
     /// declined offer can name its holder. Keyed by ID, the direction that
     /// question needs. Empty under sequential allocation, where `next_id`
-    /// alone is the guarantee.
-    in_use: HashMap<u32, RecallKey>,
+    /// alone is the guarantee. Process-wide, because `Instrument ID`s are one
+    /// space whatever the engine: the value is the holder's space and key.
+    in_use: HashMap<u32, (usize, RecallKey)>,
     /// Offers declined as [`Refusal::IdUnavailable`], one per symbol, and how
     /// many a caller has been handed. Bounded as the unknown shard names are.
     unavailable: Vec<UnavailableId>,
@@ -511,12 +559,14 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
     ///
     /// # The shard set, read first
     ///
-    /// A configuration with no shard, or with one name twice, is refused before
-    /// the claim is taken. Neither is reachable from a document — the load
-    /// checks refuse both — so what this catches is a caller composing the
-    /// configuration itself, and both failures are otherwise silent: every
-    /// offer refused as an unknown shard, or a `Channel ID` whose manifest
-    /// stays empty for the life of the process.
+    /// A configuration with no shard, with one name twice, or with a name a
+    /// record cannot carry is refused before the claim is taken. None is
+    /// reachable from a document — the load checks refuse all three — so what
+    /// this catches is a caller composing the configuration itself, and each
+    /// failure is otherwise silent until it costs something: every offer
+    /// refused as an unknown shard, a `Channel ID` whose manifest stays empty
+    /// for the life of the process, or a record the next open refuses as
+    /// damaged.
     ///
     /// # The three ways the persisted state can fail
     ///
@@ -536,6 +586,21 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
     ///   configured to share one `state_dir`, where the guard cannot help
     ///   because they never run at the same time.
     ///
+    /// # Several `Source ID`s
+    ///
+    /// The shards may state several. The record stays one, with one
+    /// `Instrument ID` space, and remembers which shard it served under which
+    /// ID:
+    ///
+    /// - A one-ID record opened by one ID is as before, and so is its layout.
+    /// - A one-ID record opened by several, its own among them, keeps every
+    ///   entry under its ID and is rewritten as version 5 before the first
+    ///   mint. Not among them: [`RefdataError::StateBelongsToNoConfiguredSourceId`].
+    /// - A version-5 record refuses a shard it served under another ID,
+    ///   [`RefdataError::ShardServedUnderAnotherSourceId`], maps a shard it has
+    ///   not served, and keeps a shard no longer configured, so naming it
+    ///   again under another ID is still refused. It stays version 5.
+    ///
     /// # Errors
     ///
     /// Every [`RefdataError`]. All are startup failures and none is
@@ -549,6 +614,11 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
             return Err(RefdataError::NoShardConfigured);
         }
         for (index, shard) in config.shards.iter().enumerate() {
+            if !is_shard_name(&shard.name) {
+                return Err(RefdataError::ShardNameNotRecordable {
+                    shard: shard.name.clone(),
+                });
+            }
             if config.shards[..index]
                 .iter()
                 .any(|earlier| earlier.name == shard.name)
@@ -584,16 +654,28 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
             None => None,
             Some(bytes) => Some(StateRecord::load(&bytes)?),
         };
+        // The distinct `Source ID`s the shards state, in the order they are
+        // first stated. `shards` was checked non-empty above.
+        let mut configured: Vec<u16> = Vec::new();
+        let shard_space: Vec<usize> = config
+            .shards
+            .iter()
+            .map(|shard| {
+                let id = shard.source_id.get();
+                configured
+                    .iter()
+                    .position(|&seen| seen == id)
+                    .unwrap_or_else(|| {
+                        configured.push(id);
+                        configured.len() - 1
+                    })
+            })
+            .collect();
         let record = loaded.as_ref().map_or_else(
-            || StateRecord::empty(config.source_id.get()),
+            || StateRecord::empty(configured[0]),
             |loaded| loaded.record.clone(),
         );
-        if record.source_id != config.source_id.get() {
-            return Err(RefdataError::StateBelongsToAnotherSource {
-                persisted: record.source_id,
-                configured: config.source_id.get(),
-            });
-        }
+        let source_ids = resolve_source_ids(&record.source_ids, &config.shards, &configured)?;
         // A derived record cannot be continued sequentially. A sequential one
         // opened under derived allocation keeps its `next_id` as the floor and
         // is rewritten in the derived layout below, which is what seeding is.
@@ -647,36 +729,41 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
                 entry.symbol.to_vec().into_boxed_slice()
             }
         };
-        let in_use: HashMap<u32, RecallKey> = if config.id_allocation.is_derived() {
-            record
-                .entries
-                .iter()
-                .map(|entry| (entry.instrument_id, recall_key(entry)))
-                .collect()
-        } else {
-            HashMap::new()
-        };
+        let mut spaces: Vec<RecallSpace> =
+            configured.iter().map(|&id| RecallSpace::new(id)).collect();
+        let mut in_use: HashMap<u32, (usize, RecallKey)> = HashMap::new();
 
         // An entry recorded as published was published at the last write and
         // may have gone on being published until the process stopped. When is
         // not known; the open is later than both, so it is the answer that
         // can only keep an entry longer.
         let opened_s = stamp_s(&clock);
-        let minted = record
-            .entries
-            .iter()
-            .map(|entry| {
-                (
-                    recall_key(entry),
-                    Minted {
-                        instrument_id: entry.instrument_id,
-                        symbol: entry.symbol,
-                        recorded_published: entry.delisted_at.is_none(),
-                        last_published_s: entry.delisted_at.unwrap_or(opened_s),
-                    },
-                )
-            })
-            .collect();
+        for entry in &record.entries {
+            // An entry under a `Source ID` no shard states now is kept in a
+            // space of its own, which no offer is recalled in.
+            let space = match spaces
+                .iter()
+                .position(|space| space.source_id == entry.source_id)
+            {
+                Some(space) => space,
+                None => {
+                    spaces.push(RecallSpace::new(entry.source_id));
+                    spaces.len() - 1
+                }
+            };
+            if config.id_allocation.is_derived() {
+                in_use.insert(entry.instrument_id, (space, recall_key(entry)));
+            }
+            spaces[space].minted.insert(
+                recall_key(entry),
+                Minted {
+                    instrument_id: entry.instrument_id,
+                    symbol: entry.symbol,
+                    recorded_published: entry.delisted_at.is_none(),
+                    last_published_s: entry.delisted_at.unwrap_or(opened_s),
+                },
+            );
+        }
         let sets = config
             .shards
             .iter()
@@ -693,7 +780,9 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
         let mut registry = Self {
             store,
             clock,
-            minted,
+            spaces,
+            shard_space,
+            source_ids,
             next_id: record.next_id,
             base_written: loaded.is_some(),
             base_entries: loaded.as_ref().map_or(0, |loaded| loaded.base),
@@ -702,7 +791,6 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
                 .as_ref()
                 .map_or(0, |loaded| loaded.base)
                 .max(COMPACTION_FLOOR),
-            handles: HashMap::new(),
             slots: Vec::new(),
             slot_keys: Vec::new(),
             published: 0,
@@ -731,7 +819,7 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
         // space, and a torn line is what an append that ran the disk out of
         // room leaves.
         if let Some(loaded) = &loaded {
-            let rewritten = if loaded.needs_rewrite(registry.config.identity)
+            let rewritten = if loaded.needs_rewrite(registry.config.identity, &registry.source_ids)
                 || loaded.record.allocation != registry.config.id_allocation
             {
                 let forgetting = registry.forgettable(now_s(&registry.clock));
@@ -1171,7 +1259,9 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
         stated: &Strike<'_>,
     ) -> Result<(), Refusal> {
         let instrument_id = entry.definition.instrument_id;
-        let composed = match strike::compose(stated, instrument_id, self.config.source_id) {
+        // The shard it was admitted to, which a re-offer cannot move.
+        let source_id = self.config.shards[entry.shard].source_id;
+        let composed = match strike::compose(stated, instrument_id, source_id) {
             Ok(composed) => composed,
             Err(refusal) => {
                 // The venue said this contract pays on a strike and said it in
@@ -1181,8 +1271,7 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
                 // strike, and would settle that for the era, so the valid
                 // strike the venue states a poll later would be refused too.
                 if entry.strike.is_none() && !entry.defined {
-                    let source_id = self.config.source_id.get();
-                    let pending = StrikeInterval::pending(instrument_id, source_id, 0);
+                    let pending = StrikeInterval::pending(instrument_id, source_id.get(), 0);
                     self.replace_strike(instrument, entry, pending);
                 }
                 return Err(refusal);
@@ -1399,7 +1488,9 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
                 }
             },
         };
-        if let Some(&handle) = self.handles.get(key) {
+        // Recalled in its own engine's space only: another engine's instrument
+        // under the same key is another instrument.
+        if let Some(&handle) = self.spaces[self.shard_space[index]].handles.get(key) {
             self.reoffer(handle, index, spec);
             return Ok(handle);
         }
@@ -1448,8 +1539,8 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
             return;
         }
         let current = entry.definition;
-        let composed = match definition::compose(spec, current.instrument_id, self.config.source_id)
-        {
+        let source_id = self.config.shards[shard].source_id;
+        let composed = match definition::compose(spec, current.instrument_id, source_id) {
             Ok(composed) => composed,
             Err(refusal) => {
                 // The venue has restated something we cannot represent. The
@@ -1515,7 +1606,9 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
         // committed. A symbol that has been admitted before - in an earlier
         // run, or before a delisting - keeps the ID it was published under; a
         // new one takes the next, and only if the definition composes.
-        let recalled = self.minted.get(key).copied();
+        let space = self.shard_space[shard];
+        let source_id = self.config.shards[shard].source_id;
+        let recalled = self.spaces[space].minted.get(key).copied();
         let derived = recalled.is_none() && self.config.id_allocation.is_derived();
         let instrument_id = match (recalled, self.config.id_allocation) {
             (Some(minted), _) => minted.instrument_id,
@@ -1529,7 +1622,7 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
         // Composed before a derived ID is checked. A definition that could
         // never be published is refused for that, rather than reported as a
         // collision that sends the operator after another publisher's record.
-        let composed = definition::compose(spec, instrument_id, self.config.source_id)?;
+        let composed = definition::compose(spec, instrument_id, source_id)?;
         // Declined, never moved: see `Refusal::IdUnavailable`. `next_id` is the
         // floor here, and nothing below it is derived into.
         if derived
@@ -1557,8 +1650,8 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
                 // absent from the record is one that resolves to nothing after
                 // a restart, and one that the next run will hand to a
                 // different instrument.
-                self.persist(instrument_id, key, symbol, next_id)?;
-                self.minted.insert(
+                self.persist(instrument_id, source_id.get(), key, symbol, next_id)?;
+                self.spaces[space].minted.insert(
                     key.into(),
                     Minted {
                         instrument_id,
@@ -1568,7 +1661,7 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
                     },
                 );
                 if self.config.id_allocation.is_derived() {
-                    self.in_use.insert(instrument_id, key.into());
+                    self.in_use.insert(instrument_id, (space, key.into()));
                 }
                 self.next_id = next_id;
             }
@@ -1584,8 +1677,14 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
             // loader refuses. The record's Symbol is the one the ID was first
             // recorded with; the definition carries the one stated now.
             Some(minted) if !minted.recorded_published => {
-                self.persist(instrument_id, key, minted.symbol, self.next_id)?;
-                if let Some(minted) = self.minted.get_mut(key) {
+                self.persist(
+                    instrument_id,
+                    source_id.get(),
+                    key,
+                    minted.symbol,
+                    self.next_id,
+                )?;
+                if let Some(minted) = self.spaces[space].minted.get_mut(key) {
                     minted.recorded_published = true;
                 }
             }
@@ -1598,14 +1697,14 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
             self.slots.resize(index + 1, None);
             self.slot_keys.resize(index + 1, None);
         }
-        self.slot_keys[index] = Some(key.into());
+        self.slot_keys[index] = Some((space, key.into()));
         self.slots[index] = Some(Published {
             shard,
             definition: composed.definition,
             strike: None,
             defined: false,
         });
-        self.handles.insert(key.into(), handle);
+        self.spaces[space].handles.insert(key.into(), handle);
         self.published += 1;
         self.sets[shard].published += 1;
         self.counts.admitted += 1;
@@ -1629,23 +1728,31 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
     fn persist(
         &mut self,
         instrument_id: u32,
+        source_id: u16,
         key: &[u8],
         symbol: SymbolKey,
         next_id: u32,
     ) -> Result<(), Refusal> {
         let written = if self.base_written {
+            // A version-5 record names the `Source ID` on every line; the
+            // older layouts carry it once, in the header.
+            let line_source_id = self.source_ids.is_per_shard().then_some(source_id);
             let line = if self.keyed() {
                 encode_keyed_line(
+                    line_source_id,
                     instrument_id,
                     &symbol,
                     venue_key_field(key, &symbol).as_deref(),
                 )
             } else {
-                encode_line(instrument_id, &symbol)
+                encode_line(line_source_id, instrument_id, &symbol)
             };
             self.store.append(&line).map(|()| self.appended += 1)
         } else {
-            self.write_base(Some((instrument_id, key, symbol, next_id)), &HashSet::new())
+            self.write_base(
+                Some((instrument_id, source_id, key, symbol, next_id)),
+                &HashSet::new(),
+            )
         };
         written.map_err(|error| {
             self.fault = Some(error);
@@ -1699,7 +1806,7 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
     /// `next_id` is untouched, and it is what keeps a forgotten ID from being
     /// minted again. What goes is the promise that the symbol comes back under
     /// that ID, which is the cost the configuration's key states.
-    fn forgettable(&self, now_s: u64) -> HashSet<RecallKey> {
+    fn forgettable(&self, now_s: u64) -> HashSet<(usize, RecallKey)> {
         let Some(horizon) = self.config.forget_delisted_after else {
             return HashSet::new();
         };
@@ -1707,13 +1814,19 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
         // rounded down: each rounding can only keep an entry longer, so none
         // is forgotten before the horizon has passed.
         let horizon_s = horizon.as_secs() + u64::from(horizon.subsec_nanos() > 0);
-        self.minted
+        self.spaces
             .iter()
-            .filter(|(key, minted)| {
-                !self.handles.contains_key(*key)
-                    && now_s >= minted.last_published_s.saturating_add(horizon_s)
+            .enumerate()
+            .flat_map(|(index, space)| {
+                space
+                    .minted
+                    .iter()
+                    .filter(|(key, minted)| {
+                        !space.handles.contains_key(*key)
+                            && now_s >= minted.last_published_s.saturating_add(horizon_s)
+                    })
+                    .map(move |(key, _)| (index, key.clone()))
             })
-            .map(|(key, _)| key.clone())
             .collect()
     }
 
@@ -1728,32 +1841,35 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
     /// written with the second it was last published.
     fn write_base(
         &mut self,
-        minting: Option<(u32, &[u8], SymbolKey, u32)>,
-        forgetting: &HashSet<RecallKey>,
+        minting: Option<(u32, u16, &[u8], SymbolKey, u32)>,
+        forgetting: &HashSet<(usize, RecallKey)>,
     ) -> Result<(), StateError> {
         let seeding = matches!(self.phase, Phase::Seeding);
         let keyed = self.keyed();
         let field =
             |key: &[u8], symbol: &SymbolKey| keyed.then(|| venue_key_field(key, symbol)).flatten();
-        let mut entries: Vec<Entry> = self
-            .minted
-            .iter()
-            .filter(|(key, _)| !forgetting.contains(*key))
-            .map(|(key, minted)| {
+        let mut entries: Vec<Entry> = Vec::new();
+        for (index, space) in self.spaces.iter().enumerate() {
+            for (key, minted) in &space.minted {
+                if forgetting.contains(&(index, key.clone())) {
+                    continue;
+                }
                 let published =
-                    self.handles.contains_key(key) || (seeding && minted.recorded_published);
-                Entry {
+                    space.handles.contains_key(key) || (seeding && minted.recorded_published);
+                entries.push(Entry {
                     instrument_id: minted.instrument_id,
+                    source_id: space.source_id,
                     symbol: minted.symbol,
                     venue_key: field(key, &minted.symbol),
                     delisted_at: (!published).then_some(minted.last_published_s),
-                }
-            })
-            .collect();
+                });
+            }
+        }
         let mut next_id = self.next_id;
-        if let Some((instrument_id, key, symbol, next)) = minting {
+        if let Some((instrument_id, source_id, key, symbol, next)) = minting {
             entries.push(Entry {
                 instrument_id,
+                source_id,
                 symbol,
                 venue_key: field(key, &symbol),
                 delisted_at: None,
@@ -1761,22 +1877,24 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
             next_id = next;
         }
         let record = StateRecord {
-            source_id: self.config.source_id.get(),
+            source_ids: self.source_ids.clone(),
             next_id,
             entries,
             allocation: self.config.id_allocation,
             keyed: keyed.then_some(self.config.venue_keys),
         };
         self.store.store(&record.encode())?;
-        for key in forgetting {
-            self.minted.remove(key);
+        for (index, key) in forgetting {
+            self.spaces[*index].minted.remove(key);
         }
         self.base_entries = record.entries.len();
         self.compaction_at = self.base_entries.max(COMPACTION_FLOOR);
-        let handles = &self.handles;
-        for (key, minted) in &mut self.minted {
-            minted.recorded_published =
-                handles.contains_key(key) || (seeding && minted.recorded_published);
+        for space in &mut self.spaces {
+            let handles = &space.handles;
+            for (key, minted) in &mut space.minted {
+                minted.recorded_published =
+                    handles.contains_key(key) || (seeding && minted.recorded_published);
+            }
         }
         self.base_written = true;
         self.appended = 0;
@@ -1790,8 +1908,8 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
         };
         let entry = self.slots[index].expect("checked above");
         self.slots[index] = None;
-        let key = self.slot_keys[index].take().expect("kept beside the slot");
-        self.handles.remove(&key);
+        let (space, key) = self.slot_keys[index].take().expect("kept beside the slot");
+        self.spaces[space].handles.remove(&key);
         self.instruments.withdraw(instrument);
         self.published -= 1;
         self.sets[entry.shard].published -= 1;
@@ -1803,7 +1921,7 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
         // relists it. A delisting writes nothing, which is why it cannot fail:
         // when it happened is held here until the next base writes it.
         let delisted_s = stamp_s(&self.clock);
-        if let Some(minted) = self.minted.get_mut(&key) {
+        if let Some(minted) = self.spaces[space].minted.get_mut(&key) {
             minted.last_published_s = delisted_s;
         }
         self.set_changed(entry.shard);
@@ -1876,9 +1994,9 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
         }
         let holding = self.in_use.get(&instrument_id);
         let holder = holding
-            .and_then(|held| self.minted.get(held))
+            .and_then(|(space, held)| self.spaces[*space].minted.get(held))
             .map(|minted| minted.symbol);
-        let holder_venue_key = holding.filter(|_| keyed).cloned();
+        let holder_venue_key = holding.filter(|_| keyed).map(|(_, held)| held.clone());
         self.unavailable.push(UnavailableId {
             symbol,
             venue_key,
@@ -1957,6 +2075,71 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
 
     fn slot_mut(&mut self, instrument: InstrumentRef) -> Option<&mut Published> {
         self.slots.get_mut(instrument.index() as usize)?.as_mut()
+    }
+}
+
+/// The `Source ID`s a registry writes its record under, from the ones the
+/// record was minted under and the ones the shards state, or why the record is
+/// not this configuration's.
+///
+/// `configured` is the distinct `Source ID`s of `shards`, in the order they are
+/// first stated. The table is the design's (Part 1, "What `Registry::open` does
+/// with a record").
+fn resolve_source_ids(
+    persisted: &RecordSourceIds,
+    shards: &[ShardConfig],
+    configured: &[u16],
+) -> Result<RecordSourceIds, RefdataError> {
+    let every_shard = || -> BTreeMap<String, u16> {
+        shards
+            .iter()
+            .map(|shard| (shard.name.clone(), shard.source_id.get()))
+            .collect()
+    };
+    match persisted {
+        // One ID on both sides: as before, layouts 1 to 4 byte for byte.
+        RecordSourceIds::One(one) if configured.len() == 1 => {
+            if *one == configured[0] {
+                Ok(RecordSourceIds::One(*one))
+            } else {
+                Err(RefdataError::StateBelongsToAnotherSource {
+                    persisted: *one,
+                    configured: configured[0],
+                })
+            }
+        }
+        // A one-ID record continued by several. Its entries keep its ID; the
+        // shards stating another one mint.
+        RecordSourceIds::One(one) => {
+            if configured.contains(one) {
+                Ok(RecordSourceIds::PerShard(every_shard()))
+            } else {
+                Err(RefdataError::StateBelongsToNoConfiguredSourceId {
+                    persisted: *one,
+                    configured: configured.to_vec(),
+                })
+            }
+        }
+        RecordSourceIds::PerShard(map) => {
+            let mut map = map.clone();
+            for shard in shards {
+                let configured = shard.source_id.get();
+                match map.get(&shard.name) {
+                    Some(&persisted) if persisted != configured => {
+                        return Err(RefdataError::ShardServedUnderAnotherSourceId {
+                            shard: shard.name.clone(),
+                            persisted,
+                            configured,
+                        });
+                    }
+                    Some(_) => {}
+                    None => {
+                        map.insert(shard.name.clone(), configured);
+                    }
+                }
+            }
+            Ok(RecordSourceIds::PerShard(map))
+        }
     }
 }
 

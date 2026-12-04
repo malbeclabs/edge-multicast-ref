@@ -40,11 +40,11 @@ Five pull requests, each based on the one before it:
 
 ### 1. The lowering reads the instrument's Source ID
 
-- [ ] `dz-publisher-lowering/src/instrument.rs`: `Instrument` gains `pub source_id: SourceId`.
-- [ ] `tob.rs`: `Lowering` drops its field; `Lowering::new()` takes nothing; `lower_quote` stamps `inst.source_id.get()`. `trade.rs`: `lower` drops its `source_id` parameter and reads the instrument's. `depth.rs`: `DepthLowering` drops its field; `new()` takes nothing; `lower_level`, `lower_clear` and `lower_trade` read the instrument's.
-- [ ] Doc comments at `source.rs:1`, `tob.rs:30-40`, `depth.rs:37-39` say the ID is the instrument's shard's, set at admission.
-- [ ] `dz-publisher-refdata/src/definition.rs`: `compose` writes `source_id` into the `Instrument` it builds (`definition.rs:133-138`).
-- [ ] Callers: `publisher.rs:847-848`; `dz-recorder-relower/src/relower.rs:223-226`, and `ArchivedInstrument::as_instrument(source_id)` at `refdata.rs:87-94` stamping the archive's ID; every `Instrument { .. }` literal in tests, and `dz-adapter-uds/tests/lossless_through_the_lowering.rs`.
+- [x] `dz-publisher-lowering/src/instrument.rs`: `Instrument` gains `pub source_id: SourceId`.
+- [x] `tob.rs`: `Lowering` drops its field; `Lowering::new()` takes nothing; `lower_quote` stamps `inst.source_id.get()`. `trade.rs`: `lower` drops its `source_id` parameter and reads the instrument's. `depth.rs`: `DepthLowering` drops its field; `new()` takes nothing; `lower_level`, `lower_clear` and `lower_trade` read the instrument's.
+- [x] Doc comments at `source.rs:1`, `tob.rs:30-40`, `depth.rs:37-39` say the ID is the instrument's shard's, set at admission.
+- [x] `dz-publisher-refdata/src/definition.rs`: `compose` writes `source_id` into the `Instrument` it builds (`definition.rs:133-138`).
+- [x] Callers: `publisher.rs:847-848`; `dz-recorder-relower/src/relower.rs:223-226`, and `ArchivedInstrument::as_instrument(source_id)` at `refdata.rs:87-94` stamping the archive's ID; every `Instrument { .. }` literal in tests, and `dz-adapter-uds/tests/lossless_through_the_lowering.rs`.
 
 **Test** (`dz-publisher-lowering/tests/source_id.rs`, `each_message_carries_its_own_instruments_source_id`): one table holding two instruments, one with `Source ID` 32768 and one with 32769. Lower a quote and a trade through `Lowering`, and a level, a clear and a trade through `DepthLowering`, for each. Every message carries its own instrument's ID, and the two trades of one instrument lowered by `Lowering` and `DepthLowering` are equal.
 
@@ -54,13 +54,13 @@ Five pull requests, each based on the one before it:
 
 ### 2. Reference data per shard, and the record that remembers it
 
-- [ ] `registry.rs`: `ShardConfig::source_id`; `default_shard(channel_id, source_id)`; remove `RegistryConfig::source_id`. `admit`, `reoffer` and `restate_strike` compose with `self.config.shards[shard].source_id` (`registry.rs:1174`, `:1184`, `:1451`, `:1532`).
-- [ ] `RecallSpace`, `spaces` and `shard_space`; `slot_keys` and `in_use` carry the space index. `offer` looks up in its shard's space by `&[u8]`.
-- [ ] `state.rs`: `RecordSourceIds`; `Entry::source_id`; layout 5 in `encode`, `encode_line`, `encode_keyed_line`, `decode` and `load`; layouts 1 to 4 fill `Entry::source_id` from the header and encode exactly as today. `Loaded::needs_rewrite` is also true when the map must change. In layout 5, `hold` keys on `(source_id, symbol | key)` and `starts_an_appended_line` reads the `Source ID` field.
-- [ ] `Registry::open` (`registry.rs:586-596`): the table in the design, and a recall space for every `Source ID` the record holds, configured or not. `error.rs`: `ShardServedUnderAnotherSourceId`, `StateBelongsToNoConfiguredSourceId`.
-- [ ] `seed.rs`: the `PerShard` rule and `SeedError::SourceIdNotInRecord`.
-- [ ] `seed.rs`: `seed_engines(store, &[Seed])`, with `seed` its one-seed case; a seed retires only its own engine's entries; `SeedError::SourceIdSeededTwice` and `SeedError::VenueKeysDiffer`.
-- [ ] Every `RegistryConfig` and `ShardConfig` literal in `dz-publisher-refdata/tests/`, `dz-publisher-runtime/tests/harness/mod.rs:719-741`, `examples/loopback_publisher.rs`, and `run.rs:577-591` (one ID, from `identity`, until task 4).
+- [x] `registry.rs`: `ShardConfig::source_id`; `default_shard(channel_id, source_id)`; remove `RegistryConfig::source_id`. `admit`, `reoffer` and `restate_strike` compose with `self.config.shards[shard].source_id` (`registry.rs:1174`, `:1184`, `:1451`, `:1532`).
+- [x] `RecallSpace`, `spaces` and `shard_space`; `slot_keys` and `in_use` carry the space index. `offer` looks up in its shard's space by `&[u8]`.
+- [x] `state.rs`: `RecordSourceIds`; `Entry::source_id`; layout 5 in `encode`, `encode_line`, `encode_keyed_line`, `decode` and `load`; layouts 1 to 4 fill `Entry::source_id` from the header and encode exactly as today. `Loaded::needs_rewrite` is also true when the map must change. In layout 5, `hold` keys on `(source_id, symbol | key)` and `starts_an_appended_line` reads the `Source ID` field.
+- [x] `Registry::open` (`registry.rs:586-596`): the table in the design, and a recall space for every `Source ID` the record holds, configured or not. `error.rs`: `ShardServedUnderAnotherSourceId`, `StateBelongsToNoConfiguredSourceId`.
+- [x] `seed.rs`: the `PerShard` rule and `SeedError::SourceIdNotInRecord`.
+- [x] `seed.rs`: `seed_engines(store, &[Seed])`, with `seed` its one-seed case; a seed retires only its own engine's entries; `SeedError::SourceIdSeededTwice` and `SeedError::VenueKeysDiffer`.
+- [x] Every `RegistryConfig` and `ShardConfig` literal in `dz-publisher-refdata/tests/`, `dz-publisher-runtime/tests/harness/mod.rs:719-741`, `examples/loopback_publisher.rs`, and `run.rs:577-591` (one ID, from `identity`, until task 4).
 
 **Test** (`dz-publisher-refdata/tests/source_ids.rs`, `a_shard_restated_under_another_source_id_is_refused_naming_it`): open a registry on a `MemoryStore` with shards `alpha` (32768) and `beta` (32769); admit one instrument on each; reopen the same store with `beta` at 32770. `Registry::open` returns `ShardServedUnderAnotherSourceId { shard: "beta", persisted: 32769, configured: 32770 }`. Reopened with both IDs as first stated, it opens and recalls both IDs.
 
@@ -83,13 +83,13 @@ Further tests, each with its mutation found and listed in the PR:
 
 ### 3. The `source_id` label per channel when there are several
 
-- [ ] `dz-publisher-metrics/src/lib.rs`: `ChannelLabels`; `source_ids`; `channels: &[ChannelLabels]`; two constant-label sets in `opts.rs`; the six channel families declare `source_id` as a variable label and pre-create per entry, and the reference-data gauges per distinct `(source_id, channel_id)`. The venue registry takes the process set.
-- [ ] The six setters take `source_id` first; label strings for configured IDs formatted at construction.
-- [ ] `dz-publisher-egress/src/egress.rs`: `ChannelEgress::new(endpoint, sink, metrics, source_id, era, mtu)`; the setters at `egress.rs:388-397` pass it. Callers: `pipeline.rs:271`, `dz-publisher-egress/tests/common/mod.rs`.
-- [ ] `pipeline.rs`: `FeedPipeline::source_id` field and accessor, set from `feed.source_id` in `new` and passed to `ChannelEgress::new`. `publisher.rs`: `ShardFeeds::source_id()`; `Feeds::source_id_on(shard)`; `published` takes `source_id`, and its four callers pass the sending pipeline's; `forward_counts` passes the shard's.
-- [ ] `config.rs`: `Config::channels()` returns `Vec<ChannelLabels<'static>>`, one per block in document order.
-- [ ] `PublisherMetricsConfig` literals: `run.rs:525-534` (`source_ids: &[identity.source_id.get()]` until task 4), `threaded.rs:1013-1020`, `tests/harness/mod.rs:672-679`, `examples/loopback_publisher.rs`, and the metrics crate's tests.
-- [ ] `README.md` as listed under "Docs to update"; `tests/normative_names.rs` lists the several-ID form as a proposal.
+- [x] `dz-publisher-metrics/src/lib.rs`: `ChannelLabels`; `source_ids`; `channels: &[ChannelLabels]`; two constant-label sets in `opts.rs`; the six channel families declare `source_id` as a variable label and pre-create per entry, and the reference-data gauges per distinct `(source_id, channel_id)`. The venue registry takes the process set.
+- [x] The six setters take `source_id` first; label strings for configured IDs formatted at construction.
+- [x] `dz-publisher-egress/src/egress.rs`: `ChannelEgress::new(endpoint, sink, metrics, source_id, era, mtu)`; the setters at `egress.rs:388-397` pass it. Callers: `pipeline.rs:271`, `dz-publisher-egress/tests/common/mod.rs`.
+- [x] `pipeline.rs`: `FeedPipeline::source_id` field and accessor, set from `feed.source_id` in `new` and passed to `ChannelEgress::new`. `publisher.rs`: `ShardFeeds::source_id()`; `Feeds::source_id_on(shard)`; `published` takes `source_id`, and its four callers pass the sending pipeline's; `forward_counts` passes the shard's.
+- [x] `config.rs`: `Config::channels()` returns `Vec<ChannelLabels<'static>>`, one per block in document order.
+- [x] `PublisherMetricsConfig` literals: `run.rs:525-534` (`source_ids: &[identity.source_id.get()]` until task 4), `threaded.rs:1013-1020`, `tests/harness/mod.rs:672-679`, `examples/loopback_publisher.rs`, and the metrics crate's tests.
+- [x] `README.md` as listed under "Docs to update"; `tests/normative_names.rs` lists the several-ID form as a proposal.
 
 **Test** (`dz-publisher-metrics/tests/source_id_label.rs`, `two_source_ids_on_one_channel_id_are_two_series_and_process_families_carry_neither`): `source_ids: &[32768, 32769]` and channels `(32768, "top-of-book", 0)` and `(32769, "top-of-book", 0)`. The exposition holds two `dz_publisher_egress_sequence_current{port_role="mktdata",feed="top-of-book",channel_id="0"}` series, one per `source_id`; setting one leaves the other at its value; the same holds for `dz_publisher_refdata_manifest_seq{channel_id="0"}`; and no sample of `dz_publisher_ingress_connection_state`, `dz_publisher_egress_datagrams_total` or `dz_publisher_uptime_seconds` carries `source_id`.
 
@@ -104,9 +104,9 @@ Further tests:
 
 ### 4. The composition stamps each shard's own
 
-- [ ] `Publisher::new` drops `source_id` (task 1 left it unused).
-- [ ] `run.rs`: `pub fn shard_configs(config: &Config) -> Vec<ShardConfig>`, replacing `run.rs:563-576`, each entry's `source_id` from its shard's first block. `Config::source_ids()` added, and the metrics take `source_ids` from it.
-- [ ] `tests/harness/mod.rs`: `harness_inner` builds per-block `ChannelLabels`, per-shard `ShardConfig::source_id` and the distinct `source_ids`.
+- [x] `Publisher::new` drops `source_id` (task 1 left it unused).
+- [x] `run.rs`: `pub fn shard_configs(config: &Config) -> Vec<ShardConfig>`, replacing `run.rs:563-576`, each entry's `source_id` from its shard's first block. `Config::source_ids()` added, and the metrics take `source_ids` from it.
+- [x] `tests/harness/mod.rs`: `harness_inner` builds per-block `ChannelLabels`, per-shard `ShardConfig::source_id` and the distinct `source_ids`.
 
 **Test** (`run.rs` tests, `each_shard_config_carries_its_own_source_id`): resolve a document with two shards on one `Source ID` (the only kind accepted until task 5), and a `Config` whose second shard's feeds are edited to another `Source ID` after resolving. `shard_configs` returns, in document order, each shard's name, its first block's `Channel ID` and its own `Source ID`.
 
@@ -116,10 +116,10 @@ Further tests:
 
 ### 5. The rule
 
-- [ ] `config.rs`: remove the check at `config.rs:1069-1081`. In the loop at `config.rs:1047-1064`, after `DuplicateFeedShard`, compare the block with the first earlier block on its shard: `ShardSourceIdsDisagree`.
-- [ ] `ChannelClaim` gains `source_id` and the group. `check_channel_claim`: rules 1 and 2 only on one `Source ID`; rule 3 for every earlier block on the ID; then rule 4 for every earlier block on the group with another `Source ID`, whatever its ID.
-- [ ] `error.rs`: remove `SeveralSourceIds`; add `ShardSourceIdsDisagree`; `source_id` on `DuplicateChannelId` and `ChannelIdOnTwoShards`; `first_shard` and `second_shard` on `ChannelInstancePortShared`; add `SourceIdsShareAPort`. Doc comments say what each prevents and at which scope.
-- [ ] `tests/config_document.rs:388-408`: `two_feeds_naming_different_source_ids_are_refused` states two blocks of the default shard, and now asserts `ShardSourceIdsDisagree` naming `default`. The existing unit test at `config.rs:1925-1951` gains `source_id` on its claims and keeps its assertion.
+- [x] `config.rs`: remove the check at `config.rs:1069-1081`. In the loop at `config.rs:1047-1064`, after `DuplicateFeedShard`, compare the block with the first earlier block on its shard: `ShardSourceIdsDisagree`.
+- [x] `ChannelClaim` gains `source_id` and the group. `check_channel_claim`: rules 1 and 2 only on one `Source ID`; rule 3 for every earlier block on the ID; then rule 4 for every earlier block on the group with another `Source ID`, whatever its ID.
+- [x] `error.rs`: remove `SeveralSourceIds`; add `ShardSourceIdsDisagree`; `source_id` on `DuplicateChannelId` and `ChannelIdOnTwoShards`; `first_shard` and `second_shard` on `ChannelInstancePortShared`; add `SourceIdsShareAPort`. Doc comments say what each prevents and at which scope.
+- [x] `tests/config_document.rs:388-408`: `two_feeds_naming_different_source_ids_are_refused` states two blocks of the default shard, and now asserts `ShardSourceIdsDisagree` naming `default`. The existing unit test at `config.rs:1925-1951` gains `source_id` on its claims and keeps its assertion.
 
 **Test** (`tests/config_document.rs`, `two_engines_on_one_channel_id_resolve_and_a_shared_port_between_them_is_refused`):
 - Shard `engine-a` (32768) and shard `engine-b` (32769), each with Top-of-Book and Market-by-Price, all four blocks on `channel_id = 0` with ten distinct ports on two groups: resolves, and `Config::source_ids()` is `[32768, 32769]`.
@@ -135,8 +135,8 @@ Second test, `two_engines_on_one_group_may_not_share_a_port_whatever_their_chann
 
 ### 6. Two engines on the wire
 
-- [ ] `tests/harness/mod.rs`: `two_source_id_feeds()` and `harness_two_source_ids()`: the four blocks of task 5's first document, as `two_shard_feeds` (`harness/mod.rs:480-515`) states its blocks.
-- [ ] `tests/shards_end_to_end.rs`: the test below.
+- [x] `tests/harness/mod.rs`: `two_source_id_feeds()` and `harness_two_source_ids()`: the four blocks of task 5's first document, as `two_shard_feeds` (`harness/mod.rs:480-515`) states its blocks.
+- [x] `tests/shards_end_to_end.rs`: the test below.
 
 **Test** (`each_shards_quotes_trades_levels_and_definitions_carry_its_own_source_id`): admit `A-B` on `engine-a` and `A-B` on `engine-b` (one ticker, two engines), then a quote, a trade, a level and a clear for each. Decoding every recorded datagram: on `engine-a`'s channel instances every `Quote`, `Trade`, `LevelUpdate`, `BookClear`, `InstrumentDefinition` and `StrikeInterval` carries 32768, and on `engine-b`'s every one carries 32769. The two instruments have different `Instrument ID`s. Each trade is byte-identical on its shard's two feeds. The exposition holds one `sequence_current` series per `(source_id, feed, port_role)` on `channel_id="0"`.
 
@@ -146,12 +146,12 @@ Second test, `two_engines_on_one_group_may_not_share_a_port_whatever_their_chann
 
 ### 7. Documents
 
-- [ ] Every file under "Docs to update".
-- [ ] `docs/README.md`: the row for this design, beside the channel-ID row.
+- [x] Every file under "Docs to update".
+- [x] `docs/README.md`: the row for this design, beside the channel-ID row.
 
 ### 8. The re-lowering admits only its archive's shards
 
-- [ ] `dz-recorder-relower/src/relower.rs`: `relower` and `compare_archives` take `shards: &[&str]`, the shards the archived feed carries. `Admissions::list_on` declines an offer on a shard not listed and does not count it missing. Every caller and test passes the archive's shards.
+- [x] `dz-recorder-relower/src/relower.rs`: `relower` and `compare_archives` take `shards: &[&str]`, the shards the archived feed carries. `Admissions::list_on` declines an offer on a shard not listed and does not count it missing. Every caller and test passes the archive's shards.
 
 **Test** (`two_engines_listing_one_symbol_relower_only_the_archives_shard`): an adapter lists `A-B` on `engine-a` and on `engine-b`, and emits a distinct quote for each. Re-lowered against `engine-b`'s archive, only `engine-b`'s quote is lowered, at the archive's `Instrument ID`, and nothing is reported missing.
 

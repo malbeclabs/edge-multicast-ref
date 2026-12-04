@@ -8,15 +8,16 @@ use dz_edge_refdata::SYMBOL_LEN;
 use crate::error::NamedEntries;
 use crate::state::{
     is_venue_key, symbol_is_whole, unpadded, venue_key_field, Entry, IdAllocation, RecordError,
-    StateRecord, VenueKeys, FIRST_INSTRUMENT_ID,
+    RecordSourceIds, StateRecord, VenueKeys, FIRST_INSTRUMENT_ID,
 };
 use crate::store::{StateError, StateStore};
 
 /// What [`seed`] writes into a state directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Seed {
-    /// The `Source ID` the IDs were published under. A record already in the
-    /// directory must have been minted under the same one.
+    /// The `Source ID` the IDs were published under. A one-ID record already
+    /// in the directory must have been minted under the same one; a version-5
+    /// record must map some shard to it. Seeded entries are minted under it.
     pub source_id: u16,
     /// The `next_id` the other publisher would have minted next. Every ID in
     /// `entries` is below it, and the record keeps the larger of it and its
@@ -44,6 +45,30 @@ pub enum SeedError {
     /// The record in the directory was minted under another `Source ID`.
     #[error("the persisted state was minted under Source ID {persisted}, not {seeded}")]
     SourceIdMismatch { persisted: u16, seeded: u16 },
+
+    /// The record in the directory serves several `Source ID`s, and no shard
+    /// of it was served under the seed's.
+    ///
+    /// The seeded IDs would be minted under a matching engine no shard
+    /// publishes, so no offer would ever recall them. Seed under the `Source
+    /// ID` of the shard that publishes those instruments.
+    #[error(
+        "the seed's Source ID {seeded} is not one the persisted state serves a shard under \
+         (it serves {persisted:?})"
+    )]
+    SourceIdNotInRecord { seeded: u16, persisted: Vec<u16> },
+
+    /// Two seeds of one [`seed_engines`] call name one `Source ID`.
+    ///
+    /// Each engine's pairs are one seed. Two would each state a `next_id` and
+    /// a `retire_unmapped` for the same engine, and nothing says which wins.
+    #[error("two seeds of one call name Source ID {source_id}")]
+    SourceIdSeededTwice { source_id: u16 },
+
+    /// The seeds of one [`seed_engines`] call state different `venue_keys`
+    /// declarations. The record is keyed under one.
+    #[error("the seeds of one call state venue_keys = {first:?} and {other:?}")]
+    VenueKeysDiffer { first: VenueKeys, other: VenueKeys },
 
     /// A key the record holds under another ID, or an ID it holds under
     /// another key. Both sides are named: the pair the seed states and what
@@ -76,6 +101,9 @@ pub enum SeedError {
 
     /// Entries of an unkeyed record whose key the seed neither maps nor
     /// retires, named by ID and `Symbol`.
+    ///
+    /// A seed retires only its own engine's entries. Another engine's
+    /// entries need a seed of their own, in the same [`seed_engines`] call.
     #[error(
         "{} entries of the record have no known venue key, and the seed neither maps nor \
          retires them: {}",
@@ -164,6 +192,16 @@ pub enum SeedError {
 /// already holds: no new entries, no retiring, and a `next_id` equal to its
 /// floor, which is not moved.
 ///
+/// A version-5 record, one that serves several `Source ID`s, takes a seed for
+/// one of them. Its keys are matched only against the entries minted under
+/// that `Source ID`, and its IDs against every entry, since `Instrument ID`s
+/// are one space for the process. Merging several one-engine publishers is
+/// therefore one seed, for one engine; another engine's instruments whose IDs
+/// collide are minted again. A seed retires only its own engine's entries, so
+/// an unkeyed record whose other engines hold entries with no known key is
+/// refused rather than losing them; [`seed_engines`] resolves every engine in
+/// one write.
+///
 /// The store is claimed for the call and released when it returns, so a
 /// registry can open the same directory afterwards. The result is one base,
 /// written through [`StateStore::store`].
@@ -172,13 +210,54 @@ pub enum SeedError {
 ///
 /// Every [`SeedError`]. See [`SeedError::Store`] for the one whose outcome is
 /// not known.
-pub fn seed<S: StateStore>(mut store: S, seed: &Seed) -> Result<(), SeedError> {
+pub fn seed<S: StateStore>(store: S, seed: &Seed) -> Result<(), SeedError> {
+    seed_engines(store, core::slice::from_ref(seed))
+}
+
+/// [`seed`] for several engines at once: one seed per `Source ID`, merged in
+/// order and written as one base.
+///
+/// This is how an unkeyed version-5 record moves to the venue key. Each
+/// engine's entries are resolved only by that engine's seed, and the record
+/// is keyed only once every entry is resolved or retired, so seeding the
+/// engines one call at a time cannot do it: each call would find the others'
+/// entries unresolved. Here every engine's seed is applied before that check.
+///
+/// Every seed states the same `venue_keys`, and no two name one `Source ID`.
+/// An empty slice writes nothing. A directory with no record takes a single
+/// seed only: a record serving several `Source ID`s is begun by a registry,
+/// which knows each shard's.
+///
+/// # Errors
+///
+/// As [`seed`], plus [`SeedError::SourceIdSeededTwice`] and
+/// [`SeedError::VenueKeysDiffer`]. Any refusal writes nothing.
+pub fn seed_engines<S: StateStore>(mut store: S, seeds: &[Seed]) -> Result<(), SeedError> {
+    let Some(first) = seeds.first() else {
+        return Ok(());
+    };
+    for (index, seed) in seeds.iter().enumerate() {
+        if seed.venue_keys != first.venue_keys {
+            return Err(SeedError::VenueKeysDiffer {
+                first: first.venue_keys,
+                other: seed.venue_keys,
+            });
+        }
+        if seeds[..index]
+            .iter()
+            .any(|earlier| earlier.source_id == seed.source_id)
+        {
+            return Err(SeedError::SourceIdSeededTwice {
+                source_id: seed.source_id,
+            });
+        }
+    }
     store.claim().map_err(SeedError::Store)?;
     let record = match store.load().map_err(SeedError::Store)? {
         Some(bytes) => StateRecord::decode(&bytes)?,
-        None => StateRecord::empty(seed.source_id),
+        None => StateRecord::empty(first.source_id),
     };
-    let merged = merge(record, seed)?;
+    let merged = merge(record, seeds)?;
     let bytes = merged.encode();
     // The merge writes nothing a load would refuse; this is the check that it
     // did not, before the record is replaced by it.
@@ -186,29 +265,14 @@ pub fn seed<S: StateStore>(mut store: S, seed: &Seed) -> Result<(), SeedError> {
     store.store(&bytes).map_err(SeedError::Store)
 }
 
-/// The record `seed` makes of `record`, or why it makes none.
-fn merge(record: StateRecord, seed: &Seed) -> Result<StateRecord, SeedError> {
-    if record.source_id != seed.source_id {
-        return Err(SeedError::SourceIdMismatch {
-            persisted: record.source_id,
-            seeded: seed.source_id,
-        });
+/// The record the seeds make of `record`, or why they make none. The seeds
+/// share one `venue_keys` and name distinct `Source ID`s.
+fn merge(record: StateRecord, seeds: &[Seed]) -> Result<StateRecord, SeedError> {
+    for seed in seeds {
+        admits(&record, seed)?;
     }
-    if record.allocation == IdAllocation::Derived && seed.venue_keys == VenueKeys::Stated {
-        return Err(SeedError::DerivedWithStatedVenueKeys);
-    }
-    if let Some(persisted) = record.keyed {
-        if persisted != seed.venue_keys {
-            return Err(SeedError::VenueKeysChanged {
-                persisted,
-                seeded: seed.venue_keys,
-            });
-        }
-    }
+    let venue_keys = seeds[0].venue_keys;
     let derived = record.allocation.is_derived();
-    if derived && (seed.retire_unmapped || seed.next_id != record.next_id) {
-        return Err(SeedError::RecordIsDerived);
-    }
 
     // Each entry's key, where it is known. In a keyed record every one is; in
     // an unkeyed one only a whole Symbol under the symbol declaration.
@@ -217,20 +281,89 @@ fn merge(record: StateRecord, seed: &Seed) -> Result<StateRecord, SeedError> {
         .iter()
         .map(|entry| {
             let known = record.keyed.is_some()
-                || (seed.venue_keys == VenueKeys::Symbol && symbol_is_whole(&entry.symbol));
+                || (venue_keys == VenueKeys::Symbol && symbol_is_whole(&entry.symbol));
             known.then(|| entry.key().into())
         })
         .collect();
     let mut entries = record.entries;
-    let mut by_key: HashMap<Box<[u8]>, usize> = keys
-        .iter()
-        .enumerate()
-        .filter_map(|(index, key)| Some((key.clone()?, index)))
-        .collect();
+    // IDs are one space, so every entry can hold one.
     let mut by_id: HashMap<u32, usize> = entries
         .iter()
         .enumerate()
         .map(|(index, entry)| (entry.instrument_id, index))
+        .collect();
+    for seed in seeds {
+        add_pairs(
+            seed,
+            record.next_id,
+            derived,
+            &mut entries,
+            &mut keys,
+            &mut by_id,
+        )?;
+    }
+
+    // An entry with no known key is retired if its own engine's seed says
+    // so. Another engine's seed does not speak for it.
+    let retires = |source_id: u16| {
+        seeds
+            .iter()
+            .any(|seed| seed.source_id == source_id && seed.retire_unmapped)
+    };
+    let unresolved: Vec<(u32, [u8; SYMBOL_LEN])> = entries
+        .iter()
+        .zip(&keys)
+        .filter(|(entry, key)| key.is_none() && !retires(entry.source_id))
+        .map(|(entry, _)| (entry.instrument_id, entry.symbol))
+        .collect();
+    if !unresolved.is_empty() {
+        return Err(SeedError::Unresolved {
+            entries: unresolved,
+        });
+    }
+    let entries: Vec<Entry> = entries
+        .into_iter()
+        .zip(keys)
+        .filter_map(|(entry, key)| {
+            let key = key?;
+            Some(Entry {
+                venue_key: venue_key_field(&key, &entry.symbol),
+                ..entry
+            })
+        })
+        .collect();
+    let seeded_next = seeds.iter().map(|seed| seed.next_id).max().unwrap_or(0);
+
+    Ok(StateRecord {
+        source_ids: record.source_ids,
+        // A derived record's floor does not move; `admits` made each seed's
+        // equal to it.
+        next_id: record.next_id.max(seeded_next).max(FIRST_INSTRUMENT_ID),
+        entries,
+        allocation: record.allocation,
+        keyed: Some(venue_keys),
+    })
+}
+
+/// Merge one seed's pairs into the entries, refusing every disagreement.
+///
+/// `keys` is each entry's key where known, and gains the keys this seed
+/// states. `record_next` is the `next_id` of the record as loaded.
+fn add_pairs(
+    seed: &Seed,
+    record_next: u32,
+    derived: bool,
+    entries: &mut Vec<Entry>,
+    keys: &mut Vec<Option<Box<[u8]>>>,
+    by_id: &mut HashMap<u32, usize>,
+) -> Result<(), SeedError> {
+    // Keys are recalled per `Source ID`, so only the seed's engine's entries
+    // can match one.
+    let mut by_key: HashMap<Box<[u8]>, usize> = keys
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| entries[*index].source_id == seed.source_id)
+        .filter_map(|(index, key)| Some((key.clone()?, index)))
         .collect();
 
     for (venue_key, instrument_id) in &seed.entries {
@@ -265,6 +398,10 @@ fn merge(record: StateRecord, seed: &Seed) -> Result<StateRecord, SeedError> {
                 if let Some(held) = &keys[index] {
                     return Err(conflict(entry, held));
                 }
+                // Another engine's entry, whose key this seed cannot state.
+                if entry.source_id != seed.source_id {
+                    return Err(conflict(entry, unpadded(&entry.symbol)));
+                }
                 // An unresolved entry. Under the symbol declaration the key
                 // is the one whose wire field is the entry's Symbol; under
                 // stated keys it need not be, and the ID alone matches.
@@ -280,50 +417,53 @@ fn merge(record: StateRecord, seed: &Seed) -> Result<StateRecord, SeedError> {
                 if derived {
                     return Err(SeedError::RecordIsDerived);
                 }
-                if instrument_id < record.next_id {
+                if instrument_id < record_next {
                     return Err(SeedError::IdMayBeForgotten {
                         instrument_id,
-                        next_id: record.next_id,
+                        next_id: record_next,
                     });
                 }
                 by_id.insert(instrument_id, entries.len());
                 by_key.insert(key.into(), entries.len());
                 keys.push(Some(key.into()));
-                entries.push(Entry::keyed(instrument_id, venue_key, None));
+                entries.push(Entry::keyed(instrument_id, seed.source_id, venue_key, None));
             }
         }
     }
 
-    let unresolved: Vec<(u32, [u8; SYMBOL_LEN])> = entries
-        .iter()
-        .zip(&keys)
-        .filter(|(_, key)| key.is_none())
-        .map(|(entry, _)| (entry.instrument_id, entry.symbol))
-        .collect();
-    if !unresolved.is_empty() && !seed.retire_unmapped {
-        return Err(SeedError::Unresolved {
-            entries: unresolved,
-        });
-    }
-    let entries: Vec<Entry> = entries
-        .into_iter()
-        .zip(keys)
-        .filter_map(|(entry, key)| {
-            let key = key?;
-            Some(Entry {
-                venue_key: venue_key_field(&key, &entry.symbol),
-                ..entry
-            })
-        })
-        .collect();
+    Ok(())
+}
 
-    Ok(StateRecord {
-        source_id: record.source_id,
-        // A derived record's floor does not move; the check above made the
-        // seed's equal to it.
-        next_id: record.next_id.max(seed.next_id).max(FIRST_INSTRUMENT_ID),
-        entries,
-        allocation: record.allocation,
-        keyed: Some(seed.venue_keys),
-    })
+/// Why `record` takes no seed like `seed` at all, whatever its pairs.
+fn admits(record: &StateRecord, seed: &Seed) -> Result<(), SeedError> {
+    match &record.source_ids {
+        RecordSourceIds::One(persisted) if *persisted != seed.source_id => {
+            return Err(SeedError::SourceIdMismatch {
+                persisted: *persisted,
+                seeded: seed.source_id,
+            });
+        }
+        RecordSourceIds::PerShard(_) if !record.source_ids.holds(seed.source_id) => {
+            return Err(SeedError::SourceIdNotInRecord {
+                seeded: seed.source_id,
+                persisted: record.source_ids.source_ids(),
+            });
+        }
+        RecordSourceIds::One(_) | RecordSourceIds::PerShard(_) => {}
+    }
+    if record.allocation == IdAllocation::Derived && seed.venue_keys == VenueKeys::Stated {
+        return Err(SeedError::DerivedWithStatedVenueKeys);
+    }
+    if let Some(persisted) = record.keyed {
+        if persisted != seed.venue_keys {
+            return Err(SeedError::VenueKeysChanged {
+                persisted,
+                seeded: seed.venue_keys,
+            });
+        }
+    }
+    if record.allocation.is_derived() && (seed.retire_unmapped || seed.next_id != record.next_id) {
+        return Err(SeedError::RecordIsDerived);
+    }
+    Ok(())
 }

@@ -11,7 +11,7 @@ use dz_publisher_metrics::{MetricsError, PublisherMetrics, PublisherMetricsConfi
 fn rejects_a_name_beginning_with_the_reserved_prefix() {
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
-        source_id: 1,
+        source_ids: &[1],
         port_roles: &[],
         connections: &[],
         channels: &[],
@@ -35,7 +35,7 @@ fn rejects_a_name_beginning_with_the_reserved_prefix() {
 fn accepts_a_name_outside_the_reserved_prefix() {
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
-        source_id: 1,
+        source_ids: &[1],
         port_roles: &[],
         connections: &[],
         channels: &[],
@@ -74,7 +74,7 @@ fn rejects_a_collector_carrying_a_reserved_label_name() {
     // scrape - so one venue series would take every metric down with it.
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
-        source_id: 1,
+        source_ids: &[1],
         port_roles: &[],
         connections: &[],
         channels: &[],
@@ -143,7 +143,7 @@ impl Collector for LyingCollector {
 fn render_drops_a_venue_family_that_collects_into_the_reserved_namespace() {
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
-        source_id: 1,
+        source_ids: &[1],
         port_roles: &[],
         connections: &[],
         channels: &[],
@@ -217,7 +217,7 @@ fn render_survives_a_venue_collector_the_encoder_cannot_encode() {
     for (field_type, include_metric) in [(MetricType::UNTYPED, true), (MetricType::GAUGE, false)] {
         let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
             venue: "test-venue",
-            source_id: 1,
+            source_ids: &[1],
             port_roles: &[],
             connections: &[],
             channels: &[],
@@ -290,7 +290,7 @@ impl Collector for LabelSmugglingCollector {
 fn render_drops_a_venue_family_that_gathers_a_duplicate_label_name() {
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
-        source_id: 1,
+        source_ids: &[1],
         port_roles: &[],
         connections: &[],
         channels: &[],

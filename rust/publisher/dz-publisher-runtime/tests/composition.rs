@@ -125,13 +125,17 @@ fn metrics_for(feeds: &[Feed]) -> Arc<PublisherMetrics> {
             }
         }
     }
-    let channels: Vec<(&str, u8)> = feeds
+    let channels: Vec<dz_publisher_metrics::ChannelLabels<'_>> = feeds
         .iter()
-        .map(|feed| (feed.spec.as_str(), feed.channel_id))
+        .map(|feed| dz_publisher_metrics::ChannelLabels {
+            source_id: feed.source_id.get(),
+            feed: feed.spec.as_str(),
+            channel_id: feed.channel_id,
+        })
         .collect();
     Arc::new(PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "a-venue",
-        source_id: identity.source_id.get(),
+        source_ids: &[identity.source_id.get()],
         port_roles: &port_roles,
         connections: &["upstream"],
         channels: &channels,
@@ -377,7 +381,6 @@ fn a_send_for_a_shard_with_no_pipeline_is_refused_before_the_lowering() {
     // A registry that knows **both**, which is the disagreement.
     let refdata = Registry::open(
         RegistryConfig {
-            source_id: feeds_list[0].source_id,
             shards: shards
                 .iter()
                 .map(|shard| ShardConfig {
@@ -387,6 +390,7 @@ fn a_send_for_a_shard_with_no_pipeline_is_refused_before_the_lowering() {
                         .find(|feed| &feed.shard == shard)
                         .expect("a shard came from a feed")
                         .channel_id,
+                    source_id: feeds_list[0].source_id,
                 })
                 .collect(),
             selection: SelectionPolicy::new(8, 16, 8).expect("a coherent policy"),
@@ -405,7 +409,6 @@ fn a_send_for_a_shard_with_no_pipeline_is_refused_before_the_lowering() {
         Arc::clone(&metrics),
         refdata,
         ManualClock::at_unix_ns(1_700_000_000_000_000_000),
-        feeds_list[0].source_id,
         feeds,
         Duration::from_secs(3_600),
     );

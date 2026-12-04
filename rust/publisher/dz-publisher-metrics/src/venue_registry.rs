@@ -12,6 +12,10 @@ const RESERVED_PREFIX: &str = "dz_publisher_";
 /// A venue collector that carries either one produces a sample with a
 /// repeated label name once `gather` adds ours, which the Prometheus text
 /// parser rejects for the whole scrape.
+///
+/// `source_id` stays reserved in a process with several `Source ID`s, where
+/// this registry's constant labels are `venue` alone: a venue series cannot
+/// claim an engine the process's own families do not.
 const RESERVED_LABELS: [&str; 2] = ["venue", "source_id"];
 
 pub(crate) fn is_reserved_name(name: &str) -> bool {
@@ -27,8 +31,9 @@ pub(crate) fn is_reserved_name(name: &str) -> bool {
 /// name begins with `dz_publisher_` so a venue cannot shadow, rename, or
 /// otherwise reinterpret a normative series.
 ///
-/// Series registered here carry the same `venue` and `source_id` constant
-/// labels as the normative set: a venue metric that omitted them would be
+/// Series registered here carry the same constant labels as the normative
+/// set's process families: `venue`, and `source_id` when the process stamps
+/// one. A venue metric that omitted them would be
 /// indistinguishable from the same metric on another publisher scraped into
 /// the same Prometheus, and any dashboard row selecting `{venue="..."}`
 /// would silently match nothing.

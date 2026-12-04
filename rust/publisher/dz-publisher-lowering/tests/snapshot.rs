@@ -24,6 +24,7 @@ fn table() -> InstrumentTable {
     let mut instruments = InstrumentTable::new();
     instruments.admit(Instrument {
         instrument_id: INSTRUMENT_ID,
+        source_id: source_id(),
         price_exponent: PRICE_EXPONENT,
         qty_exponent: QTY_EXPONENT,
         quoted_per_contract: None,
@@ -105,7 +106,7 @@ impl Adapter for FakeBook {
 #[test]
 fn a_pulled_snapshot_frames_as_begin_then_its_levels_then_end() {
     let instruments = table();
-    let mut lowering = DepthLowering::new(source_id());
+    let mut lowering = DepthLowering::new();
     let adapter = FakeBook::two_sided();
 
     let mut framer = lowering
@@ -202,7 +203,7 @@ fn the_begin_declares_the_sequence_the_deltas_have_reached() {
     use dz_adapter_core::{ClearScope, Presence};
 
     let instruments = table();
-    let mut lowering = DepthLowering::new(source_id());
+    let mut lowering = DepthLowering::new();
 
     let _ = lowering.lower_level(
         &instruments,
@@ -239,7 +240,7 @@ fn opening_a_snapshot_does_not_reset_the_delta_series() {
     use dz_adapter_core::Presence;
 
     let instruments = table();
-    let mut lowering = DepthLowering::new(source_id());
+    let mut lowering = DepthLowering::new();
 
     let _ = lowering.lower_level(
         &instruments,
@@ -281,7 +282,7 @@ fn two_snapshots_for_one_instrument_carry_different_ids() {
     // wrong book, so it has to move even when nothing else about the
     // instrument has.
     let instruments = table();
-    let mut lowering = DepthLowering::new(source_id());
+    let mut lowering = DepthLowering::new();
     let adapter = FakeBook::two_sided();
 
     let mut first = lowering
@@ -335,7 +336,7 @@ fn a_level_that_cannot_be_stated_exactly_refuses_the_whole_snapshot() {
     }
 
     let instruments = table();
-    let mut lowering = DepthLowering::new(source_id());
+    let mut lowering = DepthLowering::new();
 
     let mut framer = lowering
         .open_snapshot(&instruments, handle(), 1, 1)
@@ -352,7 +353,7 @@ fn a_level_that_cannot_be_stated_exactly_refuses_the_whole_snapshot() {
 #[test]
 fn an_unheld_handle_cannot_open_a_snapshot() {
     let instruments = table();
-    let mut lowering = DepthLowering::new(source_id());
+    let mut lowering = DepthLowering::new();
 
     assert_eq!(
         lowering
@@ -369,7 +370,7 @@ fn an_adapter_that_is_not_ready_is_the_runtimes_to_skip() {
     // between one dormant instrument and a restart loop. The framer is simply
     // discarded, and the only cost is a snapshot id.
     let instruments = table();
-    let mut lowering = DepthLowering::new(source_id());
+    let mut lowering = DepthLowering::new();
     let adapter = FakeBook {
         bootstrapped: false,
         ..FakeBook::two_sided()

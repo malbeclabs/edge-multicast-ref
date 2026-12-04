@@ -56,7 +56,7 @@ use dz_edge_tob::{Quote, Trade};
 use dz_publisher_egress::{
     ChannelEgress, DatagramSink, EgressEndpoint, EgressError, RouteState, Tee,
 };
-use dz_publisher_lowering::Snapshot;
+use dz_publisher_lowering::{Snapshot, SourceId};
 use dz_publisher_metrics::{EgressMessageType, EventKind, PublisherMetrics};
 use dz_publisher_refdata::PublishedDefinition;
 
@@ -180,6 +180,10 @@ pub struct FeedPipeline<F: EmittedFeed> {
     /// published a message for.
     shard: ShardName,
     channel_id: u8,
+    /// The block's `Source ID`, which every block of its shard states. It
+    /// labels this send path's per-channel series; the wire's copy is on each
+    /// message, from its instrument.
+    source_id: SourceId,
     mktdata: ChannelEgress<F, Tee>,
     refdata: ChannelEgress<F, Tee>,
     snapshot: Option<ChannelEgress<F, Tee>>,
@@ -268,7 +272,14 @@ impl<F: EmittedFeed> FeedPipeline<F> {
         // The cap, not a configured value. See the module note.
         let mtu = MAX_DATAGRAM_SIZE as u16;
         let open = |port: Port, metrics: Arc<PublisherMetrics>| {
-            let mut egress = ChannelEgress::new(port.endpoint, port.sink, metrics, era, mtu);
+            let mut egress = ChannelEgress::new(
+                port.endpoint,
+                port.sink,
+                metrics,
+                feed.source_id.get(),
+                era,
+                mtu,
+            );
             egress.register(feed.channel_id);
             egress
         };
@@ -278,6 +289,7 @@ impl<F: EmittedFeed> FeedPipeline<F> {
         Self {
             shard: feed.shard.clone(),
             channel_id: feed.channel_id,
+            source_id: feed.source_id,
             mktdata,
             refdata,
             snapshot,
@@ -330,6 +342,13 @@ impl<F: EmittedFeed> FeedPipeline<F> {
     #[must_use]
     pub const fn channel_id(&self) -> u8 {
         self.channel_id
+    }
+
+    /// The `Source ID` of the shard this send path carries: the value of the
+    /// `source_id` label on the per-channel series it writes.
+    #[must_use]
+    pub const fn source_id(&self) -> SourceId {
+        self.source_id
     }
 
     /// The feed this path sends, as the codec names it (`Feed::NAME`): the

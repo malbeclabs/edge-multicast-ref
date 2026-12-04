@@ -433,3 +433,205 @@ fn a_manifest_leaves_with_each_advance_so_a_long_cadence_does_not_skip_one() {
         );
     }
 }
+
+/// Two matching engines on `Channel ID` 0, one ticker on each: every message
+/// that carries a `Source ID` carries its own engine's.
+///
+/// What a subscriber joining both engines' groups keys on is `(Channel ID,
+/// Instrument ID)`, so the two instruments must have different `Instrument
+/// ID`s, and each engine's market data and definitions must name the engine
+/// whose instrument they describe.
+#[test]
+fn each_shards_quotes_trades_levels_and_definitions_carry_its_own_source_id() {
+    use dz_adapter_core::{
+        Adapter, EventSink, InstrumentRef, ListingSink, ParseError, Payload, Strike,
+    };
+    use dz_edge_mbp::{BookClear, LevelUpdate};
+    use dz_edge_refdata::StrikeInterval;
+    use dz_edge_tob::{Quote, Trade};
+    use harness::{
+        bid_level, clear, harness_two_source_ids, spec, trade, ENGINE_A, ENGINE_A_SOURCE_ID,
+        ENGINE_B, ENGINE_B_SOURCE_ID,
+    };
+
+    /// One ticker listed by both engines, each with a strike still pending.
+    struct Engines {
+        handles: Vec<InstrumentRef>,
+    }
+
+    impl Adapter for Engines {
+        fn message_types(&self) -> &[&'static str] {
+            &[]
+        }
+
+        fn poll_listings(&mut self, out: &mut dyn ListingSink) {
+            self.handles.clear();
+            for shard in [ENGINE_A, ENGINE_B] {
+                let handle = out
+                    .list_on(shard, &spec("A-B"))
+                    .expect("each engine admits its own A-B");
+                out.strike(handle, &Strike::Pending);
+                self.handles.push(handle);
+            }
+        }
+
+        fn on_payload(
+            &mut self,
+            _payload: &Payload<'_>,
+            _out: &mut dyn EventSink,
+        ) -> Result<(), ParseError> {
+            Ok(())
+        }
+
+        fn snapshot(
+            &self,
+            _instrument: InstrumentRef,
+            _out: &mut dyn dz_adapter_core::SnapshotSink,
+        ) -> Result<dz_adapter_core::DepthBound, dz_adapter_core::AdapterError> {
+            Err(dz_adapter_core::AdapterError::NotReady {
+                detail: "no book in this test",
+            })
+        }
+    }
+
+    const QUOTE: u8 = 0x03;
+    const TRADE: u8 = 0x04;
+    const STRIKE: u8 = 0x09;
+    const LEVEL: u8 = 0x40;
+    const CLEAR: u8 = 0x41;
+
+    let mut h = harness_two_source_ids();
+    let mut adapter = Engines {
+        handles: Vec::new(),
+    };
+    assert!(h.publisher.poll_listings(&mut adapter));
+    for (at, &handle) in (1..).zip(&adapter.handles) {
+        h.publisher.arrive(quote(handle, at));
+        h.publisher.arrive(trade(handle, at));
+        h.publisher.arrive(bid_level(handle, at));
+        h.publisher.arrive(clear(handle, at));
+    }
+    // A whole lap of the definition cycle, for the pacer's reason.
+    let _ = h.publisher.tick();
+    h.clock.advance(std::time::Duration::from_secs(20));
+    let _ = h.publisher.tick();
+
+    let expected = [ENGINE_A_SOURCE_ID, ENGINE_B_SOURCE_ID];
+    let mut instrument_ids: Vec<u32> = Vec::new();
+    for (index, shard) in h.shards.iter().enumerate() {
+        let expected = expected[index];
+        let mut seen: Vec<u8> = Vec::new();
+        let mut trades: Vec<Vec<u8>> = Vec::new();
+        for recorders in [shard.tob.as_ref(), shard.mbp.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            let recorded = [Some(&recorders.mktdata), Some(&recorders.refdata)]
+                .into_iter()
+                .chain([recorders.snapshot.as_ref()])
+                .flatten();
+            for recorder in recorded {
+                for (type_id, bytes) in recorder.messages() {
+                    let source_id = match type_id {
+                        QUOTE => Quote::decode(&bytes).expect("composed").source_id,
+                        TRADE => {
+                            trades.push(bytes.clone());
+                            Trade::decode(&bytes).expect("composed").source_id
+                        }
+                        LEVEL => LevelUpdate::decode(&bytes).expect("composed").source_id,
+                        CLEAR => BookClear::decode(&bytes).expect("composed").source_id,
+                        DEFINITION => {
+                            let definition =
+                                InstrumentDefinition::decode(&bytes, SCHEMA).expect("composed");
+                            instrument_ids.push(definition.instrument_id);
+                            definition.source_id
+                        }
+                        STRIKE => StrikeInterval::decode(&bytes).expect("composed").source_id,
+                        // Heartbeats, manifests and the rest carry no `Source ID`.
+                        _ => continue,
+                    };
+                    assert_eq!(
+                        source_id, expected,
+                        "message 0x{type_id:02x} on engine {index}'s channels"
+                    );
+                    seen.push(type_id);
+                }
+            }
+        }
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(
+            seen,
+            [DEFINITION, QUOTE, TRADE, STRIKE, LEVEL, CLEAR],
+            "engine {index} published every kind of message under test"
+        );
+        // One trade, lowered once, on both of the engine's feeds.
+        assert_eq!(trades.len(), 2, "engine {index}'s trade on its two feeds");
+        assert_eq!(trades[0], trades[1], "engine {index}'s trade bytes differ");
+    }
+
+    // One ticker on two engines is two instruments.
+    instrument_ids.sort_unstable();
+    instrument_ids.dedup();
+    assert_eq!(instrument_ids.len(), 2, "{instrument_ids:?}");
+
+    // One sequence series per engine, feed and port role on `Channel ID` 0,
+    // and each engine's market data advanced its own.
+    let rendered = h.metrics.render();
+    let series: Vec<&str> = rendered
+        .lines()
+        .filter(|line| {
+            line.starts_with("dz_publisher_egress_sequence_current{")
+                && line.contains("channel_id=\"0\"")
+        })
+        .collect();
+    let mut keys: Vec<(String, String, String, f64)> = series
+        .iter()
+        .map(|line| {
+            let label = |name: &str| {
+                let start = line.find(&format!("{name}=\"")).expect("labelled") + name.len() + 2;
+                let end = start + line[start..].find('"').expect("closed");
+                line[start..end].to_owned()
+            };
+            let value = line
+                .rsplit_once(' ')
+                .and_then(|(_, value)| value.parse().ok())
+                .expect("a sample value");
+            (label("source_id"), label("feed"), label("port_role"), value)
+        })
+        .collect();
+    let total = keys.len();
+    keys.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
+    keys.dedup_by(|a, b| (&a.0, &a.1, &a.2) == (&b.0, &b.1, &b.2));
+    assert_eq!(keys.len(), total, "a series repeated a key: {series:?}");
+    for source_id in ["32768", "32769"] {
+        for feed in ["top-of-book", "market-by-price"] {
+            let sent = keys
+                .iter()
+                .find(|(s, f, role, _)| s == source_id && f == feed && role == "mktdata")
+                .unwrap_or_else(|| panic!("no mktdata series for {source_id} {feed}: {keys:?}"));
+            assert!(
+                sent.3 > 0.0,
+                "{source_id}'s {feed} sequence never moved: {keys:?}"
+            );
+        }
+        // And each engine's published set, on the `Channel ID` they share.
+        let count = format!(
+            "dz_publisher_refdata_instruments_current{{channel_id=\"0\",source_id=\"{source_id}\",venue=\"a-venue\"}} 1"
+        );
+        assert!(
+            rendered.lines().any(|line| line == count),
+            "{source_id}'s set is not one instrument:\n{rendered}"
+        );
+        // And its own channel's freshness, which its quote set.
+        let fresh = format!(
+            "dz_publisher_channel_last_published_timestamp_seconds{{channel_id=\"0\",feed=\"top-of-book\",source_id=\"{source_id}\",venue=\"a-venue\"}} "
+        );
+        let published: f64 = rendered
+            .lines()
+            .find_map(|line| line.strip_prefix(fresh.as_str()))
+            .and_then(|value| value.parse().ok())
+            .expect("the last-published series renders");
+        assert!(published > 0.0, "{source_id}'s channel never published");
+    }
+}

@@ -426,9 +426,10 @@ fn compose_and_run(
     registry: &AdapterRegistry,
     config: Config,
 ) -> Result<Exit, StartupError> {
-    // Every enabled feed's identity is the same, which `Document::resolve`
-    // has already checked: a `Source ID` is the publisher's registered
-    // identity and the lowering takes it once.
+    // The first block, for what the document states once for the process:
+    // `definition_cycle` and `idle_guard`, which `Document::resolve` has
+    // checked every block agrees on. Not the `Source ID`, which is each
+    // shard's; see `shard_configs` and `Config::source_ids`.
     let identity = config
         .feeds
         .first()
@@ -525,7 +526,11 @@ fn compose_and_run(
         version,
         &PublisherMetricsConfig {
             venue: &config.venue,
-            source_id: identity.source_id.get(),
+            source_ids: &config
+                .source_ids()
+                .iter()
+                .map(|source_id| source_id.get())
+                .collect::<Vec<u16>>(),
             port_roles: &config.port_roles(),
             connections: &connections,
             channels: &config.channels(),
@@ -553,32 +558,9 @@ fn compose_and_run(
         MAX_DATAGRAM_SIZE as u16,
         MAX_DEFINITION_DATAGRAMS_PER_TICK,
     );
-    // One entry per distinct shard, in the document's own order, so that the
-    // index the registry addresses a published set by is the index the feed
-    // pipelines carry. Two orders that agree by convention rather than by
-    // construction is how a shard's definitions end up on another shard's port.
-    //
-    // The `Channel ID` is the first block carrying that shard, and it is the one
-    // a manifest states when nothing overwrites it. A shard carrying two
-    // specifications is two channel instances sharing one published set; the
-    // datagram builder stamps the header at push, so the copy in the message
-    // body cannot disagree with the port it left by.
-    let shards: Vec<ShardConfig> = config
-        .shards()
-        .into_iter()
-        .map(|shard| ShardConfig {
-            channel_id: config
-                .feeds
-                .iter()
-                .find(|feed| feed.shard == shard)
-                .map_or(identity.channel_id, |feed| feed.channel_id),
-            name: shard.as_str().to_owned(),
-        })
-        .collect();
     let refdata = Registry::open(
         RegistryConfig {
-            source_id: identity.source_id,
-            shards,
+            shards: shard_configs(&config),
             selection: config.refdata.selection,
             schedule,
             forget_delisted_after: config.refdata.forget_delisted_after,
@@ -602,7 +584,6 @@ fn compose_and_run(
         Arc::clone(&metrics),
         refdata,
         clock.clone(),
-        identity.source_id,
         feeds,
         identity.idle_guard,
     ));
@@ -942,6 +923,44 @@ impl PortOpener for KernelPorts<'_> {
     fn open(&self, feed: &Feed) -> Result<Ports, StartupError> {
         open_ports(feed, self.config, self.metrics, &self.route)
     }
+}
+
+/// The reference-data registry's shards: one entry per distinct shard, in the
+/// document's own order, each with its first block's `Channel ID` and its own
+/// `Source ID`.
+///
+/// **The order is the registry's index**, and the feed pipelines carry the
+/// same one, because both come from the first appearance of each shard among
+/// the enabled blocks, as [`Config::shards`] lists them. Two orders that agree
+/// by convention rather than by construction is how a shard's definitions end
+/// up on another shard's port.
+///
+/// The `Channel ID` is the first block carrying that shard, and it is the one
+/// a manifest states when nothing overwrites it. A shard carrying two
+/// specifications is two channel instances sharing one published set; the
+/// datagram builder stamps the header at push, so the copy in the message body
+/// cannot disagree with the port it left by.
+///
+/// The `Source ID` is the shard's, which every block of it states, so it too
+/// is read off the first block. It is what the shard's definitions, strikes and
+/// instruments carry.
+///
+/// A function rather than a closure in the composition, so the order and the
+/// IDs are testable without a socket, for the reason [`compose_feeds`] is one.
+#[must_use]
+pub fn shard_configs(config: &Config) -> Vec<ShardConfig> {
+    let mut shards: Vec<ShardConfig> = Vec::new();
+    for feed in &config.feeds {
+        if shards.iter().any(|shard| shard.name == feed.shard.as_str()) {
+            continue;
+        }
+        shards.push(ShardConfig {
+            name: feed.shard.as_str().to_owned(),
+            channel_id: feed.channel_id,
+            source_id: feed.source_id,
+        });
+    }
+    shards
 }
 
 /// One shard's send paths per shard, in the order the shard list states them.
@@ -2340,7 +2359,7 @@ mod tests {
             handed,
             &PublisherMetricsConfig {
                 venue: "test-venue",
-                source_id: 1,
+                source_ids: &[1],
                 port_roles: &[],
                 connections: &[],
                 channels: &[],
@@ -2459,10 +2478,14 @@ mod tests {
     fn metrics() -> PublisherMetrics {
         PublisherMetrics::new(&PublisherMetricsConfig {
             venue: "a-venue",
-            source_id: 1,
+            source_ids: &[1],
             port_roles: &[dz_edge_core::PortRole::Mktdata],
             connections: &["primary"],
-            channels: &[("top-of-book", 0)],
+            channels: &[dz_publisher_metrics::ChannelLabels {
+                source_id: 1,
+                feed: "top-of-book",
+                channel_id: 0,
+            }],
             ingress_message_types: &["A-B"],
         })
     }
@@ -2762,6 +2785,63 @@ mod tests {
             matches!(error, StartupError::Era { .. }),
             "an accepted collector is not a refusal, and the next step is the state \
              directory: {error}"
+        );
+    }
+
+    /// The registry's shards, in document order, each with its first block's
+    /// `Channel ID` and its own `Source ID`.
+    ///
+    /// Resolved from a document with two shards on one `Source ID`, then with
+    /// the second shard's block edited to another after resolving: what this
+    /// function reads is each shard's block, and a value read off the first
+    /// block of the document would give both shards the first one's.
+    #[test]
+    fn each_shard_config_carries_its_own_source_id() {
+        let state_dir = state_dir_that_cannot_be_created("shard-configs");
+        let text = document(&state_dir);
+        let block_start = text.find("[[feed]]").expect("a feed block");
+        let block_end = text.find("[refdata]").expect("then refdata");
+        let first = &text[block_start..block_end];
+        let second = first
+            .replace("channel_id = 3\n", "channel_id = 9\nshard = \"beta\"\n")
+            .replace("mktdata_port = 30001", "mktdata_port = 30011")
+            .replace("refdata_port = 30002", "refdata_port = 30012");
+        let text = text.replacen(first, &format!("{first}{second}"), 1);
+        let mut config = crate::config::Document::parse(&text)
+            .expect("the document is valid")
+            .resolve()
+            .expect("two shards on one Source ID resolve");
+
+        let summary = |config: &Config| -> Vec<(String, u8, u16)> {
+            shard_configs(config)
+                .into_iter()
+                .map(|shard| (shard.name, shard.channel_id, shard.source_id.get()))
+                .collect()
+        };
+        assert_eq!(
+            summary(&config),
+            [("default".to_owned(), 3, 41), ("beta".to_owned(), 9, 41)]
+        );
+
+        let other = dz_publisher_lowering::SourceId::new(32_769).expect("in the private range");
+        for feed in &mut config.feeds {
+            if feed.shard.as_str() == "beta" {
+                feed.source_id = other;
+            }
+        }
+        assert_eq!(
+            summary(&config),
+            [
+                ("default".to_owned(), 3, 41),
+                ("beta".to_owned(), 9, 32_769)
+            ]
+        );
+        assert_eq!(
+            config.source_ids(),
+            [
+                dz_publisher_lowering::SourceId::new(41).expect("assigned"),
+                other
+            ]
         );
     }
 

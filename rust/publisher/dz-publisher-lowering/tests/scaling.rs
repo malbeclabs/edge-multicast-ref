@@ -15,6 +15,7 @@ fn table() -> InstrumentTable {
     let mut instruments = InstrumentTable::new();
     instruments.admit(Instrument {
         instrument_id: 41,
+        source_id: source_id(),
         price_exponent: PRICE_EXPONENT,
         qty_exponent: QTY_EXPONENT,
         quoted_per_contract: None,
@@ -36,7 +37,7 @@ fn the_two_scalar_shapes_carrying_one_value_lower_to_identical_bytes() {
     // could drift; this asserts there is nothing to drift, because both shapes
     // reach the same bytes through the same rescale.
     let instruments = table();
-    let lowering = Lowering::new(source_id());
+    let lowering = Lowering::new();
     let instrument = InstrumentRef::from_admission(0);
 
     // 0.41 stated as text, and stated as an integer at an exponent of the
@@ -79,7 +80,7 @@ fn a_value_too_precise_for_the_exponent_is_refused_rather_than_rounded() {
     // used - and the alternative is not hypothetical: one publisher's live path
     // rounds here, and reports nothing.
     let instruments = table();
-    let lowering = Lowering::new(source_id());
+    let lowering = Lowering::new();
     let instrument = InstrumentRef::from_admission(0);
 
     // Five decimal places at an exponent that carries four.

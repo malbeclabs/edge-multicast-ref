@@ -82,9 +82,10 @@ pub use registry::{
     Counts, PublishedDefinition, Registry, RegistryConfig, ShardConfig, UnavailableId,
     COMPACTION_FLOOR,
 };
-pub use seed::{seed, Seed, SeedError};
+pub use seed::{seed, seed_engines, Seed, SeedError};
 pub use state::{
     derive_instrument_id, derive_instrument_id_from_key, encode_keyed_line, encode_line, Entry,
-    IdAllocation, Identity, Loaded, RecordError, StateRecord, VenueKeys, FIRST_INSTRUMENT_ID,
+    IdAllocation, Identity, Loaded, RecordError, RecordSourceIds, StateRecord, VenueKeys,
+    FIRST_INSTRUMENT_ID,
 };
 pub use store::{MemoryStore, StateError, StateStore};

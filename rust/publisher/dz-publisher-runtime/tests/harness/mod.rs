@@ -33,7 +33,7 @@ use dz_edge_mbp::{MarketByPrice, MAGIC_MBP};
 use dz_edge_tob::{TopOfBook, MAGIC_TOB};
 use dz_publisher_egress::{DatagramSink, EgressEndpoint, FailureScope, SinkError, Tee};
 use dz_publisher_lowering::SourceId;
-use dz_publisher_metrics::{PublisherMetrics, PublisherMetricsConfig};
+use dz_publisher_metrics::{ChannelLabels, PublisherMetrics, PublisherMetricsConfig};
 use dz_publisher_refdata::{
     CycleSchedule, MemoryStore, Registry, RegistryConfig, SelectionPolicy, ShardConfig,
 };
@@ -87,6 +87,103 @@ pub const SHARD_B_DEPTH_CHANNEL_ID: u8 = 6;
 pub const SHARD_B_DEPTH_MKTDATA_PORT: u16 = 30031;
 pub const SHARD_B_DEPTH_REFDATA_PORT: u16 = 30032;
 pub const SHARD_B_DEPTH_SNAPSHOT_PORT: u16 = 30033;
+
+/// Two shards publishing two matching engines from one process, each keeping
+/// the `Channel ID` 0 it is published on today, as two engines behind one
+/// upstream stream are configured.
+///
+/// Each engine has its own group and five ports of its own: ten distinct
+/// destination ports, because a channel instance is keyed `(source IP
+/// address, Channel ID, destination port)` and one process sends from one
+/// address, so with the ID shared the port is all that keeps two engines'
+/// instances apart. Both IDs are in the private range.
+pub const ENGINE_A: &str = "engine-a";
+pub const ENGINE_B: &str = "engine-b";
+pub const ENGINE_A_SOURCE_ID: u16 = 32_768;
+pub const ENGINE_B_SOURCE_ID: u16 = 32_769;
+pub const ENGINE_CHANNEL_ID: u8 = 0;
+pub const ENGINE_B_GROUP: Ipv4Addr = Ipv4Addr::new(233, 252, 0, 5);
+pub const ENGINE_A_MKTDATA_PORT: u16 = 30101;
+pub const ENGINE_A_REFDATA_PORT: u16 = 30102;
+pub const ENGINE_A_DEPTH_MKTDATA_PORT: u16 = 30111;
+pub const ENGINE_A_DEPTH_REFDATA_PORT: u16 = 30112;
+pub const ENGINE_A_DEPTH_SNAPSHOT_PORT: u16 = 30113;
+pub const ENGINE_B_MKTDATA_PORT: u16 = 30201;
+pub const ENGINE_B_REFDATA_PORT: u16 = 30202;
+pub const ENGINE_B_DEPTH_MKTDATA_PORT: u16 = 30211;
+pub const ENGINE_B_DEPTH_REFDATA_PORT: u16 = 30212;
+pub const ENGINE_B_DEPTH_SNAPSHOT_PORT: u16 = 30213;
+
+/// The four `[[feed]]` blocks of two engines on `Channel ID` 0, as one
+/// document.
+#[must_use]
+pub fn two_source_id_blocks() -> String {
+    two_source_id_block_list().join("\n")
+}
+
+/// The four `[[feed]]` blocks of two engines on `Channel ID` 0, in document
+/// order: Top-of-Book and Market-by-Price for `engine-a` on 32768, then the
+/// same for `engine-b` on 32769.
+#[must_use]
+pub fn two_source_id_block_list() -> Vec<String> {
+    let block = |spec: &str, shard: &str, source_id: u16, group: Ipv4Addr, ports: &[u16]| {
+        let mut text = format!(
+            "[[feed]]\n\
+             spec = \"{spec}\"\n\
+             enabled = true\n\
+             shard = \"{shard}\"\n\
+             channel_id = {ENGINE_CHANNEL_ID}\n\
+             source_id = {source_id}\n\
+             multicast_group = \"{group}\"\n\
+             mktdata_port = {}\n\
+             refdata_port = {}\n",
+            ports[0], ports[1]
+        );
+        if let Some(snapshot) = ports.get(2) {
+            text.push_str(&format!("snapshot_port = {snapshot}\n"));
+        }
+        text
+    };
+    [
+        block(
+            "top-of-book",
+            ENGINE_A,
+            ENGINE_A_SOURCE_ID,
+            GROUP,
+            &[ENGINE_A_MKTDATA_PORT, ENGINE_A_REFDATA_PORT],
+        ),
+        block(
+            "market-by-price",
+            ENGINE_A,
+            ENGINE_A_SOURCE_ID,
+            GROUP,
+            &[
+                ENGINE_A_DEPTH_MKTDATA_PORT,
+                ENGINE_A_DEPTH_REFDATA_PORT,
+                ENGINE_A_DEPTH_SNAPSHOT_PORT,
+            ],
+        ),
+        block(
+            "top-of-book",
+            ENGINE_B,
+            ENGINE_B_SOURCE_ID,
+            ENGINE_B_GROUP,
+            &[ENGINE_B_MKTDATA_PORT, ENGINE_B_REFDATA_PORT],
+        ),
+        block(
+            "market-by-price",
+            ENGINE_B,
+            ENGINE_B_SOURCE_ID,
+            ENGINE_B_GROUP,
+            &[
+                ENGINE_B_DEPTH_MKTDATA_PORT,
+                ENGINE_B_DEPTH_REFDATA_PORT,
+                ENGINE_B_DEPTH_SNAPSHOT_PORT,
+            ],
+        ),
+    ]
+    .into()
+}
 
 /// What a recording sink kept.
 #[derive(Clone)]
@@ -534,6 +631,61 @@ pub fn harness_two_shards_with_rotation(cycle: Duration) -> Harness {
     harness_inner(&configured, false)
 }
 
+/// The four blocks of [`two_source_id_blocks`], as structs: two engines, each
+/// with Top-of-Book and Market-by-Price on `Channel ID` 0, `engine-a` on 32768
+/// and `engine-b` on 32769, on two groups and ten distinct ports.
+#[must_use]
+pub fn two_source_id_feeds() -> Vec<Feed> {
+    let engine_a = ShardName::new(ENGINE_A).expect("one lowercase path component");
+    let engine_b = ShardName::new(ENGINE_B).expect("one lowercase path component");
+    let a = SourceId::new(ENGINE_A_SOURCE_ID).expect("in the private range");
+    let b = SourceId::new(ENGINE_B_SOURCE_ID).expect("in the private range");
+    vec![
+        Feed {
+            shard: engine_a.clone(),
+            channel_id: ENGINE_CHANNEL_ID,
+            source_id: a,
+            mktdata_port: ENGINE_A_MKTDATA_PORT,
+            refdata_port: ENGINE_A_REFDATA_PORT,
+            ..feed()
+        },
+        Feed {
+            shard: engine_a,
+            channel_id: ENGINE_CHANNEL_ID,
+            source_id: a,
+            mktdata_port: ENGINE_A_DEPTH_MKTDATA_PORT,
+            refdata_port: ENGINE_A_DEPTH_REFDATA_PORT,
+            snapshot_port: Some(ENGINE_A_DEPTH_SNAPSHOT_PORT),
+            ..depth_feed()
+        },
+        Feed {
+            shard: engine_b.clone(),
+            channel_id: ENGINE_CHANNEL_ID,
+            source_id: b,
+            group: ENGINE_B_GROUP,
+            mktdata_port: ENGINE_B_MKTDATA_PORT,
+            refdata_port: ENGINE_B_REFDATA_PORT,
+            ..feed()
+        },
+        Feed {
+            shard: engine_b,
+            channel_id: ENGINE_CHANNEL_ID,
+            source_id: b,
+            group: ENGINE_B_GROUP,
+            mktdata_port: ENGINE_B_DEPTH_MKTDATA_PORT,
+            refdata_port: ENGINE_B_DEPTH_REFDATA_PORT,
+            snapshot_port: Some(ENGINE_B_DEPTH_SNAPSHOT_PORT),
+            ..depth_feed()
+        },
+    ]
+}
+
+/// A publisher carrying two matching engines on `Channel ID` 0.
+#[must_use]
+pub fn harness_two_source_ids() -> Harness {
+    harness_inner(&two_source_id_feeds(), false)
+}
+
 /// The same as [`harness`], over a state directory whose writes fail.
 ///
 /// Stated rather than arranged: a full or read-only directory is a behaviour a
@@ -663,14 +815,27 @@ fn harness_inner(configured: &[Feed], break_writes: bool) -> Harness {
             }
         }
     }
-    let channels: Vec<(&str, u8)> = configured
+    let channels: Vec<ChannelLabels<'_>> = configured
         .iter()
-        .map(|feed| (feed.spec.as_str(), feed.channel_id))
+        .map(|feed| ChannelLabels {
+            source_id: feed.source_id.get(),
+            feed: feed.spec.as_str(),
+            channel_id: feed.channel_id,
+        })
         .collect();
+
+    // Every distinct `Source ID` the blocks state, in document order, as
+    // `Config::source_ids` answers.
+    let mut source_ids: Vec<u16> = Vec::new();
+    for feed in configured {
+        if !source_ids.contains(&feed.source_id.get()) {
+            source_ids.push(feed.source_id.get());
+        }
+    }
 
     let metrics = Arc::new(PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "a-venue",
-        source_id: identity.source_id.get(),
+        source_ids: &source_ids,
         port_roles: &port_roles,
         connections: &["upstream"],
         channels: &channels,
@@ -720,21 +885,24 @@ fn harness_inner(configured: &[Feed], break_writes: bool) -> Harness {
     }
     let registry = Registry::open(
         RegistryConfig {
-            source_id: identity.source_id,
             // In the same order the send paths were pushed in, because the
             // index this registry answers with is the index those vectors are
             // read at. Each shard's `Channel ID` is its first block's: the
             // builder stamps the header's copy per datagram, so this one is
-            // only what a manifest composed without a builder would state.
+            // only what a manifest composed without a builder would state. Its
+            // `Source ID` is its first block's, which every block of it states.
             shards: shards
                 .iter()
-                .map(|shard| ShardConfig {
-                    name: shard.as_str().to_owned(),
-                    channel_id: configured
+                .map(|shard| {
+                    let first = configured
                         .iter()
                         .find(|feed| &feed.shard == shard)
-                        .expect("a shard came from a feed")
-                        .channel_id,
+                        .expect("a shard came from a feed");
+                    ShardConfig {
+                        name: shard.as_str().to_owned(),
+                        channel_id: first.channel_id,
+                        source_id: first.source_id,
+                    }
                 })
                 .collect(),
             selection: SelectionPolicy::new(8, 16, 8).expect("a coherent policy"),
@@ -753,7 +921,6 @@ fn harness_inner(configured: &[Feed], break_writes: bool) -> Harness {
         Arc::clone(&metrics),
         registry,
         clock.clone(),
-        identity.source_id,
         feeds,
         identity.idle_guard,
     );

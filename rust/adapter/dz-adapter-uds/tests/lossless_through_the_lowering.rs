@@ -30,6 +30,7 @@ fn table() -> InstrumentTable {
     let mut instruments = InstrumentTable::new();
     instruments.admit(Instrument {
         instrument_id: 41,
+        source_id: source_id(),
         price_exponent: PRICE_EXPONENT,
         qty_exponent: QTY_EXPONENT,
         quoted_per_contract: None,
@@ -91,8 +92,8 @@ impl EventSink for Lowered {
     fn upstream_message(&mut self, _message_type: &'static str) {}
 
     fn event(&mut self, event: Event<'_>) {
-        let mut depth = DepthLowering::new(source_id());
-        let lowering = Lowering::new(source_id());
+        let mut depth = DepthLowering::new();
+        let lowering = Lowering::new();
         let bytes = match event {
             Event::Quote {
                 instrument,
