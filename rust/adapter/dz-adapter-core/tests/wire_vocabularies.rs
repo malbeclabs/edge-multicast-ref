@@ -24,8 +24,9 @@
 //! See `tests/dependencies.rs`.
 
 use dz_adapter_core::{
-    Aggressor, AssetClass, CancelReason, ClearScope, ExecFlags, LiquidatedSide, LiquidationMethod,
-    MarketModel, OrderFlags, Presence, PriceBound, Scalar, SettleType, Side, TradeFlags,
+    Aggressor, AssetClass, CancelReason, ClearScope, ExecFlags, Grouping, LiquidatedSide,
+    LiquidationMethod, MarketModel, OrderFlags, OrderType, Presence, PriceBound, Scalar,
+    SettleType, Side, TimeInForce, TradeFlags, TriggerRole,
 };
 
 #[test]
@@ -380,6 +381,168 @@ fn clear_scope_cannot_express_the_pairing_the_codec_refuses() {
             dz_edge_mbp::SCOPE_FROM_PRICE
         ],
         [0, 1]
+    );
+}
+
+/// The intent's order types, one of each case, for a table to pair with bytes.
+///
+/// An exhaustive match, so a case added to `OrderType` fails to compile here
+/// rather than going untested.
+fn one_of_each_order_type() -> [OrderType<'static>; 4] {
+    let px = Scalar::fixed(1, 0);
+    let cases = [
+        OrderType::Unknown { px: None },
+        OrderType::Limit { px },
+        OrderType::TriggerMarket {
+            px: None,
+            trigger_px: px,
+            role: TriggerRole::Unspecified,
+        },
+        OrderType::TriggerLimit {
+            px,
+            trigger_px: px,
+            role: TriggerRole::Unspecified,
+        },
+    ];
+    for (index, case) in cases.iter().enumerate() {
+        let expected = match case {
+            OrderType::Unknown { .. } => 0,
+            OrderType::Limit { .. } => 1,
+            OrderType::TriggerMarket { .. } => 2,
+            OrderType::TriggerLimit { .. } => 3,
+        };
+        assert_eq!(index, expected, "one case per position");
+    }
+    cases
+}
+
+#[test]
+fn order_type_covers_the_order_intent_table() {
+    use dz_edge_order_intent::OrderType as Wire;
+
+    let [unknown, limit, trigger_market, trigger_limit] = one_of_each_order_type();
+    // Transcribed from `order-intent/spec.md`: 0 unknown, 1 limit, 2
+    // trigger-market, 3 trigger-limit.
+    let table = [
+        (unknown, Wire::UNKNOWN.get(), 0),
+        (limit, Wire::LIMIT.get(), 1),
+        (trigger_market, Wire::TRIGGER_MARKET.get(), 2),
+        (trigger_limit, Wire::TRIGGER_LIMIT.get(), 3),
+    ];
+    for (case, wire, spec) in &table {
+        assert_eq!(wire, spec, "{case:?}: the codec's byte is not the table's");
+    }
+    let bytes: Vec<_> = table.iter().map(|(case, wire, _)| (*case, *wire)).collect();
+    assert_distinct_and_dense(&bytes, "order-intent order type");
+    assert_covers_all(&bytes, &Wire::ALL.map(Wire::get), "order-intent order type");
+
+    // The two trigger cases, and only they, are the codec's trigger types:
+    // the two that hold a trigger price and a role.
+    for (case, wire, _) in table {
+        let holds_a_trigger = matches!(
+            case,
+            OrderType::TriggerMarket { .. } | OrderType::TriggerLimit { .. }
+        );
+        let byte = Wire::assigned(wire).expect("an assigned order type");
+        assert_eq!(byte.is_trigger(), holds_a_trigger, "{case:?}");
+    }
+}
+
+#[test]
+fn side_covers_the_order_intent_table_with_none_as_unknown() {
+    use dz_edge_order_intent::Side as Wire;
+
+    // 2, not 0, is the unknown: 0 is a real side on this wire.
+    let table = [
+        (Some(Side::Bid), Wire::BID.get(), 0),
+        (Some(Side::Ask), Wire::ASK.get(), 1),
+        (None, Wire::UNKNOWN.get(), 2),
+    ];
+    for (case, wire, spec) in &table {
+        assert_eq!(wire, spec, "{case:?}: the codec's byte is not the table's");
+    }
+    let bytes: Vec<_> = table.iter().map(|(case, wire, _)| (*case, *wire)).collect();
+    assert_distinct_and_dense(&bytes, "order-intent side");
+    assert_covers_all(&bytes, &Wire::ALL.map(Wire::get), "order-intent side");
+}
+
+#[test]
+fn time_in_force_covers_the_order_intent_table() {
+    use dz_edge_order_intent::TimeInForce as Wire;
+
+    let table = [
+        (TimeInForce::Unknown, Wire::UNKNOWN.get(), 0),
+        (TimeInForce::Gtc, Wire::GTC.get(), 1),
+        (TimeInForce::Ioc, Wire::IOC.get(), 2),
+        (TimeInForce::Alo, Wire::ALO.get(), 3),
+    ];
+    for (case, wire, spec) in &table {
+        assert_eq!(wire, spec, "{case:?}: the codec's byte is not the table's");
+    }
+    let bytes: Vec<_> = table.iter().map(|(case, wire, _)| (*case, *wire)).collect();
+    assert_distinct_and_dense(&bytes, "order-intent time in force");
+    assert_covers_all(
+        &bytes,
+        &Wire::ALL.map(Wire::get),
+        "order-intent time in force",
+    );
+}
+
+#[test]
+fn grouping_covers_the_order_intent_table() {
+    use dz_edge_order_intent::Grouping as Wire;
+
+    let table = [
+        (Grouping::NotApplicable, Wire::NA.get(), 0),
+        (Grouping::NormalTpsl, Wire::NORMAL_TPSL.get(), 1),
+        (Grouping::PositionTpsl, Wire::POSITION_TPSL.get(), 2),
+    ];
+    for (case, wire, spec) in &table {
+        assert_eq!(wire, spec, "{case:?}: the codec's byte is not the table's");
+    }
+    let bytes: Vec<_> = table.iter().map(|(case, wire, _)| (*case, *wire)).collect();
+    assert_distinct_and_dense(&bytes, "order-intent grouping");
+    assert_covers_all(&bytes, &Wire::ALL.map(Wire::get), "order-intent grouping");
+}
+
+#[test]
+fn trigger_roles_are_bits_one_and_two() {
+    use dz_edge_order_intent::EventFlags as Wire;
+
+    // Transcribed from the `Event Flags` table: bit 1 trigger-is-tp, bit 2
+    // trigger-is-sl. Unspecified sets neither.
+    let table = [
+        (TriggerRole::TakeProfit, Wire::TRIGGER_IS_TP.get(), 1 << 1),
+        (TriggerRole::StopLoss, Wire::TRIGGER_IS_SL.get(), 1 << 2),
+    ];
+    for (role, wire, spec) in &table {
+        assert_eq!(wire, spec, "{role:?}: the codec's bit is not the table's");
+    }
+    assert_one_bit_each_and_disjoint(&table.map(|(_, wire, _)| wire), "trigger role");
+    // Exhaustive, so a third role fails to compile here.
+    for role in [
+        TriggerRole::Unspecified,
+        TriggerRole::TakeProfit,
+        TriggerRole::StopLoss,
+    ] {
+        let listed = table.iter().any(|(r, ..)| *r == role);
+        match role {
+            TriggerRole::Unspecified => assert!(!listed, "unspecified sets no bit"),
+            TriggerRole::TakeProfit | TriggerRole::StopLoss => assert!(listed, "{role:?}"),
+        }
+    }
+}
+
+/// The table's wire values are exactly the codec's `ALL`, both ways: no value
+/// the codec assigns is missing here, and none here is unassigned there.
+fn assert_covers_all<T>(table: &[(T, u8)], all: &[u8], what: &str) {
+    let mut mirrored: Vec<u8> = table.iter().map(|(_, byte)| *byte).collect();
+    mirrored.sort_unstable();
+    let mut all = all.to_vec();
+    all.sort_unstable();
+    assert_eq!(
+        all, mirrored,
+        "the codec's {what} table has moved: this crate has fallen behind it"
     );
 }
 
