@@ -39,6 +39,10 @@
 //!   holds only messages that arrived together; `Send Timestamp` and the
 //!   number are stamped at the flush. The boundary flushes because the batch
 //!   is complete, and holding its last datagram delays all of it.
+//! - **Order-intent** packs its live path the same way, on the same signals:
+//!   its specification asks a publisher to pack several messages into one
+//!   datagram, up to the MTU. A datagram holds intents in the order the
+//!   adapter emitted them.
 //! - **Top-of-book** (batching is a MAY), heartbeat, `EndOfSession` and
 //!   `InstrumentReset` send at once.
 //! - **The definition cycle and a snapshot pack.** Both are bulk state the
@@ -70,12 +74,13 @@ use dz_edge_core::{
 };
 use dz_edge_mbo::{MarketByOrder, OrderAdd, OrderCancel, OrderExecute, SnapshotOrder};
 use dz_edge_mbp::{BookClear, InstrumentReset, LevelUpdate, MarketByPrice};
+use dz_edge_order_intent::OrderIntent;
 use dz_edge_refdata::{ManifestSummary, StrikeInterval};
 use dz_edge_tob::{Liquidation, Quote, Trade};
 use dz_publisher_egress::{
     ChannelEgress, DatagramSink, EgressEndpoint, EgressError, RouteState, Tee,
 };
-use dz_publisher_lowering::{OrderSnapshot, Snapshot, SourceId};
+use dz_publisher_lowering::{IntentMessage, OrderSnapshot, Snapshot, SourceId};
 use dz_publisher_metrics::{EgressMessageType, EventKind, PublisherMetrics};
 use dz_publisher_refdata::PublishedDefinition;
 
@@ -418,7 +423,10 @@ impl<F: EmittedFeed> FeedPipeline<F> {
             manifest_cadence_ns: nanos(feed.manifest_cadence),
             snapshot_cycle: feed.snapshot_cycle,
             last_mktdata_ns: None,
-            packs_live: matches!(F::SPEC, FeedSpec::MarketByPrice | FeedSpec::MarketByOrder),
+            packs_live: matches!(
+                F::SPEC,
+                FeedSpec::MarketByPrice | FeedSpec::MarketByOrder | FeedSpec::OrderIntent
+            ),
             live_packed: false,
             live_since_ns: None,
             packed_arrivals: Vec::new(),
@@ -1377,6 +1385,62 @@ impl FeedPipeline<MarketByPrice> {
     pub fn hold_snapshot(&mut self, snapshot: Snapshot) {
         debug_assert!(self.in_flight.is_none(), "a snapshot is still in flight");
         self.in_flight = Some(InFlight::Levels { snapshot, next: 0 });
+    }
+}
+
+/// The order-intent feed's own messages: one per intent, packed.
+impl FeedPipeline<OrderIntent> {
+    /// One lowered intent, packed on mktdata under its own message type's
+    /// label: `0x30` to `0x34`.
+    ///
+    /// Packed and not sent: the pipeline flushes on the depth feeds' signals,
+    /// the input draining, the MTU, the tick and [`MAX_LIVE_HOLD`]. Messages
+    /// leave in the order they are pushed, which is the order the adapter
+    /// emitted them.
+    ///
+    /// [`MAX_LIVE_HOLD`]: crate::publisher::MAX_LIVE_HOLD
+    ///
+    /// # Errors
+    ///
+    /// As [`send_quote`](Self::send_quote).
+    pub fn send_intent(
+        &mut self,
+        intent: &IntentMessage,
+        now_mono_ns: u64,
+        send_ts_ns: u64,
+    ) -> Result<(), EgressError> {
+        match intent {
+            IntentMessage::New(message) => self.live_mktdata(
+                message,
+                EgressMessageType::OrderNew,
+                now_mono_ns,
+                send_ts_ns,
+            ),
+            IntentMessage::Cancel(message) => self.live_mktdata(
+                message,
+                EgressMessageType::OrderCancelByOrderId,
+                now_mono_ns,
+                send_ts_ns,
+            ),
+            IntentMessage::CancelByClientId(message) => self.live_mktdata(
+                message,
+                EgressMessageType::OrderCancelByClientId,
+                now_mono_ns,
+                send_ts_ns,
+            ),
+            IntentMessage::Modify(message) => self.live_mktdata(
+                message,
+                EgressMessageType::OrderModify,
+                now_mono_ns,
+                send_ts_ns,
+            ),
+            IntentMessage::ScheduleCancel(message) => self.live_mktdata(
+                message,
+                EgressMessageType::ScheduleCancel,
+                now_mono_ns,
+                send_ts_ns,
+            ),
+        }
     }
 }
 
