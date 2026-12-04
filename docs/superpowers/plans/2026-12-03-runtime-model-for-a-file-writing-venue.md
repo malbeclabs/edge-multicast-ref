@@ -316,11 +316,11 @@ Tasks 1 to 4 land in order. Task 5 (docs) lands in the same PR.
 
 ### 1. `on_tick`, `TICK_INTERVAL` and `RecordedTicks` in `dz-adapter-core`
 
-- [ ] `src/tick.rs`: `TICK_INTERVAL`, `RECORDED_TICK_TAIL`, `RecordedTicks` with `new`, `up_to` and `tail`, per "Replay" rules 1 to 5. Saturating arithmetic throughout. Re-export from `src/lib.rs`.
-- [ ] `src/adapter.rs`: `fn on_tick(&mut self, now_ns: u64, out: &mut dyn EventSink)`, defaulted to nothing, after `on_disconnected`. Its docs state when it is called, the clock, the sink table, the threaded model and offline runs, and tell an adapter to compute a deadline as `max(recv_ts_ns, the last now_ns it was handed) + grace`, because receive stamps are not clamped after a clock step. The trait note at `:19-29` names both pure functions.
-- [ ] `src/sink.rs`: `payload_scope`'s doc widened as in "Docs to update".
-- [ ] `src/threaded.rs`: `Decoder`'s doc says a decoder is never ticked.
-- [ ] `tests/adapter_is_usable.rs`: an adapter that does not implement `on_tick` still compiles and the default emits nothing.
+- [x] `src/tick.rs`: `TICK_INTERVAL`, `RECORDED_TICK_TAIL`, `RecordedTicks` with `new`, `up_to` and `tail`, per "Replay" rules 1 to 5. Saturating arithmetic throughout. Re-export from `src/lib.rs`.
+- [x] `src/adapter.rs`: `fn on_tick(&mut self, now_ns: u64, out: &mut dyn EventSink)`, defaulted to nothing, after `on_disconnected`. Its docs state when it is called, the clock, the sink table, the threaded model and offline runs, and tell an adapter to compute a deadline as `max(recv_ts_ns, the last now_ns it was handed) + grace`, because receive stamps are not clamped after a clock step. The trait note at `:19-29` names both pure functions.
+- [x] `src/sink.rs`: `payload_scope`'s doc widened as in "Docs to update".
+- [x] `src/threaded.rs`: `Decoder`'s doc says a decoder is never ticked.
+- [x] `tests/adapter_is_usable.rs`: an adapter that does not implement `on_tick` still compiles and the default emits nothing.
 
 **Test:** `recorded_ticks_hand_out_each_tick_once_and_a_tick_at_a_stamp_comes_before_it`. Stamps `t0`, `t0 + 35ms`, `t0 + 50ms`, `t0 + 20ms`: the first yields nothing, the second yields `t0+10ms`, `+20ms`, `+30ms`, the third yields `+40ms` and `+50ms`, the fourth (earlier) yields nothing, and `tail(RECORDED_TICK_TAIL)` yields `+60ms` through `+1050ms`, 100 ticks.
 
@@ -328,9 +328,9 @@ Tasks 1 to 4 land in order. Task 5 (docs) lands in the same PR.
 
 ### 2. Every forwarder forwards `on_tick`
 
-- [ ] `dz-venue-composition/src/registry.rs`: `ThreadedAsInline::on_tick` forwards to `held()`.
-- [ ] `dz-publisher-runtime/src/run.rs`: `SharedAdapter::on_tick` forwards, with a line saying the runtime ticks the shared box and not this delegate.
-- [ ] `dz-publisher-runtime/src/threaded.rs`: `ConnectionAdapter::on_tick` forwards, with the same line.
+- [x] `dz-venue-composition/src/registry.rs`: `ThreadedAsInline::on_tick` forwards to `held()`.
+- [x] `dz-publisher-runtime/src/run.rs`: `SharedAdapter::on_tick` forwards, with a line saying the runtime ticks the shared box and not this delegate.
+- [x] `dz-publisher-runtime/src/threaded.rs`: `ConnectionAdapter::on_tick` forwards, with the same line.
 
 **Test:** in `registry.rs`'s tests, `a_threaded_venues_inline_handle_forwards_the_tick`: `Venue::threaded` over an adapter that counts `on_tick` calls and records `now_ns`; calling `venue.adapter.on_tick(7, &mut sink)` reaches it once with `7`. A test of the same shape covers `SharedAdapter` in `run.rs`.
 
@@ -338,11 +338,11 @@ Tasks 1 to 4 land in order. Task 5 (docs) lands in the same PR.
 
 ### 3. The tick body calls the hook
 
-- [ ] `run.rs`: `TICK` is `dz_adapter_core::TICK_INTERVAL`.
-- [ ] `run.rs`: `TickSink<'a, E: EventSink + ?Sized>`, forwarding `event`, `desynchronised` and `payload_scope` (remembering whether a scope is open), dropping `upstream_message`, `upstream_identity` and `drained`. Every method written out, per `run.rs:1631-1637`.
-- [ ] `Publisher::unix_ns(&self) -> u64`, reading its clock.
-- [ ] `Ticker`: becomes `pub`, gains `last_tick_ns: u64`. `pub struct Tick { pub now_ns: Option<u64> }`. `Ticker::tick(publisher, adapter, tick: Tick)` is the one entry to the tick body: after `poll_listings` and before `owed_snapshots`, when `now_ns` is `Some`, compute `max(last_tick_ns, now_ns)`, store it, call `held.on_tick` with it and `&mut TickSink::new(&mut *publisher)`, then close any scope the adapter left open. The clamp is here and nowhere else.
-- [ ] Both callers (`tick_loop`, the threaded tick closure at `threaded.rs:871-874`) build `Tick { now_ns: Some(publisher.unix_ns()) }`.
+- [x] `run.rs`: `TICK` is `dz_adapter_core::TICK_INTERVAL`.
+- [x] `run.rs`: `TickSink<'a, E: EventSink + ?Sized>`, forwarding `event`, `desynchronised` and `payload_scope` (remembering whether a scope is open), dropping `upstream_message`, `upstream_identity` and `drained`. Every method written out, per `run.rs:1631-1637`.
+- [x] `Publisher::unix_ns(&self) -> u64`, reading its clock.
+- [x] `Ticker`: becomes `pub`, gains `last_tick_ns: u64`. `pub struct Tick { pub now_ns: Option<u64> }`. `Ticker::tick(publisher, adapter, tick: Tick)` is the one entry to the tick body: after `poll_listings` and before `owed_snapshots`, when `now_ns` is `Some`, compute `max(last_tick_ns, now_ns)`, store it, call `held.on_tick` with it and `&mut TickSink::new(&mut *publisher)`, then close any scope the adapter left open. The clamp is here and nowhere else.
+- [x] Both callers (`tick_loop`, the threaded tick closure at `threaded.rs:871-874`) build `Tick { now_ns: Some(publisher.unix_ns()) }`.
 
 **Test:** `tests/time_hook.rs`, `a_unit_held_from_a_payload_is_released_by_the_tick_with_no_payload_after_it`. A harness publisher in a `RefCell`, a `ManualClock`, and an adapter that, on a payload naming an admitted instrument, holds a quote with deadline `recv_ts_ns + 500ms` and emits it from `on_tick` once `now_ns` reaches the deadline. Deliver one payload by calling `on_payload` with the publisher as the sink (as `examples/loopback_publisher.rs:333` does). Advance 400 ms, tick: the mktdata recorder holds no quote. Advance to 600 ms, tick: it holds exactly one quote with the payload's `source_ts_ns`.
 
@@ -354,8 +354,8 @@ Third test, `the_clock_the_hook_reads_does_not_go_backwards`: step the `ManualCl
 
 ### 4. The re-lowering ticks from the recorded stamps
 
-- [ ] `dz-recorder-relower/src/relower.rs`: a `RecordedTicks::new(TICK_INTERVAL)` for the window. Before each payload's `on_payload`, call `adapter.on_tick(t, &mut collector)` for each `t` in `up_to(archived.recv_ts_ns)`. After the loop, the same for `tail(RECORDED_TICK_TAIL)`. Tick events take the last payload's index and stamp, with `event_index` continuing after that payload's events.
-- [ ] The module note (`relower.rs:13-25`) gains a fourth load-bearing point: ticks come from the stamps, so one archive gives one re-lowering.
+- [x] `dz-recorder-relower/src/relower.rs`: a `RecordedTicks::new(TICK_INTERVAL)` for the window. Before each payload's `on_payload`, call `adapter.on_tick(t, &mut collector)` for each `t` in `up_to(archived.recv_ts_ns)`. After the loop, the same for `tail(RECORDED_TICK_TAIL)`. Tick events take the last payload's index and stamp, with `event_index` continuing after that payload's events.
+- [x] The module note (`relower.rs:13-25`) gains a fourth load-bearing point: ticks come from the stamps, so one archive gives one re-lowering.
 
 **Test:** `a_time_driven_adapter_relowers_identically_twice_and_in_stamp_order`. An archive of two payloads 2 s apart; the adapter holds a quote from the first and releases it 500 ms later, and maps the second to a quote of its own. Re-lowered twice from fresh adapters, the two `messages()` are equal. In each, the released quote comes after the first payload's messages and before the second payload's. A one-payload archive re-lowers to one released quote, from the tail.
 
@@ -363,8 +363,8 @@ Third test, `the_clock_the_hook_reads_does_not_go_backwards`: step the `ManualCl
 
 ### 5. Docs for the hook
 
-- [ ] `BRINGING-UP-A-FEED.md`: the `on_tick` paragraph in "1. Implement the adapter" (what it may do, close on payload stamps too) and the offline note in "4. Prove it offline".
-- [ ] Follow-up issue: the venue derivation in `dz-recorder-venue` drives no ticks.
+- [x] `BRINGING-UP-A-FEED.md`: the `on_tick` paragraph in "1. Implement the adapter" (what it may do, close on payload stamps too) and the offline note in "4. Prove it offline".
+- [x] Follow-up issue: the venue derivation in `dz-recorder-venue` drives no ticks.
 
 **Test:** none of its own. The doc test in `adapter.rs` that shows an adapter holding and releasing a unit compiles and runs.
 
