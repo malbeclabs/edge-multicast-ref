@@ -392,12 +392,12 @@ and the tick take their turn from one cursor over these steps:
 |---|---|
 | A listings poll before any driver | The same call, unchanged |
 | A listings poll every second of the publisher's clock | A listings poll at the first tick at least a second of recorded time after the last, counting from the startup poll at the window's first stamp |
-| Ticks on a 10 ms wall-clock grid | Wall ticks for 1.5 s while definitions go out, then a tick every 10 ms of recorded time, from the first payload's stamp, interleaved by stamp |
+| Ticks on a 10 ms wall-clock grid | Wall ticks for 1.5 s while definitions go out, calling no adapter method, then a tick every 10 ms of recorded time, from the first payload's stamp, interleaved by stamp |
 | `on_connected(c)` when `c`'s network answers | `on_connected(c)` for each connection up at the window's start, in document order |
 | Payloads across connections in wake order | Merged by receive stamp; each connection keeps its own order, and a tie goes to the record written first |
 | `on_disconnected(c, reason)` and a reconnect | At the recorded `disconnected` and `connected` records |
 | `poll_upstream` every 5 s after a payload | Every 5 s of recorded time |
-| Runs until a guard or a signal | Ticks through one second after the last stamp, closing disconnects in document order, then the failing exit below |
+| Runs until a guard or a signal | Ticks through one second after the last stamp, closing disconnects in document order, then wall ticks calling no adapter method until the failing exit below |
 
 A tick at exactly a payload's stamp comes before it, and `on_tick` is handed the
 tick's recorded time, so an adapter that closes units by time gives one output

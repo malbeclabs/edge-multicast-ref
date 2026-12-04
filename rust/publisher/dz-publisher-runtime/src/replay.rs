@@ -1066,9 +1066,12 @@ impl Future for YieldOnce {
 
 /// The ticks of a replay, for the inline loop.
 ///
-/// - **Before the settle deadline:** a tick every `TICK` of wall time, with no
-///   time for the adapter's hook. The adapter has seen only the startup poll,
-///   so polling listings during them changes nothing a later step sees.
+/// - **Before the settle deadline:** a tick every `TICK` of wall time that
+///   calls no adapter method: no hook, no listings poll. How many run is the
+///   host's, so an adapter call from one would make the adapter's sequence of
+///   calls the host's too. They run the publisher's own upkeep, so the
+///   definitions of what the startup poll admitted go out before any market
+///   data, which is what the window is for.
 /// - **From the deadline until every step is taken:** one tick per `Tick`
 ///   step, taken from the cursor, the hook handed that step's recorded time.
 ///   **The listings are polled on recorded time**, as a live run polls them
@@ -1079,7 +1082,7 @@ impl Future for YieldOnce {
 ///   how many polls fell inside the recording, and so which payloads found
 ///   their instrument admitted, would depend on how fast the host ran it.
 /// - **After every step is taken:** a tick every `TICK` of wall time again,
-///   with no hook time, until the process exits.
+///   calling no adapter method, until the process exits.
 pub struct RecordedTickSource {
     cursor: Arc<Mutex<Cursor>>,
     /// When the next wall tick is due, in the two wall phases.
@@ -1124,10 +1127,13 @@ impl TickSource for RecordedTickSource {
         let due = *self.wall_due.get_or_insert(now + SETTLE_TICK);
         (now >= due).then(|| {
             self.last_was_wall = true;
+            // Timed by the host, so how many of these run varies from one
+            // run to the next: they call no adapter method at all, and run
+            // the publisher's own upkeep only.
             Tick {
                 now_ns: None,
                 late: now - due,
-                listings: Listings::Gate,
+                listings: Listings::Skip,
             }
         })
     }
@@ -2524,13 +2530,14 @@ mod replay_tests {
         );
     }
 
-    /// **Nothing connects before the settle ticks**, and the definitions of
-    /// what the startup poll admitted go out during them, which is what the
-    /// settle window is for. Before the first connect, no `on_connected` or
-    /// `on_payload`. The startup poll before every driver is
+    /// **No adapter call but the startup poll comes before the settle
+    /// deadline**, and the definitions of what that poll admitted go out
+    /// during the settle ticks, which is what the window is for. The settle
+    /// ticks are timed by the host, so a listings poll or a hook from one
+    /// would make the adapter's calls the host's. The startup poll is
     /// `compose_and_run`'s; this test makes it and starts the log after it.
     #[tokio::test(start_paused = true)]
-    async fn nothing_connects_before_the_settle_ticks() {
+    async fn no_adapter_call_but_the_startup_poll_comes_before_the_settle_deadline() {
         let started = tokio::time::Instant::now();
         let adapter = Logs {
             catalogue: vec!["X-Y".to_owned()],
@@ -2542,9 +2549,11 @@ mod replay_tests {
             .iter()
             .position(|l| l.starts_with("on_connected"))
             .expect("a connect");
-        assert!(replayed.log[..first_connect]
-            .iter()
-            .all(|l| l == "poll_listings"));
+        assert_eq!(
+            replayed.log[..first_connect],
+            [] as [String; 0],
+            "the adapter was called before the settle deadline"
+        );
         assert!(
             replayed.defined_at.is_some_and(|at| at <= first_connect),
             "no definition went out before the first connect: {:?}",
@@ -2755,9 +2764,9 @@ mod replay_tests {
     /// are quoted would differ. The recording spans more than two seconds and
     /// its catalogue grows in the middle, so the polls decide what is quoted.
     ///
-    /// Compared up to the last closing disconnect. After it every step is
-    /// taken and the ticks are wall ticks again, as many as the host runs
-    /// before a driver gives up.
+    /// The whole logs are compared. The wall ticks before the first step and
+    /// after the last, whose count is the host's, call the adapter not at
+    /// all.
     #[tokio::test(start_paused = true)]
     async fn two_replays_at_different_host_speeds_log_the_same_calls() {
         const MS: u64 = 1_000_000;
@@ -2777,31 +2786,20 @@ mod replay_tests {
             ]
         };
         let declared = [ConnectionId::new("catalogue"), ConnectionId::new("book")];
-        let until_closed = |log: Vec<String>| {
-            let last = log
-                .iter()
-                .rposition(|l| l.starts_with("on_disconnected"))
-                .expect("a close");
-            log[..=last].to_vec()
-        };
-        let quick = until_closed(
-            replay_on_a_host(
-                recording(&declared, records()),
-                Logs::default(),
-                Duration::ZERO,
-            )
-            .await
-            .log,
-        );
-        let slow = until_closed(
-            replay_on_a_host(
-                recording(&declared, records()),
-                Logs::default(),
-                Duration::from_millis(300),
-            )
-            .await
-            .log,
-        );
+        let quick = replay_on_a_host(
+            recording(&declared, records()),
+            Logs::default(),
+            Duration::ZERO,
+        )
+        .await
+        .log;
+        let slow = replay_on_a_host(
+            recording(&declared, records()),
+            Logs::default(),
+            Duration::from_millis(300),
+        )
+        .await
+        .log;
         assert_eq!(quick, slow);
         let outcomes: Vec<&str> = quick
             .iter()
