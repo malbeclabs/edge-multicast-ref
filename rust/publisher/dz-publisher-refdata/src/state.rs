@@ -74,6 +74,26 @@ const FORMAT_VERSION_PER_SHARD: u32 = 5;
 /// keyed one names its [`VenueKeys`] declaration.
 const UNKEYED_TAG: &str = "-";
 
+/// The record layout this build writes under [`IdAllocation::Stated`], whatever
+/// the process's `Source ID`s.
+///
+/// Version 4's layout in a process with one `Source ID`, and version 5's in a
+/// process with several, with three differences: the header names `stated`,
+/// its second number is always 0, and an entry may hold `Instrument ID` 0. A
+/// number of its own rather than a new tag on version 4 or 5, so that a build
+/// that does not know `"stated"` refuses the record as
+/// [`RecordError::UnsupportedVersion`]. Under version 4 it would report a
+/// header that does not name its allocation, which sends an operator after
+/// damage that is not there.
+const FORMAT_VERSION_STATED: u32 = 6;
+
+/// [`IdAllocation::Stated`] as a version-6 header names it.
+const STATED_TAG: &str = "stated";
+
+/// The last field of a version-6 header in a process with one `Source ID`,
+/// where a process with several writes its shard map.
+const ONE_SOURCE_ID_TAG: &str = "-";
+
 /// The layout before appended lines, which this build still reads.
 ///
 /// A base with no entry count and no timestamps. Every entry in it is read
@@ -118,6 +138,20 @@ pub enum IdAllocation {
     /// `Derived`, two keys that share a `Symbol` derive one ID and the second
     /// is declined; under this, each derives its own.
     DerivedKey,
+    /// The ID the adapter states when it lists, through
+    /// [`ListingSink::list_stated`](dz_adapter_core::ListingSink::list_stated),
+    /// under [`Identity::VenueKey`] only. Nothing is minted: the venue's own
+    /// IDs are kept, `0` included, so a publisher moving onto this runtime
+    /// keeps the IDs its subscribers hold. Two publishers agree on every ID
+    /// while the venue's IDs are stable, because both take them from the
+    /// adapter.
+    ///
+    /// The registry still checks, stores and publishes each one. A stated ID
+    /// another key holds is declined as a collision, and a key the record
+    /// holds under one ID, stated under another, is declined as a moved ID.
+    /// Neither is ever followed. The record is written in version 6, and a
+    /// record is never moved between this and any other allocation.
+    Stated,
 }
 
 /// What the registry recalls an instrument by: `[refdata] identity`.
@@ -166,6 +200,7 @@ impl IdAllocation {
             Self::Derived => FORMAT_VERSION_DERIVED,
             // Refused under the symbol identity, so only ever keyed.
             Self::DerivedKey => FORMAT_VERSION_KEYED,
+            Self::Stated => FORMAT_VERSION_STATED,
         }
     }
 
@@ -176,12 +211,13 @@ impl IdAllocation {
         matches!(self, Self::Derived | Self::DerivedKey)
     }
 
-    /// The allocation's name in a version-4 header.
+    /// The allocation's name in a version-4, 5 or 6 header.
     const fn tag(self) -> &'static str {
         match self {
             Self::Sequential => SEQUENTIAL_TAG,
             Self::Derived => DERIVED_TAG,
             Self::DerivedKey => DERIVED_KEY_TAG,
+            Self::Stated => STATED_TAG,
         }
     }
 
@@ -190,6 +226,7 @@ impl IdAllocation {
             SEQUENTIAL_TAG => Some(Self::Sequential),
             DERIVED_TAG => Some(Self::Derived),
             DERIVED_KEY_TAG => Some(Self::DerivedKey),
+            STATED_TAG => Some(Self::Stated),
             _ => None,
         }
     }
@@ -215,8 +252,13 @@ impl VenueKeys {
 
 /// The record layout a record with this allocation, this keying and these
 /// `Source ID`s is written in.
+///
+/// A stated record is version 6 in both forms: its header's last field says
+/// which, so the version does not have to.
 const fn layout_version(allocation: IdAllocation, keyed: bool, per_shard: bool) -> u32 {
-    if per_shard {
+    if matches!(allocation, IdAllocation::Stated) {
+        FORMAT_VERSION_STATED
+    } else if per_shard {
         FORMAT_VERSION_PER_SHARD
     } else if keyed {
         FORMAT_VERSION_KEYED
@@ -281,8 +323,9 @@ pub struct Entry {
     ///
     /// What an entry is recalled by is scoped to it, so two engines may each
     /// hold an entry for one ticker, under two `Instrument ID`s. Written on the
-    /// line in version 5 only. Versions 1 to 4 carry one `Source ID` in the
-    /// header, and every entry read from one takes it.
+    /// line in version 5, and in version 6 when its header maps shards.
+    /// Versions 1 to 4 carry one `Source ID` in the header, and every entry
+    /// read from one takes it.
     pub source_id: u16,
     /// The wire's `Symbol` field, NUL-padded, exactly as it was published.
     ///
@@ -404,6 +447,22 @@ pub(crate) fn venue_key_field(key: &[u8], symbol: &[u8; SYMBOL_LEN]) -> Option<B
 /// <instrument_id> <source_id> <symbol, 128 hex digits> [<venue key, hex | ->] [<unix seconds>]
 /// ```
 ///
+/// Version 6, which a registry under [`IdAllocation::Stated`] writes, always
+/// ends its header with the shard-map field. In a process with one `Source ID`
+/// that field is `-`, and the rest is version 4's header and lines. In a
+/// process with several it is the shard map, and the rest is version 5's. A
+/// line carries a `Source ID` exactly when the field is not `-`. The second
+/// number is always 0, since nothing is minted, and an entry may hold
+/// `Instrument ID` 0:
+///
+/// ```text
+/// dz-refdata-state 6 <source_id> 0 <base entries> stated <venue keys> -
+/// <instrument_id> <symbol, 128 hex digits> <venue key, hex | -> [<unix seconds>]
+///
+/// dz-refdata-state 6 0 <base entries> stated <venue keys> <shard>=<source_id>[,<shard>=<source_id>...]
+/// <instrument_id> <source_id> <symbol, 128 hex digits> <venue key, hex | -> [<unix seconds>]
+/// ```
+///
 /// A **base** — the header and as many entries as it counts — followed by
 /// **appended lines**. [`encode`](Self::encode) writes a base and
 /// [`encode_line`] writes one appended line, which is what makes a mint cost a
@@ -418,12 +477,13 @@ pub struct StateRecord {
     /// is ever minted, and it never advances. It is the `next_id` of the
     /// sequential record the allocation was switched on over, which is what
     /// stops a derived ID from landing on one that was minted and forgotten.
+    /// Always 0 under [`IdAllocation::Stated`], which mints nothing.
     pub next_id: u32,
     pub entries: Vec<Entry>,
     /// Which rule the record was written under. Decides the layout and what a
     /// line may carry; see [`IdAllocation`].
     pub allocation: IdAllocation,
-    /// `Some` for a keyed record, version 4, with the declaration it was
+    /// `Some` for a keyed record, version 4 or 6, with the declaration it was
     /// written under. `None` for versions 1 to 3, which key on the `Symbol`.
     pub keyed: Option<VenueKeys>,
 }
@@ -435,10 +495,11 @@ pub struct StateRecord {
 /// entry is recalled by.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordSourceIds {
-    /// Layouts 1 to 4: every entry was minted under this one.
+    /// Layouts 1 to 4, and layout 6 whose header ends in `-`: every entry was
+    /// minted under this one.
     One(u16),
-    /// Layout 5: each shard the record has served, with the `Source ID` it was
-    /// served under. A shard the configuration no longer names is kept, so
+    /// Layout 5, and layout 6 with a shard map: each shard the record has
+    /// served, with the `Source ID` it was served under. A shard the configuration no longer names is kept, so
     /// naming it again under another ID is still refused.
     PerShard(BTreeMap<String, u16>),
 }
@@ -466,8 +527,8 @@ impl RecordSourceIds {
         ids
     }
 
-    /// Whether the record is written in version 5, with a `Source ID` on
-    /// every line.
+    /// Whether the record is written with a `Source ID` on every line:
+    /// version 5, or version 6 with a shard map.
     #[must_use]
     pub const fn is_per_shard(&self) -> bool {
         matches!(self, Self::PerShard(_))
@@ -635,12 +696,25 @@ pub enum RecordError {
         instrument_id: u32,
         floor: u32,
     },
-    /// `Instrument ID` 0 was persisted.
+    /// `Instrument ID` 0 was persisted, in a record not written under
+    /// [`IdAllocation::Stated`].
     ///
     /// Zero is not minted (see [`FIRST_INSTRUMENT_ID`]), so a record holding it
-    /// was not written by this crate.
+    /// was not written by this crate. Under `"stated"` it is the venue's own
+    /// ID and is kept.
     #[error("state record: Instrument ID 0 is not one this crate mints")]
     ZeroId,
+
+    /// A version-6 entry holds `Instrument ID` `0xFFFFFFFF`.
+    ///
+    /// The order-intent specification reserves that value as "no instrument",
+    /// and admission refuses a stated one, so a record holding it was not
+    /// written by this crate.
+    #[error(
+        "state record line {line}: Instrument ID 4294967295 is reserved as no instrument, and \
+         no stated ID may be it"
+    )]
+    ReservedId { line: usize },
 }
 
 /// The first `Instrument ID` ever minted.
@@ -649,6 +723,10 @@ pub enum RecordError {
 /// gave up on part way through all present as an `Instrument ID` of 0, so a
 /// real instrument must never own it — the ID that means "nothing was set"
 /// cannot also mean "the first thing the venue listed".
+///
+/// It stays 1 for every allocation that mints. [`IdAllocation::Stated`] mints
+/// nothing: it keeps the IDs the venue already publishes, and a venue whose
+/// first instrument is 0 has published 0 for as long as it has had a feed.
 pub const FIRST_INSTRUMENT_ID: u32 = 1;
 
 /// CRC-32/ISO-HDLC, one entry per byte value: IEEE 802.3, reflected,
@@ -719,7 +797,7 @@ fn crc32(bytes: &[u8]) -> u32 {
 /// The ID `allocation` derives for `entry`, where it derives one.
 fn derivation(allocation: IdAllocation, entry: &Entry) -> Option<u32> {
     match allocation {
-        IdAllocation::Sequential => None,
+        IdAllocation::Sequential | IdAllocation::Stated => None,
         IdAllocation::Derived => Some(derive_instrument_id(&entry.symbol)),
         IdAllocation::DerivedKey => Some(derive_instrument_id_from_key(entry.key())),
     }
@@ -731,9 +809,9 @@ fn derivation(allocation: IdAllocation, entry: &Entry) -> Option<u32> {
 /// Used both to mint an ID and to restate one the record holds with a
 /// timestamp, which the reader tells apart by whether the ID is already known.
 ///
-/// `source_id` is `Some` only in a version-5 record, where every line names
-/// the `Source ID` its entry was minted under. `None` writes the line of
-/// versions 2 and 3, byte for byte.
+/// `source_id` is `Some` only in a version-5 record, or a version-6 record
+/// with a shard map, where every line names the `Source ID` its entry was
+/// minted under. `None` writes the line of versions 2 and 3, byte for byte.
 #[must_use]
 pub fn encode_line(
     source_id: Option<u16>,
@@ -833,7 +911,18 @@ impl StateRecord {
                     self.next_id,
                     entries.len()
                 );
-                if let Some(venue_keys) = self.keyed {
+                if self.allocation == IdAllocation::Stated {
+                    // Always the allocation, the declaration and the field
+                    // that says this process holds one `Source ID`. A
+                    // stated record with no declaration is refused at open,
+                    // and written here as `-`, which the loader refuses too.
+                    out.push(' ');
+                    out.push_str(STATED_TAG);
+                    out.push(' ');
+                    out.push_str(self.keyed.map_or(UNKEYED_TAG, VenueKeys::tag));
+                    out.push(' ');
+                    out.push_str(ONE_SOURCE_ID_TAG);
+                } else if let Some(venue_keys) = self.keyed {
                     out.push(' ');
                     out.push_str(self.allocation.tag());
                     out.push(' ');
@@ -928,6 +1017,7 @@ impl StateRecord {
             && version != FORMAT_VERSION_DERIVED
             && version != FORMAT_VERSION_KEYED
             && version != FORMAT_VERSION_PER_SHARD
+            && version != FORMAT_VERSION_STATED
         {
             return Err(RecordError::UnsupportedVersion { found: version });
         }
@@ -937,7 +1027,13 @@ impl StateRecord {
                 what: "the header is not a complete line",
             });
         }
-        let per_shard = version == FORMAT_VERSION_PER_SHARD;
+        let stated = version == FORMAT_VERSION_STATED;
+        // A version-6 header says which form it is in its last field, read
+        // first: `-` for one `Source ID`, else the shard map. The two forms
+        // are told apart by that field and never by guessing from a line.
+        let per_shard = version == FORMAT_VERSION_PER_SHARD
+            || (stated
+                && header.trim_end_matches('\n').rsplit(' ').next() != Some(ONE_SOURCE_ID_TAG));
         // Version 5 names its `Source ID`s at the end of the header, per shard.
         let header_source_id: Option<u16> = if per_shard {
             None
@@ -970,7 +1066,33 @@ impl StateRecord {
         };
         let mut keyed = None;
         let allocation =
-            if version == FORMAT_VERSION_DERIVED {
+            if stated {
+                if fields.next() != Some(STATED_TAG) {
+                    return Err(RecordError::Malformed {
+                        line: 1,
+                        what: "a version 6 header does not name the stated allocation",
+                    });
+                }
+                keyed = Some(fields.next().and_then(VenueKeys::from_tag).ok_or(
+                    RecordError::Malformed {
+                        line: 1,
+                        what: "a version 6 header does not name its venue keys",
+                    },
+                )?);
+                if next_id != 0 {
+                    return Err(RecordError::Malformed {
+                        line: 1,
+                        what: "a stated header's second number is not 0",
+                    });
+                }
+                if !per_shard && fields.next() != Some(ONE_SOURCE_ID_TAG) {
+                    return Err(RecordError::Malformed {
+                        line: 1,
+                        what: "the header carries more fields than this format has",
+                    });
+                }
+                IdAllocation::Stated
+            } else if version == FORMAT_VERSION_DERIVED {
                 if fields.next() != Some(DERIVED_TAG) {
                     return Err(RecordError::Malformed {
                         line: 1,
@@ -1016,6 +1138,15 @@ impl StateRecord {
             } else {
                 IdAllocation::Sequential
             };
+        // Only version 6 holds stated IDs. A version 4 or 5 header naming
+        // them was not written by this build, and reading it would accept
+        // `Instrument ID` 0 from a layout an older build also reads.
+        if allocation == IdAllocation::Stated && !stated {
+            return Err(RecordError::Malformed {
+                line: 1,
+                what: "only a version 6 header names the stated allocation",
+            });
+        }
         let source_ids = match header_source_id {
             Some(source_id) => RecordSourceIds::One(source_id),
             None => RecordSourceIds::PerShard(decode_shard_map(fields.next())?),
@@ -1073,10 +1204,14 @@ impl StateRecord {
                     let source_id = fields
                         .next()
                         .and_then(|field| field.parse().ok())
-                        .ok_or_else(|| malformed("a version 5 entry has no readable Source ID"))?;
+                        .ok_or_else(|| {
+                            malformed(
+                                "an entry of a record with a shard map has no readable Source ID",
+                            )
+                        })?;
                     if !source_ids.holds(source_id) {
                         return Err(malformed(
-                            "a version 5 entry names a Source ID the header maps no shard to",
+                            "an entry names a Source ID the header maps no shard to",
                         ));
                     }
                     source_id
@@ -1113,8 +1248,13 @@ impl StateRecord {
             let instrument_id: u32 = id
                 .parse()
                 .map_err(|_| malformed("an entry's Instrument ID is not a number"))?;
-            if instrument_id == 0 {
+            // The header was read first, so the allocation is known here:
+            // under `"stated"` 0 is the venue's own ID.
+            if instrument_id == 0 && allocation != IdAllocation::Stated {
                 return Err(RecordError::ZeroId);
+            }
+            if stated && instrument_id == u32::MAX {
+                return Err(RecordError::ReservedId { line: line_number });
             }
             let symbol = decode_symbol(symbol)
                 .ok_or_else(|| malformed("an entry's Symbol is not 64 hexadecimal bytes"))?;
@@ -1154,7 +1294,9 @@ impl StateRecord {
                             instrument_id,
                         });
                     }
-                } else if instrument_id >= next_id {
+                } else if !stated && instrument_id >= next_id {
+                    // Under `"stated"` nothing is minted, so there is no
+                    // `next_id` for an entry to be below.
                     return Err(RecordError::IdNotBelowNext {
                         instrument_id,
                         next_id,
@@ -1208,6 +1350,12 @@ impl StateRecord {
                         floor: next_id,
                     });
                 }
+                hold(keyed.is_some(), &mut symbols, &mut keys, &entry)?;
+                ids.insert(instrument_id, entries.len());
+                entries.push(entry);
+            } else if stated {
+                // A stated admission: any ID no entry holds, in any order,
+                // for a key no entry holds. `next_id` stays 0.
                 hold(keyed.is_some(), &mut symbols, &mut keys, &entry)?;
                 ids.insert(instrument_id, entries.len());
                 entries.push(entry);
