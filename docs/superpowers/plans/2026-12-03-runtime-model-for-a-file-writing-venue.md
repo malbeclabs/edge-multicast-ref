@@ -174,13 +174,13 @@ Second test, `two_engines_on_one_group_may_not_share_a_port_whatever_their_chann
 
 ### 1. The crate, the table and the pattern
 
-- [ ] `rust/Cargo.toml`: add `ingress/dz-ingress-filetail` to `members`.
-- [ ] `Cargo.toml` as in the design, with each dependency's reason in a comment as the sibling manifests carry them.
-- [ ] `dz-ingress-core/src/config.rs`: `parse_duration` and `de_duration` become `pub`; re-export from `lib.rs`. The doc comment at `config.rs:235-243` says this is the one home now.
-- [ ] `src/config.rs`: `FileTailConfig`, `Start`, `AtEnd`, `JumpAfter` (`"off"` or a duration), `ConfigError`, `check()`.
-- [ ] `src/pattern.rs`: `PathPattern::parse(&str) -> Result<PathPattern, &'static str>`, `root()`, `match_component(depth, name) -> Option<PartialKey>`, `FileKey` with `Ord` on the tuple.
-- [ ] `tests/linked.rs`: `Kind::FileTail.is_linked()` and `Kind::resolve("filetail")` succeed, with a `size_of::<Option<Box<FileTailInput>>>()` line, as `dz-ingress-poll/tests/linked.rs` does.
-- [ ] `tests/config.rs`: every refusal from a TOML string, each asserting the message names the key and the accepted values.
+- [x] `rust/Cargo.toml`: add `ingress/dz-ingress-filetail` to `members`.
+- [x] `Cargo.toml` as in the design, with each dependency's reason in a comment as the sibling manifests carry them.
+- [x] `dz-ingress-core/src/config.rs`: `parse_duration` and `de_duration` become `pub`; re-export from `lib.rs`. The doc comment at `config.rs:235-243` says this is the one home now.
+- [x] `src/config.rs`: `FileTailConfig`, `Start`, `AtEnd`, `JumpAfter` (`"off"` or a duration), `ConfigError`, `check()`.
+- [x] `src/pattern.rs`: `PathPattern::parse(&str) -> Result<PathPattern, &'static str>`, `root()`, `match_component(depth, name) -> Option<PartialKey>`, `FileKey` with `Ord` on the tuple.
+- [x] `tests/linked.rs`: `Kind::FileTail.is_linked()` and `Kind::resolve("filetail")` succeed, with a `size_of::<Option<Box<FileTailInput>>>()` line, as `dz-ingress-poll/tests/linked.rs` does.
+- [x] `tests/config.rs`: every refusal from a TOML string, each asserting the message names the key and the accepted values.
 
 **Test:** `unpadded_hours_order_by_value_and_days_order_before_hours`: under `hourly/{yyyy}{mm}{dd}/{H}`, the keys of `20261203/9`, `20261203/10`, `20261203/23` and `20261204/0` sort in that order, and `20261203/09` and `20261203/24` do not match.
 
@@ -190,8 +190,8 @@ Second test, `two_engines_on_one_group_may_not_share_a_port_whatever_their_chann
 
 ### 2. Lines out of reads
 
-- [ ] `src/buffer.rs`: `LineBuffer` with `next_line(&mut self) -> Option<Range<usize>>`, `space_for_read(&mut self, read_chunk) -> &mut [u8]` (compacts, then grows up to the cap), `commit(n, stamp)`, `partial_len()`, `clear()`. Empty lines are skipped. The cap is on the bytes before the `\n`: `Oversize` when a partial line holds `max_line_bytes + 1` bytes with no `\n`, or when a whole line is longer than `max_line_bytes`.
-- [ ] Unit tests feed bytes directly: a line split over three reads, a `\r\n` line keeps its `\r`, an empty line is skipped; a line of exactly the cap whose `\n` arrives in the next read is delivered; a partial line of the cap plus one byte is refused; a whole line of the cap plus one byte already in the buffer is refused.
+- [x] `src/buffer.rs`: `LineBuffer` with `next_line(&mut self) -> Option<Range<usize>>`, `space_for_read(&mut self, read_chunk) -> &mut [u8]` (compacts, then grows up to the cap), `commit(n, stamp)`, `partial_len()`, `clear()`. Empty lines are skipped. The cap is on the bytes before the `\n`: `Oversize` when a partial line holds `max_line_bytes + 1` bytes with no `\n`, or when a whole line is longer than `max_line_bytes`.
+- [x] Unit tests feed bytes directly: a line split over three reads, a `\r\n` line keeps its `\r`, an empty line is skipped; a line of exactly the cap whose `\n` arrives in the next read is delivered; a partial line of the cap plus one byte is refused; a whole line of the cap plus one byte already in the buffer is refused.
 
 **Test:** `a_line_split_across_reads_is_delivered_once_and_whole`: `"ab"`, then `"cd"`, then `"e\nf"` yields exactly one line, `"abcde"`, and `"f"` stays held.
 
@@ -201,9 +201,9 @@ Second test, `two_engines_on_one_group_may_not_share_a_port_whatever_their_chann
 
 ### 3. One file: connect, start positions, receive
 
-- [ ] `src/tail.rs`: `FileTailInput::new`, `connect` steps 1 to 4 for a series that does not rotate, `recv` steps 3, 4, 6, 7 and 8 (the fallback wait on every platform for now), `send` as `Fatal`, `shutdown`.
-- [ ] Receive stamp: `ts_ns: Some(clock.wall_ns())` taken after each `read_at`, carried by every line that read completed.
-- [ ] `tests/one_file.rs`, each on a temporary directory:
+- [x] `src/tail.rs`: `FileTailInput::new`, `connect` steps 1 to 4 for a series that does not rotate, `recv` steps 3, 4, 6, 7 and 8 (the fallback wait on every platform for now), `send` as `Fatal`, `shutdown`.
+- [x] Receive stamp: `ts_ns: Some(clock.wall_ns())` taken after each `read_at`, carried by every line that read completed.
+- [x] `tests/one_file.rs`, each on a temporary directory:
   - start `"end"` with the file ending mid-line; start `"beginning"`; start `"offset"` mid-line (moved to the next line start); offset past the end is `Connect { Unresolved }`;
   - the root missing at connect is `Connect { Unresolved }`, and the same input connects once the file is created;
   - a file truncated below the cursor ends with `RemoteClose`, and the next connect delivers from byte 0;
@@ -221,10 +221,10 @@ Second test, `two_engines_on_one_group_may_not_share_a_port_whatever_their_chann
 
 ### 4. Rotation, the grace and the wake
 
-- [ ] `src/pattern.rs`: the walk (newer files after a key, and the newest file), pruned by partial key, returning sizes and `(device, inode)`.
-- [ ] `src/tail.rs`: `recv` step 5; up to `MAX_FILES_IN_GRACE` files in grace, each with its own `LineBuffer` from a per-connection pool; each one's grace deadline moved by every byte it yields; the connection ended by a rotation that would put a fifth in grace; `abandoned_bytes` at close; a removed file drained when a newer one exists; a replaced file ends the connection.
-- [ ] `src/wake.rs`: on Linux an inotify instance created in `connect`, the directory watches the walk asks for, the fixed-buffer event read, `AsyncFd` readiness; elsewhere the 10 ms sleep. The wait in `recv` races it against `Clock::sleep` with `poll_fn`.
-- [ ] `tests/rotation.rs`:
+- [x] `src/pattern.rs`: the walk (newer files after a key, and the newest file), pruned by partial key, returning sizes and `(device, inode)`.
+- [x] `src/tail.rs`: `recv` step 5; up to `MAX_FILES_IN_GRACE` files in grace, each with its own `LineBuffer` from a per-connection pool; each one's grace deadline moved by every byte it yields; the connection ended by a rotation that would put a fifth in grace; `abandoned_bytes` at close; a removed file drained when a newer one exists; a replaced file ends the connection.
+- [x] `src/wake.rs`: on Linux an inotify instance created in `connect`, the directory watches the walk asks for, the fixed-buffer event read, `AsyncFd` readiness; elsewhere the 10 ms sleep. The wait in `recv` races it against `Clock::sleep` with `poll_fn`.
+- [x] `tests/rotation.rs`:
   - a day boundary: `20261203/23` to `20261204/0`, the new directory created after the reader reached the end of the old file;
   - files `9` and `10`: the reader moves from `9` to `10`, never to `10` first;
   - late lines, below;
@@ -246,9 +246,9 @@ Second test, `two_engines_on_one_group_may_not_share_a_port_whatever_their_chann
 
 ### 5. Stall, jump, oversize line and the reconnect rule
 
-- [ ] `src/tail.rs`: the stall clock on `steady_ns`, counting connected time behind the live edge, carried across reconnects and reset only at the live edge and after a jump; `recv` step 2 sets the restart flag to jump; the jump in `connect` step 4 as a flagged restart, with `jumps` and `skipped_bytes`; the restart flag for truncation, replacement and oversize; the discard state for an oversize line and a mid-line start; the oversize ending; one stderr line per jump.
-- [ ] `src/buffer.rs`: a buffer grown past `INITIAL_BUFFER` shrinks back when its file closes and when its line is dropped as oversize.
-- [ ] `tests/reconnect.rs`:
+- [x] `src/tail.rs`: the stall clock on `steady_ns`, counting connected time behind the live edge, carried across reconnects and reset only at the live edge and after a jump; `recv` step 2 sets the restart flag to jump; the jump in `connect` step 4 as a flagged restart, with `jumps` and `skipped_bytes`; the restart flag for truncation, replacement and oversize; the discard state for an oversize line and a mid-line start; the oversize ending; one stderr line per jump.
+- [x] `src/buffer.rs`: a buffer grown past `INITIAL_BUFFER` shrinks back when its file closes and when its line is dropped as oversize.
+- [x] `tests/reconnect.rs`:
   - a reconnect after a read error resumes at the cursor with no line lost or repeated;
   - an oversize line: `max_line_bytes = 1024`, a 2,000-byte line then `"next"`: `Ended { RemoteClose }` with the file and byte in the detail, `oversize_lines` is 1, the next connect's first payload is `"next"`;
   - `jump_after = "off"` reads an hour-long backlog to the end with no jump;
@@ -266,9 +266,9 @@ Second test, `two_engines_on_one_group_may_not_share_a_port_whatever_their_chann
 
 ### 6. The yield
 
-- [ ] `src/tail.rs`: `YIELD_AFTER_BYTES` (bytes read), `YIELD_AFTER_LINES` (lines found, empty ones included), checked before each read and after each line, and a private `yield_once()` future (wake its own waker, return `Pending` once). If Part 3 adds a shared helper to `dz-ingress-core`, use it instead.
-- [ ] `tests/yield.rs`: a 4 MiB backlog of 64-byte lines polled by hand with a counting waker; a 3 MiB single line with `max_line_bytes` above it, which yields at least twice before the line is delivered; and 4,096 empty lines then one line, which yields at least once.
-- [ ] A driver-level test: one `FileTailInput` with a backlog and a second future that counts its polls, both polled from one `poll_fn` as `run.rs:773-787` polls drivers. The second future is polled at least once per 1,024 payloads.
+- [x] `src/tail.rs`: `YIELD_AFTER_BYTES` (bytes read), `YIELD_AFTER_LINES` (lines found, empty ones included), checked before each read and after each line, and a private `yield_once()` future (wake its own waker, return `Pending` once). If Part 3 adds a shared helper to `dz-ingress-core`, use it instead.
+- [x] `tests/yield.rs`: a 4 MiB backlog of 64-byte lines polled by hand with a counting waker; a 3 MiB single line with `max_line_bytes` above it, which yields at least twice before the line is delivered; and 4,096 empty lines then one line, which yields at least once.
+- [x] A driver-level test: one `FileTailInput` with a backlog and a second future that counts its polls, both polled from one `poll_fn` as `run.rs:773-787` polls drivers. The second future is polled at least once per 1,024 payloads.
 
 **Test:** `a_backlog_yields_at_least_once_per_budget`: draining 65,536 lines returns `Pending` at least 64 times, never more than 1,024 payloads apart, and each `Pending` is followed by a wake.
 
@@ -278,11 +278,11 @@ Second test, `two_engines_on_one_group_may_not_share_a_port_whatever_their_chann
 
 ### 7. Counters and composition
 
-- [ ] `src/stats.rs`: `FileTailStats`, `FileTailCounts`, relaxed atomics, written by `tail.rs` at each read pass, rotation, jump, rescan and close.
-- [ ] `dz-venue-composition/Cargo.toml`: `dz-ingress-filetail` optional; feature `filetail = ["dep:dz-ingress-filetail", "dz-ingress-core/tokio"]`; off by default.
-- [ ] `dz-venue-composition/src/filetail.rs` behind `#[cfg(feature = "filetail")]`: `FileTailInputs`, `open`, `FileTailCollector` (desc and collect for the eleven series, label `connection`).
-- [ ] `dz-venue-composition/tests/filetail.rs` (feature-gated): a document's `[[source]]` blocks parsed from TOML text, an `AdapterContext` built from them, `open` called with no venue code; the duplicate-path refusal; the missing-block refusal; a collector registered in a fresh `prometheus::Registry` renders all eleven series per connection at 0.
-- [ ] `tests/dependencies.rs` still passes with the feature off and on.
+- [x] `src/stats.rs`: `FileTailStats`, `FileTailCounts`, relaxed atomics, written by `tail.rs` at each read pass, rotation, jump, rescan and close.
+- [x] `dz-venue-composition/Cargo.toml`: `dz-ingress-filetail` optional; feature `filetail = ["dep:dz-ingress-filetail", "dz-ingress-core/tokio"]`; off by default.
+- [x] `dz-venue-composition/src/filetail.rs` behind `#[cfg(feature = "filetail")]`: `FileTailInputs`, `open`, `FileTailCollector` (desc and collect for the eleven series, label `connection`).
+- [x] `dz-venue-composition/tests/filetail.rs` (feature-gated): a document's `[[source]]` blocks parsed from TOML text, an `AdapterContext` built from them, `open` called with no venue code; the duplicate-path refusal; the missing-block refusal; a collector registered in a fresh `prometheus::Registry` renders all eleven series per connection at 0.
+- [x] `tests/dependencies.rs` still passes with the feature off and on.
 
 **Test:** `a_filetail_block_resolves_from_the_document_with_no_venue_code`: two blocks `book-a` and `book-b` give two inputs whose `connection()` are those names, in document order, and the collector exposes `dz_ingress_filetail_lines_total{connection="book-a"}` and `{connection="book-b"}`.
 
@@ -292,8 +292,8 @@ Second test, `two_engines_on_one_group_may_not_share_a_port_whatever_their_chann
 
 ### 8. Throughput and the docs
 
-- [ ] `tests/throughput.rs`, `#[ignore]`: write 10,000,000 lines of 100 bytes across two rotated files, drain them through `recv` in a release build, print lines per second and bytes per second, and assert at least 1,000,000 lines per second (about 16 times the 60,000 the motivating venue reaches across its series). The PR states the measured figure and the host.
-- [ ] The docs listed in the design.
+- [x] `tests/throughput.rs`, `#[ignore]`: write 10,000,000 lines of 100 bytes across two rotated files, drain them through `recv` in a release build, print lines per second and bytes per second, and assert at least 1,000,000 lines per second (about 16 times the 60,000 the motivating venue reaches across its series). The PR states the measured figure and the host.
+- [x] The docs listed in the design.
 
 **Test:** `drains_at_least_a_million_lines_a_second` (run with `cargo test --release -- --ignored`).
 
