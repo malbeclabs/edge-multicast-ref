@@ -153,6 +153,7 @@
 
 pub mod clock;
 pub mod config;
+pub mod depth;
 mod duration;
 pub mod error;
 pub mod guard;
@@ -211,6 +212,7 @@ pub use config::{
     MetricsSection, Refdata, RefdataSection, ReplayConfig, SelectionSection, ShardName, Source,
     SourceRole, SourceSection, TeeConfig,
 };
+pub use depth::DepthPipeline;
 pub use error::{AdapterInitError, StartupError};
 pub use guard::{ConsistencyGuard, Exit, IdleGuard, Inconsistency, Upstream};
 pub use observer::MetricsObserver;
