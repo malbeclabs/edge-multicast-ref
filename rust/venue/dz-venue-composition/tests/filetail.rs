@@ -34,7 +34,7 @@ impl AdapterSection for Section {
 
 /// The `[[source]]` blocks of a document, resolved as the runtime resolves
 /// them: the name as the connection, the transport, the role, the table.
-fn sources(document: &str) -> Vec<Source> {
+fn blocks_of(document: &str) -> Vec<Source> {
     let document: toml::Table = toml::from_str(document).expect("the document parses");
     document["source"]
         .as_array()
@@ -77,12 +77,12 @@ fn kind(token: &str) -> Kind {
         .expect("a token in the family")
 }
 
-fn opened(sources: &[Source], ingress_kind: Option<Kind>) -> Result<FileTailInputs, String> {
+fn opened(blocks: &[Source], ingress_kind: Option<Kind>) -> Result<FileTailInputs, String> {
     let section = Section {
         empty: toml::Table::new(),
         replay: ReplayConfig::default(),
     };
-    let cx = AdapterContext::new(&section, ingress_kind, "test-venue", sources, &[]);
+    let cx = AdapterContext::new(&section, ingress_kind, "test-venue", blocks, &[]);
     open(&cx).map_err(|error| error.to_string())
 }
 
@@ -121,8 +121,8 @@ path = "/srv/venue-node/book-b/hourly/{yyyy}{mm}{dd}/{H}"
 
 #[test]
 fn a_filetail_block_resolves_from_the_document_with_no_venue_code() {
-    let sources = sources(TWO_BLOCKS);
-    let tails = opened(&sources, None).expect("opens");
+    let blocks = blocks_of(TWO_BLOCKS);
+    let tails = opened(&blocks, None).expect("opens");
     let names: Vec<&str> = tails
         .inputs
         .iter()
@@ -143,7 +143,7 @@ fn a_filetail_block_resolves_from_the_document_with_no_venue_code() {
 
 #[test]
 fn the_collector_renders_all_eleven_series_per_connection_at_zero() {
-    let rendered = render(opened(&sources(TWO_BLOCKS), None).expect("opens"));
+    let rendered = render(opened(&blocks_of(TWO_BLOCKS), None).expect("opens"));
     let series = [
         ("dz_ingress_filetail_bytes_read_total", "counter"),
         ("dz_ingress_filetail_lines_total", "counter"),
@@ -178,7 +178,7 @@ fn the_collector_renders_all_eleven_series_per_connection_at_zero() {
 #[test]
 fn two_blocks_tailing_one_file_series_are_refused_naming_both() {
     let document = TWO_BLOCKS.replace("book-b/hourly", "book-a/hourly");
-    let error = opened(&sources(&document), None).expect_err("one series twice");
+    let error = opened(&blocks_of(&document), None).expect_err("one series twice");
     assert!(error.contains("\"book-a\""), "{error}");
     assert!(error.contains("\"book-b\""), "{error}");
     assert!(error.contains("tail one file series"), "{error}");
@@ -197,12 +197,12 @@ fn a_table_the_transport_refuses_is_refused_naming_the_block_and_the_key() {
         "[source.upstream]\npath = \"/srv/venue-node/book-b",
         "[source.upstream]\nmax_line = 5\npath = \"/srv/venue-node/book-b",
     );
-    let error = opened(&sources(&document), None).expect_err("an unknown key");
+    let error = opened(&blocks_of(&document), None).expect_err("an unknown key");
     assert!(error.contains("\"book-b\""), "{error}");
     assert!(error.contains("max_line"), "{error}");
 
     let document = TWO_BLOCKS.replace("/srv/venue-node/book-b/", "srv/venue-node/book-b/");
-    let error = opened(&sources(&document), None).expect_err("a relative path");
+    let error = opened(&blocks_of(&document), None).expect_err("a relative path");
     assert!(error.contains("\"book-b\""), "{error}");
     assert!(error.contains("absolute"), "{error}");
 }
