@@ -2226,6 +2226,11 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
 
     /// Remember a key whose stated ID moved, once, with both IDs, for the
     /// caller that logs it.
+    ///
+    /// Once per recorded ID, not per venue key: a venue key is scoped to its
+    /// `Source ID`, so two engines can hold one key under two recorded IDs,
+    /// and each move is its own refusal. The recorded ID is the process's
+    /// own, whatever the engine.
     fn remember_moved(
         &mut self,
         key: &[u8],
@@ -2235,7 +2240,7 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
         published: bool,
     ) {
         if self.moved.len() >= MAX_REPORTED_MOVED_IDS
-            || self.moved.iter().any(|seen| *seen.venue_key == *key)
+            || self.moved.iter().any(|seen| seen.recorded == recorded)
         {
             return;
         }
