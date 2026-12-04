@@ -265,8 +265,9 @@ func goldenVectors() []goldenVector {
 					{Name: "per_instrument_seq", Got: int64(a.PerInstrumentSeq), Want: 4244},
 					{Name: "order_id", Got: int64(a.OrderID), Want: 5000000001},
 					{Name: "enter_timestamp_ns", Got: a.EnterTimestamp.UnixNano(), Want: 1700000000000000006},
-					{Name: "price_raw", Got: a.PriceRaw, Want: 10000500},
-					{Name: "qty_raw", Got: int64(a.QtyRaw), Want: 7250},
+					// trade-v3.bin's price and quantity: order-execute-v3.bin fills all of it.
+					{Name: "price_raw", Got: a.PriceRaw, Want: 10000000},
+					{Name: "qty_raw", Got: int64(a.QtyRaw), Want: 500},
 				}, nil
 			},
 		},

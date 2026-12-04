@@ -229,7 +229,7 @@
       "schema_version": 3,
       "feed": "market-by-order",
       "spec_revision": "edge-feed-spec 79b2ed8f45b98394fc599fb79708edf40f9adf48 (2026-12-01); market-by-order 3.4.0",
-      "note": "Transcribed from the specification's field table, not captured from an encoder. side 1 is ask; order_flags 9 is post-only and stop. Bytes 48 to 51 are reserved and zero.",
+      "note": "Transcribed from the specification's field table, not captured from an encoder. side 1 is ask; order_flags 9 is post-only and stop. price_raw and qty_raw are trade-v3.bin's price and quantity, so order-execute-v3.bin's buy fills this ask completely. Bytes 48 to 51 are reserved and zero.",
       "fields": {
         "instrument_id": 1,
         "source_id": 2,
@@ -238,8 +238,8 @@
         "per_instrument_seq": 4244,
         "order_id": 5000000001,
         "enter_timestamp_ns": 1700000000000000006,
-        "price_raw": 10000500,
-        "qty_raw": 7250
+        "price_raw": 10000000,
+        "qty_raw": 500
       },
       "flags_on_wire": 0
     },
@@ -270,7 +270,7 @@
       "schema_version": 3,
       "feed": "market-by-order",
       "spec_revision": "edge-feed-spec 79b2ed8f45b98394fc599fb79708edf40f9adf48 (2026-12-01); market-by-order 3.4.0",
-      "note": "Transcribed from the specification's field table. aggressor 1 is buy, as in trade-v3.bin, so the fill hits the ask order-add-v3.bin adds; exec_flags 3 is full-fill and self-match. trade_id, instrument_id, source_id and aggressor are trade-v3.bin's, so the two describe one trade and one of its fills.",
+      "note": "Transcribed from the specification's field table. aggressor 1 is buy, as in trade-v3.bin, so the fill hits the ask order-add-v3.bin adds; exec_flags 3 is full-fill and self-match. trade_id, instrument_id, source_id, aggressor, price and quantity are trade-v3.bin's, so the trade is this one fill, and it takes the whole of the ask order-add-v3.bin adds at that price.",
       "fields": {
         "instrument_id": 1,
         "source_id": 2,
