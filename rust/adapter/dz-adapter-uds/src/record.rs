@@ -521,9 +521,9 @@ pub fn record_len(bytes: &[u8]) -> Option<usize> {
 /// `resolve` is how the reader's own admitted set enters: the record names a
 /// symbol and only the reader knows what it admitted it as. `Ok(None)` is a
 /// record for an instrument this reader holds no handle for, which is ordinary
-/// — a source may offer more than a runtime's selection policy admits. A batch
-/// boundary names no instrument, so it is never `None`: its symbol is empty
-/// and is not resolved.
+/// — an upstream source may offer more than a runtime's selection policy
+/// admits. A batch boundary names no instrument, so it is never `None`: its
+/// symbol is empty and is not resolved.
 ///
 /// The kind is read before the symbol, so a kind this reader does not know is
 /// reported as `Kind` whatever follows it.
