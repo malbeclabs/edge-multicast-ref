@@ -101,7 +101,7 @@ Under the inline model, two heartbeats on a channel with nothing else to send ar
 |---|---|
 | `dz-ingress-fix` and the other transports | A venue that needs one; `dz-ingress-websocket` is the shape they follow |
 | `dz-ingress-uds` | The production half of the non-Rust path; the adapter and the record encoding exist, the socket reader does not |
-| Market-by-order support | `dz-edge-mbo`, which does not exist |
+| The market-by-order boundary, lowering and runtime path | The codec exists, `dz-edge-mbo`; #259 to #265 |
 | A level-budget snapshot scheduler | A published set large enough to need one: the rotation is one instrument per tick, and a set whose per-instrument tick falls below the runtime's own laps more slowly than configured |
 
 Design: [the publisher crates](../../docs/superpowers/specs/2026-08-26-edge-publisher-crates-design.md) and [the venue adapter interface](../../docs/superpowers/specs/2026-09-02-venue-adapter-interface-design.md).

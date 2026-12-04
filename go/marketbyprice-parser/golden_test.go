@@ -153,7 +153,7 @@ type goldenVector struct {
 // the five the family shares, the five the shared lowering produced from a
 // normalized event, and the two depth payloads market-by-order shares. The six
 // it does not read are quote-v3.bin and the five vectors only market-by-order
-// carries, which this feed has no message type for — goldenVectorsReadElsewhere
+// carries, which this feed has no message type for. goldenVectorsReadElsewhere
 // names each and the suite that reads it.
 func goldenVectors() []goldenVector {
 	vectors := append(goldenDepthVectors(), goldenSharedVectors()...)
