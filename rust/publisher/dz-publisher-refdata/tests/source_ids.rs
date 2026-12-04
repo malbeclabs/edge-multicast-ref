@@ -438,3 +438,38 @@ fn a_version_5_record_reads_back_what_it_wrote_keyed_or_not() {
         }
     }
 }
+
+#[test]
+fn a_torn_layout_5_append_is_dropped() {
+    // A crash mid-append leaves a final line with no newline. In layout 5 the
+    // `Source ID` sits between the `Instrument ID` and the `Symbol`, so a cut
+    // may land inside the `Source ID`, right after it, or inside the
+    // `Symbol`. Each is an append that never completed, and each is dropped.
+    // Read as an older layout, the `Source ID` would be taken for the
+    // `Symbol` and the `Symbol` for a venue key, and the cut inside the
+    // `Symbol` would be refused as damage.
+    let record = |keyed| StateRecord {
+        source_ids: RecordSourceIds::PerShard(BTreeMap::from([
+            (ALPHA.to_string(), 32_768),
+            (BETA.to_string(), 32_769),
+        ])),
+        next_id: 17,
+        entries: vec![
+            Entry::keyed(15, 32_768, "A-B", None),
+            Entry::keyed(16, 32_769, "A-B", None),
+        ],
+        allocation: IdAllocation::Sequential,
+        keyed,
+    };
+    for keyed in [None, Some(VenueKeys::Symbol)] {
+        let record = record(keyed);
+        for cut in ["17 327", "17 32768 ", "17 32768 ab12"] {
+            let mut torn = record.encode();
+            torn.extend_from_slice(cut.as_bytes());
+            let loaded = StateRecord::load(&torn)
+                .unwrap_or_else(|error| panic!("`{cut}` (keyed: {keyed:?}): {error}"));
+            assert!(loaded.torn, "`{cut}` (keyed: {keyed:?})");
+            assert_eq!(loaded.record, record, "`{cut}` (keyed: {keyed:?})");
+        }
+    }
+}
