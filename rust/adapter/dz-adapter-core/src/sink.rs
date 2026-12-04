@@ -132,6 +132,64 @@ pub trait EventSink {
     /// the stack.
     fn event(&mut self, event: Event<'_>);
 
+    /// The events this adapter has emitted since its previous boundary, or
+    /// since it started, are one atomic batch.
+    ///
+    /// `batch_id` is the venue's own number for the batch, a block number for
+    /// a venue that has blocks, stated whole: the lowering takes the wire's low
+    /// 32 bits, in one place. `None` where the venue numbers none, and the
+    /// runtime then numbers the boundaries itself. `batch_ts_ns` is the
+    /// venue's time for the batch, 0 where it states none, as
+    /// `source_ts_ns` is.
+    ///
+    /// # What a batch is
+    ///
+    /// Everything the adapter emitted since its last boundary, **across every
+    /// instrument and every shard**. The wire's boundary names no instrument
+    /// and applies to the whole channel, so it goes on every shard's depth
+    /// feed. Which is also why it is a method here and not an [`Event`]: every
+    /// event names an instrument, and the runtime routes it by that.
+    ///
+    /// State it after the batch's last event. A batch may span several
+    /// payloads; the boundary closes what was emitted since the one before.
+    /// Two boundaries with nothing between them are an empty batch, and are
+    /// sent.
+    ///
+    /// # Where it may be stated
+    ///
+    /// | From | What happens |
+    /// | --- | --- |
+    /// | [`Adapter::on_payload`](crate::Adapter::on_payload), after the last event of a batch the payload completed | Forwarded by the driver, then sent. |
+    /// | [`Adapter::on_tick`](crate::Adapter::on_tick), after a block closed by its grace | Sent in the same tick, with the events. |
+    /// | [`ThreadedAdapter::on_decoded`](crate::ThreadedAdapter::on_decoded) | Forwarded on the loop. A [`Decoder`](crate::Decoder) cannot state one: [`DecodedSink`](crate::DecodedSink) has no such method. |
+    ///
+    /// # `Some` always or `None` always
+    ///
+    /// An adapter states a number on every boundary or on none. A stated
+    /// number does not move the runtime's own count, so a mix of the two
+    /// publishes two series of numbers on one channel. The runtime does not
+    /// check that a stated number rises: the adapter keeps the wire's rule, and
+    /// refusing a boundary would drop the batch's one atomicity mark to protect
+    /// its number.
+    ///
+    /// # A batching venue must state it for market-by-price
+    ///
+    /// Never stated, no `BatchBoundary` reaches the wire. That is legal on
+    /// market-by-order, whose subscribers must tolerate its absence. On
+    /// market-by-price a publisher whose upstream batches **must** send it, and
+    /// nothing above the adapter can tell whether the upstream batches. So a
+    /// venue with blocks, rounds or message groups states this, whichever depth
+    /// feed it publishes.
+    ///
+    /// # Defaulted, and what a default costs
+    ///
+    /// The default drops it, which is right for a sink that records events and
+    /// sends nothing. A sink that forwards to another must forward this, or
+    /// the batch's boundary is lost with no counter to show it.
+    fn batch_boundary(&mut self, batch_id: Option<u64>, batch_ts_ns: u64) {
+        let _ = (batch_id, batch_ts_ns);
+    }
+
     /// The receive stamp of the payload whose events follow, and its end.
     ///
     /// `Some(recv_ts_ns)` is

@@ -391,6 +391,12 @@ impl EventSink for TickCollector<'_, '_> {
     fn event(&mut self, event: Event<'_>) {
         self.0.event(event);
     }
+
+    /// Forwarded to the collector, which takes the default: the re-lowering
+    /// does not yet send a boundary to compare with a recorded one.
+    fn batch_boundary(&mut self, batch_id: Option<u64>, batch_ts_ns: u64) {
+        self.0.batch_boundary(batch_id, batch_ts_ns);
+    }
 }
 
 /// The detail string off a parse error, which is `&'static str` inside the error

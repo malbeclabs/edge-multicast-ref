@@ -334,6 +334,14 @@ impl<E: EventSink + ?Sized> EventSink for PayloadSink<'_, E> {
         self.inner.event(event);
     }
 
+    /// Forwarded, because every inline payload's events pass through here: a
+    /// boundary an adapter states in `on_payload` that stopped here would
+    /// leave the batch with no atomicity mark on the wire, and on
+    /// market-by-price a batching publisher must send one.
+    fn batch_boundary(&mut self, batch_id: Option<u64>, batch_ts_ns: u64) {
+        self.inner.batch_boundary(batch_id, batch_ts_ns);
+    }
+
     /// Forwarded, because the runtime's recovery depends on it: the adapter is
     /// the only layer that can tell its own book has stopped being right, and a
     /// wrapper that swallowed the report would leave a subscriber applying
