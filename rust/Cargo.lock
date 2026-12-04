@@ -317,6 +317,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "dz-edge-order-intent"
+version = "0.10.0"
+dependencies = [
+ "dz-edge-core",
+ "dz-edge-mbo",
+ "dz-edge-refdata",
+ "dz-edge-tob",
+ "serde_json",
+]
+
+[[package]]
 name = "dz-edge-refdata"
 version = "0.10.0"
 dependencies = [
