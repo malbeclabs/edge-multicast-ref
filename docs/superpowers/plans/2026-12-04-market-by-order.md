@@ -493,7 +493,7 @@ This is #260's "Done when", and the doc example of `snapshot_orders`.
 
 ### Review fixes
 
-- [ ] `KIND_BATCH_BOUNDARY` carries an empty symbol in the symbol position, so a version-1 reader already deployed skips it. Test (`an_old_reader_skips_a_batch_boundary`): the version-1 reader's decode logic skips the record, and a quote after it in the same payload still decodes. Mutation: write kind 10 with no symbol, and the old reader returns `Truncated`.
+- [x] `KIND_BATCH_BOUNDARY` carries an empty symbol in the symbol position, so a version-1 reader already deployed skips it. Test (`an_old_reader_skips_a_batch_boundary`): the version-1 reader's decode logic skips the record, and a quote after it in the same payload still decodes. Mutation: write kind 10 with no symbol, and the old reader returns `Truncated`.
 
 ## Pull request 4: the order lowering and the order snapshot (#261)
 
