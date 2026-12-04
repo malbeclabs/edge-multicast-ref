@@ -6,6 +6,11 @@
 # that is not our encoder agreeing with our decoder.
 #
 # Needs: a host that delivers multicast to itself, and a Go toolchain.
+#
+# Top-of-book only. No Go reader exists for the order-intent feed yet, so
+# `loopback_publisher --order-intent` is not read here: its bytes are held to
+# the golden vectors by `tests/order_intent.rs`, over the same document and
+# adapter with recording sinks in place of sockets.
 set -euo pipefail
 
 GROUP="${GROUP:-233.252.0.9}"

@@ -5,10 +5,12 @@
 //! over a socket is then also what a test asserts, with no second copy of
 //! either to drift.
 //!
-//! Two forms. Top-of-book alone, which is what `loopback.sh` has always read.
-//! And top-of-book with market-by-order on the same shard, from the same
-//! adapter, which states orders, an execution with its trade, a cancel and a
-//! batch boundary.
+//! Three forms. Top-of-book alone, which is what `loopback.sh` has always read.
+//! Top-of-book with market-by-order on the same shard, from the same adapter,
+//! which states orders, an execution with its trade, a cancel and a batch
+//! boundary. And order-intent alone, as its documented deployment runs it,
+//! which states the feed's eight canonical intents, so what leaves the socket
+//! is the golden vectors' bytes. `tests/order_intent.rs` runs that form.
 
 #![allow(dead_code)]
 
@@ -23,6 +25,12 @@ use dz_adapter_core::{
 };
 use dz_publisher_lowering::SourceId;
 use dz_publisher_runtime::config::{Feed, FeedSpec, ShardName};
+
+/// The order-intent feed's canonical intents, which the order-intent form
+/// publishes. The test harness loads the same file; see its `canonical`.
+#[allow(clippy::duplicate_mod)]
+#[path = "intents.rs"]
+pub mod intents;
 
 /// The one instrument this publishes, and the values a subscriber will see.
 pub const SYMBOL: &str = "LOOPBACK-1";
@@ -41,7 +49,12 @@ pub enum Form {
     TopOfBook,
     /// Top-of-book and market-by-order on one shard.
     WithOrders,
+    /// One order-intent block, alone, under the vectors' `Source ID`.
+    OrderIntent,
 }
+
+/// The order-intent form's instrument, at the vectors' exponents.
+pub const INTENT_SYMBOL: &str = "LOOPBACK-INTENT-1";
 
 /// Where the document's blocks send.
 #[derive(Debug, Clone, Copy)]
@@ -52,6 +65,8 @@ pub struct Destinations {
     pub order_mktdata_port: u16,
     pub order_refdata_port: u16,
     pub order_snapshot_port: u16,
+    pub intent_mktdata_port: u16,
+    pub intent_refdata_port: u16,
 }
 
 /// The document's `[[feed]]` blocks, resolved.
@@ -92,6 +107,16 @@ pub fn feeds(form: Form, to: Destinations) -> Vec<Feed> {
             };
             vec![top_of_book, orders]
         }
+        // `Channel ID` 0, the one channel its specification defines, two
+        // ports, and no snapshot key.
+        Form::OrderIntent => vec![Feed {
+            spec: FeedSpec::OrderIntent,
+            channel_id: 0,
+            source_id: SourceId::new(intents::SOURCE_ID).expect("in the assigned range"),
+            mktdata_port: to.intent_mktdata_port,
+            refdata_port: to.intent_refdata_port,
+            ..top_of_book
+        }],
     }
 }
 
@@ -134,6 +159,26 @@ impl Adapter for Fixture {
             return;
         }
         self.offered = true;
+        if self.form == Form::OrderIntent {
+            self.handle = out.list(&InstrumentSpec {
+                symbol: INTENT_SYMBOL,
+                venue_key: None,
+                leg1: None,
+                leg2: None,
+                asset_class: AssetClass::CryptoSpot,
+                price_exponent: intents::PRICE_EXPONENT,
+                qty_exponent: intents::QTY_EXPONENT,
+                market_model: MarketModel::Clob,
+                tick_size: Scalar::text("0.01"),
+                lot_size: Scalar::text("0.001"),
+                contract_value: None,
+                quoted_per_contract: None,
+                expiry_ns: None,
+                settle_type: SettleType::Cash,
+                price_bound: PriceBound::NonNegative,
+            });
+            return;
+        }
         self.handle = out.list(&InstrumentSpec {
             symbol: SYMBOL,
             venue_key: None,
@@ -166,6 +211,17 @@ impl Adapter for Fixture {
         }
         self.emitted = true;
         out.upstream_message("fixture");
+
+        if self.form == Form::OrderIntent {
+            // The eight canonical intents, in the corpus's order: two order
+            // news, a cancel, a cancel by client ID, two modifies and two
+            // schedule-cancels, one setting the dead-man switch and one
+            // clearing it.
+            for (_, intent) in intents::canonical(instrument) {
+                out.event(dz_adapter_core::Event::Intent(&intent));
+            }
+            return Ok(());
+        }
 
         // A two-sided quote. 999.95 / 1000.05 at the price exponent, 125.00 /
         // 72.50 at the quantity exponent - the same values the cross-language

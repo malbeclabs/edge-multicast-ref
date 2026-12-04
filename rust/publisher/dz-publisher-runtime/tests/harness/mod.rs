@@ -19,7 +19,10 @@
 #![allow(dead_code)]
 
 /// The order-intent feed's canonical intents, shared with the loopback
-/// example rather than copied.
+/// example rather than copied. A test that includes the example's document
+/// as well loads the file twice, as two modules of the same values, which is
+/// harmless.
+#[allow(clippy::duplicate_mod)]
 #[path = "../../examples/loopback/intents.rs"]
 pub mod canonical;
 
