@@ -15,10 +15,10 @@ use dz_adapter_core::{
 };
 use dz_publisher_lowering::SourceId;
 use dz_publisher_refdata::{
-    encode_line, seed, symbol_field, CycleSchedule, Entry, IdAllocation, ManualClock, MemoryStore,
-    PublishedDefinition, RecordError, RecordSourceIds, RefdataError, Refusal, Registry,
-    RegistryConfig, Seed, SeedError, SelectionPolicy, ShardConfig, StateRecord, VenueKeys,
-    COMPACTION_FLOOR,
+    encode_line, seed, seed_engines, symbol_field, CycleSchedule, Entry, IdAllocation, ManualClock,
+    MemoryStore, PublishedDefinition, RecordError, RecordSourceIds, RefdataError, Refusal,
+    Registry, RegistryConfig, Seed, SeedError, SelectionPolicy, ShardConfig, StateRecord,
+    VenueKeys, COMPACTION_FLOOR,
 };
 
 const ALPHA: &str = "alpha";
@@ -553,4 +553,139 @@ fn a_shard_dropped_and_restored_recalls_its_ids() {
     .expect("the record is this configuration's");
     registry.seeding_complete();
     assert_eq!(admit(&mut registry, BETA, held), held_id);
+}
+
+/// A registry over `two_engines(32_769)` that recalls by venue key.
+fn by_key(store: &MemoryStore, venue_keys: VenueKeys) -> TestRegistry {
+    let config = RegistryConfig {
+        identity: dz_publisher_refdata::Identity::VenueKey,
+        venue_keys,
+        ..config(two_engines(32_769))
+    };
+    let mut registry =
+        Registry::open(config, store.clone(), ManualClock::new()).expect("the record opens");
+    registry.seeding_complete();
+    registry
+}
+
+/// The ID `shard` recalls for `symbol` stated under `venue_key`.
+fn admit_keyed(registry: &mut TestRegistry, shard: &str, symbol: &str, venue_key: &str) -> u32 {
+    let spec = InstrumentSpec {
+        venue_key: Some(venue_key),
+        ..spec(symbol)
+    };
+    let handle = registry
+        .offer(shard, &spec)
+        .unwrap_or_else(|refusal| panic!("{venue_key} on {shard} was refused: {refusal:?}"));
+    id_of(registry, handle)
+}
+
+fn stated(source_id: u16, next_id: u32, entries: &[(&str, u32)], retire: bool) -> Seed {
+    Seed {
+        source_id,
+        next_id,
+        entries: entries
+            .iter()
+            .map(|(key, id)| ((*key).to_string(), *id))
+            .collect(),
+        retire_unmapped: retire,
+        venue_keys: VenueKeys::Stated,
+    }
+}
+
+#[test]
+fn an_unkeyed_two_engine_record_moves_to_stated_keys_in_one_call() {
+    // Written under `identity = "symbol"`, so no entry has a known key under
+    // stated keys, and each engine's entries can be resolved only by a seed
+    // under its own `Source ID`.
+    let store = MemoryStore::new();
+    let mut registry = opened(&store, two_engines(32_769));
+    let on_alpha = admit(&mut registry, ALPHA, "AAA");
+    let on_beta = admit(&mut registry, BETA, "BBB");
+    drop(registry);
+    let before = store.record();
+    let next_id = record_of(&store).next_id;
+
+    // One engine alone is refused, naming the other engine's entry. Retiring
+    // does not reach it: a seed retires only its own engine's entries.
+    for retire in [false, true] {
+        let refused = seed(
+            store.clone(),
+            &stated(32_768, next_id, &[("alpha:AAA", on_alpha)], retire),
+        );
+        assert!(
+            matches!(
+                &refused,
+                Err(SeedError::Unresolved { entries })
+                    if entries.iter().map(|(id, _)| *id).eq([on_beta])
+            ),
+            "retire_unmapped = {retire}: {refused:?}"
+        );
+        assert_eq!(store.record(), before, "a refused seed writes nothing");
+    }
+
+    seed_engines(
+        store.clone(),
+        &[
+            stated(32_768, next_id, &[("alpha:AAA", on_alpha)], false),
+            stated(32_769, next_id, &[("beta:BBB", on_beta)], false),
+        ],
+    )
+    .expect("every engine's entries are resolved");
+    let record = record_of(&store);
+    assert_eq!(record.keyed, Some(VenueKeys::Stated));
+    assert_eq!(record.entries.len(), 2);
+
+    let mut registry = by_key(&store, VenueKeys::Stated);
+    assert_eq!(
+        admit_keyed(&mut registry, ALPHA, "AAA", "alpha:AAA"),
+        on_alpha
+    );
+    assert_eq!(admit_keyed(&mut registry, BETA, "BBB", "beta:BBB"), on_beta);
+}
+
+#[test]
+fn one_call_seeds_each_engine_once_under_one_declaration() {
+    let store = MemoryStore::new();
+    let mut registry = opened(&store, two_engines(32_769));
+    admit(&mut registry, ALPHA, "AAA");
+    drop(registry);
+    let before = store.record();
+
+    let twice = seed_engines(
+        store.clone(),
+        &[
+            stated(32_768, 5, &[("a", 3)], false),
+            stated(32_768, 5, &[("b", 4)], false),
+        ],
+    );
+    assert!(
+        matches!(
+            twice,
+            Err(SeedError::SourceIdSeededTwice { source_id: 32_768 })
+        ),
+        "{twice:?}"
+    );
+    let differ = seed_engines(
+        store.clone(),
+        &[
+            stated(32_768, 5, &[("a", 3)], false),
+            Seed {
+                venue_keys: VenueKeys::Symbol,
+                ..stated(32_769, 5, &[("b", 4)], false)
+            },
+        ],
+    );
+    assert!(
+        matches!(
+            differ,
+            Err(SeedError::VenueKeysDiffer {
+                first: VenueKeys::Stated,
+                other: VenueKeys::Symbol,
+            })
+        ),
+        "{differ:?}"
+    );
+    seed_engines(store.clone(), &[]).expect("no seed writes nothing");
+    assert_eq!(store.record(), before);
 }
