@@ -1,6 +1,6 @@
 //! Top-of-book: a normalized quote or trade, lowered onto `0x03` and `0x04`.
 
-use dz_adapter_core::{Aggressor, InstrumentRef, Scalar, SideUpdate, TradeFlags};
+use dz_adapter_core::{Aggressor, InstrumentRef, Liquidation, Scalar, SideUpdate, TradeFlags};
 use dz_edge_tob::{
     Quote, Trade, QUOTE_ASK_GONE, QUOTE_ASK_UPDATED, QUOTE_BID_GONE, QUOTE_BID_UPDATED,
 };
@@ -136,6 +136,29 @@ impl Lowering {
             cumulative_volume,
             flags,
         )
+    }
+
+    /// `Event::Trade`'s `liquidation` to `0x08 Liquidation`, for the `trade`
+    /// this lowering just produced from the same event.
+    ///
+    /// Lowered from the lowered trade, so `Trade ID`, `Instrument ID` and
+    /// `Source ID` equal the trade's by construction. One implementation, which
+    /// [`DepthLowering::lower_liquidation`](crate::DepthLowering::lower_liquidation)
+    /// calls too: `0x08` is byte-identical across the family. See
+    /// [`crate::liquidation`].
+    ///
+    /// # Errors
+    ///
+    /// [`LoweringError::UnknownInstrument`], and a mark price the instrument's
+    /// exponent cannot state, named `mark_price`.
+    pub fn lower_liquidation(
+        &self,
+        instruments: &InstrumentTable,
+        instrument: InstrumentRef,
+        trade: &Trade,
+        liquidation: &Liquidation<'_>,
+    ) -> Result<dz_edge_tob::Liquidation, LoweringError> {
+        crate::liquidation::lower(instruments, instrument, trade, liquidation)
     }
 }
 
