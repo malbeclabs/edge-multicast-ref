@@ -159,6 +159,7 @@ pub mod error;
 pub mod guard;
 pub mod inline;
 pub mod observer;
+pub mod pacing;
 pub mod pipeline;
 pub mod publisher;
 pub mod registry;
@@ -216,6 +217,7 @@ pub use depth::DepthPipeline;
 pub use error::{AdapterInitError, StartupError};
 pub use guard::{ConsistencyGuard, Exit, IdleGuard, Inconsistency, Upstream};
 pub use observer::MetricsObserver;
+pub use pacing::{SnapshotPacer, DEFAULT_SNAPSHOT_RATE};
 pub use pipeline::{DroppedSink, FeedPipeline, Port, Ports, RouteSink};
 pub use publisher::{
     Captured, Feeds, Publisher, Refusals, ShardFeeds, SnapshotError, SnapshotRefusals, Teardown,
