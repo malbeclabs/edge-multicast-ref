@@ -316,6 +316,47 @@ fn a_moved_id_on_a_published_instrument_stands_and_is_counted() {
     );
 }
 
+#[test]
+fn one_key_moved_on_two_engines_is_named_for_each() {
+    // A venue key is scoped to its `Source ID`, so two engines hold one key
+    // under two IDs, and a move on each is two refusals to name.
+    let shard = |name: &str, source_id: u16| ShardConfig {
+        name: name.to_owned(),
+        channel_id: 0,
+        source_id: SourceId::new(source_id).expect("in the private range"),
+    };
+    let clock = ManualClock::new();
+    let mut registry = opened(
+        &MemoryStore::new(),
+        RegistryConfig {
+            shards: vec![shard("engine-a", 32_768), shard("engine-b", 32_769)],
+            ..stated()
+        },
+        &clock,
+    );
+    registry
+        .offer_stated("engine-a", &spec("a"), 5)
+        .expect("engine-a's a, as 5");
+    registry
+        .offer_stated("engine-b", &spec("a"), 6)
+        .expect("engine-b's a, as 6");
+    registry
+        .offer_stated("engine-a", &spec("a"), 15)
+        .expect("the published definition stands");
+    registry
+        .offer_stated("engine-b", &spec("a"), 16)
+        .expect("the published definition stands");
+    assert_eq!(registry.counts().declined_id_moved, 2);
+    let moved = |recorded, stated| MovedId {
+        venue_key: b"a".to_vec().into_boxed_slice(),
+        symbol: symbol_field("a").0,
+        recorded,
+        stated,
+        published: true,
+    };
+    assert_eq!(registry.take_moved_ids(), vec![moved(5, 15), moved(6, 16)]);
+}
+
 // ---------------------------------------------------------------------------
 // The declaration
 // ---------------------------------------------------------------------------
