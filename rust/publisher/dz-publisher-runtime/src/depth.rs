@@ -25,6 +25,7 @@
 
 use std::time::Duration;
 
+use dz_edge_core::BatchBoundary;
 use dz_edge_mbo::MarketByOrder;
 use dz_edge_mbp::{InstrumentReset, MarketByPrice};
 use dz_edge_refdata::ManifestSummary;
@@ -143,6 +144,26 @@ impl DepthPipeline {
         send_ts_ns: u64,
     ) -> Result<(), EgressError> {
         dispatch!(self, pipeline => pipeline.send_trade(trade, liquidation, now_mono_ns, send_ts_ns))
+    }
+
+    /// See [`FeedPipeline::send_batch_boundary`]. Both depth feeds carry
+    /// `0x13`.
+    ///
+    /// # Errors
+    ///
+    /// As [`FeedPipeline::send_batch_boundary`].
+    pub fn send_batch_boundary(
+        &mut self,
+        boundary: &BatchBoundary,
+        now_mono_ns: u64,
+        send_ts_ns: u64,
+    ) -> Result<(), EgressError> {
+        dispatch!(self, pipeline => pipeline.send_batch_boundary(boundary, now_mono_ns, send_ts_ns))
+    }
+
+    /// See [`FeedPipeline::next_batch_id`].
+    pub fn next_batch_id(&mut self) -> u32 {
+        dispatch!(self, pipeline => pipeline.next_batch_id())
     }
 
     /// See [`FeedPipeline::send_instrument_reset`].
