@@ -126,6 +126,7 @@ pub mod depth;
 pub mod error;
 pub mod event;
 pub mod instrument;
+pub mod intent;
 pub mod payload;
 pub mod scalar;
 pub mod sink;
@@ -143,6 +144,10 @@ pub use event::{
 };
 pub use instrument::{
     AssetClass, InstrumentRef, InstrumentSpec, MarketModel, PriceBound, SettleType,
+};
+pub use intent::{
+    ActionEntry, ActionTag, CancelSchedule, Grouping, Intent, IntentKind, ModifyTarget, OrderTerms,
+    OrderType, Signer, TimeInForce, TriggerRole,
 };
 pub use payload::{ConnectionId, DisconnectReason, Payload};
 pub use scalar::Scalar;

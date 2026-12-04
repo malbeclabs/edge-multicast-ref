@@ -148,7 +148,9 @@ pub trait EventSink {
     /// instrument and every shard**. The wire's boundary names no instrument
     /// and applies to the whole channel, so it goes on every shard's depth
     /// feed. Which is also why it is a method here and not an [`Event`]: every
-    /// event names an instrument, and the runtime routes it by that.
+    /// event but an account-wide intent names an instrument, and the runtime
+    /// routes it by that. An account-wide intent is still an event, because it
+    /// has a venue timestamp, a dedupe identity and one message of its own.
     ///
     /// State it after the batch's last event. A batch may span several
     /// payloads; the boundary closes what was emitted since the one before.

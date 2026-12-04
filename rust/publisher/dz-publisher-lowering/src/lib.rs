@@ -35,7 +35,15 @@
 //!   and its three-case enum, so a bit nobody defined has no way to be set.
 //! - **The `Source ID`**, the instrument's shard's, checked once against the
 //!   registry's reserved ranges and set at admission rather than passed as a
-//!   `u16` per message. See [`SourceId`] and [`Instrument::source_id`].
+//!   `u16` per message. See [`SourceId`] and [`Instrument::source_id`]. An
+//!   account-wide intent names no instrument, so it takes the `Source ID` of
+//!   the shard it is sent on, which the runtime passes.
+//! - **Order-intent's `Event Flags`**, every bit derived from the field it
+//!   describes: a signer, a vault, a client order ID or a target present, a
+//!   fallback action tag, reduce-only and a trigger's role. And **the
+//!   unused-field rule**: every field whose condition is not met is written
+//!   as zero here, and never by an adapter. The codec refuses, at the push,
+//!   a message where this got it wrong. See [`lower_intent`].
 //!
 //! # Why this is not part of the runtime
 //!
@@ -52,7 +60,9 @@
 //! Top-of-book (`0x03`, `0x04`, `0x08`), market by price (`0x40`, `0x41`, and
 //! the three snapshot messages) and market by order (`0x10`, `0x11`, `0x12`,
 //! and its own three snapshot messages) are here, with `0x13 BatchBoundary`
-//! for both depth feeds.
+//! for both depth feeds. So is order-intent (`0x30` to `0x34`), whose
+//! messages carry no sequence and need no state, so its lowering is one free
+//! function that returns its refusal for the caller to count.
 
 #![forbid(unsafe_code)]
 
@@ -62,6 +72,7 @@ pub mod depth;
 pub mod error;
 mod flags;
 pub mod instrument;
+pub mod intent;
 pub mod liquidation;
 pub mod order;
 pub mod order_snapshot;
@@ -78,6 +89,7 @@ pub use contract::ContractSize;
 pub use depth::DepthLowering;
 pub use error::{LoweringError, OrderLoweringError};
 pub use instrument::{Instrument, InstrumentTable};
+pub use intent::{lower_intent, IntentMessage};
 pub use order::OrderLowering;
 pub use order_snapshot::{OrderSnapshot, OrderSnapshotFramer};
 pub use scale::{price_at, price_for, qty_at, qty_for};

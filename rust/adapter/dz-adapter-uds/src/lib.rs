@@ -43,8 +43,8 @@ pub use record::{
 use std::collections::HashMap;
 
 use dz_adapter_core::{
-    Adapter, ConnectionId, DisconnectReason, EventSink, InstrumentRef, InstrumentSpec, ListingSink,
-    ParseError, Payload,
+    Adapter, ConnectionId, DisconnectReason, Event, EventSink, InstrumentRef, InstrumentSpec,
+    ListingSink, ParseError, Payload,
 };
 
 /// The upstream message type this adapter counts.
@@ -219,6 +219,10 @@ impl Adapter for UdsAdapter {
             out.upstream_message("record");
             match decode(record, |symbol| self.admitted.get(symbol).copied()) {
                 Ok(Some(Record::Event(event))) => out.event(event),
+                // Lent to the event, as an adapter lends the one it built on
+                // its stack. An account-wide one names no instrument and is
+                // never a record this runtime did not admit.
+                Ok(Some(Record::Intent(intent))) => out.event(Event::Intent(&intent)),
                 // Channel-wide: it names no instrument, so it is never a
                 // record this runtime did not admit.
                 Ok(Some(Record::BatchBoundary {

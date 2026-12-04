@@ -899,6 +899,10 @@ impl EventSink for Fold {
             // executed to zero counts in its level is the venue's call, which
             // this derivation cannot make for it.
             //
+            // An order intent is counted and not folded either. It is a
+            // submission the venue observed before accepting it, not book
+            // state, and an account-wide one names no instrument to resolve.
+            //
             // `Event` is `#[non_exhaustive]`: a variant added to the boundary
             // later is one this derivation has not been taught, and counting it
             // as an event it could not place is the honest answer. Writing a

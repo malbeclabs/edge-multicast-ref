@@ -9,10 +9,16 @@
 //! `CancelReason`, `ExecFlags`, `Aggressor`) for two kinds of type: the
 //! boundary's are Rust enums and booleans, the codec's are newtypes over the
 //! wire byte. The codec's are named through `wire::` here so the two cannot be
-//! read as one.
+//! read as one. Order-intent's (`Side`, `OrderType`, `TimeInForce`,
+//! `Grouping`, `EventFlags`) are named through `intent_wire::`, because its
+//! `Side` is not market-by-order's: it has an unknown, 2.
 
-use dz_adapter_core::{Aggressor, CancelReason, ExecFlags, OrderFlags, Side};
+use dz_adapter_core::{
+    ActionTag, Aggressor, CancelReason, ExecFlags, Grouping, Intent, IntentKind, ModifyTarget,
+    OrderFlags, OrderTerms, OrderType, Side, TimeInForce, TriggerRole,
+};
 use dz_edge_mbo as wire;
+use dz_edge_order_intent as intent_wire;
 use dz_edge_tob::{AGGRESSOR_BUY, AGGRESSOR_SELL, AGGRESSOR_UNKNOWN};
 
 /// The aggressor byte. Exhaustive, so a fourth case fails to compile here.
@@ -110,4 +116,122 @@ pub(crate) const fn exec_flags(flags: ExecFlags) -> wire::ExecFlags {
         byte = byte.union(wire::ExecFlags::SELF_MATCH);
     }
     byte
+}
+
+/// Order-intent's `Side`. An unstated side is the wire's unknown, 2, never 0,
+/// which is a real side on this wire.
+pub(crate) const fn intent_side(side: Option<Side>) -> intent_wire::Side {
+    match side {
+        Some(Side::Bid) => intent_wire::Side::BID,
+        Some(Side::Ask) => intent_wire::Side::ASK,
+        None => intent_wire::Side::UNKNOWN,
+    }
+}
+
+/// Order-intent's `Order Type`, one case per row of the wire's table.
+pub(crate) const fn intent_order_type(order_type: &OrderType<'_>) -> intent_wire::OrderType {
+    match order_type {
+        OrderType::Unknown { .. } => intent_wire::OrderType::UNKNOWN,
+        OrderType::Limit { .. } => intent_wire::OrderType::LIMIT,
+        OrderType::TriggerMarket { .. } => intent_wire::OrderType::TRIGGER_MARKET,
+        OrderType::TriggerLimit { .. } => intent_wire::OrderType::TRIGGER_LIMIT,
+    }
+}
+
+/// Order-intent's `TIF`.
+pub(crate) const fn intent_tif(tif: TimeInForce) -> intent_wire::TimeInForce {
+    match tif {
+        TimeInForce::Unknown => intent_wire::TimeInForce::UNKNOWN,
+        TimeInForce::Gtc => intent_wire::TimeInForce::GTC,
+        TimeInForce::Ioc => intent_wire::TimeInForce::IOC,
+        TimeInForce::Alo => intent_wire::TimeInForce::ALO,
+    }
+}
+
+/// Order-intent's `Grouping`.
+pub(crate) const fn intent_grouping(grouping: Grouping) -> intent_wire::Grouping {
+    match grouping {
+        Grouping::NotApplicable => intent_wire::Grouping::NA,
+        Grouping::NormalTpsl => intent_wire::Grouping::NORMAL_TPSL,
+        Grouping::PositionTpsl => intent_wire::Grouping::POSITION_TPSL,
+    }
+}
+
+/// `Event Flags`, every bit derived from the field it describes, in one
+/// place.
+///
+/// | Bit | Set when |
+/// | --- | --- |
+/// | 0 reduce-only | the terms say `reduce_only` |
+/// | 1 trigger-is-tp | a trigger order type with [`TriggerRole::TakeProfit`] |
+/// | 2 trigger-is-sl | a trigger order type with [`TriggerRole::StopLoss`] |
+/// | 3 signer unverified | `signer` is `None` |
+/// | 4 vault present | `vault` is `Some` |
+/// | 5 fallback action tag | [`ActionTag::Fallback`] |
+/// | 6 target-by-client-id | [`ModifyTarget::ClientOrderId`] |
+/// | 7 client order id present | `client_order_id` or `new_client_order_id` is `Some` |
+///
+/// A bit that does not apply to a kind has no field on that kind to set it:
+/// a cancel has no terms, and only a modify has a target. So the unused-field
+/// rule for flags holds by construction, and the codec's `defect` checks it a
+/// second time at the push.
+pub(crate) const fn intent_event_flags(intent: &Intent<'_>) -> intent_wire::EventFlags {
+    let mut flags = intent_wire::EventFlags::NONE;
+    if intent.signer.is_none() {
+        flags = flags.union(intent_wire::EventFlags::SIGNER_UNVERIFIED);
+    }
+    if intent.vault.is_some() {
+        flags = flags.union(intent_wire::EventFlags::VAULT_PRESENT);
+    }
+    if let ActionTag::Fallback(_) = intent.action_tag {
+        flags = flags.union(intent_wire::EventFlags::FALLBACK_ACTION_TAG);
+    }
+    match &intent.kind {
+        IntentKind::New {
+            terms,
+            client_order_id,
+            ..
+        } => {
+            flags = flags.union(terms_flags(terms));
+            if client_order_id.is_some() {
+                flags = flags.union(intent_wire::EventFlags::CLIENT_ORDER_ID_PRESENT);
+            }
+        }
+        IntentKind::Modify {
+            target,
+            terms,
+            new_client_order_id,
+            ..
+        } => {
+            flags = flags.union(terms_flags(terms));
+            if let ModifyTarget::ClientOrderId(_) = target {
+                flags = flags.union(intent_wire::EventFlags::TARGET_BY_CLIENT_ID);
+            }
+            if new_client_order_id.is_some() {
+                flags = flags.union(intent_wire::EventFlags::CLIENT_ORDER_ID_PRESENT);
+            }
+        }
+        IntentKind::Cancel { .. }
+        | IntentKind::CancelByClientId { .. }
+        | IntentKind::ScheduleCancel { .. } => {}
+    }
+    flags
+}
+
+/// Bits 0 to 2, from an order's terms. A role exists only on a trigger order
+/// type, so bits 1 and 2 cannot be set on any other, nor both at once.
+const fn terms_flags(terms: &OrderTerms<'_>) -> intent_wire::EventFlags {
+    let mut flags = intent_wire::EventFlags::NONE;
+    if terms.reduce_only {
+        flags = flags.union(intent_wire::EventFlags::REDUCE_ONLY);
+    }
+    let role = match terms.order_type {
+        OrderType::Unknown { .. } | OrderType::Limit { .. } => TriggerRole::Unspecified,
+        OrderType::TriggerMarket { role, .. } | OrderType::TriggerLimit { role, .. } => role,
+    };
+    match role {
+        TriggerRole::Unspecified => flags,
+        TriggerRole::TakeProfit => flags.union(intent_wire::EventFlags::TRIGGER_IS_TP),
+        TriggerRole::StopLoss => flags.union(intent_wire::EventFlags::TRIGGER_IS_SL),
+    }
 }
