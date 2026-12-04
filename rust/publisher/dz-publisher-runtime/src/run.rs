@@ -629,6 +629,13 @@ fn compose_and_run(
         ),
         None => {}
     }
+    // What each channel's snapshot rate can carry in its cycle. The rate
+    // cannot be checked against the cycle at load, because the divisor is the
+    // books' sizes; this states the ceiling so an operator can compare it with
+    // the books, and a lap the rate cannot carry is counted at run time.
+    for line in config.feeds.iter().filter_map(crate::pacing::capacity_line) {
+        eprintln!("dz-publisher-runtime: {line}");
+    }
 
     // The same argument one section over. A `reconnect_backoff_max` equal to
     // `reconnect_backoff_initial` is a fixed reconnect delay: the jitter's
@@ -1472,6 +1479,9 @@ fn report<S: StateStore, K: Clock + Clone>(
             publisher.snapshot_schedule_overruns()
         );
     }
+    if publisher.snapshot_laps_late() > 0 {
+        eprintln!("{}", laps_late_line(publisher.snapshot_laps_late()));
+    }
     let counts = publisher.refdata().counts();
     if counts.declined_unknown_shard > 0 {
         eprintln!(
@@ -1556,6 +1566,16 @@ const fn worth_a_line(count: u64) -> bool {
 /// being 10 when it is read.
 const fn reached_a_new_decade(before: u64, now: u64) -> bool {
     now > before && (before == 0 || now.ilog10() > before.ilog10())
+}
+
+/// The line for snapshot laps longer than their schedule allowed.
+fn laps_late_line(late: u64) -> String {
+    format!(
+        "dz-publisher-runtime: {late} snapshot laps so far took longer than their \
+         `[[feed]] snapshot_cycle`, because a snapshot was still being sent when the next \
+         instrument fell due; `[[feed]] snapshot_rate` cannot carry those books in the cycle, \
+         so raise the rate or lengthen the cycle"
+    )
 }
 
 /// The line for offers declined as stating a venue key the configuration did
@@ -1669,6 +1689,11 @@ pub struct Ticker {
     /// adapter keeps until the clock passed its deadline a second time, and an
     /// adapter comparing two readings would see time run backwards.
     last_tick_ns: u64,
+    /// [`Publisher::snapshot_laps_late`] as of the last tick. A line is
+    /// printed when it moves to a count [`worth_a_line`] prints for: a lap
+    /// ends a few times a cycle, so a line per tick while the count holds
+    /// would repeat one line a hundred times a second.
+    laps_late: u64,
 }
 
 impl Ticker {
@@ -1680,6 +1705,7 @@ impl Ticker {
             routes: HashMap::new(),
             undeclared_venue_keys: 0,
             last_tick_ns: 0,
+            laps_late: 0,
         }
     }
 
@@ -1701,6 +1727,7 @@ impl Ticker {
             routes,
             undeclared_venue_keys,
             last_tick_ns,
+            laps_late,
         } = self;
         // One synchronous critical section, and nothing awaited inside it. See
         // the module note: a borrow held across an await here is a panic rather
@@ -1872,6 +1899,13 @@ impl Ticker {
                     publisher.snapshot_schedule_overruns()
                 );
             }
+            // A lap the snapshot rate could not carry. Counted when the lap
+            // ends, so printed when the count moves, on the decade schedule.
+            let late = publisher.snapshot_laps_late();
+            if late != *laps_late && worth_a_line(late) {
+                eprintln!("{}", laps_late_line(late));
+            }
+            *laps_late = late;
             exit
         }
     }

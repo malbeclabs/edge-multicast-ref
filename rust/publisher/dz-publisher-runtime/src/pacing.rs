@@ -36,6 +36,9 @@
 
 use std::num::NonZeroU32;
 
+use dz_edge_core::{AppMessage, DATAGRAM_HEADER_SIZE, MAX_DATAGRAM_SIZE};
+
+use crate::config::{Feed, FeedSpec};
 use crate::run::TICK;
 
 /// `[[feed]] snapshot_rate` when the key is absent: snapshot datagrams per
@@ -147,6 +150,35 @@ impl SnapshotPacer {
     }
 }
 
+/// The startup line stating what a depth feed's rate carries in its cycle,
+/// or `None` for a feed with no cycle.
+///
+/// The rate cannot be checked against the cycle at load: the divisor is the
+/// books' sizes and the published count, neither known until the venue
+/// lists. So the ceiling is stated, in datagrams and in the orders or levels
+/// they hold, for an operator to compare with the books, and a lap the rate
+/// cannot carry is counted at run time
+/// ([`Publisher::snapshot_laps_late`](crate::Publisher::snapshot_laps_late)).
+#[must_use]
+pub fn capacity_line(feed: &Feed) -> Option<String> {
+    let cycle = feed.snapshot_cycle?;
+    let (unit, size) = match feed.spec {
+        FeedSpec::MarketByOrder => ("orders", dz_edge_mbo::SnapshotOrder::SIZE),
+        FeedSpec::MarketByPrice => ("levels", dz_edge_mbp::SnapshotLevel::SIZE),
+        FeedSpec::TopOfBook => return None,
+    };
+    let rate = feed.snapshot_rate.unwrap_or(DEFAULT_SNAPSHOT_RATE).get();
+    let datagrams = u128::from(rate) * cycle.as_nanos() / u128::from(NANOS_PER_SECOND);
+    let per_datagram = (MAX_DATAGRAM_SIZE - DATAGRAM_HEADER_SIZE) / size;
+    let held = datagrams * per_datagram as u128;
+    Some(format!(
+        "`{}` on shard `{}`: `snapshot_rate` {rate} carries at most {datagrams} snapshot \
+         datagrams per `snapshot_cycle` of {cycle:?}, about {held} {unit}",
+        feed.spec.as_str(),
+        feed.shard
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,6 +243,57 @@ mod tests {
                 "a window ending at {t} ns sent more than 8 + 800 x W"
             );
         }
+    }
+
+    fn feed(spec: FeedSpec, cycle: Option<std::time::Duration>, rate: Option<u32>) -> Feed {
+        Feed {
+            spec,
+            shard: crate::config::ShardName::default_shard(),
+            channel_id: 4,
+            source_id: dz_publisher_lowering::SourceId::new(41).expect("assigned"),
+            group: std::net::Ipv4Addr::new(233, 252, 0, 4),
+            mktdata_port: 30011,
+            refdata_port: 30012,
+            snapshot_port: Some(30013),
+            snapshot_cycle: cycle,
+            snapshot_rate: rate.and_then(NonZeroU32::new),
+            heartbeat_interval: std::time::Duration::from_secs(1),
+            definition_cycle: std::time::Duration::from_secs(30),
+            manifest_cadence: std::time::Duration::from_secs(1),
+            idle_guard: std::time::Duration::from_secs(60),
+        }
+    }
+
+    /// At 800 a second a 15 s cycle carries 12,000 datagrams: 27 orders
+    /// each on market-by-order, 37 levels on market-by-price. A feed with no
+    /// cycle has no capacity to state.
+    ///
+    /// **The revert:** state every feed's capacity in levels. The order
+    /// feed's line reads 444,000.
+    #[test]
+    fn the_startup_line_states_what_the_rate_carries_in_the_cycle() {
+        let cycle = Some(std::time::Duration::from_secs(15));
+        let orders = capacity_line(&feed(FeedSpec::MarketByOrder, cycle, None)).expect("a cycle");
+        assert!(orders.contains("`market-by-order`"), "{orders}");
+        assert!(orders.contains("`snapshot_rate` 800"), "{orders}");
+        assert!(
+            orders.contains("at most 12000 snapshot datagrams"),
+            "{orders}"
+        );
+        assert!(orders.contains("about 324000 orders"), "{orders}");
+
+        let levels =
+            capacity_line(&feed(FeedSpec::MarketByPrice, cycle, Some(400))).expect("a cycle");
+        assert!(
+            levels.contains("at most 6000 snapshot datagrams"),
+            "{levels}"
+        );
+        assert!(levels.contains("about 222000 levels"), "{levels}");
+
+        assert_eq!(
+            capacity_line(&feed(FeedSpec::MarketByOrder, None, None)),
+            None
+        );
     }
 
     /// At 10 a second a tick's share is a tenth of a datagram. The pacer

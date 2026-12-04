@@ -459,3 +459,50 @@ fn a_paced_snapshot_keeps_its_anchor_while_deltas_interleave() {
     }
     assert_eq!(book, expected);
 }
+
+/// Runs the real tick body on a rotation over two deep books for `ticks`
+/// ticks, and returns the late laps it counted and the most snapshot
+/// datagrams any one tick sent.
+fn laps_over_two_deep_books(cycle: Duration, ticks: u64) -> (u64, usize) {
+    let h = harness(order_feed_with_rotation(cycle));
+    let clock = h.clock.clone();
+    let snapshot = h.snapshot().clone();
+    let publisher = RefCell::new(h.publisher);
+    let adapter: Arc<Mutex<Box<dyn Adapter>>> =
+        Arc::new(Mutex::new(Box::new(book_of(&["A-B", "C-D"], DEEP))));
+    let mut ticker = Ticker::new();
+    let mut most = 0;
+    for _ in 0..ticks {
+        clock.advance(TICK);
+        let before = snapshot.len();
+        let tick = Tick {
+            now_ns: Some(publisher.borrow().unix_ns()),
+            late: Duration::ZERO,
+            listings: Listings::Gate,
+            snapshots: Snapshots::Clock,
+        };
+        assert!(ticker.tick(&publisher, &adapter, tick).is_none());
+        most = most.max(snapshot.len() - before);
+    }
+    let late = publisher.borrow().snapshot_laps_late();
+    (late, most)
+}
+
+/// Two books of 10,000 orders are 742 datagrams a lap, about 940 ms at 800
+/// a second. On a 500 ms cycle every lap is late and counted; on a 2 s cycle
+/// none is. The rate holds either way.
+///
+/// **The revert:** compare the lap with the per-instrument tick instead of
+/// the cycle. The 2 s cycle's 1 s tick counts every lap late.
+#[test]
+fn a_lap_the_rate_cannot_carry_is_counted_late() {
+    // Laps begin at 260 ms, 1,200 ms and 2,140 ms: two have ended by 2.5 s.
+    let (late, most) = laps_over_two_deep_books(Duration::from_millis(500), 250);
+    assert_eq!(late, 2);
+    assert!(most <= PER_TICK, "a tick sent {most} snapshot datagrams");
+
+    // Laps begin at 1,010 ms, 3,010 ms and 5,010 ms, each on its schedule.
+    let (late, most) = laps_over_two_deep_books(Duration::from_secs(2), 520);
+    assert_eq!(late, 0);
+    assert!(most <= PER_TICK, "a tick sent {most} snapshot datagrams");
+}
