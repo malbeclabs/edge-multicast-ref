@@ -533,7 +533,26 @@ impl FileTailInput {
                 continue;
             }
             match read_into(&self.clock, &self.stats, &mut graced.file, &mut graced.buf) {
-                Ok(0) => graced.file.at_end = true,
+                // The end, unless the file is now shorter than what was read
+                // from it: checked as the current file is checked, because
+                // what a truncation took is lost here too.
+                Ok(0) => match graced.file.file.metadata() {
+                    Ok(metadata) if metadata.len() < graced.file.read_pos => {
+                        let detail = format!(
+                            "{} was truncated during its grace to {} bytes below the {} already \
+                             read; the next connect resumes at the cursor",
+                            graced.file.path.display(),
+                            metadata.len(),
+                            graced.file.read_pos
+                        );
+                        return Err(self.end(detail));
+                    }
+                    Ok(_) => graced.file.at_end = true,
+                    Err(error) => {
+                        let detail = format!("{}: {error}", graced.file.path.display());
+                        return Err(self.end(detail));
+                    }
+                },
                 Ok(n) => {
                     self.since_yield_bytes += n as u64;
                     graced.deadline_ns = self

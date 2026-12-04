@@ -466,3 +466,38 @@ fn a_current_file_truncated_as_a_newer_one_appears_ends_before_the_newer_one_is_
     connect(&mut harness, &mut input).expect("reconnects");
     assert_eq!(next_line(&mut harness, &mut input), "c");
 }
+
+#[test]
+fn a_file_truncated_during_its_grace_ends_the_connection() {
+    // The current file's truncation ends the connection, and a file in grace
+    // is read the same way: what the truncation took is lost, and a line the
+    // writer adds after it would be read from the old offset, mid-line.
+    let series = Series::new();
+    series.append("20261203/14", b"a\n");
+    let clock = TestClock::new();
+    let mut harness = Harness::new();
+    let mut input = series.input(&clock, "start = \"beginning\"\nrotation_grace = \"30s\"");
+    connect(&mut harness, &mut input).expect("connects");
+    assert_eq!(next_line(&mut harness, &mut input), "a");
+    series.append("20261203/15", b"b\n");
+    assert_eq!(next_line(&mut harness, &mut input), "b");
+
+    common::truncate(&series.file("20261203/14"), 0);
+    match common::past_liveness(&mut harness, &mut input, 5) {
+        Err(IngressError::Ended {
+            reason: DisconnectReason::RemoteClose,
+            detail,
+        }) => {
+            assert!(detail.contains("20261203/14"), "{detail}");
+            assert!(detail.contains("truncated"), "{detail}");
+        }
+        other => panic!("expected the connection to end, got {other:?}"),
+    }
+    shutdown(&mut harness, &mut input);
+
+    // A file in grace is the connection's, not the series' position, so the
+    // next connect resumes at the current file's cursor.
+    series.append("20261203/15", b"c\n");
+    connect(&mut harness, &mut input).expect("reconnects");
+    assert_eq!(next_line(&mut harness, &mut input), "c");
+}
