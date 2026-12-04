@@ -1839,12 +1839,15 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
         // Declined, never moved: see `Refusal::IdUnavailable`. `next_id` is the
         // floor here, and nothing below it is derived into. `u32::MAX` is
         // order-intent's "no instrument", and one published set serves every
-        // feed of a shard, so no feed's instrument may hold it.
-        if derived
-            && (instrument_id == 0
-                || instrument_id == u32::MAX
-                || instrument_id < self.next_id
-                || self.in_use.contains_key(&instrument_id))
+        // feed of a shard, so no feed's instrument may hold it: not one derived
+        // now, and not one recalled from a record written before it was
+        // reserved. A sequential mint never reaches it (see `next_id` below).
+        let reserved = instrument_id == u32::MAX && (derived || recalled.is_some());
+        if reserved
+            || (derived
+                && (instrument_id == 0
+                    || instrument_id < self.next_id
+                    || self.in_use.contains_key(&instrument_id)))
         {
             self.remember_unavailable(key, symbol, instrument_id);
             return Err(Refusal::IdUnavailable);
