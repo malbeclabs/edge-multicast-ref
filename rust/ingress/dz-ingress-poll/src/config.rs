@@ -270,6 +270,23 @@ pub struct PollConfig {
     /// an interval, and why it has no default.
     #[serde(deserialize_with = "de_duration")]
     pub poll_interval: Duration,
+
+    /// Hand every successful body to the adapter, unchanged or not.
+    ///
+    /// `false`, the default, is a catalogue's rule: a body identical to the
+    /// last one, and a `304`, are liveness, so the idle guard still fires on
+    /// a catalogue that has stopped changing. `true` is a state response's
+    /// rule. A feed whose recovery is the next full pass, as perp-stats' is,
+    /// must publish one on every poll: read as liveness, a quiet poll would
+    /// leave a subscriber who joined during it waiting for one that changed.
+    /// With it set, the transport offers no validator, so no `304` comes
+    /// back, and no body is compared with the last one.
+    ///
+    /// The idle guard then counts time since the last successful poll, which
+    /// is what it means for a state response: an endpoint that keeps
+    /// answering is a feed that keeps publishing.
+    #[serde(default)]
+    pub deliver_unchanged: bool,
 }
 
 impl PollConfig {
@@ -365,6 +382,7 @@ impl core::fmt::Debug for PollConfig {
             .field("authority", &authority_of(endpoint))
             .field("query", &endpoint.contains('?'))
             .field("poll_interval", &self.poll_interval)
+            .field("deliver_unchanged", &self.deliver_unchanged)
             .finish()
     }
 }

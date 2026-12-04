@@ -30,6 +30,7 @@ use std::sync::Arc;
 use dz_edge_mbo::MAGIC_MBO;
 use dz_edge_mbp::MAGIC_MBP;
 use dz_edge_order_intent::MAGIC_ORDER_INTENT;
+use dz_edge_perp_stats::MAGIC_PERP_STATS;
 use dz_edge_tob::MAGIC_TOB;
 use std::time::Duration;
 
@@ -110,6 +111,7 @@ impl PortOpener for RecordingPorts {
             FeedSpec::MarketByPrice => MAGIC_MBP,
             FeedSpec::MarketByOrder => MAGIC_MBO,
             FeedSpec::OrderIntent => MAGIC_ORDER_INTENT,
+            FeedSpec::PerpStats => MAGIC_PERP_STATS,
         };
         let metrics = self.metrics.as_ref().expect("metrics");
         // The recorders are dropped: what these tests read is the shape of the
@@ -395,6 +397,7 @@ fn a_send_for_a_shard_with_no_pipeline_is_refused_before_the_lowering() {
                         .expect("a shard came from a feed")
                         .channel_id,
                     source_id: feeds_list[0].source_id,
+                    admits: dz_publisher_refdata::Admits::Any,
                 })
                 .collect(),
             selection: SelectionPolicy::new(8, 16, 8).expect("a coherent policy"),

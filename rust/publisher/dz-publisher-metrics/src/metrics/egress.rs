@@ -6,8 +6,8 @@ use prometheus::{GaugeVec, HistogramVec, IntCounterVec, IntGaugeVec, Registry};
 use crate::buckets::{
     messages_per_datagram_buckets, CANCELS_BY_CLIENT_ID_PER_DATAGRAM, INTENT_CANCELS_PER_DATAGRAM,
     ORDER_CANCELS_PER_DATAGRAM, ORDER_EXECUTES_PER_DATAGRAM, ORDER_MODIFIES_PER_DATAGRAM,
-    ORDER_NEWS_PER_DATAGRAM, QUOTES_PER_DATAGRAM, SNAPSHOT_ORDERS_PER_DATAGRAM,
-    TRADES_PER_DATAGRAM,
+    ORDER_NEWS_PER_DATAGRAM, PERP_STATS_PER_DATAGRAM, QUOTES_PER_DATAGRAM,
+    SNAPSHOT_ORDERS_PER_DATAGRAM, TRADES_PER_DATAGRAM,
 };
 use crate::labels::{channel_id_label, EgressErrorReason, EgressMessageType, SourceIdLabels};
 use crate::opts::{histogram_opts, opts};
@@ -204,8 +204,9 @@ impl EgressMetrics {
                      {ORDER_MODIFIES_PER_DATAGRAM} order modifies, \
                      {CANCELS_BY_CLIENT_ID_PER_DATAGRAM} cancels by client ID, or \
                      {INTENT_CANCELS_PER_DATAGRAM} cancels by order ID or schedule cancels, each \
-                     with a bound of its own and one below it. A proposed addition to the \
-                     normative set, not yet in the governing \
+                     with a bound of its own and one below it. On perp-stats, a full mktdata \
+                     datagram holds {PERP_STATS_PER_DATAGRAM} perp stats, the order news' \
+                     bound. A proposed addition to the normative set, not yet in the governing \
                      playbook: messages over datagrams gives only the mean, and only a \
                      distribution separates a feed that fills its datagrams from one that sends \
                      most of them nearly empty.",

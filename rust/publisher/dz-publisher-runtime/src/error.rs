@@ -126,8 +126,8 @@ pub enum StartupError {
     /// A `[[feed]] spec` this build cannot emit.
     ///
     /// The tokens are the codec crates' own `Feed::NAME` constants, so this is
-    /// a spelling mistake or a feed whose codec crate is not in this workspace
-    /// — `dz-edge-mbo` and `dz-edge-perp-stats` being the ones that are not.
+    /// a spelling mistake or a feed whose codec crate is not in this
+    /// workspace.
     /// The message names what this build can emit, because being told only
     /// that a value was refused leaves an operator guessing.
     #[error(
@@ -505,6 +505,24 @@ pub enum StartupError {
         first: &'static str,
         second: &'static str,
     },
+
+    /// A shard naming perp-stats beside another feed.
+    ///
+    /// Admission is per shard: an instrument admitted to a shard reaches every
+    /// feed of it, and each feed's `Instrument Count` is the shard's. Perp-stats
+    /// carries perpetuals only, so beside top-of-book either top-of-book loses
+    /// every other asset class or perp-stats is handed them. Its cadence is a
+    /// poll, not a matching engine's, which the specifications keep on separate
+    /// feeds (design, Part 3, Decision 10).
+    ///
+    /// `other` is the first other specification the document states on that
+    /// shard.
+    #[error(
+        "shard `{shard}` names `perp-stats` beside `{other}`. A perp-stats shard carries no \
+         other feed, because its admission is perpetuals only: run perp-stats in a process of \
+         its own, or move `{other}` to another shard."
+    )]
+    PerpStatsNotAlone { shard: String, other: &'static str },
 
     /// A shard reached the composition with no send path of either
     /// specification.

@@ -51,14 +51,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dz_adapter_core::{
-    Adapter, AdapterError, ConnectionId, DepthBound, Desync, DisconnectReason, Event, EventSink,
-    InstrumentRef, ListingSink, OrderSnapshotSink, ParseError, Payload, SnapshotSink, UpstreamSink,
-    VenueTimestampKind,
+    Adapter, AdapterError, AssetClass, ConnectionId, DepthBound, Desync, DisconnectReason, Event,
+    EventSink, InstrumentRef, ListingSink, OrderSnapshotSink, ParseError, Payload, SnapshotSink,
+    UpstreamSink, VenueTimestampKind,
 };
 use dz_edge_core::{PortRole, MAX_DATAGRAM_SIZE};
 use dz_edge_mbo::MarketByOrder;
 use dz_edge_mbp::MarketByPrice;
 use dz_edge_order_intent::OrderIntent;
+use dz_edge_perp_stats::PerpStatsFeed;
 use dz_edge_tob::TopOfBook;
 use dz_ingress_core::Input;
 use dz_publisher_egress::{
@@ -66,7 +67,8 @@ use dz_publisher_egress::{
 };
 use dz_publisher_metrics::{PublisherMetrics, PublisherMetricsConfig};
 use dz_publisher_refdata::{
-    CycleSchedule, FileStore, Registry, RegistryConfig, ShardConfig, StateStore, UnavailableId,
+    Admits, CycleSchedule, FileStore, Registry, RegistryConfig, ShardConfig, StateStore,
+    UnavailableId,
 };
 
 use crate::clock::{Clock, SystemClock};
@@ -1052,6 +1054,9 @@ impl PortOpener for KernelPorts<'_> {
 /// is read off the first block. It is what the shard's definitions, strikes and
 /// instruments carry.
 ///
+/// What the shard admits is [`shard_admits`] of its first block. A perp-stats
+/// shard names no other feed, so its first block is its only one.
+///
 /// A function rather than a closure in the composition, so the order and the
 /// IDs are testable without a socket, for the reason [`compose_feeds`] is one.
 #[must_use]
@@ -1065,9 +1070,25 @@ pub fn shard_configs(config: &Config) -> Vec<ShardConfig> {
             name: feed.shard.as_str().to_owned(),
             channel_id: feed.channel_id,
             source_id: feed.source_id,
+            admits: shard_admits(feed.spec),
         });
     }
     shards
+}
+
+/// Which asset classes a shard carrying `spec` admits.
+///
+/// Perpetuals only for perp-stats (`perp-stats/spec.md`, "Instrument scope"),
+/// every class for every other feed. Per shard, because admission is, and
+/// `PerpStatsNotAlone` keeps the two from sharing one.
+const fn shard_admits(spec: FeedSpec) -> Admits {
+    match spec {
+        FeedSpec::PerpStats => Admits::Only(AssetClass::PerpetualFuture),
+        FeedSpec::TopOfBook
+        | FeedSpec::MarketByPrice
+        | FeedSpec::MarketByOrder
+        | FeedSpec::OrderIntent => Admits::Any,
+    }
 }
 
 /// One shard's send paths per shard, in the order the shard list states them.
@@ -1106,6 +1127,7 @@ pub fn compose_feeds(
         let mut top_of_book = None;
         let mut depth: Option<DepthPipeline> = None;
         let mut order_intent = None;
+        let mut perp_stats = None;
         for feed in feeds.iter().filter(|feed| feed.shard == *shard) {
             // A second depth block is refused before its ports open and its era
             // begins, so the refusal leaves nothing half-composed behind. No
@@ -1161,9 +1183,21 @@ pub fn compose_feeds(
                         opened,
                     ));
                 }
+                // Its own slot, alone on its shard, with its own era:
+                // `perp-stats.era`, or one per shard. A restart is a new era
+                // on both ports, and its next poll is a full pass.
+                FeedSpec::PerpStats => {
+                    perp_stats = Some(FeedPipeline::new(
+                        feed,
+                        Arc::clone(metrics),
+                        eras.begin_era::<PerpStatsFeed>(feed.shard.era_shard())?,
+                        opened,
+                    ));
+                }
             }
         }
-        let Some(shard_feeds) = ShardFeeds::new(top_of_book, depth, order_intent) else {
+        let Some(shard_feeds) = ShardFeeds::new(top_of_book, depth, order_intent, perp_stats)
+        else {
             // Refused rather than skipped, because skipping would shift every
             // later shard's index one off the registry's and publish a shard's
             // instruments under another channel instance's sequence series.
@@ -1462,6 +1496,14 @@ fn report<S: StateStore, K: Clock + Clone>(
             "dz-publisher-runtime: {} listings were declined naming a shard this publisher has \
              no channel for; the names are in the lines written when they were first offered",
             counts.declined_unknown_shard
+        );
+    }
+    if counts.declined_asset_class > 0 {
+        eprintln!(
+            "dz-publisher-runtime: {} listings were declined offering an asset class their \
+             shard's feed does not carry; a perp-stats shard admits perpetuals only, and an \
+             adapter that reads which feeds it serves offers nothing else",
+            counts.declined_asset_class
         );
     }
     if counts.declined_venue_key_undeclared > 0 {
@@ -3578,6 +3620,30 @@ mod tests {
                 dz_publisher_lowering::SourceId::new(41).expect("assigned"),
                 other
             ]
+        );
+    }
+
+    /// A perp-stats shard admits perpetuals only, and a shard of any other
+    /// feed admits every class: the document's `spec` decides it, not the
+    /// adapter.
+    ///
+    /// **The revert:** `Admits::Any` for perp-stats. The first assertion
+    /// fails.
+    #[test]
+    fn a_perp_stats_shard_admits_perpetuals_only() {
+        let state_dir = state_dir_that_cannot_be_created("perp-stats-admits");
+        let text = document(&state_dir);
+        let mut config = crate::config::Document::parse(&text)
+            .expect("the document is valid")
+            .resolve()
+            .expect("and it resolves");
+        assert_eq!(config.feeds[0].spec, FeedSpec::TopOfBook);
+        assert_eq!(shard_configs(&config)[0].admits, Admits::Any);
+
+        config.feeds[0].spec = FeedSpec::PerpStats;
+        assert_eq!(
+            shard_configs(&config)[0].admits,
+            Admits::Only(AssetClass::PerpetualFuture)
         );
     }
 

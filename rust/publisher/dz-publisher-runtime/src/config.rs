@@ -43,6 +43,7 @@ use dz_edge_core::{Feed as WireFeed, PortRole};
 use dz_edge_mbo::MarketByOrder;
 use dz_edge_mbp::MarketByPrice;
 use dz_edge_order_intent::OrderIntent;
+use dz_edge_perp_stats::PerpStatsFeed;
 use dz_edge_tob::TopOfBook;
 use dz_ingress_core::{IngressConfig, Kind, Policy, PolicyOverrides};
 use dz_publisher_egress::{EgressPolicy, Ipv4Prefix};
@@ -901,6 +902,10 @@ impl EmittedFeed for MarketByOrder {
 
 impl EmittedFeed for OrderIntent {
     const SPEC: FeedSpec = FeedSpec::OrderIntent;
+}
+
+impl EmittedFeed for PerpStatsFeed {
+    const SPEC: FeedSpec = FeedSpec::PerpStats;
 }
 
 /// Which shard of the instrument set a block carries, as a venue names it.
@@ -1869,6 +1874,16 @@ fn check_shards_carry_the_same_specifications(feeds: &[Feed]) -> Result<(), Star
                 first: first.as_str(),
                 second: second.as_str(),
             });
+        }
+        // Perp-stats alone, since its admission is perpetuals only and a
+        // shard's admission reaches every feed of it.
+        if specs.contains(&FeedSpec::PerpStats) {
+            if let Some(other) = specs.iter().find(|spec| **spec != FeedSpec::PerpStats) {
+                return Err(StartupError::PerpStatsNotAlone {
+                    shard: (*shard).to_owned(),
+                    other: other.as_str(),
+                });
+            }
         }
     }
     // The union, because the question is not what the first shard carries but
