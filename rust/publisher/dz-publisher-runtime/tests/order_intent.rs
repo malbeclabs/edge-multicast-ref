@@ -569,3 +569,54 @@ fn a_restart_begins_a_new_era_on_both_ports_and_each_series_at_zero() {
     assert_eq!(one_run(&eras), [(0, 1), (0, 1)], "the first era");
     assert_eq!(one_run(&eras), [(0, 2), (0, 2)], "the next era");
 }
+
+// ---------------------------------------------------------------------------
+// The vectors on the wire
+// ---------------------------------------------------------------------------
+
+fn golden(name: &str) -> Vec<u8> {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../testdata/golden")
+        .join(name);
+    std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
+/// The canonical intents, emitted by a venue through the composed runtime,
+/// reach the wire as the golden vectors' bytes, each message from its Type ID
+/// through its last byte. The lowering's own test holds the same bytes one
+/// layer down; this holds that nothing between the lowering and the wire,
+/// the routing, the account-wide copy's `Source ID` or the packing, changes
+/// one.
+///
+/// **The revert:** in the publisher's account-wide branch, lower with
+/// `SourceId::new(32768)` instead of the shard's. The `ScheduleCancel`
+/// messages differ at offset 8.
+#[test]
+fn the_canonical_intents_reach_the_wire_as_the_golden_vectors() {
+    let mut h = harness::harness(harness::vector_intent_feed());
+    let mut adapter = harness::IntentAdapter::new(&["INTENT-1"]);
+    h.publisher.poll_listings(&mut adapter);
+    let script: String = (0..8).map(|n| format!("canonical {n}\n")).collect();
+    dz_adapter_core::Adapter::on_payload(
+        &mut adapter,
+        &dz_adapter_core::Payload {
+            bytes: script.as_bytes(),
+            recv_ts_ns: h.clock.unix_ns(),
+            connection: dz_adapter_core::ConnectionId::new("upstream"),
+        },
+        &mut h.publisher,
+    )
+    .expect("the script parses");
+    h.publisher.drained();
+
+    let messages = intent_mktdata(&h).messages();
+    let files = harness::canonical::canonical(adapter.handles()[0]);
+    assert_eq!(messages.len(), files.len());
+    for ((_, bytes), (file, _)) in messages.iter().zip(files.iter()) {
+        assert_eq!(
+            bytes.as_slice(),
+            golden(file).as_slice(),
+            "{file}: the wire is not the vector"
+        );
+    }
+}

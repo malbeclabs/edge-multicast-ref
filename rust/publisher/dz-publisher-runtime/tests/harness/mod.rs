@@ -18,6 +18,11 @@
 
 #![allow(dead_code)]
 
+/// The order-intent feed's canonical intents, shared with the loopback
+/// example rather than copied.
+#[path = "../../examples/loopback/intents.rs"]
+pub mod canonical;
+
 use std::cell::{Cell, RefCell};
 use std::net::Ipv4Addr;
 use std::rc::Rc;
@@ -2297,6 +2302,104 @@ pub fn schedule_cancel(source_ts_ns: u64, fires_at_ms: u64) -> dz_adapter_core::
                 fires_at_ms: std::num::NonZeroU64::new(fires_at_ms).expect("a set switch"),
             },
         },
+    }
+}
+
+/// The order-intent `[[feed]]` alone, under the golden vectors' `Source ID`,
+/// 2, so the canonical intents reach the wire as the vectors' bytes.
+#[must_use]
+pub fn vector_intent_feed() -> Feed {
+    Feed {
+        source_id: SourceId::new(canonical::SOURCE_ID).expect("in the assigned range"),
+        ..order_intent_feed()
+    }
+}
+
+/// A venue that states intents, one per line of each payload, in the order
+/// the lines are written.
+///
+/// - `canonical <n>`: the `n`th canonical intent, on the first instrument.
+/// - `new <i> <tag>`: [`order_new`] on the `i`th instrument, with `tag` as
+///   its `Action Tag`, at the payload's receive stamp.
+/// - `schedule <ms>`: [`schedule_cancel`], set to fire at `ms`.
+///
+/// Its instruments are stated at the vectors' exponents, -2 and -3, which
+/// are [`spec`]'s too. It dedupes nothing: the runtime's tests hold that the
+/// runtime does not either, and a payload stated twice is published twice.
+pub struct IntentAdapter {
+    symbols: Vec<String>,
+    handles: Vec<InstrumentRef>,
+}
+
+impl IntentAdapter {
+    #[must_use]
+    pub fn new(symbols: &[&str]) -> Self {
+        Self {
+            symbols: symbols.iter().map(|s| (*s).to_owned()).collect(),
+            handles: Vec::new(),
+        }
+    }
+
+    /// Every instrument the runtime admitted, in listing order.
+    #[must_use]
+    pub fn handles(&self) -> &[InstrumentRef] {
+        &self.handles
+    }
+}
+
+impl Adapter for IntentAdapter {
+    fn message_types(&self) -> &[&'static str] {
+        &["intent"]
+    }
+
+    fn poll_listings(&mut self, out: &mut dyn ListingSink) {
+        self.handles.clear();
+        for symbol in &self.symbols {
+            if let Some(handle) = out.list(&spec(symbol)) {
+                self.handles.push(handle);
+            }
+        }
+    }
+
+    fn on_payload(
+        &mut self,
+        payload: &Payload<'_>,
+        out: &mut dyn EventSink,
+    ) -> Result<(), ParseError> {
+        let text = std::str::from_utf8(payload.bytes)
+            .map_err(|_| ParseError::malformed("the payload is not text"))?;
+        let number = |word: Option<&str>| -> Result<u64, ParseError> {
+            word.and_then(|word| word.parse().ok())
+                .ok_or_else(|| ParseError::malformed("a statement is missing a number"))
+        };
+        let handle = |index: u64| -> Result<InstrumentRef, ParseError> {
+            usize::try_from(index)
+                .ok()
+                .and_then(|index| self.handles.get(index).copied())
+                .ok_or_else(|| ParseError::malformed("no such instrument"))
+        };
+        for line in text.lines() {
+            let mut words = line.split_whitespace();
+            let intent = match words.next() {
+                Some("canonical") => {
+                    let n = usize::try_from(number(words.next())?)
+                        .map_err(|_| ParseError::malformed("no such intent"))?;
+                    canonical::canonical(handle(0)?)
+                        .get(n)
+                        .map(|(_, intent)| *intent)
+                        .ok_or_else(|| ParseError::malformed("no such intent"))?
+                }
+                Some("new") => {
+                    let on = handle(number(words.next())?)?;
+                    order_new(on, payload.recv_ts_ns, number(words.next())?)
+                }
+                Some("schedule") => schedule_cancel(payload.recv_ts_ns, number(words.next())?),
+                _ => return Err(ParseError::malformed("an unknown statement")),
+            };
+            out.upstream_message("intent");
+            out.event(dz_adapter_core::Event::Intent(&intent));
+        }
+        Ok(())
     }
 }
 
