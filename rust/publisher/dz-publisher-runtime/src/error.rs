@@ -168,6 +168,27 @@ pub enum StartupError {
     )]
     SnapshotCycleWithoutPort { spec: &'static str },
 
+    /// A feed with a `snapshot_rate` and no snapshot port role.
+    ///
+    /// The same rule as [`Self::SnapshotCycleWithoutPort`]: a rate for a port
+    /// role the feed does not carry is a key nobody reads.
+    #[error(
+        "`[[feed]] spec = \"{spec}\"` carries no snapshot port role, so \
+         `snapshot_rate` would pace snapshots nothing sends"
+    )]
+    SnapshotRateWithoutPort { spec: &'static str },
+
+    /// A `snapshot_rate` of zero.
+    ///
+    /// Not a slow snapshot but none at all: a captured snapshot would never
+    /// leave its channel's slot, and the rotation waits for that slot, so the
+    /// channel would send one partial group and then nothing.
+    #[error(
+        "`[[feed]] snapshot_rate` is 0, which sends no snapshot datagram ever; \
+         state a rate in datagrams per second, or leave the key out for 800"
+    )]
+    ZeroSnapshotRate,
+
     /// Two enabled feeds stating different values for a key the publisher holds
     /// once.
     ///
