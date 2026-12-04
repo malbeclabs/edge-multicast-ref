@@ -183,6 +183,9 @@ enum Read {
     Fatal,
     /// Pending on the first poll, then the read it wraps.
     NotYet(Box<Read>),
+    /// The read it wraps, after the receive's own poll has spent this much of
+    /// the clock, as a file read does: work, not waiting.
+    Costs(Duration, Box<Read>),
 }
 
 /// Pending once, then ready, waking itself so nothing outside is awaited.
@@ -321,6 +324,10 @@ impl Input for ScriptedInput {
                 YieldOnce(false).await;
                 read = *inner;
             }
+            if let Read::Costs(cost, inner) = read {
+                self.clock.advance(cost);
+                read = *inner;
+            }
             match read {
                 Read::Payload(bytes) => Ok(Received::Payload { bytes, ts_ns: None }),
                 Read::Stamped(bytes, ts_ns) => Ok(Received::Payload {
@@ -338,7 +345,7 @@ impl Input for ScriptedInput {
                 }
                 Read::Ended(reason) => Err(IngressError::ended(reason, "scripted")),
                 Read::Fatal => Err(IngressError::fatal("scripted")),
-                Read::NotYet(_) => unreachable!("unwrapped above"),
+                Read::NotYet(_) | Read::Costs(..) => unreachable!("unwrapped above"),
             }
         })
     }
@@ -2221,6 +2228,8 @@ fn a_driver_handed_a_sink_that_is_send_is_a_future_that_is_send() {
 struct Costly {
     clock: Arc<TestClock>,
     cost: Duration,
+    /// What each `poll_upstream` costs. It queues nothing.
+    upstream_cost: Duration,
     handled: Arc<AtomicUsize>,
 }
 
@@ -2240,6 +2249,15 @@ impl Adapter for Costly {
         self.clock.advance(self.cost);
         Ok(())
     }
+
+    fn poll_upstream(
+        &mut self,
+        _conn: ConnectionId,
+        _out: &mut dyn UpstreamSink,
+    ) -> Result<(), AdapterError> {
+        self.clock.advance(self.upstream_cost);
+        Ok(())
+    }
 }
 
 /// How many payloads each poll of `run` handled, over a connection of
@@ -2256,7 +2274,12 @@ fn turns(cost: Duration, payloads: usize) -> Vec<usize> {
 /// Polled by hand rather than through [`block_on`], so each `Pending` is seen
 /// and checked to be one that exactly one wake answers: the driver's own at
 /// the end of a turn, or the transport's.
-fn polls(cost: Duration, mut reads: Vec<Read>) -> Vec<usize> {
+fn polls(cost: Duration, reads: Vec<Read>) -> Vec<usize> {
+    polls_with(cost, Duration::ZERO, reads)
+}
+
+/// [`polls`], with each `poll_upstream` costing `upstream_cost`.
+fn polls_with(cost: Duration, upstream_cost: Duration, mut reads: Vec<Read>) -> Vec<usize> {
     let clock = TestClock::new();
     let observer = TestObserver::default();
     reads.push(Read::Fatal);
@@ -2269,6 +2292,7 @@ fn polls(cost: Duration, mut reads: Vec<Read>) -> Vec<usize> {
     let mut adapter = Costly {
         clock: Arc::clone(&clock),
         cost,
+        upstream_cost,
         handled: Arc::clone(&handled),
     };
     let mut events = RecordingEvents::default();
@@ -2353,5 +2377,45 @@ fn a_transport_that_yields_on_its_own_hands_the_task_back_every_time() {
         yielded.iter().sum::<usize>() + last,
         10,
         "and every payload still arrives"
+    );
+}
+
+#[test]
+fn a_turn_after_a_yield_counts_the_receive_that_answered() {
+    // The transport yields, then its next receive costs 3 ms of the driver's
+    // clock before it hands over a payload: a long file read. That read is
+    // work inside the turn, so the turn is spent by the time its payload is
+    // handled and the driver yields after that one payload. A turn started
+    // after the receive would hand over ten more 100 µs payloads first, 4 ms
+    // in one poll of the task.
+    let cost = Duration::from_micros(100);
+    let mut reads = vec![Read::NotYet(Box::new(Read::Costs(
+        Duration::from_millis(3),
+        Box::new(Read::Payload(b"one")),
+    )))];
+    reads.extend((0..20).map(|_| Read::Payload(b"one")));
+    let handled = polls(cost, reads);
+    assert_eq!(
+        handled[..3],
+        [0, 1, 10],
+        "the yield, then a turn of the slow receive alone, then a full turn: {handled:?}"
+    );
+}
+
+#[test]
+fn a_turn_counts_the_upstream_ask_it_ran() {
+    // A keepalive just short of `UPSTREAM_POLL` ends a turn on its own. The
+    // next turn's first payload takes the connection past `UPSTREAM_POLL`, so
+    // the adapter is asked for its upstream writes, and the ask costs 2 ms.
+    // That spends the turn, so the driver yields after the one payload rather
+    // than handing over a second on a reading taken before the ask.
+    let cost = Duration::from_micros(400);
+    let mut reads = vec![Read::Keepalive(UPSTREAM_POLL - Duration::from_micros(200))];
+    reads.extend((0..10).map(|_| Read::Payload(b"one")));
+    let handled = polls_with(cost, Duration::from_millis(2), reads);
+    assert_eq!(
+        handled[..3],
+        [0, 1, 3],
+        "the keepalive's turn, the asking turn, then a full turn: {handled:?}"
     );
 }

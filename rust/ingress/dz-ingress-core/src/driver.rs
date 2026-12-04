@@ -435,8 +435,10 @@ enum Stop {
 ///   the inline model the tick that sends heartbeats and snapshots runs in
 ///   that task. The turn starts again whenever a receive's first poll returns
 ///   `Pending`, because the driver then returns that `Pending` to its caller
-///   before it polls the receive again, so the task has run. An executor
-///   driving this must poll again after a self-wake, as any executor does.
+///   before it polls the receive again, so the task has run. It starts from
+///   the poll of the receive that answers, so that poll's own work is in the
+///   turn. An executor driving this must poll again after a self-wake, as any
+///   executor does.
 pub struct Driver<'a> {
     input: &'a mut dyn Input,
     adapter: &'a mut dyn Adapter,
@@ -696,12 +698,18 @@ impl<'a> Driver<'a> {
                         // task would never yield, and the runtime would never
                         // get to check its tick.
                         YieldOnce::waiting_on_the_input().await;
-                        let received = recv.await;
                         // The task has run since the last payload, so a new
-                        // turn starts with this receive.
-                        turn_started_ns = self.clock.steady_ns();
+                        // turn starts with this receive: from just before
+                        // each poll of it, so the work the poll that answers
+                        // does (a file read) is charged to the turn and the
+                        // time spent parked between polls is not.
                         turn_payloads = 0;
-                        received
+                        let clock = self.clock;
+                        std::future::poll_fn(|cx| {
+                            turn_started_ns = clock.steady_ns();
+                            recv.as_mut().poll(cx)
+                        })
+                        .await
                     }
                 }
             };
@@ -755,7 +763,7 @@ impl<'a> Driver<'a> {
             // the cadence. Reached only after a payload or a keepalive: every
             // other arm above has returned, which is what makes this the point
             // where the connection is known to be alive.
-            let now_ns = self.clock.steady_ns();
+            let mut now_ns = self.clock.steady_ns();
             if Duration::from_nanos(now_ns.saturating_sub(last_upstream_ns)) >= UPSTREAM_POLL {
                 last_upstream_ns = now_ns;
                 // A queue per ask, not one carried: a message the adapter
@@ -801,11 +809,16 @@ impl<'a> Driver<'a> {
                             .saturating_add(self.clock.steady_ns().saturating_sub(now_ns));
                     }
                 }
+                // The ask and its writes ran inside this turn, so the turn is
+                // judged on a reading taken after them. Once per
+                // `UPSTREAM_POLL`, so the extra read costs nothing.
+                now_ns = self.clock.steady_ns();
             }
 
             // The end of a turn. Here, after the payload's borrow has ended,
-            // and on the reading already taken above. Not `drained`: the
-            // input is not empty, it is only taking its turn.
+            // and on the reading already taken above, or after the upstream
+            // ask when there was one. Not `drained`: the input is not empty,
+            // it is only taking its turn.
             if Duration::from_nanos(now_ns.saturating_sub(turn_started_ns)) >= TURN_BUDGET
                 || turn_payloads >= TURN_PAYLOADS
             {
