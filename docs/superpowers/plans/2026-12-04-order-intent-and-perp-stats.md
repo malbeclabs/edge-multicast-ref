@@ -22,7 +22,7 @@ Seven pull requests on top of the design's own, each based on the one before it.
 ## Global constraints
 
 - **"How the parts fit together" in the design overrides any part.** In particular: `FEED_MAGIC` refuses another feed's payload under `0x30`; `Event::Intent(&Intent)` and `Event::PerpStats { instrument, stats: &PerpStats }` are borrowed and `Event` stays 152 bytes; order-intent refuses an inexact conversion by reason and perp-stats publishes the field unavailable and counts it; order-intent may share a shard on `Channel ID` 0 and perp-stats names no other feed; an account-wide intent goes to every order-intent shard with that shard's `Source ID`; a restart is a new era; the adapter dedupes intents; UDS kinds 11 to 16, with an empty symbol where a record names no instrument.
-- **Vocabulary:** `.github/skills/code-review/GLOSSARY.md` governs identifiers, comments, test names, error messages and commit messages. "Source" is never bare. "Datagram", never "frame", except when quoting the spec. A `match` branch is a "branch". The dead-man switch is set and cleared.
+- **Vocabulary:** `.github/skills/code-review/GLOSSARY.md` governs identifiers, comments, test names, error messages and commit messages. "Source" is never bare. "Datagram", never "frame". A `match` branch is a "branch". The dead-man switch is set and cleared.
 - **Every new test fails under a mutation of the code it covers.** Each task names its central test and that test's mutation. The mutation for each further test is found and run during the task, and listed in the pull request.
 - **A document and an adapter valid on `main` keep their meaning.** Every existing test stays green without changing what it asserts, except where a task names the change: the `ShardFeeds::new` call shape, the `EgressMessageType::ALL` count, pre-created series, and struct literals gaining a defaulted field.
 - **No wire change to an existing message.** The goldens in `rust/codec/*/tests/golden.rs` and `rust/publisher/dz-publisher-lowering/tests/golden.rs` do not change.
@@ -716,7 +716,7 @@ Further tests:
 
 Further tests (`tests/perp_stats.rs`):
 - `every_absent_value_lowers_to_the_unavailable_vector`. Mutation: write `funding_interval_hours` as 1 when `None`.
-- `a_notional_finer_than_a_cent_is_published_unavailable_and_named`: `"1.001"` gives `day_notional_volume_raw` 0, every other field as stated, and one refusal, `Scale { field: "day_notional_volume", source: TooPrecise { .. } }`. Mutation: return the refusal as `Err`.
+- `a_notional_finer_than_a_cent_is_published_unavailable_and_named`: `"1.001"` gives `day_notional_volume_raw` 0, every other field as stated, and one refusal: a `Scale` error for the field `day_notional_volume`, with reason `too_precise`. Mutation: return the refusal as `Err`.
 - `two_refused_fields_are_two_refusals`: a too-precise rate and a negative notional give `too_precise` and `malformed`, in wire order. Mutation: keep only the first.
 - `rates_and_notional_ignore_the_contract_factor_and_quantities_take_it` (`tests/contract_units.rs`). Mutation: lower the notional through `qty_for`.
 - `a_rate_is_scaled_at_minus_twelve_whatever_the_instruments_exponent`. Mutation: lower rates through `price_for`.
@@ -771,7 +771,7 @@ Further tests:
 
 **Mutation:** leave the identical-body comparison in place under `deliver_unchanged`. The second poll is liveness.
 
-Further: `a_source_without_the_key_keeps_todays_behavior`: a table without the key resolves to `false`, and every existing test in `tests/polling.rs` passes. Mutation: default it to `true`.
+Further: `an_input_without_the_key_keeps_todays_behavior`: a table without the key resolves to `false`, and every existing test in `tests/polling.rs` passes. Mutation: default it to `true`.
 
 ---
 
