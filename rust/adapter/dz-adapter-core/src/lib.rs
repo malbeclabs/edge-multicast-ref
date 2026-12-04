@@ -138,8 +138,8 @@ pub use adapter::Adapter;
 pub use depth::DepthBound;
 pub use error::{AdapterError, ParseError};
 pub use event::{
-    Aggressor, ClearScope, Desync, Event, LiquidatedSide, Liquidation, LiquidationMethod, Presence,
-    Side, SideUpdate, TradeFlags,
+    Aggressor, CancelReason, ClearScope, Desync, Event, ExecFlags, LiquidatedSide, Liquidation,
+    LiquidationMethod, OrderFlags, Presence, Side, SideUpdate, TradeFlags,
 };
 pub use instrument::{
     AssetClass, InstrumentRef, InstrumentSpec, MarketModel, PriceBound, SettleType,

@@ -14,12 +14,19 @@ use crate::scalar::Scalar;
 /// publisher deliberately runs two that are not converged. What crosses this
 /// boundary is the outcome.
 ///
+/// The three order events keep that rule at a finer grain. An
+/// [`OrderAdd`](Self::OrderAdd), [`OrderCancel`](Self::OrderCancel) or
+/// [`OrderExecute`](Self::OrderExecute) states a change the venue's own book
+/// has already made to one order, and the venue's book is still the one that
+/// decides it: whether an order executed to zero still rests, and how a
+/// trade's executions group, are the venue's to say.
+///
 /// `#[non_exhaustive]` because feeds are added over time and a venue pinned to
 /// an old tag must not be broken by a message type it does not emit. Adding a
-/// variant is a minor version; adding a field to one is not, which is why the
-/// market-by-order variants are absent rather than guessed — the codec crate
-/// that fixes their fields does not exist yet, and specifying them against
-/// nothing would buy a breaking change later.
+/// variant is a minor version; adding a field to one is not. The
+/// market-by-order variants are here now, and their fields are the ones
+/// `dz-edge-mbo` fixes: each field is one the wire carries, and nothing the
+/// wire cannot carry is stated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Event<'a> {
@@ -125,6 +132,90 @@ pub enum Event<'a> {
         instrument: InstrumentRef,
         source_ts_ns: u64,
         scope: ClearScope<'a>,
+    },
+
+    /// A new order rests in the book.
+    ///
+    /// **What a venue may leave unstated.** `source_ts_ns` may be 0, which
+    /// publishes 0, read as no time. `flags` may be [`OrderFlags::NONE`], which
+    /// publishes 0 and so claims every flag is clear: the wire has no way to
+    /// say a flag is unknown. The order ID, side, price and quantity cannot be
+    /// left out. A book without order identities is not a market-by-order
+    /// book, and the wire's `Order ID` must be unique per instrument within an
+    /// era.
+    OrderAdd {
+        instrument: InstrumentRef,
+        /// When the order entered the book, in the venue's time: the wire's
+        /// `Enter Timestamp`. 0 where the venue states none.
+        ///
+        /// One field for both times because, for an add, they are one: the
+        /// order enters the book at the event. The runtime reads
+        /// `source_ts_ns` off every event for the venue-to-receive latency.
+        source_ts_ns: u64,
+        /// The venue's own identifier for the order, copied and never minted.
+        order_id: u64,
+        side: Side,
+        px: Scalar<'a>,
+        /// The quantity resting at entry: after any fill on entry, never the
+        /// size submitted.
+        qty: Scalar<'a>,
+        flags: OrderFlags,
+    },
+
+    /// An order left the book without a further execution.
+    ///
+    /// No side and no price, because the wire's `OrderCancel` carries
+    /// neither: a field stated here and dropped above is a field no test
+    /// compares with anything. A subscriber finds both by the order ID.
+    ///
+    /// **What a venue may leave unstated.** `source_ts_ns` may be 0, which
+    /// publishes 0. `reason` may be [`CancelReason::Unknown`], which publishes
+    /// the wire's own Unknown. The order ID cannot be left out.
+    OrderCancel {
+        instrument: InstrumentRef,
+        /// When the order left the book, in the venue's time.
+        source_ts_ns: u64,
+        /// The resting order that left.
+        order_id: u64,
+        reason: CancelReason,
+    },
+
+    /// A resting order was hit, in part or in full.
+    ///
+    /// **`flags.full_fill` is the venue's statement, never derived.** The
+    /// wire's bit says the order left the book, and only the venue knows when
+    /// its book removes an order. A venue whose book keeps an order executed
+    /// to zero until a later cancel exists: derived from a remaining quantity
+    /// of zero, the bit would have subscribers drop that order at the execute
+    /// while the venue's own snapshots still carry it.
+    ///
+    /// **No trade is derived from executions.** A venue with a trade concept
+    /// states its [`Event::Trade`] beside these, sharing the `trade_id`.
+    ///
+    /// **What a venue may leave unstated.** `source_ts_ns` may be 0, which
+    /// publishes 0. `aggressor` may be [`Aggressor::Unknown`], which publishes
+    /// the wire's Unknown. `trade_id` may be `None`, which publishes 0, read as
+    /// a publisher that does not group executions into trades. `flags` may be
+    /// [`ExecFlags::NONE`], which claims the order did not leave the book and
+    /// the two sides were not one account. The order ID, price and quantity
+    /// cannot be left out.
+    OrderExecute {
+        instrument: InstrumentRef,
+        /// When the execution happened, in the venue's time.
+        source_ts_ns: u64,
+        /// The resting order this execution hit.
+        order_id: u64,
+        /// The execution price, which need not be the order's own.
+        px: Scalar<'a>,
+        /// The quantity this execution filled.
+        qty: Scalar<'a>,
+        aggressor: Aggressor,
+        /// The venue's trade identifier that groups this execution with the
+        /// others of one trade, and with that trade's `Event::Trade`. Copied
+        /// from the venue and never minted, for the reason
+        /// [`Event::Trade`]'s `trade_id` states.
+        trade_id: Option<u64>,
+        flags: ExecFlags,
     },
 }
 
@@ -274,6 +365,91 @@ pub enum LiquidationMethod {
     Backstop,
 }
 
+/// The order qualifiers the market-by-order specification defines.
+///
+/// Five booleans rather than the wire's flags byte, for the reason
+/// [`TradeFlags`] is three: a venue that can write a byte can write a bit
+/// nobody defined. The lowering maps each onto its wire bit in one place.
+///
+/// No unknown. [`OrderFlags::NONE`] states that every flag is clear, which is
+/// what the wire's 0 says too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct OrderFlags {
+    /// Post-only: rejected rather than crossed.
+    pub post_only: bool,
+    /// Reduce-only: will not increase a position.
+    pub reduce_only: bool,
+    /// Hidden or iceberg: the quantity stated is the visible part only.
+    pub hidden: bool,
+    /// Entered by a stop or trigger condition.
+    pub stop: bool,
+    /// A child of a TWAP or other scheduled parent.
+    pub twap_child: bool,
+}
+
+impl OrderFlags {
+    /// No qualifier set: the ordinary resting order.
+    pub const NONE: Self = Self {
+        post_only: false,
+        reduce_only: false,
+        hidden: false,
+        stop: false,
+        twap_child: false,
+    };
+}
+
+/// Why an order left the book: the wire's `Cancel Reason`.
+///
+/// Not `#[non_exhaustive]`: a venue only constructs it, and the lowering and
+/// the record writer match it exhaustively, so a reason the wire adds is a
+/// compile error where a decision is due. [`Aggressor`] and [`Presence`]
+/// follow the same rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CancelReason {
+    /// The venue does not say. The wire's own value for that, and the default.
+    #[default]
+    Unknown,
+    /// The user cancelled the order.
+    UserCancel,
+    /// The venue expired it: post-only rejected on cross, a time limit, an
+    /// unfilled immediate-or-cancel remainder.
+    VenueExpire,
+    /// The venue's self-trade prevention cancelled it.
+    SelfTrade,
+    /// The venue's margin enforcement cancelled it.
+    Margin,
+    /// The venue's risk-limit enforcement cancelled it.
+    RiskLimit,
+    /// A linked child or sibling order filled.
+    SiblingFilled,
+    /// A reason of the venue's own, documented out of band.
+    ///
+    /// The venue's to state, unlike the extra values of the reset reason,
+    /// which describe the publisher and so are absent from [`Desync`].
+    Other,
+}
+
+/// The execution qualifiers the market-by-order specification defines.
+///
+/// Booleans rather than a byte, for the reason [`OrderFlags`] gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct ExecFlags {
+    /// The execution consumed the order, and it has left the venue's book.
+    /// Stated by the venue: see [`Event::OrderExecute`].
+    pub full_fill: bool,
+    /// The aggressor and the resting order belong to one account, and the
+    /// venue let them cross.
+    pub self_match: bool,
+}
+
+impl ExecFlags {
+    /// No qualifier set: a partial fill between two accounts.
+    pub const NONE: Self = Self {
+        full_fill: false,
+        self_match: false,
+    };
+}
+
 /// What a venue knows about whether a level existed before this update.
 ///
 /// The wire's `Action` is derived from this and from the quantity, above this
@@ -363,6 +539,19 @@ mod tests {
         // A venue that does not state the method publishes the wire's
         // unknown, not the first method of the table.
         assert_eq!(LiquidationMethod::default(), LiquidationMethod::Unknown);
+    }
+
+    #[test]
+    fn cancel_reason_defaults_to_unknown() {
+        // A venue that does not state the reason publishes the wire's
+        // unknown, not the first reason of the table.
+        assert_eq!(CancelReason::default(), CancelReason::Unknown);
+    }
+
+    #[test]
+    fn order_and_exec_flags_default_to_none() {
+        assert_eq!(OrderFlags::default(), OrderFlags::NONE);
+        assert_eq!(ExecFlags::default(), ExecFlags::NONE);
     }
 
     #[test]

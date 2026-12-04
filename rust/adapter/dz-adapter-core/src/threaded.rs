@@ -379,7 +379,11 @@ pub fn carried(event: &Event<'_>) -> Result<InstrumentRef, ParseError> {
                 Ok(instrument)
             }
         }
-        Event::Level { .. } | Event::Clear { .. } => Err(ParseError::schema(
+        Event::Level { .. }
+        | Event::Clear { .. }
+        | Event::OrderAdd { .. }
+        | Event::OrderCancel { .. }
+        | Event::OrderExecute { .. } => Err(ParseError::schema(
             "the threaded model carries only quotes and trades",
         )),
     }

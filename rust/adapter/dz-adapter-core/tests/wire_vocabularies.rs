@@ -24,8 +24,8 @@
 //! See `tests/dependencies.rs`.
 
 use dz_adapter_core::{
-    Aggressor, AssetClass, ClearScope, LiquidatedSide, LiquidationMethod, MarketModel, Presence,
-    PriceBound, Scalar, SettleType, Side, TradeFlags,
+    Aggressor, AssetClass, CancelReason, ClearScope, ExecFlags, LiquidatedSide, LiquidationMethod,
+    MarketModel, OrderFlags, Presence, PriceBound, Scalar, SettleType, Side, TradeFlags,
 };
 
 #[test]
@@ -196,6 +196,120 @@ fn liquidation_method_and_flags_match_the_top_of_book_table() {
 }
 
 #[test]
+fn side_matches_the_market_by_order_table() {
+    use dz_edge_mbo::Side as Wire;
+
+    let table = [(Side::Bid, Wire::BID.get()), (Side::Ask, Wire::ASK.get())];
+
+    assert_distinct_and_dense(&table, "market-by-order side");
+    assert_eq!(
+        Wire::ALL.len(),
+        table.len(),
+        "the codec's side table has moved: this crate has fallen behind it"
+    );
+}
+
+#[test]
+fn aggressor_matches_the_market_by_order_table() {
+    use dz_edge_mbo::Aggressor as Wire;
+
+    // The trade's table, and the same enumeration states both.
+    let table = [
+        (Aggressor::Unknown, Wire::UNKNOWN.get()),
+        (Aggressor::Buy, Wire::BUY.get()),
+        (Aggressor::Sell, Wire::SELL.get()),
+    ];
+
+    assert_distinct_and_dense(&table, "market-by-order aggressor");
+    assert_eq!(
+        Wire::ALL.len(),
+        table.len(),
+        "the codec's aggressor table has moved: this crate has fallen behind it"
+    );
+}
+
+#[test]
+fn cancel_reason_matches_the_market_by_order_table() {
+    use dz_edge_mbo::CancelReason as Wire;
+
+    // Not dense: 0 to 6 in the wire's order, then `Other` at 255, the wire's
+    // venue-specific value.
+    let table = [
+        (CancelReason::Unknown, Wire::UNKNOWN.get()),
+        (CancelReason::UserCancel, Wire::USER_CANCEL.get()),
+        (CancelReason::VenueExpire, Wire::VENUE_EXPIRE.get()),
+        (CancelReason::SelfTrade, Wire::SELF_TRADE.get()),
+        (CancelReason::Margin, Wire::MARGIN.get()),
+        (CancelReason::RiskLimit, Wire::RISK_LIMIT.get()),
+        (CancelReason::SiblingFilled, Wire::SIBLING_FILLED.get()),
+    ];
+    let named = [(CancelReason::Other, Wire::OTHER.get())];
+
+    assert_distinct_and_dense_below(&table, &named, "cancel reason");
+    assert_eq!(Wire::OTHER.get(), 0xFF, "Other is the wire's 255");
+
+    // Held both ways: every value the codec assigns is one of these eight.
+    let mut all: Vec<u8> = Wire::ALL.iter().map(|reason| reason.get()).collect();
+    all.sort_unstable();
+    let mut mirrored: Vec<u8> = table.iter().chain(&named).map(|(_, byte)| *byte).collect();
+    mirrored.sort_unstable();
+    assert_eq!(
+        all, mirrored,
+        "the codec's cancel reason table has moved: this crate has fallen behind it"
+    );
+}
+
+#[test]
+fn the_five_order_qualifiers_are_the_five_wire_bits() {
+    use dz_edge_mbo::OrderFlags as Wire;
+
+    // Five booleans stand for five bits, so what has to hold is that there are
+    // exactly five bits to stand for and that they do not overlap.
+    let bits = [
+        Wire::POST_ONLY.get(),
+        Wire::REDUCE_ONLY.get(),
+        Wire::HIDDEN.get(),
+        Wire::STOP.get(),
+        Wire::TWAP_CHILD.get(),
+    ];
+    assert_one_bit_each_and_disjoint(&bits, "order qualifier");
+    assert_eq!(
+        Wire::ALL.len(),
+        bits.len(),
+        "the codec's order flags table has moved: this crate has fallen behind it"
+    );
+
+    // And that the struct standing for them has exactly five fields to set.
+    let all = OrderFlags {
+        post_only: true,
+        reduce_only: true,
+        hidden: true,
+        stop: true,
+        twap_child: true,
+    };
+    assert_ne!(all, OrderFlags::NONE);
+}
+
+#[test]
+fn the_two_execution_qualifiers_are_the_two_wire_bits() {
+    use dz_edge_mbo::ExecFlags as Wire;
+
+    let bits = [Wire::FULL_FILL.get(), Wire::SELF_MATCH.get()];
+    assert_one_bit_each_and_disjoint(&bits, "execution qualifier");
+    assert_eq!(
+        Wire::ALL.len(),
+        bits.len(),
+        "the codec's exec flags table has moved: this crate has fallen behind it"
+    );
+
+    let all = ExecFlags {
+        full_fill: true,
+        self_match: true,
+    };
+    assert_ne!(all, ExecFlags::NONE);
+}
+
+#[test]
 fn presence_covers_the_action_table_except_the_derived_value() {
     // The asymmetry is the design, stated as a test so that a later reading of
     // it as an oversight fails here.
@@ -289,5 +403,52 @@ fn assert_distinct_and_dense<T>(table: &[(T, u8)], what: &str) {
     assert_eq!(
         values, expected,
         "the {what} table is no longer 0..{count}: this crate has fallen behind it"
+    );
+}
+
+/// The wire values of `table` are `0..n`, in the order listed, and each of
+/// `named` sits above that range, distinct from every other.
+///
+/// The sibling of [`assert_distinct_and_dense`] for a table that is dense and
+/// then names a value apart from the rest, as `Cancel Reason` names `Other` at
+/// 255. The dense part is checked in order, so two values that trade places are
+/// caught as well as one that leaves a hole.
+fn assert_distinct_and_dense_below<T: std::fmt::Debug>(
+    table: &[(T, u8)],
+    named: &[(T, u8)],
+    what: &str,
+) {
+    for (index, (variant, value)) in table.iter().enumerate() {
+        assert_eq!(
+            usize::from(*value),
+            index,
+            "the {what} table is no longer dense in the wire's order at {variant:?}: \
+             this crate has fallen behind it"
+        );
+    }
+    let mut seen: Vec<u8> = table.iter().map(|(_, value)| *value).collect();
+    for (variant, value) in named {
+        assert!(
+            usize::from(*value) >= table.len(),
+            "{what} {variant:?} is {value}, inside the dense range 0..{}",
+            table.len()
+        );
+        assert!(
+            !seen.contains(value),
+            "two {what} variants share the wire value {value}"
+        );
+        seen.push(*value);
+    }
+}
+
+/// Each value is one bit, and no two share one.
+fn assert_one_bit_each_and_disjoint(bits: &[u8], what: &str) {
+    for bit in bits {
+        assert_eq!(bit.count_ones(), 1, "each {what} must be one bit");
+    }
+    assert_eq!(
+        bits.iter().fold(0u8, |set, bit| set | bit).count_ones(),
+        bits.len() as u32,
+        "two {what}s share a bit"
     );
 }
