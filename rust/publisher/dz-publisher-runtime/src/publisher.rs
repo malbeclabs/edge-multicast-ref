@@ -714,6 +714,20 @@ pub enum SnapshotError {
     /// The snapshot framed and did not send.
     #[error(transparent)]
     Egress(#[from] dz_publisher_egress::EgressError),
+
+    /// A market-by-order recovery was sent and a datagram of it did not
+    /// leave: the fan-out took it with `Ok` while an essential transmitter's
+    /// send buffer was full or its route was down.
+    ///
+    /// Only a recovery is checked, because only a recovery releases a hold.
+    /// Released on a recovery no subscriber received, the instrument's next
+    /// delta would follow a reset with no snapshot behind it. The debt and
+    /// its anchor are kept, and the next tick sends the recovery again.
+    #[error(
+        "a datagram of the recovery snapshot did not leave: the transmitter's send buffer was \
+         full or its route was down; it is sent again on the next tick"
+    )]
+    NotDelivered,
 }
 
 /// Snapshots that were asked for and did not go out.
@@ -769,7 +783,8 @@ impl SnapshotRefusals {
             )
             | SnapshotError::NoDepthFeed
             | SnapshotError::Lowering(_)
-            | SnapshotError::Egress(_) => self.refused += 1,
+            | SnapshotError::Egress(_)
+            | SnapshotError::NotDelivered => self.refused += 1,
         }
     }
 
@@ -1190,7 +1205,13 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// rest of the process. The anchor stays valid while nothing for the
     /// instrument is sent, so the next call retries at the same one. A later
     /// reset supersedes it, as [`owed_snapshots`](Self::owed_snapshots) says.
-    /// On success the hold is released.
+    /// On success the hold is released, and only when every datagram of the
+    /// recovery left: the fan-out answers `Ok` for one its essential
+    /// transmitter lost to a full buffer or a route that is down, and a hold
+    /// released on a recovery nobody received lets the next delta follow a
+    /// reset with no snapshot behind it. Such a recovery is
+    /// [`SnapshotError::NotDelivered`], and its debt is kept as for any
+    /// refusal.
     ///
     /// **Market-by-price drops a refused debt**, as it always has: nothing is
     /// held, and the next consistency check announces the instrument again.
@@ -1216,7 +1237,16 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
                 continue;
             }
             let orders = shard.is_some_and(|shard| self.feeds.market_by_order_on(shard).is_some());
-            match self.snapshot_anchored_at(adapter, instrument, anchor) {
+            let undelivered_before = self.recovery_undelivered(shard);
+            let outcome = match self.snapshot_anchored_at(adapter, instrument, anchor) {
+                Ok(_) if orders && self.recovery_undelivered(shard) != undelivered_before => {
+                    let error = SnapshotError::NotDelivered;
+                    self.snapshot_refusals.record(&error);
+                    Err(error)
+                }
+                outcome => outcome,
+            };
+            match outcome {
                 Ok(_) => {
                     self.metrics.book().recovery(RecoveryOutcome::Success);
                     self.release(instrument);
@@ -1231,6 +1261,15 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             }
         }
         refused
+    }
+
+    /// How many snapshot datagrams a shard's market-by-order feed has sent
+    /// and not delivered, for [`recover_owed`](Self::recover_owed) to read
+    /// either side of a recovery. Zero for any other shard.
+    fn recovery_undelivered(&self, shard: Option<usize>) -> u64 {
+        shard
+            .and_then(|shard| self.feeds.market_by_order_on(shard))
+            .map_or(0, FeedPipeline::snapshot_undelivered)
     }
 
     /// Read the adapter's venue-timestamp declaration, once, at startup.

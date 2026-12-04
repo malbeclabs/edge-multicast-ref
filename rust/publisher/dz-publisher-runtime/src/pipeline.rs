@@ -884,6 +884,19 @@ impl<F: EmittedFeed> FeedPipeline<F> {
         self.mktdata.sink().essential_route_down()
     }
 
+    /// How many snapshot datagrams the fan-out took with `Ok` and did not
+    /// deliver, since composition: a full send buffer or a route that is
+    /// down on an essential transmitter. See
+    /// [`ChannelEgress::undelivered`]. Zero on a feed with no snapshot port
+    /// role.
+    ///
+    /// Read before and after a recovery, which must not release its hold
+    /// unless every datagram of it left.
+    #[must_use]
+    pub fn snapshot_undelivered(&self) -> u64 {
+        self.snapshot.as_ref().map_or(0, ChannelEgress::undelivered)
+    }
+
     /// Send the mktdata datagram under construction, if any.
     ///
     /// # Errors
