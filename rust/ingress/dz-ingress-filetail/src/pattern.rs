@@ -386,12 +386,11 @@ impl PathPattern {
     ///
     /// # Errors
     ///
-    /// The root could not be listed. A directory below it that vanished or
-    /// cannot be read is passed over: a writer removing old directories while
-    /// the walk runs is not a fault.
+    /// The root, or a directory or file below it, could not be read. See
+    /// [`newer_than`](Self::newer_than).
     pub fn newest(&self, watch: &mut dyn FnMut(&Path)) -> io::Result<Option<Found>> {
         let entries = self.list(&self.root, 0, watch)?;
-        Ok(self.newest_among(entries, 0, watch))
+        self.newest_among(entries, 0, watch)
     }
 
     /// Every file of the series newer than `key`, in key order.
@@ -402,8 +401,12 @@ impl PathPattern {
     ///
     /// # Errors
     ///
-    /// The root could not be listed. A directory below it that vanished or
-    /// cannot be read is passed over.
+    /// The root, or a directory or file below it, could not be read, with the
+    /// path in the message. A directory or file that vanished since its
+    /// parent was listed is passed over: a writer removing old directories
+    /// while the walk runs is not a fault. One that is there and cannot be
+    /// read is: passing over it would move the reader past every file in it,
+    /// and the next walk lists only files newer than the one read after it.
     pub fn newer_than(
         &self,
         key: &FileKey,
@@ -411,7 +414,7 @@ impl PathPattern {
     ) -> io::Result<Vec<Found>> {
         let mut out = Vec::new();
         let entries = self.list(&self.root, 0, watch)?;
-        self.newer_among(entries, 0, key, watch, &mut out);
+        self.newer_among(entries, 0, key, watch, &mut out)?;
         out.sort_by(|a, b| (a.key, &a.path).cmp(&(b.key, &b.path)));
         Ok(out)
     }
@@ -423,25 +426,24 @@ impl PathPattern {
         key: &FileKey,
         watch: &mut dyn FnMut(&Path),
         out: &mut Vec<Found>,
-    ) {
+    ) -> io::Result<()> {
         for (partial, path) in entries {
             if self.compare_at(depth, &partial, key) == Ordering::Less {
                 continue;
             }
             if depth + 1 == self.levels.len() {
                 if partial > *key {
-                    out.extend(found_file(path, partial));
+                    out.extend(found_file(path, partial)?);
                 }
-            } else if path.is_dir() {
-                let below = self
-                    .list(&path, depth + 1, watch)
-                    .unwrap_or_default()
+            } else if let Some(below) = self.list_below(&path, depth + 1, watch)? {
+                let below = below
                     .into_iter()
                     .map(|(more, path)| (partial.merged(more), path))
                     .collect();
-                self.newer_among(below, depth + 1, key, watch, out);
+                self.newer_among(below, depth + 1, key, watch, out)?;
             }
         }
+        Ok(())
     }
 
     fn newest_among(
@@ -449,26 +451,45 @@ impl PathPattern {
         mut entries: Vec<(FileKey, PathBuf)>,
         depth: usize,
         watch: &mut dyn FnMut(&Path),
-    ) -> Option<Found> {
+    ) -> io::Result<Option<Found>> {
         entries.sort_by(|a, b| b.cmp(a));
         for (key, path) in entries {
             if depth + 1 == self.levels.len() {
-                if let Some(found) = found_file(path, key) {
-                    return Some(found);
+                if let Some(found) = found_file(path, key)? {
+                    return Ok(Some(found));
                 }
-            } else if path.is_dir() {
-                let below = self
-                    .list(&path, depth + 1, watch)
-                    .unwrap_or_default()
+            } else if let Some(below) = self.list_below(&path, depth + 1, watch)? {
+                let below = below
                     .into_iter()
                     .map(|(partial, path)| (key.merged(partial), path))
                     .collect();
-                if let Some(found) = self.newest_among(below, depth + 1, watch) {
-                    return Some(found);
+                if let Some(found) = self.newest_among(below, depth + 1, watch)? {
+                    return Ok(Some(found));
                 }
             }
         }
-        None
+        Ok(None)
+    }
+
+    /// The entries of a directory below the root, or `None` when `path` is
+    /// not a directory or vanished since its parent was listed.
+    fn list_below(
+        &self,
+        path: &Path,
+        depth: usize,
+        watch: &mut dyn FnMut(&Path),
+    ) -> io::Result<Option<Vec<(FileKey, PathBuf)>>> {
+        match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Ok(None),
+            Err(error) if vanished(&error) => return Ok(None),
+            Err(error) => return Err(with_path(path, &error)),
+        }
+        match self.list(path, depth, watch) {
+            Ok(entries) => Ok(Some(entries)),
+            Err(error) if vanished(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// The entries of `dir` that match the component at `depth`, with their
@@ -481,8 +502,8 @@ impl PathPattern {
     ) -> io::Result<Vec<(FileKey, PathBuf)>> {
         watch(dir);
         let mut entries = Vec::new();
-        for entry in std::fs::read_dir(dir)? {
-            let Ok(entry) = entry else { continue };
+        for entry in std::fs::read_dir(dir).map_err(|error| with_path(dir, &error))? {
+            let entry = entry.map_err(|error| with_path(dir, &error))?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
             if let Some(partial) = self.match_component(depth, name) {
@@ -494,15 +515,34 @@ impl PathPattern {
 }
 
 /// The file at `path`, when it is a regular file. Symbolic links are
-/// followed, as an open would follow them.
-fn found_file(path: PathBuf, key: FileKey) -> Option<Found> {
-    let metadata = std::fs::metadata(&path).ok()?;
-    metadata.is_file().then(|| Found {
+/// followed, as an open would follow them. `None` too when it vanished since
+/// its directory was listed.
+fn found_file(path: PathBuf, key: FileKey) -> io::Result<Option<Found>> {
+    let metadata = match std::fs::metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if vanished(&error) => return Ok(None),
+        Err(error) => return Err(with_path(&path, &error)),
+    };
+    Ok(metadata.is_file().then(|| Found {
         path,
         key,
         size: metadata.len(),
         id: (metadata.dev(), metadata.ino()),
-    })
+    }))
+}
+
+/// Whether `error` says the entry is no longer there, or a directory in its
+/// path no longer is one: what a writer removing old files causes.
+fn vanished(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+/// `error`, of the same kind, with the path it was about in its message.
+fn with_path(path: &Path, error: &io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{}: {error}", path.display()))
 }
 
 /// Splits one component into literals and fields.

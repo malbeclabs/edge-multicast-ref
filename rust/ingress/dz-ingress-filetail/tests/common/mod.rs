@@ -289,3 +289,60 @@ pub fn set_mtime(path: &Path, ns: u64) {
         .set_modified(std::time::UNIX_EPOCH + Duration::from_nanos(ns))
         .expect("sets the mtime");
 }
+
+/// A path whose permissions are set to `mode` until this is dropped, when
+/// they go back to what they were, so the temporary directory can be
+/// removed even when the test fails.
+pub struct Chmod {
+    path: PathBuf,
+    was: std::fs::Permissions,
+}
+
+impl Chmod {
+    pub fn new(path: &Path, mode: u32) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let was = std::fs::metadata(path).expect("exists").permissions();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        Self {
+            path: path.to_path_buf(),
+            was,
+        }
+    }
+}
+
+impl Drop for Chmod {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(&self.path, self.was.clone());
+    }
+}
+
+/// Whether permissions bind this process: they do not for root, and a test
+/// that needs a refusal has nothing to show then.
+pub fn permissions_bind(series: &Series) -> bool {
+    let probe = series.dir.path().join("probe");
+    std::fs::create_dir(&probe).expect("the probe directory");
+    let refused = {
+        let _closed = Chmod::new(&probe, 0o000);
+        std::fs::read_dir(&probe).is_err()
+    };
+    std::fs::remove_dir(&probe).expect("the probe goes");
+    if !refused {
+        eprintln!("permissions do not bind this process; the test has nothing to show");
+    }
+    refused
+}
+
+/// The next answer that is not liveness, within `tries` receives.
+pub fn past_liveness(
+    harness: &mut Harness,
+    input: &mut FileTailInput,
+    tries: usize,
+) -> Result<Got, IngressError> {
+    for _ in 0..tries {
+        match recv(harness, input, None) {
+            Ok(Got::Liveness) => continue,
+            other => return other,
+        }
+    }
+    panic!("{tries} liveness answers in a row");
+}

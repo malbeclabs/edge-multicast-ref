@@ -435,7 +435,7 @@ impl FileTailInput {
                 let newer = self
                     .pattern
                     .newer_than(&position.key, &mut |_| {})
-                    .unwrap_or_default();
+                    .map_err(|error| self.walk_failed(&error))?;
                 let Some(next) = newer.into_iter().next() else {
                     return Err(IngressError::connect(
                         ConnectFailureReason::Unresolved,
@@ -471,8 +471,17 @@ impl FileTailInput {
                     self.pattern.as_str()
                 ),
             )),
-            Err(error) => Err(connect_error(self.pattern.root(), &error)),
+            Err(error) => Err(self.walk_failed(&error)),
         }
+    }
+
+    /// A walk that failed at connect, as a connect failure by the error's
+    /// kind. The error already names the path.
+    fn walk_failed(&self, error: &io::Error) -> IngressError {
+        IngressError::connect(
+            failure_reason(error),
+            format!("walking {}: {error}", self.pattern.as_str()),
+        )
     }
 
     /// Records where the current file's cursor stands.
@@ -598,7 +607,7 @@ impl FileTailInput {
 
     /// Walks the series for files newer than the current one, refreshes the
     /// lag gauges, and checks the current file is still the one under its
-    /// name.
+    /// name. A walk that fails ends the connection.
     fn rescan(&mut self, now: u64) -> Result<(), IngressError> {
         self.next_rescan_ns = now.saturating_add(nanos(RESCAN_INTERVAL));
         let Some(current) = self.current.as_ref() else {
@@ -618,14 +627,22 @@ impl FileTailInput {
         }
         let key = current.key;
         let wake = &mut self.wake;
-        let found = self
-            .pattern
-            .newer_than(&key, &mut |dir| {
-                if let Some(wake) = wake.as_mut() {
-                    wake.watch(dir);
-                }
-            })
-            .unwrap_or_default();
+        let walked = self.pattern.newer_than(&key, &mut |dir| {
+            if let Some(wake) = wake.as_mut() {
+                wake.watch(dir);
+            }
+        });
+        // A walk that failed found nothing, and nothing is not the same as
+        // no newer file: rotating past a directory it could not read would
+        // skip every file in it, and `at_end = "stop"` would take it for the
+        // end of the series. The next connect resumes at the cursor.
+        let found = match walked {
+            Ok(found) => found,
+            Err(error) => {
+                let detail = format!("walking {}: {error}", self.pattern.as_str());
+                return Err(self.end(detail));
+            }
+        };
         let mut lag = found.iter().map(|file| file.size).sum::<u64>();
         if let Some(current) = self.current.as_ref() {
             lag = lag.saturating_add(current.unread(&self.current_buf));
@@ -1143,12 +1160,20 @@ fn mid_line(file: &File, offset: u64) -> Result<bool, IngressError> {
 /// retried as unresolved, a permission as unauthorized, anything else as
 /// refused. The path and the errno go in the detail.
 fn connect_error(path: &Path, error: &io::Error) -> IngressError {
-    let reason = match error.kind() {
+    IngressError::connect(
+        failure_reason(error),
+        format!("{}: {error}", path.display()),
+    )
+}
+
+/// A name that is not there yet is unresolved, a permission unauthorized,
+/// anything else refused.
+fn failure_reason(error: &io::Error) -> ConnectFailureReason {
+    match error.kind() {
         io::ErrorKind::NotFound => ConnectFailureReason::Unresolved,
         io::ErrorKind::PermissionDenied => ConnectFailureReason::Unauthorized,
         _ => ConnectFailureReason::Refused,
-    };
-    IngressError::connect(reason, format!("{}: {error}", path.display()))
+    }
 }
 
 fn nanos(duration: Duration) -> u64 {

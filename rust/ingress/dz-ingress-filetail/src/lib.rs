@@ -26,10 +26,11 @@
 //! within the grace leaves several old files in grace at once, each read
 //! until it is quiet, up to [`MAX_FILES_IN_GRACE`]. Any other discontinuity
 //! ends the connection: a jump past a backlog, a truncated or replaced file,
-//! a line longer than `max_line_bytes`, one more file in grace than the cap. `on_disconnected` is the only way to tell an
-//! adapter applying deltas that its state may no longer match, and skipping
-//! silently inside one connection would leave a book wrong with only a counter
-//! to say so.
+//! a line longer than `max_line_bytes`, one more file in grace than the cap,
+//! a directory or file of the series the walk cannot read.
+//! `on_disconnected` is the only way to tell an adapter applying deltas that
+//! its state may no longer match, and skipping silently inside one
+//! connection would leave a book wrong with only a counter to say so.
 //!
 //! # Reads on the loop, and the yield
 //!
