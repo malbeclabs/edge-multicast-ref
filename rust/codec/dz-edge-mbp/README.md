@@ -7,7 +7,10 @@ and the three it shares with market-by-order.
 [`dz-edge-core`](../dz-edge-core). So do `BatchBoundary`, `InstrumentReset` and
 `SnapshotEnd`, which market-by-order carries byte for byte; this crate
 re-exports the three from its root, so `dz_edge_mbp::InstrumentReset` and
-`dz_edge_core::InstrumentReset` are one type. `Trade`, `InstrumentDefinition`
+`dz_edge_core::InstrumentReset` are one type. The module paths they had before
+they moved still work too: `dz_edge_mbp::instrument_reset` holds
+`InstrumentReset` and the `RESET_*` constants, and `dz_edge_mbp::snapshot`
+holds `SnapshotEnd`. Moving them broke no import. `Trade`, `InstrumentDefinition`
 and `ManifestSummary` are byte-identical to the other feeds' and live in
 [`dz-edge-tob`](../dz-edge-tob) and [`dz-edge-refdata`](../dz-edge-refdata).
 Duplicating any of them here would create two definitions of one layout, which

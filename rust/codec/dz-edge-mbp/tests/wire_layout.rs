@@ -443,3 +443,41 @@ fn the_depth_feeds_share_one_type_for_each_shared_payload() {
         TypeId::of::<dz_edge_core::BatchBoundary>()
     );
 }
+
+#[test]
+fn the_module_paths_from_before_the_move_still_name_the_shared_payloads() {
+    // InstrumentReset and SnapshotEnd lived in this crate's `instrument_reset`
+    // and `snapshot` modules before they moved to dz-edge-core, and a caller
+    // may have imported them by those paths. Naming every one here means
+    // dropping a re-export fails to compile instead of breaking a caller.
+    use dz_edge_mbp::instrument_reset::{
+        InstrumentReset, RESET_OTHER, RESET_PUBLISHER_INCONSISTENCY, RESET_UNSPECIFIED,
+        RESET_UPSTREAM_GAP, RESET_VENUE_RESYNC,
+    };
+    use dz_edge_mbp::snapshot::SnapshotEnd;
+    use std::any::TypeId;
+    assert_eq!(
+        TypeId::of::<InstrumentReset>(),
+        TypeId::of::<dz_edge_core::InstrumentReset>()
+    );
+    assert_eq!(
+        TypeId::of::<SnapshotEnd>(),
+        TypeId::of::<dz_edge_core::SnapshotEnd>()
+    );
+    assert_eq!(
+        [
+            RESET_UNSPECIFIED,
+            RESET_PUBLISHER_INCONSISTENCY,
+            RESET_VENUE_RESYNC,
+            RESET_UPSTREAM_GAP,
+            RESET_OTHER,
+        ],
+        [
+            dz_edge_core::RESET_UNSPECIFIED,
+            dz_edge_core::RESET_PUBLISHER_INCONSISTENCY,
+            dz_edge_core::RESET_VENUE_RESYNC,
+            dz_edge_core::RESET_UPSTREAM_GAP,
+            dz_edge_core::RESET_OTHER,
+        ]
+    );
+}

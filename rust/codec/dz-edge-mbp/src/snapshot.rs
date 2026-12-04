@@ -3,7 +3,9 @@
 //!
 //! `SnapshotBegin` and `SnapshotLevel` are this feed's own. The `SnapshotEnd`
 //! that closes a snapshot is byte-identical in market-by-order, so it lives in
-//! `dz-edge-core` and the crate root re-exports it.
+//! `dz-edge-core`. This module re-exports it, so
+//! `dz_edge_mbp::snapshot::SnapshotEnd` keeps naming it as it did before the
+//! move.
 //!
 //! A snapshot is only useful if a subscriber can tell whether it received all
 //! of it, and against which point in the live feed it applies. `anchor_seq`
@@ -13,6 +15,8 @@
 //! the wrong point in the feed has a book that never existed.
 
 use dz_edge_core::{AppMessage, DecodeError, PortRole};
+
+pub use dz_edge_core::SnapshotEnd;
 
 /// `0x20 SnapshotBegin` (40 bytes). Opens one instrument's snapshot.
 ///

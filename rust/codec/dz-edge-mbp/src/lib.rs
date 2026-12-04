@@ -10,10 +10,11 @@
 //! Only the depth-grain messages live here. `Heartbeat` and `EndOfSession` are
 //! the family's and live in `dz-edge-core`. `BatchBoundary`, `InstrumentReset`
 //! and `SnapshotEnd` are byte-identical in market-by-order, so they live in
-//! `dz-edge-core` too and are re-exported from this crate's root. `Trade`,
-//! `InstrumentDefinition` and `ManifestSummary` are byte-identical to the other
-//! feeds' and live in `dz-edge-tob` and `dz-edge-refdata`. This crate defines
-//! what only this feed has.
+//! `dz-edge-core` too and are re-exported from this crate's root and from the
+//! modules that held them before. `Trade`, `InstrumentDefinition` and
+//! `ManifestSummary` are byte-identical to the other feeds' and live in
+//! `dz-edge-tob` and `dz-edge-refdata`. This crate defines what only this feed
+//! has.
 //!
 //! Two rules govern the bodies below, and both are the spec's rather than this
 //! crate's. **Quantity is absolute, never a delta** — a `LevelUpdate` carries
@@ -29,6 +30,7 @@
 #![forbid(unsafe_code)]
 
 pub mod book_clear;
+pub mod instrument_reset;
 pub mod level_update;
 pub mod snapshot;
 
@@ -36,16 +38,19 @@ pub use book_clear::{
     BookClear, CLEAR_ASK, CLEAR_BID, CLEAR_BOTH, SCOPE_ENTIRE_SIDE, SCOPE_FROM_PRICE,
 };
 pub use level_update::{LevelUpdate, ACTION_CHANGE, ACTION_DELETE, ACTION_NEW, ACTION_UNKNOWN};
-pub use snapshot::{SnapshotBegin, SnapshotLevel};
 
-/// The payloads both depth feeds carry byte for byte, defined once in
-/// `dz-edge-core` and re-exported here so `dz_edge_mbp::InstrumentReset` and
-/// `dz_edge_core::InstrumentReset` are one type, and every import written
-/// before they moved keeps compiling.
-pub use dz_edge_core::{
-    BatchBoundary, InstrumentReset, SnapshotEnd, RESET_OTHER, RESET_PUBLISHER_INCONSISTENCY,
-    RESET_UNSPECIFIED, RESET_UPSTREAM_GAP, RESET_VENUE_RESYNC,
+/// The payloads both depth feeds carry byte for byte are defined once in
+/// `dz-edge-core` and re-exported here, at the crate root and in the modules
+/// that held them before they moved (`instrument_reset` and `snapshot`). So
+/// `dz_edge_mbp::InstrumentReset`, `dz_edge_mbp::instrument_reset::InstrumentReset`
+/// and `dz_edge_core::InstrumentReset` are one type, and every import written
+/// against this crate before the move keeps compiling.
+pub use dz_edge_core::BatchBoundary;
+pub use instrument_reset::{
+    InstrumentReset, RESET_OTHER, RESET_PUBLISHER_INCONSISTENCY, RESET_UNSPECIFIED,
+    RESET_UPSTREAM_GAP, RESET_VENUE_RESYNC,
 };
+pub use snapshot::{SnapshotBegin, SnapshotEnd, SnapshotLevel};
 
 /// Datagram delimiter for the market-by-price feed: "BD", little-endian on the
 /// wire.
