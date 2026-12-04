@@ -2412,8 +2412,8 @@ mod replay_tests {
     const A: ConnectionId = ConnectionId::new("a");
     const B: ConnectionId = ConnectionId::new("b");
 
-    /// Two connections, interleaved, and one tie: what `a_tie...` and the
-    /// merge state, as the adapter sees it.
+    /// Two connections, interleaved, and two records sharing a stamp, which
+    /// replay in the order they were written.
     fn interleaved() -> Recording {
         recording(
             &[A, B],
@@ -2421,7 +2421,7 @@ mod replay_tests {
                 message("a", 0, b"a0"),
                 message("b", 1, b"b1"),
                 message("a", TICK + 5, b"a2"),
-                // A tie with `a`'s, written after it, so it goes after it.
+                // `a`'s stamp, written after it, so it goes after it.
                 message("b", TICK + 5, b"b3"),
             ],
         )
@@ -3091,11 +3091,12 @@ mod replay_tests {
     }
 
     /// `a` and `b`'s scripts. `a`'s third payload woke at 40 ms with a kernel
-    /// stamp of 25 ms, below `a`'s 30 ms before it. `b` reports next at 42 ms,
-    /// after that wake and above that stamp, so the merge keeps the live order:
-    /// a stamp that goes back is replayed where its connection read it, as
-    /// long as no other connection read something stamped between the two. `b` times out at 50 ms and
-    /// reconnects after its backoff, and `a` delivers in between.
+    /// stamp of 25 ms, below `a`'s 30 ms before it: the stamp that goes back
+    /// within one connection. The recorder writes it where `a` read it, and
+    /// the replay delivers records in that order, so it keeps its place; only
+    /// its stamp tells it apart, which is what fails if the replay lets the
+    /// driver stamp it. `b` times out at 50 ms and reconnects after its
+    /// backoff, and `a` delivers in between.
     fn scripts() -> [Vec<Live>; 2] {
         let payload = |wake, stamp, bytes| Live::Payload { wake, stamp, bytes };
         [
