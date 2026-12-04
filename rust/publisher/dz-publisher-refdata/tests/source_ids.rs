@@ -3,8 +3,8 @@
 //! `Instrument ID` space, and the record that remembers which shard was served
 //! under which ID.
 //!
-//! The IDs are in the private range, 32768 and up, which the source registry
-//! lets a publisher use for testing.
+//! The IDs are in the private range, 32768 and up, which the Source ID
+//! Registry lets a publisher use for testing.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -16,8 +16,8 @@ use dz_adapter_core::{
 use dz_publisher_lowering::SourceId;
 use dz_publisher_refdata::{
     encode_line, seed, symbol_field, CycleSchedule, Entry, IdAllocation, ManualClock, MemoryStore,
-    PublishedDefinition, RecordError, RecordSources, RefdataError, Registry, RegistryConfig, Seed,
-    SeedError, SelectionPolicy, ShardConfig, StateRecord, VenueKeys,
+    PublishedDefinition, RecordError, RecordSourceIds, RefdataError, Registry, RegistryConfig,
+    Seed, SeedError, SelectionPolicy, ShardConfig, StateRecord, VenueKeys,
 };
 
 const ALPHA: &str = "alpha";
@@ -140,7 +140,7 @@ fn a_shard_restated_under_another_source_id_is_refused_naming_it() {
     assert!(
         matches!(
             &refused,
-            Err(RefdataError::ShardServedUnderAnotherSource {
+            Err(RefdataError::ShardServedUnderAnotherSourceId {
                 shard,
                 persisted: 32_769,
                 configured: 32_770,
@@ -269,8 +269,8 @@ fn a_one_source_id_record_is_continued_by_several() {
     // `Source ID` the header does not name.
     let rewritten = record_of(&store);
     assert_eq!(
-        rewritten.sources,
-        RecordSources::PerShard(BTreeMap::from([
+        rewritten.source_ids,
+        RecordSourceIds::PerShard(BTreeMap::from([
             (ALPHA.to_string(), 32_768),
             (BETA.to_string(), 32_769),
         ]))
@@ -304,7 +304,7 @@ fn a_one_source_id_record_is_continued_by_several() {
     assert!(
         matches!(
             &refused,
-            Err(RefdataError::StateBelongsToNoConfiguredSource {
+            Err(RefdataError::StateBelongsToNoConfiguredSourceId {
                 persisted: 32_768,
                 configured,
             }) if configured == &[32_769, 32_770]
@@ -329,8 +329,8 @@ fn a_shard_the_record_has_not_served_is_mapped_before_its_first_mint() {
     };
     let mut registry = opened(&store, three());
     assert_eq!(
-        record_of(&store).sources,
-        RecordSources::PerShard(BTreeMap::from([
+        record_of(&store).source_ids,
+        RecordSourceIds::PerShard(BTreeMap::from([
             (ALPHA.to_string(), 32_768),
             (BETA.to_string(), 32_769),
             ("gamma".to_string(), 32_770),
@@ -349,7 +349,7 @@ fn a_shard_the_record_has_not_served_is_mapped_before_its_first_mint() {
     drop(registry);
     assert!(matches!(
         open(&store, two_engines(32_771)),
-        Err(RefdataError::ShardServedUnderAnotherSource {
+        Err(RefdataError::ShardServedUnderAnotherSourceId {
             persisted: 32_769,
             configured: 32_771,
             ..
@@ -391,7 +391,7 @@ fn a_seed_names_a_source_id_the_record_holds() {
 
 #[test]
 fn a_version_5_record_reads_back_what_it_wrote_keyed_or_not() {
-    let map = RecordSources::PerShard(BTreeMap::from([
+    let map = RecordSourceIds::PerShard(BTreeMap::from([
         (ALPHA.to_string(), 32_768),
         (BETA.to_string(), 32_769),
     ]));
@@ -409,7 +409,7 @@ fn a_version_5_record_reads_back_what_it_wrote_keyed_or_not() {
             })
             .collect();
         let record = StateRecord {
-            sources: map.clone(),
+            source_ids: map.clone(),
             next_id: 3,
             entries,
             allocation: IdAllocation::Sequential,

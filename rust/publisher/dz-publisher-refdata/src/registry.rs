@@ -17,7 +17,7 @@ use crate::policy::{Phase, SelectionPolicy};
 use crate::refusal::Refusal;
 use crate::state::{
     derive_instrument_id, derive_instrument_id_from_key, encode_keyed_line, encode_line,
-    is_venue_key, symbol_is_whole, venue_key_field, Entry, IdAllocation, Identity, RecordSources,
+    is_venue_key, symbol_is_whole, venue_key_field, Entry, IdAllocation, Identity, RecordSourceIds,
     StateRecord, VenueKeys,
 };
 use crate::store::{StateError, StateStore};
@@ -472,7 +472,7 @@ pub struct Registry<S: StateStore, C: Clock> {
     /// are recalled in.
     shard_space: Vec<usize>,
     /// The `Source ID`s the record is written under: one, or each shard's.
-    sources: RecordSources,
+    source_ids: RecordSourceIds,
     next_id: u32,
     /// Whether the directory holds a base that lines can be appended to.
     /// False only before the first mint of a publisher that has never minted.
@@ -593,9 +593,9 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
     /// - A one-ID record opened by one ID is as before, and so is its layout.
     /// - A one-ID record opened by several, its own among them, keeps every
     ///   entry under its ID and is rewritten as version 5 before the first
-    ///   mint. Not among them: [`RefdataError::StateBelongsToNoConfiguredSource`].
+    ///   mint. Not among them: [`RefdataError::StateBelongsToNoConfiguredSourceId`].
     /// - A version-5 record refuses a shard it served under another ID,
-    ///   [`RefdataError::ShardServedUnderAnotherSource`], maps a shard it has
+    ///   [`RefdataError::ShardServedUnderAnotherSourceId`], maps a shard it has
     ///   not served, and keeps a shard no longer configured, so naming it
     ///   again under another ID is still refused. It stays version 5.
     ///
@@ -668,7 +668,7 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
             || StateRecord::empty(configured[0]),
             |loaded| loaded.record.clone(),
         );
-        let sources = resolve_sources(&record.sources, &config.shards, &configured)?;
+        let source_ids = resolve_source_ids(&record.source_ids, &config.shards, &configured)?;
         // A derived record cannot be continued sequentially. A sequential one
         // opened under derived allocation keeps its `next_id` as the floor and
         // is rewritten in the derived layout below, which is what seeding is.
@@ -775,7 +775,7 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
             clock,
             spaces,
             shard_space,
-            sources,
+            source_ids,
             next_id: record.next_id,
             base_written: loaded.is_some(),
             base_entries: loaded.as_ref().map_or(0, |loaded| loaded.base),
@@ -812,7 +812,7 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
         // space, and a torn line is what an append that ran the disk out of
         // room leaves.
         if let Some(loaded) = &loaded {
-            let rewritten = if loaded.needs_rewrite(registry.config.identity, &registry.sources)
+            let rewritten = if loaded.needs_rewrite(registry.config.identity, &registry.source_ids)
                 || loaded.record.allocation != registry.config.id_allocation
             {
                 let forgetting = registry.forgettable(now_s(&registry.clock));
@@ -1729,7 +1729,7 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
         let written = if self.base_written {
             // A version-5 record names the `Source ID` on every line; the
             // older layouts carry it once, in the header.
-            let line_source_id = self.sources.is_per_shard().then_some(source_id);
+            let line_source_id = self.source_ids.is_per_shard().then_some(source_id);
             let line = if self.keyed() {
                 encode_keyed_line(
                     line_source_id,
@@ -1870,7 +1870,7 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
             next_id = next;
         }
         let record = StateRecord {
-            sources: self.sources.clone(),
+            source_ids: self.source_ids.clone(),
             next_id,
             entries,
             allocation: self.config.id_allocation,
@@ -2078,11 +2078,11 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
 /// `configured` is the distinct `Source ID`s of `shards`, in the order they are
 /// first stated. The table is the design's (Part 1, "What `Registry::open` does
 /// with a record").
-fn resolve_sources(
-    persisted: &RecordSources,
+fn resolve_source_ids(
+    persisted: &RecordSourceIds,
     shards: &[ShardConfig],
     configured: &[u16],
-) -> Result<RecordSources, RefdataError> {
+) -> Result<RecordSourceIds, RefdataError> {
     let every_shard = || -> BTreeMap<String, u16> {
         shards
             .iter()
@@ -2091,9 +2091,9 @@ fn resolve_sources(
     };
     match persisted {
         // One ID on both sides: as before, layouts 1 to 4 byte for byte.
-        RecordSources::One(one) if configured.len() == 1 => {
+        RecordSourceIds::One(one) if configured.len() == 1 => {
             if *one == configured[0] {
-                Ok(RecordSources::One(*one))
+                Ok(RecordSourceIds::One(*one))
             } else {
                 Err(RefdataError::StateBelongsToAnotherSource {
                     persisted: *one,
@@ -2103,23 +2103,23 @@ fn resolve_sources(
         }
         // A one-ID record continued by several. Its entries keep its ID; the
         // shards stating another one mint.
-        RecordSources::One(one) => {
+        RecordSourceIds::One(one) => {
             if configured.contains(one) {
-                Ok(RecordSources::PerShard(every_shard()))
+                Ok(RecordSourceIds::PerShard(every_shard()))
             } else {
-                Err(RefdataError::StateBelongsToNoConfiguredSource {
+                Err(RefdataError::StateBelongsToNoConfiguredSourceId {
                     persisted: *one,
                     configured: configured.to_vec(),
                 })
             }
         }
-        RecordSources::PerShard(map) => {
+        RecordSourceIds::PerShard(map) => {
             let mut map = map.clone();
             for shard in shards {
                 let configured = shard.source_id.get();
                 match map.get(&shard.name) {
                     Some(&persisted) if persisted != configured => {
-                        return Err(RefdataError::ShardServedUnderAnotherSource {
+                        return Err(RefdataError::ShardServedUnderAnotherSourceId {
                             shard: shard.name.clone(),
                             persisted,
                             configured,
@@ -2131,7 +2131,7 @@ fn resolve_sources(
                     }
                 }
             }
-            Ok(RecordSources::PerShard(map))
+            Ok(RecordSourceIds::PerShard(map))
         }
     }
 }

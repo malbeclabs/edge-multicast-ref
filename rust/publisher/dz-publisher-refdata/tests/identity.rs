@@ -280,7 +280,7 @@ fn a_damaged_record_stops_the_publisher_starting() {
     let colliding = MemoryStore::new();
     colliding.set_record(
         StateRecord {
-            sources: dz_publisher_refdata::RecordSources::One(SOURCE_ID),
+            source_ids: dz_publisher_refdata::RecordSourceIds::One(SOURCE_ID),
             next_id: 1,
             entries: vec![Entry {
                 instrument_id: 1,
@@ -314,7 +314,7 @@ fn a_record_minted_under_another_source_id_stops_the_publisher_starting() {
     let store = MemoryStore::new();
     store.set_record(
         StateRecord {
-            sources: dz_publisher_refdata::RecordSources::One(9),
+            source_ids: dz_publisher_refdata::RecordSourceIds::One(9),
             next_id: 2,
             entries: vec![Entry {
                 instrument_id: 1,
@@ -396,14 +396,14 @@ fn a_record_round_trips_and_encodes_the_same_bytes_whatever_order_it_was_built_i
         delisted_at: None,
     };
     let one_way = StateRecord {
-        sources: dz_publisher_refdata::RecordSources::One(SOURCE_ID),
+        source_ids: dz_publisher_refdata::RecordSourceIds::One(SOURCE_ID),
         next_id: 3,
         entries: vec![aaa.clone(), bbb.clone()],
         allocation: IdAllocation::Sequential,
         keyed: None,
     };
     let other_way = StateRecord {
-        sources: dz_publisher_refdata::RecordSources::One(SOURCE_ID),
+        source_ids: dz_publisher_refdata::RecordSourceIds::One(SOURCE_ID),
         next_id: 3,
         entries: vec![bbb, aaa],
         allocation: IdAllocation::Sequential,

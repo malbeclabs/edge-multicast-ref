@@ -174,7 +174,7 @@ fn a_keyed_record_round_trips_with_a_shared_symbol() {
     let longer_a = format!("{long}A");
     let longer_b = format!("{long}B");
     let record = StateRecord {
-        sources: dz_publisher_refdata::RecordSources::One(SOURCE_ID),
+        source_ids: dz_publisher_refdata::RecordSourceIds::One(SOURCE_ID),
         next_id: 5,
         entries: vec![
             Entry::keyed(1, SOURCE_ID, "SHORT", None),
@@ -208,7 +208,7 @@ fn a_keyed_record_of_whole_symbols_holds_what_its_version_2_form_holds() {
         Entry::keyed(2, SOURCE_ID, "BBB", Some(1_700_000_000)),
     ];
     let unkeyed = StateRecord {
-        sources: dz_publisher_refdata::RecordSources::One(SOURCE_ID),
+        source_ids: dz_publisher_refdata::RecordSourceIds::One(SOURCE_ID),
         next_id: 3,
         entries: entries.clone(),
         allocation: IdAllocation::Sequential,
@@ -241,7 +241,7 @@ fn a_key_of_61_bytes_or_more_is_written_out_even_when_it_is_its_symbol() {
         );
         let text = String::from_utf8(
             StateRecord {
-                sources: dz_publisher_refdata::RecordSources::One(SOURCE_ID),
+                source_ids: dz_publisher_refdata::RecordSourceIds::One(SOURCE_ID),
                 next_id: 2,
                 entries: vec![entry],
                 allocation: IdAllocation::Sequential,

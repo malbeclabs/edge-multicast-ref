@@ -178,7 +178,7 @@ fn derived_record(floor: u32, seeded: &[(u32, &str)], derived: &[&str]) -> State
         delisted_at: None,
     }));
     StateRecord {
-        sources: dz_publisher_refdata::RecordSources::One(SOURCE_ID),
+        source_ids: dz_publisher_refdata::RecordSourceIds::One(SOURCE_ID),
         next_id: floor,
         entries,
         allocation: IdAllocation::Derived,

@@ -549,7 +549,7 @@ pub enum StartupError {
     ///
     /// A channel instance is keyed `(source IP address, Channel ID,
     /// destination port)`, with no group and no `Source ID` in it. One process
-    /// sends from one source address, so with the ID shared the port is all
+    /// sends from one source IP address, so with the ID shared the port is all
     /// that separates the two instances, and a port in common is one instance
     /// carrying two `Sequence Number` series, which a subscriber reads as one
     /// series that goes backwards on every alternation. Checked whatever the
@@ -563,9 +563,9 @@ pub enum StartupError {
     #[error(
         "`{first_key}` of the `{first_spec}` block on shard `{first_shard}` and `{second_key}` \
          of the `{second_spec}` block on shard `{second_shard}` are both port {port}, on the \
-         `channel_id = {channel_id}` they share. A channel instance is keyed by source address, \
-         `Channel ID` and destination port, with no group and no `Source ID`, so with one \
-         `Channel ID` the destination port is what keeps the two channel instances apart."
+         `channel_id = {channel_id}` they share. A channel instance is keyed by source IP \
+         address, `Channel ID` and destination port, with no group and no `Source ID`, so with \
+         one `Channel ID` the destination port is what keeps the two channel instances apart."
     )]
     ChannelInstancePortShared {
         channel_id: u8,

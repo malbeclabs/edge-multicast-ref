@@ -565,7 +565,7 @@ fn a_seed_a_mint_an_export_and_a_reseed_leave_no_id_naming_two_keys() {
     // The export, on a rollback: the record's own entries, with their keys.
     let record = record_of(&runtime);
     let exported = Seed {
-        source_id: record.sources.source_ids()[0],
+        source_id: record.source_ids.source_ids()[0],
         next_id: record.next_id,
         entries: record
             .entries

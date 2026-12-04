@@ -8,7 +8,7 @@ use dz_edge_refdata::SYMBOL_LEN;
 use crate::error::NamedEntries;
 use crate::state::{
     is_venue_key, symbol_is_whole, unpadded, venue_key_field, Entry, IdAllocation, RecordError,
-    RecordSources, StateRecord, VenueKeys, FIRST_INSTRUMENT_ID,
+    RecordSourceIds, StateRecord, VenueKeys, FIRST_INSTRUMENT_ID,
 };
 use crate::store::{StateError, StateStore};
 
@@ -208,20 +208,20 @@ pub fn seed<S: StateStore>(mut store: S, seed: &Seed) -> Result<(), SeedError> {
 
 /// The record `seed` makes of `record`, or why it makes none.
 fn merge(record: StateRecord, seed: &Seed) -> Result<StateRecord, SeedError> {
-    match &record.sources {
-        RecordSources::One(persisted) if *persisted != seed.source_id => {
+    match &record.source_ids {
+        RecordSourceIds::One(persisted) if *persisted != seed.source_id => {
             return Err(SeedError::SourceIdMismatch {
                 persisted: *persisted,
                 seeded: seed.source_id,
             });
         }
-        RecordSources::PerShard(_) if !record.sources.holds(seed.source_id) => {
+        RecordSourceIds::PerShard(_) if !record.source_ids.holds(seed.source_id) => {
             return Err(SeedError::SourceIdNotInRecord {
                 seeded: seed.source_id,
-                persisted: record.sources.source_ids(),
+                persisted: record.source_ids.source_ids(),
             });
         }
-        RecordSources::One(_) | RecordSources::PerShard(_) => {}
+        RecordSourceIds::One(_) | RecordSourceIds::PerShard(_) => {}
     }
     if record.allocation == IdAllocation::Derived && seed.venue_keys == VenueKeys::Stated {
         return Err(SeedError::DerivedWithStatedVenueKeys);
@@ -354,7 +354,7 @@ fn merge(record: StateRecord, seed: &Seed) -> Result<StateRecord, SeedError> {
         .collect();
 
     Ok(StateRecord {
-        sources: record.sources,
+        source_ids: record.source_ids,
         // A derived record's floor does not move; the check above made the
         // seed's equal to it.
         next_id: record.next_id.max(seed.next_id).max(FIRST_INSTRUMENT_ID),

@@ -469,7 +469,7 @@ kind = "a-venue-tob"
   Top-of-Book and Market-by-Price, on five distinct destination ports, where the
   ID names one instrument set on both. Two shards may share one only when their
   `Source ID`s differ and no destination port is shared: a channel instance is
-  keyed by source address, `Channel ID` and destination port, with no group in
+  keyed by source IP address, `Channel ID` and destination port, with no group in
   it, so the port is what keeps their channel instances apart, and a different
   group does not. Everything else on one ID is refused at load naming both
   blocks: two blocks of one specification and one `Source ID`
@@ -606,11 +606,11 @@ kind = "a-venue-tob"
   shard to its `Source ID` and names the `Source ID` on every entry. A build
   that predates layout 5 then refuses the record at startup, so a rollback past
   this release needs the record from before that start. A shard restated under
-  another `source_id` is refused (`ShardServedUnderAnotherSource`), because
+  another `source_id` is refused (`ShardServedUnderAnotherSourceId`), because
   every `Instrument ID` it minted was published under the old one; restore the
   old value or start that publisher from an empty `state_dir`. A record minted
   under one `Source ID` that no shard states is another publisher's
-  (`StateBelongsToNoConfiguredSource`). The first several-ID start cannot check
+  (`StateBelongsToNoConfiguredSourceId`). The first several-ID start cannot check
   shards an older record never named: a shard that served under one ID in a
   one-ID process and states another in its first several-ID start is not
   refused, and its instruments are minted new IDs under the new engine. Merging

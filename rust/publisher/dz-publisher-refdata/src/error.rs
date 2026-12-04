@@ -120,7 +120,7 @@ pub enum RefdataError {
          configuration now states {configured}. Restore `source_id = {persisted}` on that \
          shard's blocks, or start it from an empty `state_dir`"
     )]
-    ShardServedUnderAnotherSource {
+    ShardServedUnderAnotherSourceId {
         shard: String,
         persisted: u16,
         configured: u16,
@@ -136,7 +136,7 @@ pub enum RefdataError {
         "the persisted state was minted under Source ID {persisted}, and no shard states it \
          (the configuration states {configured:?})"
     )]
-    StateBelongsToNoConfiguredSource {
+    StateBelongsToNoConfiguredSourceId {
         persisted: u16,
         configured: Vec<u16>,
     },

@@ -214,7 +214,7 @@ impl VenueKeys {
 }
 
 /// The record layout a record with this allocation, this keying and these
-/// sources is written in.
+/// `Source ID`s is written in.
 const fn layout_version(allocation: IdAllocation, keyed: bool, per_shard: bool) -> u32 {
     if per_shard {
         FORMAT_VERSION_PER_SHARD
@@ -363,7 +363,7 @@ pub(crate) fn venue_key_field(key: &[u8], symbol: &[u8; SYMBOL_LEN]) -> Option<B
 ///   shard was served under, is what makes the other two checkable. A state
 ///   directory belongs to one publisher, and reading another publisher's ID
 ///   map would publish its IDs under our own `Source ID`. See
-///   [`RecordSources`].
+///   [`RecordSourceIds`].
 ///
 /// `Manifest Seq` is **not** here. It could be, and carrying it would be worse
 /// than useless: a restart cannot honour the continuity that would imply, since
@@ -413,7 +413,7 @@ pub(crate) fn venue_key_field(key: &[u8], symbol: &[u8; SYMBOL_LEN]) -> Option<B
 pub struct StateRecord {
     /// Which `Source ID` the record's entries were minted under. Decides
     /// whether it is written in version 5.
-    pub sources: RecordSources,
+    pub source_ids: RecordSourceIds,
     /// Under [`IdAllocation::Derived`], the **floor**: no derived ID below it
     /// is ever minted, and it never advances. It is the `next_id` of the
     /// sequential record the allocation was switched on over, which is what
@@ -434,7 +434,7 @@ pub struct StateRecord {
 /// whatever their `Source ID`. What is scoped to the `Source ID` is what an
 /// entry is recalled by.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RecordSources {
+pub enum RecordSourceIds {
     /// Layouts 1 to 4: every entry was minted under this one.
     One(u16),
     /// Layout 5: each shard the record has served, with the `Source ID` it was
@@ -443,7 +443,7 @@ pub enum RecordSources {
     PerShard(BTreeMap<String, u16>),
 }
 
-impl RecordSources {
+impl RecordSourceIds {
     /// Whether `source_id` is one the record's entries may be minted under:
     /// the one, or a value of the shard map.
     #[must_use]
@@ -482,7 +482,7 @@ pub struct Loaded {
     /// The layout it was written in. Anything but the layout of the record's
     /// own [`allocation`](StateRecord::allocation) is rewritten when the
     /// registry opens, and so is a record opened under another allocation or
-    /// whose [`RecordSources`] the configuration changes.
+    /// whose [`RecordSourceIds`] the configuration changes.
     pub version: u32,
     /// How many entries the base held.
     pub base: usize,
@@ -498,7 +498,7 @@ pub struct Loaded {
 
 impl Loaded {
     /// Whether the record has to be rewritten before a line can be appended to
-    /// it under `identity`, by a registry that will write `sources`: a layout
+    /// it under `identity`, by a registry that will write `source_ids`: a layout
     /// this build does not append to, an unkeyed record opened by a keyed
     /// publisher, or a shard map that must change.
     ///
@@ -510,12 +510,12 @@ impl Loaded {
     /// A torn final line is not one. Cutting it off is enough, and needs no
     /// free space, where a rewrite needs room for the whole record.
     #[must_use]
-    pub fn needs_rewrite(&self, identity: Identity, sources: &RecordSources) -> bool {
+    pub fn needs_rewrite(&self, identity: Identity, source_ids: &RecordSourceIds) -> bool {
         let keyed = identity == Identity::VenueKey;
-        self.version != layout_version(self.record.allocation, keyed, sources.is_per_shard())
+        self.version != layout_version(self.record.allocation, keyed, source_ids.is_per_shard())
             // Version 5 is one number for a keyed record and an unkeyed one.
             || self.record.keyed.is_some() != keyed
-            || self.record.sources != *sources
+            || self.record.source_ids != *source_ids
     }
 }
 
@@ -803,7 +803,7 @@ impl StateRecord {
     #[must_use]
     pub const fn empty(source_id: u16) -> Self {
         Self {
-            sources: RecordSources::One(source_id),
+            source_ids: RecordSourceIds::One(source_id),
             next_id: FIRST_INSTRUMENT_ID,
             entries: Vec::new(),
             allocation: IdAllocation::Sequential,
@@ -824,10 +824,10 @@ impl StateRecord {
         let version = layout_version(
             self.allocation,
             self.keyed.is_some(),
-            self.sources.is_per_shard(),
+            self.source_ids.is_per_shard(),
         );
-        let (mut out, per_shard) = match &self.sources {
-            RecordSources::One(source_id) => {
+        let (mut out, per_shard) = match &self.source_ids {
+            RecordSourceIds::One(source_id) => {
                 let mut out = format!(
                     "{FORMAT_TAG} {version} {source_id} {} {}",
                     self.next_id,
@@ -844,7 +844,7 @@ impl StateRecord {
                 }
                 (out, false)
             }
-            RecordSources::PerShard(map) => {
+            RecordSourceIds::PerShard(map) => {
                 let mut out = format!(
                     "{FORMAT_TAG} {version} {} {} {} {}",
                     self.next_id,
@@ -1016,9 +1016,9 @@ impl StateRecord {
             } else {
                 IdAllocation::Sequential
             };
-        let sources = match header_source_id {
-            Some(source_id) => RecordSources::One(source_id),
-            None => RecordSources::PerShard(decode_shard_map(fields.next())?),
+        let source_ids = match header_source_id {
+            Some(source_id) => RecordSourceIds::One(source_id),
+            None => RecordSourceIds::PerShard(decode_shard_map(fields.next())?),
         };
         let derived = allocation.is_derived();
         if fields.next().is_some() {
@@ -1074,7 +1074,7 @@ impl StateRecord {
                         .next()
                         .and_then(|field| field.parse().ok())
                         .ok_or_else(|| malformed("a version 5 entry has no readable Source ID"))?;
-                    if !sources.holds(source_id) {
+                    if !source_ids.holds(source_id) {
                         return Err(malformed(
                             "a version 5 entry names a Source ID the header maps no shard to",
                         ));
@@ -1237,7 +1237,7 @@ impl StateRecord {
 
         Ok(Loaded {
             record: Self {
-                sources,
+                source_ids,
                 next_id: running_next,
                 entries,
                 allocation,

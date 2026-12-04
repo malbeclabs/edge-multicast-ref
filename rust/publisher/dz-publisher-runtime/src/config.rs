@@ -339,7 +339,7 @@ pub struct FeedSection {
 
     /// The registered identity of the matching engine this block's shard
     /// publishes. Every block of one shard states the same one, and two shards
-    /// may state different ones. Checked against the source registry's
+    /// may state different ones. Checked against the Source ID Registry's
     /// reserved ranges at startup rather than per message; see [`SourceId`].
     pub source_id: u16,
 

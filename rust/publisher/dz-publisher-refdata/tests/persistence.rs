@@ -403,7 +403,7 @@ fn a_record_folds_its_appended_lines_into_its_base() {
         !loaded.torn
             && !loaded.needs_rewrite(
                 dz_publisher_refdata::Identity::Symbol,
-                &dz_publisher_refdata::RecordSources::One(SOURCE_ID),
+                &dz_publisher_refdata::RecordSourceIds::One(SOURCE_ID),
             )
     );
     assert_eq!(loaded.record.entries.len(), 2);
@@ -445,7 +445,7 @@ fn a_version_1_record_reads_as_published_and_is_rewritten_on_open() {
     assert!(
         !loaded.needs_rewrite(
             dz_publisher_refdata::Identity::Symbol,
-            &dz_publisher_refdata::RecordSources::One(SOURCE_ID),
+            &dz_publisher_refdata::RecordSourceIds::One(SOURCE_ID),
         ),
         "rewritten as the current layout"
     );
