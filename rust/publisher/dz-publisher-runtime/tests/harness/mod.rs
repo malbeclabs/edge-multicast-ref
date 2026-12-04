@@ -445,7 +445,7 @@ pub struct FeedRecorders {
     /// The same, on the snapshot role. Depth feeds only.
     pub snapshot_reference_refusal: Option<Rc<Cell<bool>>>,
     /// Breaks the snapshot role's transmitter non-transiently. With its
-    /// reference stream broken too, the fan-out has no live member left and
+    /// reference path broken too, the fan-out has no live member left and
     /// the next snapshot datagram is refused. Depth feeds only.
     pub snapshot_refusal: Option<Rc<Cell<bool>>>,
     /// Makes the snapshot role's transmitter find its send buffer full.
