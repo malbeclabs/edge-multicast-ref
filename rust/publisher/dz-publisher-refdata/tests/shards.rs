@@ -19,7 +19,7 @@ use dz_adapter_core::{
 };
 use dz_publisher_lowering::SourceId;
 use dz_publisher_refdata::{
-    CycleSchedule, IdAllocation, ManualClock, MemoryStore, RefdataError, Refusal, Registry,
+    Admits, CycleSchedule, IdAllocation, ManualClock, MemoryStore, RefdataError, Refusal, Registry,
     RegistryConfig, SelectionPolicy, ShardConfig, StateRecord,
 };
 
@@ -66,11 +66,13 @@ fn two_shards() -> Vec<ShardConfig> {
             name: ALPHA.to_string(),
             channel_id: 3,
             source_id: SourceId::new(7).expect("7 is an assigned production id"),
+            admits: Admits::Any,
         },
         ShardConfig {
             name: BETA.to_string(),
             channel_id: 4,
             source_id: SourceId::new(7).expect("7 is an assigned production id"),
+            admits: Admits::Any,
         },
     ]
 }
@@ -282,6 +284,123 @@ fn an_unknown_shard_is_refused_and_mints_no_instrument_id() {
     );
 }
 
+/// One shard that admits perpetuals only, as a perp-stats shard does.
+fn perpetuals_only() -> Vec<ShardConfig> {
+    vec![ShardConfig {
+        name: ALPHA.to_string(),
+        channel_id: 3,
+        source_id: SourceId::new(7).expect("7 is an assigned production id"),
+        admits: Admits::Only(AssetClass::PerpetualFuture),
+    }]
+}
+
+/// `spec`, stated as a perpetual.
+fn perpetual(symbol: &str) -> InstrumentSpec<'_> {
+    InstrumentSpec {
+        asset_class: AssetClass::PerpetualFuture,
+        ..spec(symbol)
+    }
+}
+
+/// A perp-stats shard admits perpetuals only, and a spot offer to it is
+/// refused before anything is minted: its `Instrument Count` must count
+/// perpetuals only, and a refused offer must leave no gap in the ID space.
+///
+/// **The revert:** check the asset class after `admit`. An ID is minted for
+/// the spot listing, and the perpetual takes 2.
+#[test]
+fn a_spot_listing_on_a_perp_stats_shard_is_refused_counted_and_mints_nothing() {
+    let mut registry = opened(MemoryStore::new(), perpetuals_only());
+
+    assert_eq!(
+        registry.offer(ALPHA, &spec("SPOT")),
+        Err(Refusal::AssetClassNotCarried)
+    );
+    assert_eq!(registry.counts().declined_asset_class, 1);
+    assert_eq!(
+        registry.counts().declined_unrepresentable,
+        0,
+        "nothing about the instrument was unstateable"
+    );
+
+    let handle = registry
+        .offer(ALPHA, &perpetual("PERP"))
+        .expect("a perpetual is what the shard carries");
+    assert_eq!(
+        registry
+            .definition(handle)
+            .expect("published")
+            .instrument_id,
+        1,
+        "the refused spot offer consumed no Instrument ID"
+    );
+    assert_eq!(registry.published_on(ALPHA), Some(1));
+    assert_eq!(
+        registry
+            .manifest(ALPHA)
+            .expect("configured")
+            .instrument_count,
+        1,
+        "the manifest counts the perpetual alone"
+    );
+}
+
+/// A published perpetual re-offered as spot keeps the definition it was
+/// published with, and the restatement is counted. The check runs before the
+/// recall, so the re-offer never reaches the path that would restate it.
+///
+/// **The revert:** run the check after the recall. The re-offer republishes
+/// the instrument as spot.
+#[test]
+fn a_published_perpetual_re_offered_as_spot_keeps_its_definition() {
+    let mut registry = opened(MemoryStore::new(), perpetuals_only());
+    let handle = registry
+        .offer(ALPHA, &perpetual("PERP"))
+        .expect("a perpetual is what the shard carries");
+    let published = registry.definition(handle).expect("published");
+    let seq = registry.manifest_seq(ALPHA).expect("configured");
+
+    assert_eq!(
+        registry.offer(ALPHA, &spec("PERP")),
+        Err(Refusal::AssetClassNotCarried)
+    );
+    assert_eq!(registry.counts().declined_asset_class, 1);
+    assert_eq!(
+        registry.definition(handle),
+        Some(published),
+        "the published definition stands, perpetual and all"
+    );
+    assert_eq!(
+        registry.manifest_seq(ALPHA),
+        Some(seq),
+        "nothing about the published set changed"
+    );
+}
+
+/// A shard that states nothing about asset classes admits every one, as every
+/// shard did before perp-stats: the default shard and `Admits::default()` are
+/// both `Any`, and a spot and a perpetual are admitted side by side.
+///
+/// **The revert:** make the default shard admit perpetuals only. The spot
+/// offer is refused.
+#[test]
+fn a_shard_that_admits_any_class_is_unchanged() {
+    assert_eq!(Admits::default(), Admits::Any);
+    let shard = ShardConfig::default_shard(3, SourceId::new(7).expect("assigned"));
+    assert_eq!(shard.admits, Admits::Any);
+
+    let mut registry = opened(MemoryStore::new(), vec![shard]);
+    let default = dz_adapter_core::DEFAULT_SHARD;
+    registry
+        .offer(default, &spec("SPOT"))
+        .expect("a spot instrument on a shard that admits any class");
+    registry
+        .offer(default, &perpetual("PERP"))
+        .expect("and a perpetual beside it");
+    assert_eq!(registry.published_on(default), Some(2));
+    assert_eq!(registry.counts().declined_asset_class, 0);
+}
+
 #[test]
 fn a_re_offer_naming_another_shard_leaves_the_instrument_where_it_is() {
     // The shard is fixed at admission, exactly as an exponent is. Honouring the
@@ -363,11 +482,13 @@ fn a_shard_configured_twice_does_not_start() {
             name: ALPHA.to_string(),
             channel_id: 3,
             source_id: SourceId::new(7).expect("7 is an assigned production id"),
+            admits: Admits::Any,
         },
         ShardConfig {
             name: ALPHA.to_string(),
             channel_id: 4,
             source_id: SourceId::new(7).expect("7 is an assigned production id"),
+            admits: Admits::Any,
         },
     ];
     let refused = Registry::open(config(twice), MemoryStore::new(), ManualClock::new());

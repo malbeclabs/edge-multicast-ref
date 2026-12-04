@@ -46,7 +46,7 @@ use dz_publisher_egress::{DatagramSink, EgressEndpoint, FailureScope, SinkError,
 use dz_publisher_lowering::SourceId;
 use dz_publisher_metrics::{ChannelLabels, PublisherMetrics, PublisherMetricsConfig};
 use dz_publisher_refdata::{
-    CycleSchedule, MemoryStore, Registry, RegistryConfig, SelectionPolicy, ShardConfig,
+    Admits, CycleSchedule, MemoryStore, Registry, RegistryConfig, SelectionPolicy, ShardConfig,
 };
 use dz_publisher_runtime::{
     DepthPipeline, EmittedFeed, Feed, FeedPipeline, FeedSpec, Feeds, ManualClock, Port, Ports,
@@ -1227,6 +1227,13 @@ fn harness_built(
                         name: shard.as_str().to_owned(),
                         channel_id: first.channel_id,
                         source_id: first.source_id,
+                        // As `shard_configs` states it: perpetuals only on a
+                        // perp-stats shard, every class elsewhere.
+                        admits: if first.spec == FeedSpec::PerpStats {
+                            Admits::Only(AssetClass::PerpetualFuture)
+                        } else {
+                            Admits::Any
+                        },
                     }
                 })
                 .collect(),

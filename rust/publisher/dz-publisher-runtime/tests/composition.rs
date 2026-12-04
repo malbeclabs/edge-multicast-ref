@@ -397,6 +397,7 @@ fn a_send_for_a_shard_with_no_pipeline_is_refused_before_the_lowering() {
                         .expect("a shard came from a feed")
                         .channel_id,
                     source_id: feeds_list[0].source_id,
+                    admits: dz_publisher_refdata::Admits::Any,
                 })
                 .collect(),
             selection: SelectionPolicy::new(8, 16, 8).expect("a coherent policy"),
