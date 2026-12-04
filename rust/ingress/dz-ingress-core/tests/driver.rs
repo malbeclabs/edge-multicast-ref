@@ -388,6 +388,9 @@ const DIVERGED: &[u8] = b"upstream-gap";
 /// A payload that completes a batch: two quotes, then the batch's boundary.
 const BATCH_CLOSED: &[u8] = b"two-quotes-and-a-boundary";
 
+/// A payload after which the adapter no longer trusts any of its book.
+const BOOK_GONE: &[u8] = b"whole-book-gone";
+
 /// The venue's number and time for the batch [`BATCH_CLOSED`] closes.
 const BATCH_ID: u64 = 9;
 const BATCH_TS_NS: u64 = 5;
@@ -473,6 +476,11 @@ impl Adapter for RecordingAdapter {
         if payload.bytes == SILENT {
             return Ok(());
         }
+        if payload.bytes == BOOK_GONE {
+            // Every instrument at once, which no instrument can name.
+            out.book_lost(Desync::UpstreamGap);
+            return Ok(());
+        }
         if payload.bytes == DIVERGED {
             // The one thing only the adapter can know. It has to reach the
             // runtime, which is the layer that pauses the instrument and
@@ -544,6 +552,7 @@ enum Call {
     Scope(Option<u64>),
     Event,
     BatchBoundary(Option<u64>, u64),
+    BookLost(Desync),
 }
 
 /// The runtime's own sink, holding the payload attribution the way a runtime
@@ -584,6 +593,10 @@ impl EventSink for RecordingEvents {
 
     fn batch_boundary(&mut self, batch_id: Option<u64>, batch_ts_ns: u64) {
         self.calls.push(Call::BatchBoundary(batch_id, batch_ts_ns));
+    }
+
+    fn book_lost(&mut self, reason: Desync) {
+        self.calls.push(Call::BookLost(reason));
     }
 
     fn desynchronised(&mut self, instrument: InstrumentRef, reason: Desync) {
@@ -1856,6 +1869,29 @@ fn a_batch_boundary_stated_in_a_payload_reaches_the_runtime_after_its_events() {
             Call::Event,
             Call::Event,
             Call::BatchBoundary(Some(BATCH_ID), BATCH_TS_NS),
+            Call::Scope(None),
+        ]
+    );
+}
+
+#[test]
+fn a_lost_book_stated_in_a_payload_reaches_the_runtime() {
+    // The runtime ends the session on it, so a wrapper that dropped it would
+    // leave a subscriber applying deltas to a book the venue has given up on.
+    let outcome = run(
+        policy(),
+        RecordingAdapter::default(),
+        vec![Connection::live(vec![
+            Read::Stamped(BOOK_GONE, RECV_A),
+            Read::Ended(DisconnectReason::RemoteClose),
+        ])],
+    );
+
+    assert_eq!(
+        outcome.events.calls,
+        vec![
+            Call::Scope(Some(RECV_A)),
+            Call::BookLost(Desync::UpstreamGap),
             Call::Scope(None),
         ]
     );

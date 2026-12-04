@@ -350,6 +350,12 @@ impl<E: EventSink + ?Sized> EventSink for PayloadSink<'_, E> {
         self.inner.desynchronised(instrument, reason);
     }
 
+    /// Forwarded, for the reason `desynchronised` is: only the adapter knows
+    /// its whole book is gone, and the runtime ends the session on it.
+    fn book_lost(&mut self, reason: Desync) {
+        self.inner.book_lost(reason);
+    }
+
     /// **Not forwarded, and that is the mechanism.** The receive stamp is the
     /// driver's to state — see this type's own note. An adapter calling this
     /// reaches here and no further.

@@ -1888,6 +1888,10 @@ impl<S: StateStore, K: Clock + Clone> EventSink for SharedSink<'_, S, K> {
     fn desynchronised(&mut self, instrument: dz_adapter_core::InstrumentRef, reason: Desync) {
         self.0.borrow_mut().desynchronised(instrument, reason);
     }
+
+    fn book_lost(&mut self, reason: Desync) {
+        self.0.borrow_mut().book_lost(reason);
+    }
 }
 
 /// The event sink [`Adapter::on_tick`] writes into: the publisher's own, less
@@ -1899,6 +1903,10 @@ impl<S: StateStore, K: Clock + Clone> EventSink for SharedSink<'_, S, K> {
 /// tick with nothing to publish would make the guard read *upstream in,
 /// nothing out* on a quiet market and end a healthy process. `drained` is
 /// dropped because the tick body flushes anyway.
+///
+/// What it forwards: `event`, `batch_boundary`, which a block closed by its
+/// grace states here, `desynchronised`, `book_lost`, and `payload_scope`,
+/// whose open scope [`close_scope`](Self::close_scope) closes.
 ///
 /// Every method is written out, for the reason [`SharedSink`]'s are: a method
 /// added to `EventSink` has to be decided here, not inherited.
@@ -1952,6 +1960,10 @@ impl<E: EventSink + ?Sized> EventSink for TickSink<'_, E> {
 
     fn desynchronised(&mut self, instrument: InstrumentRef, reason: Desync) {
         self.out.desynchronised(instrument, reason);
+    }
+
+    fn book_lost(&mut self, reason: Desync) {
+        self.out.book_lost(reason);
     }
 }
 
@@ -2889,6 +2901,21 @@ mod tests {
             self.0
                 .push(format!("batch_boundary {batch_id:?} {batch_ts_ns}"));
         }
+
+        fn book_lost(&mut self, reason: Desync) {
+            self.0.push(format!("book_lost {reason:?}"));
+        }
+    }
+
+    /// An adapter that finds its whole book gone on a tick says so from the
+    /// hook, so the hook's sink has to pass it on.
+    #[test]
+    fn a_tick_sink_forwards_a_lost_book() {
+        let mut calls = Calls::default();
+        let mut sink = TickSink::new(&mut calls);
+        sink.book_lost(Desync::UpstreamGap);
+
+        assert_eq!(calls.0, ["book_lost UpstreamGap"]);
     }
 
     /// A block closed by its grace states its boundary from the hook, so the

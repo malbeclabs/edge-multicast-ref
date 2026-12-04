@@ -8,6 +8,7 @@
 //! mapping tests depend on, and the same property that makes the offline
 //! re-lowering comparison possible at all.
 
+use dz_adapter_core::Desync;
 use dz_adapter_core::{
     Adapter, AdapterError, AssetClass, ConnectionId, DepthBound, DisconnectReason, Event,
     EventSink, InstrumentRef, InstrumentSpec, ListingSink, MarketModel, ParseError, Payload,
@@ -605,6 +606,22 @@ fn a_sink_that_ignores_batch_boundaries_still_compiles() {
     let out: &mut dyn EventSink = &mut events;
     out.batch_boundary(Some(9), 5);
     out.batch_boundary(None, 0);
+
+    assert_eq!(
+        (events.quotes, events.levels, events.trades, events.clears),
+        (0, 0, 0, 0)
+    );
+    assert!(events.message_types.is_empty());
+    assert!(events.scopes.is_empty());
+}
+
+#[test]
+fn a_sink_that_ignores_a_lost_book_still_compiles() {
+    // As for the batch boundary: `Events` predates the method, and the default
+    // drops the call without touching anything the sink keeps.
+    let mut events = Events::default();
+    let out: &mut dyn EventSink = &mut events;
+    out.book_lost(Desync::UpstreamGap);
 
     assert_eq!(
         (events.quotes, events.levels, events.trades, events.clears),
