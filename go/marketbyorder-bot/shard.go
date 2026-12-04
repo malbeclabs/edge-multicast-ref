@@ -39,10 +39,12 @@ type ManifestState struct {
 type ChannelEvent struct {
 	Kind         string // "applied_delta" | "applied_snapshot" | "instrument_reset" | "channel_reset" | "per_instrument_gap"
 	InstrumentID uint32
-	// InstrumentScoped says the event belongs to InstrumentID. An event the
-	// shard reports for no instrument leaves both unset, and InstrumentID
-	// cannot say so alone: 0 is also a real instrument's ID, since a
-	// publisher keeping its venue's own IDs may publish one.
+	// InstrumentScoped says the event belongs to InstrumentID's book, which
+	// an applied one marks dirty. A trade names its instrument but leaves
+	// the book alone, so it sets InstrumentID only. An event the shard
+	// reports for no instrument leaves both unset, and InstrumentID cannot
+	// say so alone: 0 is also a real instrument's ID, since a publisher
+	// keeping its venue's own IDs may publish one.
 	InstrumentScoped bool
 	Symbol           string
 	Record           Record
@@ -181,13 +183,13 @@ func (s *Shard) apply(rec Record) []ChannelEvent {
 	case "instrument_reset":
 		return s.applyInstrumentReset(k, rec)
 	case "trade":
-		// Behavior parity: the original channel.go set NO InstrumentID on the
-		// trade event, so the dispatcher did not MarkDirty and resolved an
-		// empty symbol. The events_writer "trade" row uses rec.InstrumentID
-		// directly (not ev.InstrumentID), so the persisted instrument_id is
-		// still correct. Do NOT set ev.InstrumentID here — it would change
-		// MarkDirty / symbol-resolution behavior.
-		return []ChannelEvent{{Kind: "applied_delta", Record: rec}}
+		// A trade names its instrument, so handle resolves the trade's own
+		// symbol and exponents from InstrumentID. It has no book effect, so
+		// InstrumentScoped stays false and the dispatcher does not MarkDirty.
+		// Leaving InstrumentID at 0 instead would resolve instrument 0's
+		// definition for every trade, once a publisher keeping its venue's
+		// own IDs defines instrument 0.
+		return []ChannelEvent{{Kind: "applied_delta", InstrumentID: rec.InstrumentID, Record: rec}}
 	}
 	return nil
 }
