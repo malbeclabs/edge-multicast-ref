@@ -9,7 +9,7 @@
 
 mod harness;
 
-use dz_adapter_core::{AdapterError, Desync, EventSink, Side};
+use dz_adapter_core::{AdapterError, Aggressor, Desync, Event, EventSink, ExecFlags, Scalar, Side};
 use dz_edge_core::InstrumentReset;
 use dz_edge_mbo::{OrderAdd, SnapshotBegin, SnapshotOrder};
 use dz_publisher_runtime::SnapshotError;
@@ -308,4 +308,68 @@ fn a_recovery_moves_the_recovery_family() {
         "{refused:?}"
     );
     assert_eq!((count(&h, "success"), count(&h, "failed")), (1, 2));
+}
+
+/// An execution at a price the instrument's exponent cannot state, of the
+/// order `order_id`: the adapter applied it, and the lowering refuses it.
+fn too_precise_execute(
+    instrument: dz_adapter_core::InstrumentRef,
+    order_id: u64,
+    source_ts_ns: u64,
+) -> Event<'static> {
+    Event::OrderExecute {
+        instrument,
+        source_ts_ns,
+        order_id,
+        px: Scalar::text("100.255"),
+        qty: Scalar::text("0.500"),
+        aggressor: Aggressor::Sell,
+        trade_id: None,
+        flags: ExecFlags::NONE,
+    }
+}
+
+/// A refused order delta leaves a published order wrong with no gap to show
+/// it, so the instrument is reset and held as for a lost book: one reset,
+/// nothing for the instrument until the recovery, the recovery at the
+/// reset's anchor with the refused execution in its book, and deltas after.
+///
+/// **The revert:** count the refusal and carry on. No reset goes out, the
+/// instrument is not held, and the cancel after the refusal goes out at seq
+/// 3 while subscribers still hold order 101 at its old quantity.
+#[test]
+fn a_refused_execution_resets_its_instrument_and_holds_it_until_recovery() {
+    let (mut h, instrument) = two_adds();
+
+    h.publisher.event(too_precise_execute(instrument, 101, 3));
+    assert!(h.publisher.is_held(instrument));
+    // Held: dropped before the lowering, so neither is refused again and
+    // neither resets again.
+    h.publisher.event(order_cancel(instrument, 102, 4));
+    h.publisher.event(too_precise_execute(instrument, 101, 5));
+    h.publisher.drained();
+
+    assert_eq!(h.publisher.refusals().too_precise, 1);
+    assert_eq!(h.publisher.held_for_recovery(), 2);
+    assert_eq!(
+        h.mktdata().type_ids(),
+        [TYPE_ORDER_ADD, TYPE_ORDER_ADD, TYPE_INSTRUMENT_RESET],
+        "one reset, and nothing for the instrument after it"
+    );
+    let anchor = reset_anchors(h.mktdata())[0];
+
+    // The adapter's book with the execution and the cancel in it.
+    let adapter = FakeAdapter::new(&["A-B"]).with_orders(&[(101, Side::Bid, "100.25", "2.000")]);
+    let refused = h.publisher.recover_owed(&adapter);
+    assert!(refused.is_empty(), "{refused:?}");
+    assert!(!h.publisher.is_held(instrument));
+    let begins = begins(&h);
+    assert_eq!(begins.len(), 1);
+    assert_eq!(begins[0].anchor_seq, anchor);
+    assert_eq!(begins[0].last_instrument_seq, 2);
+
+    h.publisher.arrive(order_add(instrument, 104, 6));
+    let messages = h.mktdata().messages();
+    let resumed = OrderAdd::decode(&messages[3].1).expect("composed");
+    assert_eq!((resumed.order_id, resumed.per_instrument_seq), (104, 3));
 }
