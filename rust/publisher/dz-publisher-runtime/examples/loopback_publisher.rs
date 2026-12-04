@@ -22,6 +22,13 @@
 //! (`--order-mktdata-port`, `--order-refdata-port`, `--order-snapshot-port`).
 //! The document and the adapter are in `loopback/document.rs`, which
 //! `tests/order_feed.rs` runs over recording sinks.
+//!
+//! With `--order-intent`, the document is one order-intent block, alone, and
+//! the adapter states the feed's eight canonical intents on
+//! `--intent-mktdata-port` and `--intent-refdata-port`: what leaves the socket
+//! is the golden vectors' bytes. No Go reader exists for this feed yet, so
+//! `loopback.sh` does not read it; `tests/order_intent.rs` runs the same
+//! document over recording sinks.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Arc;
@@ -43,7 +50,7 @@ use dz_publisher_runtime::{compose_feeds, Exit, PortOpener, Publisher, StartupEr
 #[path = "loopback/document.rs"]
 mod document;
 
-use document::{Destinations, Fixture, Form, CHANNEL_ID, INSTRUMENT_ID, SOURCE_ID};
+use document::{Destinations, Fixture, Form, CHANNEL_ID, INSTRUMENT_ID};
 
 /// Opens each block's port roles as real transmitters, pinned to one source
 /// address, each in a fan-out of its own.
@@ -100,7 +107,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let group: Ipv4Addr = arg("--group")
         .unwrap_or_else(|| "233.252.0.9".to_string())
         .parse()?;
-    let form = if std::env::args().any(|a| a == "--market-by-order") {
+    let form = if std::env::args().any(|a| a == "--order-intent") {
+        Form::OrderIntent
+    } else if std::env::args().any(|a| a == "--market-by-order") {
         Form::WithOrders
     } else {
         Form::TopOfBook
@@ -112,6 +121,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         order_mktdata_port: port("--order-mktdata-port", 41005)?,
         order_refdata_port: port("--order-refdata-port", 41006)?,
         order_snapshot_port: port("--order-snapshot-port", 41007)?,
+        intent_mktdata_port: port("--intent-mktdata-port", 41008)?,
+        intent_refdata_port: port("--intent-refdata-port", 41009)?,
     };
     let state_dir = arg("--state-dir").unwrap_or_else(|| {
         std::env::temp_dir()
@@ -135,14 +146,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let channels: Vec<dz_publisher_metrics::ChannelLabels<'_>> = feeds
         .iter()
         .map(|feed| dz_publisher_metrics::ChannelLabels {
-            source_id: SOURCE_ID,
+            source_id: source_id.get(),
             feed: feed.spec.as_str(),
             channel_id: feed.channel_id,
         })
         .collect();
     let metrics = Arc::new(PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "loopback",
-        source_ids: &[SOURCE_ID],
+        source_ids: &[source_id.get()],
         port_roles: &port_roles,
         connections: &["fixture"],
         channels: &channels,

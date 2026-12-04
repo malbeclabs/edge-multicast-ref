@@ -18,6 +18,14 @@
 
 #![allow(dead_code)]
 
+/// The order-intent feed's canonical intents, shared with the loopback
+/// example rather than copied. A test that includes the example's document
+/// as well loads the file twice, as two modules of the same values, which is
+/// harmless.
+#[allow(clippy::duplicate_mod)]
+#[path = "../../examples/loopback/intents.rs"]
+pub mod canonical;
+
 use std::cell::{Cell, RefCell};
 use std::net::Ipv4Addr;
 use std::rc::Rc;
@@ -31,6 +39,7 @@ use dz_adapter_core::{
 use dz_edge_core::{Datagram, PortRole, ResetCount};
 use dz_edge_mbo::{MarketByOrder, MAGIC_MBO};
 use dz_edge_mbp::{MarketByPrice, MAGIC_MBP};
+use dz_edge_order_intent::{OrderIntent, MAGIC_ORDER_INTENT};
 use dz_edge_tob::{TopOfBook, MAGIC_TOB};
 use dz_publisher_egress::{DatagramSink, EgressEndpoint, FailureScope, SinkError, Tee};
 use dz_publisher_lowering::SourceId;
@@ -69,8 +78,17 @@ pub const MBP_ERA: u8 = 5;
 /// The market-by-order feed's era, distinct from the other two so a header
 /// read off the wrong feed's datagram fails.
 pub const MBO_ERA: u8 = 6;
+/// The order-intent feed's era, distinct from the other three for the same
+/// reason.
+pub const INTENT_ERA: u8 = 7;
 /// In the assigned production range, which is what `SourceId` admits.
 pub const SOURCE_ID: u16 = 41;
+/// The order-intent feed's `Channel ID` and ports. The ID is 0, the one
+/// channel its specification defines; the ports are its own, so it may sit on
+/// a shard beside the top-of-book and depth blocks without a collision.
+pub const INTENT_CHANNEL_ID: u8 = 0;
+pub const INTENT_MKTDATA_PORT: u16 = 30051;
+pub const INTENT_REFDATA_PORT: u16 = 30052;
 
 /// The two shards a two-shard harness carries, named as a venue would name a
 /// partition of its instrument set rather than after a `Channel ID`.
@@ -421,6 +439,9 @@ pub struct Harness {
     /// The market-by-order feed's recorders on the first shard, when this
     /// publisher emits it.
     pub mbo: Option<FeedRecorders>,
+    /// The order-intent feed's recorders on the first shard, when this
+    /// publisher emits it.
+    pub intent: Option<FeedRecorders>,
     /// Every shard's recorders, in the order the send paths are indexed.
     ///
     /// What a test asserting *and no other shard's* reads: an emptiness across
@@ -435,6 +456,7 @@ pub struct ShardRecorders {
     pub tob: Option<FeedRecorders>,
     pub mbp: Option<FeedRecorders>,
     pub mbo: Option<FeedRecorders>,
+    pub intent: Option<FeedRecorders>,
 }
 
 /// What one feed's port roles recorded, and the switches that break them.
@@ -592,6 +614,20 @@ pub fn order_feed() -> Feed {
     }
 }
 
+/// The order-intent `[[feed]]`: `Channel ID` 0, its own two ports, no
+/// snapshot port role, on the default shard under the harness's `Source ID`,
+/// so it composes alone or beside the other blocks.
+#[must_use]
+pub fn order_intent_feed() -> Feed {
+    Feed {
+        spec: FeedSpec::OrderIntent,
+        channel_id: INTENT_CHANNEL_ID,
+        mktdata_port: INTENT_MKTDATA_PORT,
+        refdata_port: INTENT_REFDATA_PORT,
+        ..feed()
+    }
+}
+
 /// The market-by-order `[[feed]]` with a snapshot rotation configured.
 #[must_use]
 pub fn order_feed_with_rotation(cycle: Duration) -> Feed {
@@ -738,7 +774,7 @@ pub fn harness_two_shards_with_rotation(cycle: Duration) -> Harness {
                 snapshot_cycle: Some(cycle),
                 ..feed
             },
-            FeedSpec::TopOfBook | FeedSpec::MarketByOrder => feed,
+            FeedSpec::TopOfBook | FeedSpec::MarketByOrder | FeedSpec::OrderIntent => feed,
         })
         .collect();
     harness_inner(&configured, false, 0)
@@ -925,6 +961,82 @@ fn split<F: EmittedFeed>(
 }
 
 fn harness_inner(configured: &[Feed], break_writes: bool, restarts: u8) -> Harness {
+    harness_selecting(
+        configured,
+        break_writes,
+        restarts,
+        SelectionPolicy::new(8, 16, 8).expect("a coherent policy"),
+    )
+}
+
+/// A publisher composed from the stated blocks that may publish up to
+/// `max_published` instruments, for a test that needs a published set larger
+/// than the harness's usual sixteen.
+#[must_use]
+pub fn harness_publishing(feeds: &[Feed], max_published: usize) -> Harness {
+    harness_selecting(
+        feeds,
+        false,
+        0,
+        SelectionPolicy::new(max_published, max_published, max_published - 1)
+            .expect("a coherent policy"),
+    )
+}
+
+fn harness_selecting(
+    configured: &[Feed],
+    break_writes: bool,
+    restarts: u8,
+    selection: SelectionPolicy,
+) -> Harness {
+    harness_built(configured, break_writes, restarts, selection, None)
+}
+
+/// A publisher composed through the runtime's own `compose_feeds`, over
+/// recording ports, with its eras from `eras`: what a process does at
+/// startup, so a second one built over the same store is a restart.
+///
+/// The harness's other builders state each feed's era; this one takes what
+/// the store says, which is the thing a restart test is about.
+#[must_use]
+pub fn harness_composed(feeds: &[Feed], eras: &dz_publisher_egress::EraStore) -> Harness {
+    harness_built(
+        feeds,
+        false,
+        0,
+        SelectionPolicy::new(8, 16, 8).expect("a coherent policy"),
+        Some(eras),
+    )
+}
+
+/// A port opener that opens no socket and keeps each feed's recorders, in the
+/// order the composition asked for them.
+struct RecordingOpener {
+    metrics: Arc<PublisherMetrics>,
+    opened: RefCell<Vec<(Feed, FeedRecorders)>>,
+}
+
+impl dz_publisher_runtime::PortOpener for RecordingOpener {
+    fn open(&self, feed: &Feed) -> Result<Ports, dz_publisher_runtime::StartupError> {
+        let magic = match feed.spec {
+            FeedSpec::TopOfBook => MAGIC_TOB,
+            FeedSpec::MarketByPrice => MAGIC_MBP,
+            FeedSpec::MarketByOrder => MAGIC_MBO,
+            FeedSpec::OrderIntent => MAGIC_ORDER_INTENT,
+        };
+        let (opened, recorders) = ports(feed, &self.metrics, magic);
+        self.opened.borrow_mut().push((feed.clone(), recorders));
+        Ok(opened)
+    }
+}
+
+fn harness_built(
+    configured: &[Feed],
+    break_writes: bool,
+    restarts: u8,
+    selection: SelectionPolicy,
+    eras: Option<&dz_publisher_egress::EraStore>,
+) -> Harness {
     let clock = ManualClock::at_unix_ns(1_700_000_000_000_000_000);
     let identity = configured.first().expect("at least one feed");
 
@@ -976,10 +1088,34 @@ fn harness_inner(configured: &[Feed], break_writes: bool, restarts: u8) -> Harne
 
     let mut feeds = Feeds::default();
     let mut recorded: Vec<ShardRecorders> = Vec::new();
-    for shard in &shards {
+    if let Some(eras) = eras {
+        let opener = RecordingOpener {
+            metrics: Arc::clone(&metrics),
+            opened: RefCell::new(Vec::new()),
+        };
+        feeds = dz_publisher_runtime::compose_feeds(&shards, configured, eras, &metrics, &opener)
+            .expect("the stated blocks compose");
+        let opened = opener.opened.into_inner();
+        for shard in &shards {
+            let of = |spec: FeedSpec| {
+                opened
+                    .iter()
+                    .find(|(feed, _)| &feed.shard == shard && feed.spec == spec)
+                    .map(|(_, recorders)| recorders.clone())
+            };
+            recorded.push(ShardRecorders {
+                tob: of(FeedSpec::TopOfBook),
+                mbp: of(FeedSpec::MarketByPrice),
+                mbo: of(FeedSpec::MarketByOrder),
+                intent: of(FeedSpec::OrderIntent),
+            });
+        }
+    }
+    for shard in shards.iter().filter(|_| eras.is_none()) {
         let mut top_of_book = None;
         let mut market_by_price = None;
         let mut market_by_order = None;
+        let mut order_intent = None;
         for feed in configured.iter().filter(|feed| &feed.shard == shard) {
             match feed.spec {
                 FeedSpec::TopOfBook => {
@@ -1006,11 +1142,20 @@ fn harness_inner(configured: &[Feed], break_writes: bool, restarts: u8) -> Harne
                         MAGIC_MBO,
                     ));
                 }
+                FeedSpec::OrderIntent => {
+                    order_intent = Some(pipeline::<OrderIntent>(
+                        feed,
+                        &metrics,
+                        INTENT_ERA + restarts,
+                        MAGIC_ORDER_INTENT,
+                    ));
+                }
             }
         }
         let (top_of_book, tob) = split(top_of_book);
         let (market_by_price, mbp) = split(market_by_price);
         let (market_by_order, mbo) = split(market_by_order);
+        let (order_intent, intent) = split(order_intent);
         // One depth feed per shard, as the load refuses otherwise.
         let depth = match (market_by_price, market_by_order) {
             (Some(pipeline), None) => Some(DepthPipeline::MarketByPrice(pipeline)),
@@ -1019,10 +1164,15 @@ fn harness_inner(configured: &[Feed], break_writes: bool, restarts: u8) -> Harne
             (Some(_), Some(_)) => panic!("a shard carries at most one depth feed"),
         };
         feeds.push(
-            ShardFeeds::new(top_of_book, depth)
+            ShardFeeds::new(top_of_book, depth, order_intent)
                 .expect("a shard in the list has at least one block"),
         );
-        recorded.push(ShardRecorders { tob, mbp, mbo });
+        recorded.push(ShardRecorders {
+            tob,
+            mbp,
+            mbo,
+            intent,
+        });
     }
 
     let store = MemoryStore::new();
@@ -1051,7 +1201,7 @@ fn harness_inner(configured: &[Feed], break_writes: bool, restarts: u8) -> Harne
                     }
                 })
                 .collect(),
-            selection: SelectionPolicy::new(8, 16, 8).expect("a coherent policy"),
+            selection,
             schedule: CycleSchedule::new(identity.definition_cycle, 1232, 1),
             forget_delisted_after: None,
             id_allocation: dz_publisher_refdata::IdAllocation::Sequential,
@@ -1071,9 +1221,14 @@ fn harness_inner(configured: &[Feed], break_writes: bool, restarts: u8) -> Harne
         identity.idle_guard,
     );
 
-    let (tob, mbp, mbo) = {
+    let (tob, mbp, mbo, intent) = {
         let first = recorded.first().expect("at least one shard");
-        (first.tob.clone(), first.mbp.clone(), first.mbo.clone())
+        (
+            first.tob.clone(),
+            first.mbp.clone(),
+            first.mbo.clone(),
+            first.intent.clone(),
+        )
     };
     Harness {
         publisher,
@@ -1082,6 +1237,7 @@ fn harness_inner(configured: &[Feed], break_writes: bool, restarts: u8) -> Harne
         tob,
         mbp,
         mbo,
+        intent,
         shards: recorded,
     }
 }
@@ -1793,6 +1949,22 @@ impl Doc {
         )
     }
 
+    /// An order-intent block: two ports, `Channel ID` 0, and no snapshot key.
+    /// Its own ports, so it resolves beside the top-of-book and depth blocks.
+    #[must_use]
+    pub fn order_intent_block() -> String {
+        format!(
+            "[[feed]]\n\
+             spec = \"order-intent\"\n\
+             enabled = true\n\
+             channel_id = {INTENT_CHANNEL_ID}\n\
+             source_id = {SOURCE_ID}\n\
+             multicast_group = \"{GROUP}\"\n\
+             mktdata_port = {INTENT_MKTDATA_PORT}\n\
+             refdata_port = {INTENT_REFDATA_PORT}\n"
+        )
+    }
+
     #[must_use]
     pub fn render(&self) -> String {
         [
@@ -2018,6 +2190,199 @@ pub fn too_precise_quote(
         ask: SideUpdate::Gone,
         venue_update_id: None,
     }
+}
+
+/// An `OrderNew` intent for `instrument`: a limit bid at `100.25` for
+/// `2.500`, good until cancelled, entry 0 of 1, with `action_tag` as its
+/// primary tag so a test can tell intents apart on the wire.
+///
+/// At the harness's exponents, `100.25` is `10_025` and `2.500` is `2_500`.
+#[must_use]
+pub fn order_new(
+    instrument: InstrumentRef,
+    source_ts_ns: u64,
+    action_tag: u64,
+) -> dz_adapter_core::Intent<'static> {
+    order_new_at(instrument, source_ts_ns, action_tag, "100.25")
+}
+
+/// [`order_new`] at a stated price, for a price the instrument's exponent
+/// cannot state.
+#[must_use]
+pub fn order_new_at(
+    instrument: InstrumentRef,
+    source_ts_ns: u64,
+    action_tag: u64,
+    px: &'static str,
+) -> dz_adapter_core::Intent<'static> {
+    use dz_adapter_core::{
+        ActionEntry, ActionTag, Grouping, Intent, IntentKind, OrderTerms, OrderType, Side,
+        TimeInForce,
+    };
+    Intent {
+        source_ts_ns,
+        action_tag: ActionTag::Primary(action_tag),
+        nonce: action_tag,
+        signer: None,
+        vault: None,
+        kind: IntentKind::New {
+            instrument,
+            entry: ActionEntry::SINGLE,
+            terms: OrderTerms {
+                side: Some(Side::Bid),
+                order_type: OrderType::Limit {
+                    px: Scalar::text(px),
+                },
+                tif: TimeInForce::Gtc,
+                grouping: Grouping::NotApplicable,
+                reduce_only: false,
+                qty: Scalar::text("2.500"),
+            },
+            client_order_id: None,
+        },
+    }
+}
+
+/// An account-wide `ScheduleCancel` setting the dead-man switch to fire at
+/// `fires_at_ms`, the venue's milliseconds.
+#[must_use]
+pub fn schedule_cancel(source_ts_ns: u64, fires_at_ms: u64) -> dz_adapter_core::Intent<'static> {
+    use dz_adapter_core::{ActionTag, CancelSchedule, Intent, IntentKind};
+    Intent {
+        source_ts_ns,
+        action_tag: ActionTag::Primary(fires_at_ms),
+        nonce: fires_at_ms,
+        signer: None,
+        vault: None,
+        kind: IntentKind::ScheduleCancel {
+            schedule: CancelSchedule::Set {
+                fires_at_ms: std::num::NonZeroU64::new(fires_at_ms).expect("a set switch"),
+            },
+        },
+    }
+}
+
+/// The order-intent `[[feed]]` alone, under the golden vectors' `Source ID`,
+/// 2, so the canonical intents reach the wire as the vectors' bytes.
+#[must_use]
+pub fn vector_intent_feed() -> Feed {
+    Feed {
+        source_id: SourceId::new(canonical::SOURCE_ID).expect("in the assigned range"),
+        ..order_intent_feed()
+    }
+}
+
+/// A venue that states intents, one per line of each payload, in the order
+/// the lines are written.
+///
+/// - `canonical <n>`: the `n`th canonical intent, on the first instrument.
+/// - `new <i> <tag>`: [`order_new`] on the `i`th instrument, with `tag` as
+///   its `Action Tag`, at the payload's receive stamp.
+/// - `schedule <ms>`: [`schedule_cancel`], set to fire at `ms`.
+///
+/// Its instruments are stated at the vectors' exponents, -2 and -3, which
+/// are [`spec`]'s too. It dedupes nothing: the runtime's tests hold that the
+/// runtime does not either, and a payload stated twice is published twice.
+pub struct IntentAdapter {
+    symbols: Vec<String>,
+    handles: Vec<InstrumentRef>,
+}
+
+impl IntentAdapter {
+    #[must_use]
+    pub fn new(symbols: &[&str]) -> Self {
+        Self {
+            symbols: symbols.iter().map(|s| (*s).to_owned()).collect(),
+            handles: Vec::new(),
+        }
+    }
+
+    /// Every instrument the runtime admitted, in listing order.
+    #[must_use]
+    pub fn handles(&self) -> &[InstrumentRef] {
+        &self.handles
+    }
+}
+
+impl Adapter for IntentAdapter {
+    fn message_types(&self) -> &[&'static str] {
+        &["intent"]
+    }
+
+    fn poll_listings(&mut self, out: &mut dyn ListingSink) {
+        self.handles.clear();
+        for symbol in &self.symbols {
+            if let Some(handle) = out.list(&spec(symbol)) {
+                self.handles.push(handle);
+            }
+        }
+    }
+
+    fn on_payload(
+        &mut self,
+        payload: &Payload<'_>,
+        out: &mut dyn EventSink,
+    ) -> Result<(), ParseError> {
+        let text = std::str::from_utf8(payload.bytes)
+            .map_err(|_| ParseError::malformed("the payload is not text"))?;
+        let number = |word: Option<&str>| -> Result<u64, ParseError> {
+            word.and_then(|word| word.parse().ok())
+                .ok_or_else(|| ParseError::malformed("a statement is missing a number"))
+        };
+        let handle = |index: u64| -> Result<InstrumentRef, ParseError> {
+            usize::try_from(index)
+                .ok()
+                .and_then(|index| self.handles.get(index).copied())
+                .ok_or_else(|| ParseError::malformed("no such instrument"))
+        };
+        for line in text.lines() {
+            let mut words = line.split_whitespace();
+            let intent = match words.next() {
+                Some("canonical") => {
+                    let n = usize::try_from(number(words.next())?)
+                        .map_err(|_| ParseError::malformed("no such intent"))?;
+                    canonical::canonical(handle(0)?)
+                        .get(n)
+                        .map(|(_, intent)| *intent)
+                        .ok_or_else(|| ParseError::malformed("no such intent"))?
+                }
+                Some("new") => {
+                    let on = handle(number(words.next())?)?;
+                    order_new(on, payload.recv_ts_ns, number(words.next())?)
+                }
+                Some("schedule") => schedule_cancel(payload.recv_ts_ns, number(words.next())?),
+                _ => return Err(ParseError::malformed("an unknown statement")),
+            };
+            out.upstream_message("intent");
+            out.event(dz_adapter_core::Event::Intent(&intent));
+        }
+        Ok(())
+    }
+}
+
+/// Two shards each carrying order-intent alone, on `Channel ID` 0 under two
+/// `Source ID`s, 32768 on [`SHARD_A`] and 32769 on [`SHARD_B`], each with its
+/// own group and ports: what a process carrying the feed on several shards
+/// must state.
+#[must_use]
+pub fn two_intent_shard_feeds() -> Vec<Feed> {
+    vec![
+        Feed {
+            shard: ShardName::new(SHARD_A).expect("one path component"),
+            source_id: SourceId::new(ENGINE_A_SOURCE_ID).expect("in the private range"),
+            mktdata_port: ENGINE_A_MKTDATA_PORT,
+            refdata_port: ENGINE_A_REFDATA_PORT,
+            ..order_intent_feed()
+        },
+        Feed {
+            shard: ShardName::new(SHARD_B).expect("one path component"),
+            source_id: SourceId::new(ENGINE_B_SOURCE_ID).expect("in the private range"),
+            group: ENGINE_B_GROUP,
+            mktdata_port: ENGINE_B_MKTDATA_PORT,
+            refdata_port: ENGINE_B_REFDATA_PORT,
+            ..order_intent_feed()
+        },
+    ]
 }
 
 /// An [`Input`](dz_ingress_core::Input) that refuses everything, named.

@@ -29,6 +29,7 @@ use std::sync::Arc;
 
 use dz_edge_mbo::MAGIC_MBO;
 use dz_edge_mbp::MAGIC_MBP;
+use dz_edge_order_intent::MAGIC_ORDER_INTENT;
 use dz_edge_tob::MAGIC_TOB;
 use std::time::Duration;
 
@@ -108,6 +109,7 @@ impl PortOpener for RecordingPorts {
             FeedSpec::TopOfBook => MAGIC_TOB,
             FeedSpec::MarketByPrice => MAGIC_MBP,
             FeedSpec::MarketByOrder => MAGIC_MBO,
+            FeedSpec::OrderIntent => MAGIC_ORDER_INTENT,
         };
         let metrics = self.metrics.as_ref().expect("metrics");
         // The recorders are dropped: what these tests read is the shape of the
@@ -489,4 +491,59 @@ fn a_shard_holds_no_second_depth_feed() {
     assert!(shard.top_of_book().is_some());
     assert!(shard.market_by_order().is_some());
     assert!(shard.market_by_price().is_none());
+}
+
+/// An order-intent block composes into the shard's order-intent slot with its
+/// two ports and an era of its own: `order-intent.era`, keyed by the
+/// specification, so it neither takes another feed's `Reset Count` nor hands
+/// its own to one. Its pipeline has no snapshot port role.
+///
+/// **The revert:** compose it with `begin_era::<TopOfBook>`. The era file is
+/// `top-of-book.era`.
+#[test]
+fn an_order_intent_block_composes_two_ports_and_its_own_era() {
+    let feeds = vec![harness::order_intent_feed()];
+    let shards = shards_of(&feeds);
+    let metrics = metrics_for(&feeds);
+    let dir = TempStateDir::new("order-intent");
+    let eras = EraStore::open(dir.path()).expect("an era store");
+    let ports = RecordingPorts::new(Arc::clone(&metrics));
+
+    let composed =
+        compose_feeds(&shards, &feeds, &eras, &metrics, &ports).expect("an intent shard composes");
+    let shard = composed.shard(0).expect("one shard");
+    let intent = shard.order_intent().expect("the order-intent slot");
+    assert!(shard.top_of_book().is_none() && shard.depth().is_none());
+    assert_eq!(intent.spec(), FeedSpec::OrderIntent);
+    assert_eq!(intent.channel_id(), harness::INTENT_CHANNEL_ID);
+    assert!(composed.carries_order_intent());
+    assert!(composed.order_intent_on(0).is_some());
+
+    let mut roles: Vec<dz_edge_core::PortRole> = intent
+        .route_states()
+        .iter()
+        .map(|sink| sink.port_role)
+        .collect();
+    roles.dedup();
+    assert_eq!(
+        roles,
+        [
+            dz_edge_core::PortRole::Mktdata,
+            dz_edge_core::PortRole::Refdata
+        ],
+        "no snapshot egress"
+    );
+
+    let written: Vec<String> = std::fs::read_dir(dir.path())
+        .expect("readable")
+        .map(|entry| {
+            entry
+                .expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.ends_with(".era"))
+        .collect();
+    assert_eq!(written, ["order-intent.era"]);
 }
