@@ -168,6 +168,40 @@ pub enum RefdataError {
     #[error("derived Instrument ID allocation, from the Symbol or the venue key, forgets nothing, so it cannot be combined with forget_delisted_after")]
     ForgettingUnderDerivedIds,
 
+    /// `id_allocation = "stated"` was configured under `identity = "symbol"`.
+    ///
+    /// The moved-ID rule is a rule per venue key. Under the symbol identity two
+    /// keys whose names agree on their first 64 bytes are one instrument, so
+    /// the second key's stated ID would read as a moved ID for the first. The
+    /// document check refuses this first; this is the second line.
+    #[error("id_allocation = \"stated\" keys each stated ID by its venue key, and identity = \"symbol\" has none; set identity = \"venue_key\"")]
+    StatedWithoutVenueKey,
+
+    /// `id_allocation = "stated"` was configured with
+    /// `forget_delisted_after`.
+    ///
+    /// Under `"stated"` the only thing that stops a venue's re-use of a
+    /// retired ID from reaching the wire is the retired entry, which makes the
+    /// new key a collision. A forgotten entry would let the venue re-point a
+    /// published ID. The document check refuses this first; this is the
+    /// second line.
+    #[error("id_allocation = \"stated\" keeps every retired entry to refuse a re-used ID, so it cannot be combined with forget_delisted_after")]
+    ForgettingUnderStatedIds,
+
+    /// The record was written under `"stated"` and the configuration asks for
+    /// another allocation, or the reverse.
+    ///
+    /// A record minted by this runtime holds IDs the venue did not state, and
+    /// a stated record holds IDs no derivation or sequence produced, so either
+    /// switch would re-point published IDs. A missing record is not a change.
+    /// Under `"stated"` an empty `state_dir` loses no published ID: the adapter
+    /// states every one again on the next poll.
+    #[error("the persisted state was written under id_allocation {persisted:?}, and {configured:?} cannot continue it; a record is never moved to or from \"stated\"")]
+    StatedAllocationChanged {
+        persisted: IdAllocation,
+        configured: IdAllocation,
+    },
+
     /// The record was written under derived allocation and the configuration
     /// asks for sequential.
     ///
