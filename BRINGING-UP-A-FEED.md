@@ -581,6 +581,7 @@ mktdata_port = 41000
 refdata_port = 41001
 # snapshot_port = 41002     # depth feeds only
 # snapshot_cycle = "5s"     # depth feeds only: one full rotation of the book
+# snapshot_rate = 800       # depth feeds only: snapshot datagrams per second
 heartbeat_interval = "1s"
 definition_cycle = "30s"
 manifest_cadence = "5s"
@@ -597,6 +598,7 @@ idle_guard = "30s"
 # refdata_port = 41004
 # snapshot_port = 41005
 # snapshot_cycle = "15s"
+# snapshot_rate = 800       # 12,000 datagrams per 15 s cycle, about 324,000 orders
 
 # A second matching engine behind the same upstream: its own shard, its own
 # source_id, the same channel_id, and destination ports of its own.
@@ -831,6 +833,16 @@ kind = "a-venue-tob"
   update states the resting quantity at a price, so nothing later corrects a
   missing start. The publisher says so at startup; both shipped publishers run
   a periodic snapshot, both at five seconds.
+- **A snapshot is paced at `snapshot_rate`, and a deep book stretches the
+  lap.** A capture is held in its channel's slot and sent at most one tick's
+  worth at a time (8 datagrams at the default 800 a second), and the rotation
+  takes no other instrument on that channel until it ends. An order book of
+  10,000 orders is 371 datagrams, about 470 ms at the default, so two such
+  books cannot lap in a 500 ms cycle. The rate cannot be checked against the
+  cycle at load, because the divisor is the books' sizes: the publisher prints
+  each depth feed's capacity at startup, and counts a lap the rate could not
+  carry, on the decade schedule and in the exit report. Raise the rate or
+  lengthen the cycle. A recovery snapshot is never paced.
 - **Addresses in examples are documentation ranges** (RFC 5737 and
   MCAST-TEST-NET). `scripts/check-public-repo-rules.sh` enforces that for code
   in this repository, and it is the same habit worth keeping in a config
@@ -1440,6 +1452,7 @@ infrastructure repositories, and each of those owns its own review.
 - [ ] an offline replay run publishes, and this repository's Go parser reads the values back
 - [ ] config reviewed for `pin`, `source_id`, `channel_id`, group and ports — and `shard`, for a venue whose instrument set is sharded across channels or which runs several matching engines, each shard stating its own engine's `source_id`
 - [ ] for a depth feed: `snapshot_cycle` set, and the adapter's `DepthBound` checked against what its book actually holds
+- [ ] for a depth feed: the startup capacity line compared with the deepest books, and no late snapshot laps in the exit report of a trial run
 - [ ] for market-by-order: one depth feed per shard, beside top-of-book if the venue publishes it; `snapshot_orders` writes the book as emitted; `full_fill` is the venue's statement; a batching venue states `batch_boundary`; and the venue accepts that `book_lost` restarts every shard of the process
 - [ ] a recorder is configured for the feed before the publisher is pointed at production
 - [ ] the recorder's arrangement is a decision, and the configuration states it: the two `[archive]` directories for a feed being recorded for evidence, `--inline-config` only where nobody was going to keep the bytes. `--check` prints which one on its first line, and refuses if the configuration states both or neither. In inline mode, the alert on the age of the oldest unposted window exists, and nothing on this host expects `event`, `instrument` or `book_top` rows

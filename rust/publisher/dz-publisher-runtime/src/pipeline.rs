@@ -42,12 +42,17 @@
 //! - **Top-of-book** (batching is a MAY), heartbeat, `EndOfSession` and
 //!   `InstrumentReset` send at once.
 //! - **The definition cycle and a snapshot pack.** Both are bulk state the
-//!   publisher chose the moment of, both are already paced or bounded by
-//!   something else, and a snapshot in particular is *one book state* — a
-//!   subscriber applies all of it or none of it, so splitting it one level per
-//!   datagram would cost a sequence number per level for nothing. A snapshot
-//!   still leaves whole, in the tick that captured it; pacing one across
-//!   ticks is not built yet.
+//!   publisher chose the moment of, and a snapshot in particular is *one book
+//!   state*: a subscriber applies all of it or none of it, so splitting it
+//!   one level per datagram would cost a sequence number per level for
+//!   nothing.
+//! - **A snapshot is paced.** It is captured once into the channel's slot and
+//!   sent at `[[feed]] snapshot_rate`, one tick's worth at most per tick: each
+//!   send stops before the message that would open one datagram more than the
+//!   pacer allows, so every datagram but the last leaves full. A snapshot of
+//!   at most that many datagrams, 8 at the default, still leaves in the tick
+//!   that captured it. A recovery is sent whole. See [`crate::pacing`] and
+//!   [`FeedPipeline::send_snapshot_paced`].
 //! - **A trade and its liquidation go as a pair**, on either kind of path:
 //!   both into the open datagram, or it is sent and both start the next one.
 //!   On a path that sends at once, the pair is its own datagram. Subscribers
