@@ -459,8 +459,14 @@ async fn until(what: &str, done: impl Fn() -> bool) {
 
 /// Run the scripts to their end and apply everything, through shutdown.
 fn run_to_the_end(bench: &Bench, scripts: Vec<Script>, progress: Vec<Progress>) -> Applied {
-    let (mut connections, mut drain) = bench.spawn(scripts, threaded::QUEUE_DEPTH);
     let mut out = Applied::default();
+    run_into(bench, scripts, progress, &mut out);
+    out
+}
+
+/// [`run_to_the_end`], applying into `out`.
+fn run_into(bench: &Bench, scripts: Vec<Script>, progress: Vec<Progress>, out: &mut dyn EventSink) {
+    let (mut connections, mut drain) = bench.spawn(scripts, threaded::QUEUE_DEPTH);
     bench.publisher_loop.block_on(async {
         until("every script delivered", || {
             progress
@@ -471,12 +477,11 @@ fn run_to_the_end(bench: &Bench, scripts: Vec<Script>, progress: Vec<Progress>) 
         let held = connections.stop().await;
         assert_eq!(
             drain
-                .finish(held, &bench.adapter, &mut out, Duration::from_secs(5))
+                .finish(held, &bench.adapter, out, Duration::from_secs(5))
                 .await,
             0
         );
     });
-    out
 }
 
 fn key(event: &Event<'static>) -> (u32, char, u64) {
@@ -1438,4 +1443,86 @@ fn two_connections_delivering_one_action_publish_it_once_and_count_the_copy() {
     assert_eq!(published, [1, 1, 1, 2, 2, 3, 4, 4, 4, 4]);
     assert_eq!(bench.rendered("dz_publisher_ingress_duplicates_total"), 4.0);
     assert_eq!(recoveries.load(Ordering::SeqCst), 4);
+}
+
+/// One connection's recording for the model parity test: a copy of an
+/// action the adapter drops, an action whose price is left as text, and an
+/// action of forty entries, more than one batch.
+const PARITY_RECORDING: [&str; 5] = [
+    "a:1:1000:0:3",
+    "a:1:1000:0:3 a:2:2000:1:2",
+    "x:3:2500:0",
+    "a:4:3000:0:40",
+    "a:2:2000:1:2 a:5:3500:1:5",
+];
+
+/// A publisher whose only feed is order-intent, with the two instruments the
+/// recording names.
+fn intent_publisher() -> harness::Harness {
+    let mut h = harness::harness(harness::order_intent_feed());
+    let mut listings = harness::FakeAdapter::new(&["A-B", "C-D"]);
+    h.publisher.poll_listings(&mut listings);
+    h
+}
+
+#[test]
+fn the_inline_and_threaded_models_publish_the_same_intent_messages() {
+    // One recording, once through `Inline` and once through the threaded
+    // runtime, each into its own composed order-intent feed. The same
+    // messages leave in the same order, byte for byte from each Type ID on.
+    // The datagram headers are not compared: inline flushes when its input
+    // drains, threaded once per batch of at most `BATCH`, so the forty-entry
+    // action leaves in different datagrams with different sequence numbers
+    // and send timestamps.
+    let mut inline = intent_publisher();
+    let mut adapter = claimed_actions::Actions::new();
+    for bytes in PARITY_RECORDING {
+        // The text-price action is a parse error on both models.
+        let _ = adapter.on_payload(
+            &Payload {
+                bytes: bytes.as_bytes(),
+                recv_ts_ns: 1_700_000_000_000_000_000,
+                connection: ConnectionId::new("a"),
+            },
+            &mut inline.publisher,
+        );
+    }
+    inline.publisher.drained();
+
+    let mut threaded = intent_publisher();
+    threaded.publisher.send_live_per_batch();
+    let bench = Bench::over(claimed_actions::Actions::new());
+    let (script, progress) = Script::new("a", &PARITY_RECORDING);
+    run_into(
+        &bench,
+        vec![script],
+        vec![progress],
+        &mut threaded.publisher,
+    );
+
+    let messages = |h: &harness::Harness| {
+        h.intent
+            .as_ref()
+            .expect("an order-intent feed")
+            .mktdata
+            .messages()
+    };
+    let inline_messages = messages(&inline);
+    assert_eq!(inline_messages.len(), 3 + 2 + 40 + 5);
+    assert_eq!(messages(&threaded), inline_messages);
+    // And the datagrams do differ: inline packs the fifty to the MTU and
+    // leaves the last five partial; threaded leaves a partial datagram at the
+    // end of the first batch of thirty-two.
+    let per_datagram = |h: &harness::Harness| -> Vec<usize> {
+        h.intent
+            .as_ref()
+            .expect("an order-intent feed")
+            .mktdata
+            .datagram_type_ids()
+            .iter()
+            .map(Vec::len)
+            .collect()
+    };
+    assert_eq!(per_datagram(&inline), [9, 9, 9, 9, 9, 5]);
+    assert_eq!(per_datagram(&threaded), [9, 9, 9, 5, 9, 9]);
 }
