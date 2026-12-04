@@ -2,6 +2,7 @@
 //! units.
 
 use crate::instrument::InstrumentRef;
+use crate::intent::Intent;
 use crate::scalar::Scalar;
 
 /// One market event, ready to be lowered onto the wire.
@@ -20,6 +21,12 @@ use crate::scalar::Scalar;
 /// has already made to one order, and the venue's book is still the one that
 /// decides it: whether an order executed to zero still rests, and how a
 /// trade's executions group, are the venue's to say.
+///
+/// [`Intent`](Self::Intent) is the exception to both rules, and says so. It is
+/// an observed submission, not book state: an entry of a signed action the
+/// venue saw before accepting it, which may never rest or trade. And it is the
+/// one variant that may name no instrument: an account-wide schedule-cancel
+/// names none, by its kind. Every other event names an instrument.
 ///
 /// `#[non_exhaustive]` because feeds are added over time and a venue pinned to
 /// an old tag must not be broken by a message type it does not emit. Adding a
@@ -217,6 +224,21 @@ pub enum Event<'a> {
         trade_id: Option<u64>,
         flags: ExecFlags,
     },
+
+    /// An order intent: one entry of a signed action the venue observed before
+    /// it was accepted. Not book state, and not an execution.
+    ///
+    /// **Borrowed, so `Event` does not grow.** An [`Intent`] is 224 bytes, and
+    /// every event passes by value through every sink and the publisher, so
+    /// holding it here would cost every event of every feed 72 bytes for a
+    /// feed most publishers do not send. An adapter builds the `Intent` on its
+    /// stack, emits a reference, and builds the next. `event_does_not_grow`
+    /// pins the size.
+    ///
+    /// **One variant with a kind, not five.** The five intents share their
+    /// core fields, and the runtime routes every one by
+    /// [`Intent::instrument`], whatever its kind.
+    Intent(&'a Intent<'a>),
 }
 
 /// One side of a two-sided quote: what rests there, or that nothing does.
@@ -503,6 +525,18 @@ pub enum ClearScope<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `size_of::<Event>()` on a 64-bit target at `45b321f1`, the base this
+    /// variant was added on. Every event is passed by value, so a variant
+    /// that grows it costs every feed.
+    #[cfg(target_pointer_width = "64")]
+    const EVENT_SIZE_AT_BASE: usize = 152;
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn event_does_not_grow() {
+        assert_eq!(core::mem::size_of::<Event<'_>>(), EVENT_SIZE_AT_BASE);
+    }
 
     #[test]
     fn a_bounded_clear_of_both_sides_cannot_be_written() {
