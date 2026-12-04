@@ -140,9 +140,10 @@ impl dz_edge_core::Feed for MarketByOrder {
     /// This feed's message table, transcribed from the specification.
     ///
     /// **`0x03` is absent deliberately**: it is `Quote` in top-of-book and
-    /// `Midpoint` in the midpoint feed, and the specification leaves it unused
-    /// here *"to prevent accidental cross-decoding if a frame is misrouted"*.
-    /// `0x05` is reserved and absent too.
+    /// `Midpoint` in the midpoint feed, and the specification's message table
+    /// (its `0x03` row) leaves it unused here so a datagram misrouted from one
+    /// of those feeds is not decoded at the wrong layout. `0x05` is reserved
+    /// and absent too.
     ///
     /// **`0x09` is absent, unlike market-by-price's table.** This feed reserves
     /// it for `StrikeInterval` and does not carry it, so a strike pushed into
