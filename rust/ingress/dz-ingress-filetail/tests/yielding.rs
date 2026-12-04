@@ -58,13 +58,18 @@ fn a_backlog_yields_at_least_once_per_budget() {
     most_apart = most_apart.max(since_pending);
     // A yield comes at the start of the receive after the budget is spent, so
     // 65,536 lines give 63 yields inside the drain, each one two `Pending`s
-    // (see `one_line_past_the_byte_bound_yields_right_after_it`).
+    // (see `a_long_line_yields_every_mebibyte_while_it_is_assembled`).
     assert!(harness.yields >= 126, "{} pending polls", harness.yields);
     assert!(most_apart <= 1_024, "{most_apart} payloads between yields");
 }
 
 #[test]
-fn one_line_past_the_byte_bound_yields_right_after_it() {
+fn a_long_line_yields_every_mebibyte_while_it_is_assembled() {
+    // A 3 MiB line is twelve reads that deliver nothing until the last.
+    // Counting delivered bytes would let all twelve run in one turn of the
+    // task, and a 64 MiB line 256 of them. These suites poll the transport's
+    // own future by hand, because the driver of this layer re-polls a receive
+    // straight after its first `Pending`.
     let series = Series::new();
     let mut bytes = vec![b'x'; 3 * 1024 * 1024];
     bytes.extend_from_slice(b"\nnext\n");
@@ -78,14 +83,43 @@ fn one_line_past_the_byte_bound_yields_right_after_it() {
         Ok(Got::Line(line)) => assert_eq!(line.len(), 3 * 1024 * 1024),
         other => panic!("expected the long line, got {other:?}"),
     }
-    assert_eq!(harness.yields, 0, "not before the line");
+    // At least two yields before the line, each two `Pending`s: the driver
+    // spends the first on learning the input drained, and the second is the
+    // one that reaches the task.
+    assert!(
+        harness.yields >= 4,
+        "{} pending polls before the line",
+        harness.yields
+    );
     assert_eq!(
         recv(&mut harness, &mut input, None).ok(),
-        Some(Got::line("next"))
+        Some(Got::line("next")),
+        "the partial line survived every yield"
     );
-    // Two `Pending`s: the driver spends the first on learning the input
-    // drained, and the second is the one that reaches the task.
-    assert_eq!(harness.yields, 2, "one yield, after it");
+}
+
+#[test]
+fn a_run_of_empty_lines_counts_against_the_yield() {
+    // Empty lines deliver nothing, so counting only payloads would pass over
+    // any number of them in one turn.
+    let series = Series::new();
+    let mut bytes = vec![b'\n'; 4_096];
+    bytes.extend_from_slice(b"one\n");
+    series.append("20261203/14", &bytes);
+    let clock = TestClock::new();
+    let mut harness = Harness::new();
+    let mut input = series.input(&clock, "start = \"beginning\"");
+    connect(&mut harness, &mut input).expect("connects");
+
+    assert_eq!(
+        recv(&mut harness, &mut input, None).ok(),
+        Some(Got::line("one"))
+    );
+    assert!(
+        harness.yields >= 2,
+        "{} pending polls before the line",
+        harness.yields
+    );
 }
 
 // ---------------------------------------------------------------------------

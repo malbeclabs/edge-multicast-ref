@@ -21,6 +21,19 @@ pub(crate) const INITIAL_BUFFER: usize = 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Oversize;
 
+/// What one look for the next `\n` found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Next {
+    /// A whole line, without its `\n`, as a range of
+    /// [`bytes`](LineBuffer::bytes).
+    Line(Range<usize>),
+    /// A `\n` that ends no payload: an empty line, or the end of a line being
+    /// passed over.
+    Passed,
+    /// No `\n` held: what is held is a partial line, or nothing.
+    Partial,
+}
+
 /// One file's unread bytes.
 ///
 /// `buf[start..end]` is held: whole lines not yet handed out, then the partial
@@ -57,51 +70,55 @@ impl LineBuffer {
         }
     }
 
-    /// The next whole line, without its `\n`, as a range of
-    /// [`bytes`](Self::bytes). `None` when no whole line is held.
+    /// Looks for the next `\n`, and consumes at most one.
     ///
-    /// An empty line is skipped: it carries nothing for the adapter, and a
-    /// payload of no bytes is one no adapter is written to expect. A `\r`
+    /// An empty line is passed over: it carries nothing for the adapter, and
+    /// a payload of no bytes is one no adapter is written to expect. A `\r`
     /// before the `\n` stays, because the payload is the writer's bytes less
     /// the delimiter and nothing else.
-    pub(crate) fn next_line(&mut self) -> Result<Option<Range<usize>>, Oversize> {
-        loop {
-            let Some(at) = self.buf[self.scan..self.end]
-                .iter()
-                .position(|byte| *byte == b'\n')
-            else {
-                self.scan = self.end;
-                if self.skip {
-                    // Nothing held is a line yet, so nothing need be kept: the
-                    // bytes being passed over do not count against the cap.
-                    self.start = self.end;
-                }
-                return Ok(None);
-            };
-            let newline = self.scan + at;
-            let line = self.start..newline;
+    ///
+    /// One `\n` per call, so the caller counts every line found, empty ones
+    /// included, against its yield: 256 KiB of empty lines is 262,144 of
+    /// them, and skipping them all in one call would be unbounded work
+    /// between two yields.
+    pub(crate) fn next_line(&mut self) -> Result<Next, Oversize> {
+        let Some(at) = self.buf[self.scan..self.end]
+            .iter()
+            .position(|byte| *byte == b'\n')
+        else {
+            self.scan = self.end;
             if self.skip {
-                self.skip = false;
-            } else if line.len() > self.max_line {
-                return Err(Oversize);
-            } else if !line.is_empty() {
-                self.start = newline + 1;
-                self.scan = self.start;
-                return Ok(Some(line));
+                // Nothing held is a line yet, so nothing need be kept: the
+                // bytes being passed over do not count against the cap.
+                self.start = self.end;
             }
-            self.start = newline + 1;
-            self.scan = self.start;
-        }
+            return Ok(Next::Partial);
+        };
+        let newline = self.scan + at;
+        let line = self.start..newline;
+        let next = if self.skip {
+            self.skip = false;
+            Next::Passed
+        } else if line.len() > self.max_line {
+            return Err(Oversize);
+        } else if line.is_empty() {
+            Next::Passed
+        } else {
+            Next::Line(line)
+        };
+        self.start = newline + 1;
+        self.scan = self.start;
+        Ok(next)
     }
 
-    /// The held bytes a range from [`next_line`](Self::next_line) indexes.
+    /// The held bytes a [`Next::Line`] range indexes.
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.buf
     }
 
     /// Where the next read lands: at most `read_chunk` bytes after what is
     /// held. Called only once [`next_line`](Self::next_line) has returned
-    /// `None`, so what is held is a partial line.
+    /// [`Next::Partial`], so what is held is a partial line.
     ///
     /// The partial line moves to the front first. When too little room is
     /// left behind it, the buffer doubles, up to `max_line` plus
@@ -199,10 +216,13 @@ mod tests {
     /// Every whole line held, as owned bytes.
     fn lines(buffer: &mut LineBuffer) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
-        while let Some(range) = buffer.next_line().expect("no line is too long") {
-            out.push(buffer.bytes()[range].to_vec());
+        loop {
+            match buffer.next_line().expect("no line is too long") {
+                Next::Line(range) => out.push(buffer.bytes()[range].to_vec()),
+                Next::Passed => {}
+                Next::Partial => return out,
+            }
         }
-        out
     }
 
     #[test]
@@ -237,7 +257,10 @@ mod tests {
     fn an_empty_line_is_skipped() {
         let mut buffer = LineBuffer::new(1024);
         feed(&mut buffer, b"\none\n\n\ntwo\n", 1);
-        assert_eq!(lines(&mut buffer), vec![b"one".to_vec(), b"two".to_vec()]);
+        // Each empty line is its own call, so the caller can count it.
+        assert_eq!(buffer.next_line(), Ok(Next::Passed));
+        assert_eq!(buffer.next_line(), Ok(Next::Line(1..4)));
+        assert_eq!(lines(&mut buffer), vec![b"two".to_vec()]);
         assert_eq!(buffer.partial_len(), 0);
     }
 
@@ -269,7 +292,7 @@ mod tests {
     fn a_partial_line_one_byte_past_the_maximum_is_oversize() {
         let mut buffer = LineBuffer::new(1024);
         feed(&mut buffer, &[b'x'; 1025], 1);
-        assert_eq!(buffer.next_line(), Ok(None));
+        assert_eq!(buffer.next_line(), Ok(Next::Partial));
         assert_eq!(
             buffer.space_for_read(256).map(|space| space.len()),
             Err(Oversize)
@@ -283,10 +306,7 @@ mod tests {
         // in one; otherwise the outcome would depend on where a read ended.
         let mut buffer = LineBuffer::new(4);
         feed(&mut buffer, b"ok\ntoolong\nnext\n", 1);
-        assert_eq!(
-            buffer.next_line().map(|line| line.map(|r| r.len())),
-            Ok(Some(2))
-        );
+        assert_eq!(buffer.next_line(), Ok(Next::Line(0..2)));
         assert_eq!(buffer.next_line(), Err(Oversize));
         assert_eq!(
             buffer.partial_len(),

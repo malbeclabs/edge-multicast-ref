@@ -14,7 +14,7 @@ use dz_ingress_core::{
     BoxFuture, Clock, ConnectFailureReason, IngressError, Input, Received, UpstreamMessage,
 };
 
-use crate::buffer::{LineBuffer, Oversize};
+use crate::buffer::{LineBuffer, Next, Oversize};
 use crate::config::{AtEnd, ConfigError, FileTailConfig, Start};
 use crate::pattern::{FileKey, Found, PathPattern};
 use crate::stats::FileTailStats;
@@ -35,7 +35,7 @@ pub const LIVENESS_INTERVAL: Duration = Duration::from_secs(1);
 /// the cost of up to a second.
 pub const RESCAN_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Payload bytes one connection hands out before it yields once.
+/// Bytes one connection reads from its files before it yields once.
 ///
 /// Reads run on whichever task polls the driver, and in the inline model that
 /// task also runs every other connection and the tick. A file with a backlog
@@ -43,9 +43,15 @@ pub const RESCAN_INTERVAL: Duration = Duration::from_secs(1);
 /// as long as its backlog lasts. A line count alone cannot bound the work,
 /// because one line can be 64 MiB; a byte count alone cannot either, because
 /// 1 MiB of 70-byte lines is 15,000 `on_payload` calls. So both.
+///
+/// Bytes read, not bytes delivered: assembling one 64 MiB line is 256 reads
+/// that deliver nothing until the last, and the yield must come every 1 MiB
+/// of them. The partial line stays in its buffer across the yield.
 pub const YIELD_AFTER_BYTES: u64 = 1024 * 1024;
 
-/// Payloads one connection hands out before it yields once. See
+/// Lines one connection finds before it yields once, empty lines and the end
+/// of a line passed over included: they deliver nothing, but finding each is
+/// work, and 256 KiB of empty lines is 262,144 of them. See
 /// [`YIELD_AFTER_BYTES`].
 pub const YIELD_AFTER_LINES: u64 = 1024;
 
@@ -126,6 +132,9 @@ enum Which {
 enum Step {
     /// A whole line is held in that file's buffer.
     Line(Which, Range<usize>),
+    /// A `\n` that ends no payload was consumed: an empty line, or the end
+    /// of a line being passed over.
+    Passed,
     /// A read brought bytes in, and they may complete a line.
     Read,
     /// Every open file is at its end.
@@ -180,7 +189,7 @@ pub struct FileTailInput {
     /// When the connection last returned anything, on
     /// [`Clock::steady_ns`]. Liveness falls due a second after.
     liveness_from_ns: u64,
-    /// Payload bytes and payloads handed out since the last yield.
+    /// Bytes read and lines found since the last yield.
     since_yield_bytes: u64,
     since_yield_lines: u64,
 }
@@ -462,14 +471,16 @@ impl FileTailInput {
     fn step(&mut self) -> Result<Step, IngressError> {
         if self.previous.is_some() {
             match self.previous_buf.next_line() {
-                Ok(Some(line)) => return Ok(Step::Line(Which::Previous, line)),
-                Ok(None) => {}
+                Ok(Next::Line(line)) => return Ok(Step::Line(Which::Previous, line)),
+                Ok(Next::Passed) => return Ok(Step::Passed),
+                Ok(Next::Partial) => {}
                 Err(Oversize) => return Err(self.oversize(Which::Previous)),
             }
         }
         match self.current_buf.next_line() {
-            Ok(Some(line)) => return Ok(Step::Line(Which::Current, line)),
-            Ok(None) => {}
+            Ok(Next::Line(line)) => return Ok(Step::Line(Which::Current, line)),
+            Ok(Next::Passed) => return Ok(Step::Passed),
+            Ok(Next::Partial) => {}
             Err(Oversize) => return Err(self.oversize(Which::Current)),
         }
         if self.previous.as_ref().is_some_and(|previous| {
@@ -490,7 +501,8 @@ impl FileTailInput {
                     &mut self.previous_buf,
                 ) {
                     Ok(0) => previous.file.at_end = true,
-                    Ok(_) => {
+                    Ok(n) => {
+                        self.since_yield_bytes += n as u64;
                         previous.deadline_ns = self
                             .clock
                             .steady_ns()
@@ -518,7 +530,10 @@ impl FileTailInput {
                 current.at_end = true;
                 Ok(Step::AtEnd)
             }
-            Ok(_) => Ok(Step::Read),
+            Ok(n) => {
+                self.since_yield_bytes += n as u64;
+                Ok(Step::Read)
+            }
             Err(ReadFailed::Oversize) => Err(self.oversize(Which::Current)),
             Err(ReadFailed::Io(error)) => {
                 let detail = format!("{}: {error}", current.path.display());
@@ -811,6 +826,9 @@ impl Input for FileTailInput {
             let clock = Arc::clone(&self.clock);
             let deadline_ns = budget.map(|budget| clock.steady_ns().saturating_add(nanos(budget)));
             loop {
+                // Before every step, and a step is one line or one read: so a
+                // long line yields between its reads, and a run of empty lines
+                // between the lines.
                 if self.since_yield_bytes >= YIELD_AFTER_BYTES
                     || self.since_yield_lines >= YIELD_AFTER_LINES
                 {
@@ -844,11 +862,14 @@ impl Input for FileTailInput {
                             Which::Current => &self.current_buf,
                         };
                         self.since_yield_lines += 1;
-                        self.since_yield_bytes += line.len() as u64;
                         return Ok(Received::Payload {
                             bytes: &buf.bytes()[line],
                             ts_ns: buf.stamp(),
                         });
+                    }
+                    Step::Passed => {
+                        self.since_yield_lines += 1;
+                        continue;
                     }
                     Step::Read => continue,
                     Step::AtEnd => {}

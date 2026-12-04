@@ -40,10 +40,12 @@
 //!
 //! A file with a backlog is always ready, and in the inline model the task it
 //! runs on also runs every other connection and the tick. So the transport
-//! yields after [`YIELD_AFTER_BYTES`] or [`YIELD_AFTER_LINES`], whichever
-//! comes first: a line count alone cannot bound the work, because one line
-//! can be 64 MiB, and a byte count alone cannot either, because 1 MiB of short
-//! lines is fifteen thousand `on_payload` calls.
+//! yields after it reads [`YIELD_AFTER_BYTES`] or finds [`YIELD_AFTER_LINES`],
+//! whichever comes first: a line count alone cannot bound the work, because
+//! one line can be 64 MiB, and a byte count alone cannot either, because
+//! 1 MiB of short lines is fifteen thousand `on_payload` calls. Bytes read
+//! and not delivered, so a long line yields while it is assembled; lines
+//! found and not delivered, so empty lines count.
 //!
 //! # Why no thread
 //!
