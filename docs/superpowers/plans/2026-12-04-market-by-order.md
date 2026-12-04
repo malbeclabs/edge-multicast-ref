@@ -363,10 +363,10 @@ Further tests:
 
 ### 1. The order events and their qualifiers
 
-- [ ] `dz-adapter-core/src/event.rs`: `OrderFlags` (with `NONE`), `CancelReason` (default `Unknown`), `ExecFlags` (with `NONE`), and `Event::OrderAdd`, `OrderCancel`, `OrderExecute`, per Part 2, Decision 1. Each variant's doc names the fields a venue may leave unstated and what that publishes. The note at `:17-22` says the variants are here.
-- [ ] `src/lib.rs:128`: re-export the three types.
-- [ ] `Cargo.toml`: `dz-edge-mbo` as a dev-dependency.
-- [ ] `tests/wire_vocabularies.rs`: `assert_distinct_and_dense_below(table, named, what)`.
+- [x] `dz-adapter-core/src/event.rs`: `OrderFlags` (with `NONE`), `CancelReason` (default `Unknown`), `ExecFlags` (with `NONE`), and `Event::OrderAdd`, `OrderCancel`, `OrderExecute`, per Part 2, Decision 1. Each variant's doc names the fields a venue may leave unstated and what that publishes. The note at `:17-22` says the variants are here.
+- [x] `src/lib.rs:128`: re-export the three types.
+- [x] `Cargo.toml`: `dz-edge-mbo` as a dev-dependency.
+- [x] `tests/wire_vocabularies.rs`: `assert_distinct_and_dense_below(table, named, what)`.
 
 **Test** (`tests/wire_vocabularies.rs`, `cancel_reason_matches_the_market_by_order_table`): the eight variants against `dz_edge_mbo::CancelReason`'s constants: 0 to 6 dense in the wire's order, and `Other` at 255.
 
@@ -378,7 +378,7 @@ Further: `side_matches_the_market_by_order_table`, `aggressor_matches_the_market
 
 ### 2. `carried()` refuses order events
 
-- [ ] `dz-adapter-core/src/threaded.rs:375-377`: the three order variants return `ParseError::schema("the threaded model carries no order events: an order event is a delta")`. The module note (`:41-49`), `DecodedSink::push` (`:256-261`) and `carried`'s doc (`:325-336`) name them.
+- [x] `dz-adapter-core/src/threaded.rs:375-377`: the three order variants return `ParseError::schema("the threaded model carries no order events: an order event is a delta")`. The module note (`:41-49`), `DecodedSink::push` (`:256-261`) and `carried`'s doc (`:325-336`) name them.
 
 **Test** (`tests/threaded.rs`, `an_order_event_is_refused_at_push_and_never_reaches_on_decoded`): the `Fixture` decoder gains a kind `a`, an order add. Through `Inline::on_payload`, the payload `a:1:1:100 q:1:2:100` returns `Err(ParseError::Schema { .. })`, and `on_decoded` sees the quote and nothing else.
 
@@ -390,9 +390,9 @@ Further: `push_carries_quotes_and_trades_with_fixed_scalars_only` (`tests/thread
 
 ### 3. `EventSink::batch_boundary`, and every forwarder of it
 
-- [ ] `dz-adapter-core/src/sink.rs`: `batch_boundary(&mut self, batch_id: Option<u64>, batch_ts_ns: u64)`, defaulted, after `event`, with Part 2, Decision 3's doc: what a batch is, that it spans every instrument and shard, the three places it may be stated, `None` and 0, `Some` always or `None` always, and that a batching venue must state it for market-by-price.
-- [ ] `adapter.rs:307-315`: the `on_tick` sink table gains the `batch_boundary` row.
-- [ ] Forward it, written out: `PayloadSink` (`dz-ingress-core/src/driver.rs:325-350`), `SharedSink` (`run.rs:1810-1830`), `TickSink` (`run.rs:1868-1889`), `Applied` (`dz-publisher-runtime/src/threaded.rs:674-702`), `TickCollector` (`relower.rs:386-393`). `QueueSink` (`threaded.rs:377-393`): written out as a no-op, with the line its `event` has.
+- [x] `dz-adapter-core/src/sink.rs`: `batch_boundary(&mut self, batch_id: Option<u64>, batch_ts_ns: u64)`, defaulted, after `event`, with Part 2, Decision 3's doc: what a batch is, that it spans every instrument and shard, the three places it may be stated, `None` and 0, `Some` always or `None` always, and that a batching venue must state it for market-by-price.
+- [x] `adapter.rs:307-315`: the `on_tick` sink table gains the `batch_boundary` row.
+- [x] Forward it, written out: `PayloadSink` (`dz-ingress-core/src/driver.rs:325-350`), `SharedSink` (`run.rs:1810-1830`), `TickSink` (`run.rs:1868-1889`), `Applied` (`dz-publisher-runtime/src/threaded.rs:674-702`), `TickCollector` (`relower.rs:386-393`). `QueueSink` (`threaded.rs:377-393`): written out as a no-op, with the line its `event` has.
 
 **Test** (`dz-ingress-core/tests/driver.rs`, `a_batch_boundary_stated_in_a_payload_reaches_the_runtime_after_its_events`): an adapter emits two quotes, then states `batch_boundary(Some(9), 5)`, for one payload. `RecordingEvents` records, in order: the scope, two events, the boundary with `(Some(9), 5)`, the closed scope.
 
@@ -407,9 +407,9 @@ Further:
 
 ### 4. `EventSink::book_lost`, and every forwarder of it
 
-- [ ] `dz-adapter-core/src/sink.rs`: `book_lost(&mut self, reason: Desync)`, defaulted, after `desynchronised`, with Part 2, Decision 8's doc: every instrument on every shard, and what the runtime does (ends the session; the restart is a new era).
-- [ ] `adapter.rs:307-315`: the `on_tick` sink table gains the `book_lost` row.
-- [ ] Forward it, written out, on the same forwarders as task 3: `PayloadSink`, `SharedSink`, `TickSink`, `Applied`, `TickCollector`; `QueueSink` as a no-op. `Fold` (`dz-recorder-venue/src/derive.rs:716`) writes it out as a no-op beside its `desynchronised`.
+- [x] `dz-adapter-core/src/sink.rs`: `book_lost(&mut self, reason: Desync)`, defaulted, after `desynchronised`, with Part 2, Decision 8's doc: every instrument on every shard, and what the runtime does (ends the session; the restart is a new era).
+- [x] `adapter.rs:307-315`: the `on_tick` sink table gains the `book_lost` row.
+- [x] Forward it, written out, on the same forwarders as task 3: `PayloadSink`, `SharedSink`, `TickSink`, `Applied`, `TickCollector`; `QueueSink` as a no-op. `Fold` (`dz-recorder-venue/src/derive.rs:716`) writes it out as a no-op beside its `desynchronised`.
 
 **Test** (`dz-ingress-core/tests/driver.rs`, `a_lost_book_stated_in_a_payload_reaches_the_runtime`): an adapter states `book_lost(Desync::UpstreamGap)` from `on_payload`. `RecordingEvents` records it with its reason, inside the payload's scope.
 
@@ -424,10 +424,10 @@ Further:
 
 ### 5. The order snapshot pull, and every forwarder of it
 
-- [ ] `dz-adapter-core/src/sink.rs`: `OrderSnapshotSink` and `RestingOrder`, per Part 2, Decision 4.
-- [ ] `src/adapter.rs`: `snapshot_orders`, defaulted to refuse with `AdapterError::Internal`. Its doc states the three capture rules, the framing table, and the answer for an adapter that publishes both depth feeds. `snapshot`'s doc (`:519-553`) gains the as-emitted rule.
-- [ ] `src/lib.rs:134`: re-export `OrderSnapshotSink` and `RestingOrder`.
-- [ ] Forward it, written out: `SharedAdapter` (`run.rs:1933-2005`), `ConnectionAdapter` (`threaded.rs:259-323`), `ThreadedAsInline` (`registry.rs:301-355`). The first two say they are never called, as their `on_tick` does.
+- [x] `dz-adapter-core/src/sink.rs`: `OrderSnapshotSink` and `RestingOrder`, per Part 2, Decision 4.
+- [x] `src/adapter.rs`: `snapshot_orders`, defaulted to refuse with `AdapterError::Internal`. Its doc states the three capture rules, the framing table, and the answer for an adapter that publishes both depth feeds. `snapshot`'s doc (`:519-553`) gains the as-emitted rule.
+- [x] `src/lib.rs:134`: re-export `OrderSnapshotSink` and `RestingOrder`.
+- [x] Forward it, written out: `SharedAdapter` (`run.rs:1933-2005`), `ConnectionAdapter` (`threaded.rs:259-323`), `ThreadedAsInline` (`registry.rs:301-355`). The first two say they are never called, as their `on_tick` does.
 
 **Test** (`dz-venue-composition/src/registry.rs` tests, `a_threaded_venues_inline_handle_forwards_the_order_snapshot`): `Venue::threaded` over an adapter whose `snapshot_orders` writes two orders. `venue.adapter.snapshot_orders(instrument, &mut sink)` returns `Ok(())` and the sink holds both, in order.
 
@@ -441,10 +441,10 @@ Further:
 
 ### 6. The record kinds for order events and the boundary
 
-- [ ] `dz-adapter-uds/src/record.rs`: kinds 7 to 10, per Part 2, "The UDS record kinds". `decode` reads the kind, then the symbol only for a kind that names an instrument, and returns `Result<Option<Record<'a>>, RecordError>`. `Record` is `#[non_exhaustive]`. An order or exec flags byte with an undefined bit, and a reason beyond 7, are `Malformed`.
-- [ ] `RecordWriter::write` covers the three order variants; `write_batch_boundary` is new.
-- [ ] `src/lib.rs:213-227`: `Record::Event(event)` goes to `out.event`, `Record::BatchBoundary { .. }` to `out.batch_boundary`. Re-export `Record`.
-- [ ] `tests/lossless_through_the_lowering.rs`: the four `decode` callers match `Record::Event`.
+- [x] `dz-adapter-uds/src/record.rs`: kinds 7 to 10, per Part 2, "The UDS record kinds". `decode` reads the kind, then the symbol only for a kind that names an instrument, and returns `Result<Option<Record<'a>>, RecordError>`. `Record` is `#[non_exhaustive]`. An order or exec flags byte with an undefined bit, and a reason beyond 7, are `Malformed`.
+- [x] `RecordWriter::write` covers the three order variants; `write_batch_boundary` is new.
+- [x] `src/lib.rs:213-227`: `Record::Event(event)` goes to `out.event`, `Record::BatchBoundary { .. }` to `out.batch_boundary`. Re-export `Record`.
+- [x] `tests/lossless_through_the_lowering.rs`: the four `decode` callers match `Record::Event`.
 
 **Test** (`tests/lossless_through_the_lowering.rs`, `every_order_event_and_a_batch_boundary_round_trip`): one record of each order variant, every field set and both scalar shapes, and a boundary with `Some(id)` and one with `None`. Each decodes equal to what was written.
 
@@ -458,8 +458,8 @@ Further:
 
 ### 7. The venue derivation folds no order event
 
-- [ ] `dz-recorder-venue/src/derive.rs:888-892`: the `_` branch's comment says order events are counted and not folded, and why (Part 2, Decision 7).
-- [ ] `relower.rs:654-657` and `publisher.rs:2620-2622`: the comments say the publisher's order branches arrive with #262 and the re-lowering's are a follow-up.
+- [x] `dz-recorder-venue/src/derive.rs:888-892`: the `_` branch's comment says order events are counted and not folded, and why (Part 2, Decision 7).
+- [x] `relower.rs:654-657` and `publisher.rs:2620-2622`: the comments say the publisher's order branches arrive with #262 and the re-lowering's are a follow-up.
 
 **Test** (`dz-recorder-venue/tests/published_object.rs`, `an_order_event_moves_no_top_of_book_row`): an adapter emits a quote, then an `OrderAdd` at a better bid, in one message. The object holds one top-of-book row, from the quote, and counts two events.
 
@@ -469,7 +469,7 @@ Further:
 
 ### 8. An order-book adapter through the public boundary
 
-- [ ] `dz-adapter-core/tests/order_book.rs`: a test adapter, using only public items, that holds an order book and a block. On a payload it holds the block's rows and applies nothing. On a tick past the grace, it applies the block, emits an `OrderAdd`, an `OrderExecute` with `trade_id` and its `Event::Trade`, and an `OrderCancel`, then states `batch_boundary(Some(block), block_ts)`. Its `snapshot_orders` writes the book it has emitted.
+- [x] `dz-adapter-core/tests/order_book.rs`: a test adapter, using only public items, that holds an order book and a block. On a payload it holds the block's rows and applies nothing. On a tick past the grace, it applies the block, emits an `OrderAdd`, an `OrderExecute` with `trade_id` and its `Event::Trade`, and an `OrderCancel`, then states `batch_boundary(Some(block), block_ts)`. Its `snapshot_orders` writes the book it has emitted.
 
 **Test** (`a_block_held_to_its_grace_is_emitted_with_its_boundary_and_snapshotted_as_emitted`): after the payload and before the grace, the sink holds nothing and `snapshot_orders` writes earlier blocks' orders only. After the tick, the sink holds the four events, then the boundary, and `snapshot_orders` writes the orders the block left resting.
 
@@ -481,8 +481,8 @@ This is #260's "Done when", and the doc example of `snapshot_orders`.
 
 ### 9. Docs
 
-- [ ] As Part 2's "Docs to update" lists, for `event.rs`, `sink.rs`, `adapter.rs`, `threaded.rs`, `lib.rs`, `record.rs`, `run.rs` and `rust/adapter/README.md`.
-- [ ] `BRINGING-UP-A-FEED.md`, "1. Implement the adapter": the order events and what a venue may leave unstated; `batch_boundary`, and that a batching venue must state it for market-by-price; `book_lost`; `snapshot_orders`, the as-emitted rule, and emitting a whole batch in one call.
+- [x] As Part 2's "Docs to update" lists, for `event.rs`, `sink.rs`, `adapter.rs`, `threaded.rs`, `lib.rs`, `record.rs`, `run.rs` and `rust/adapter/README.md`.
+- [x] `BRINGING-UP-A-FEED.md`, "1. Implement the adapter": the order events and what a venue may leave unstated; `batch_boundary`, and that a batching venue must state it for market-by-price; `book_lost`; `snapshot_orders`, the as-emitted rule, and emitting a whole batch in one call.
 
 ### Review fixes
 
