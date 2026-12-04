@@ -991,11 +991,18 @@ impl<F: EmittedFeed> FeedPipeline<F> {
         )
     }
 
-    /// One `0x06 EndOfSession`, sent.
+    /// One `0x06 EndOfSession`, sent, on a feed that carries it.
     ///
     /// The terminal statement on the mktdata port. Nothing may follow it, which
     /// is why [`crate::Publisher::shut_down`] sends it after the final manifest
     /// and before the last flush.
+    ///
+    /// **A feed whose `CARRIES` lacks `0x06` sends nothing and succeeds.**
+    /// Order-intent signals a publisher going away by a `Reset Count` change
+    /// on its return, not by a session-end message, and its builder would
+    /// refuse `0x06` as not carried, counted as an egress error on every
+    /// shutdown. The same test [`pack_definition`](Self::pack_definition)
+    /// applies to a strike.
     ///
     /// # Errors
     ///
@@ -1005,6 +1012,9 @@ impl<F: EmittedFeed> FeedPipeline<F> {
         now_mono_ns: u64,
         send_ts_ns: u64,
     ) -> Result<(), EgressError> {
+        if !<F as dz_edge_core::Feed>::carries(EndOfSession::TYPE_ID) {
+            return Ok(());
+        }
         let end = EndOfSession {
             timestamp_ns: send_ts_ns,
         };

@@ -1087,7 +1087,8 @@ pub enum TeardownStep {
     /// The last `ManifestSummary`, carrying `Valid = 0`, is on every channel
     /// instance's refdata port, each describing its own shard's published set.
     FinalManifestSent,
-    /// `EndOfSession` is on every channel instance's mktdata port.
+    /// `EndOfSession` is on the mktdata port of every channel instance whose
+    /// feed carries it. Order-intent's does not, and sends none.
     EndOfSessionSent,
     /// Every port role's open datagram has been sent.
     PortsFlushed,
@@ -2486,7 +2487,10 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     ///    have been collecting definitions against.
     /// 4. **`EndOfSession` goes out on mktdata.** The terminal statement for the
     ///    channel, and therefore last: anything after it contradicts it. On
-    ///    every channel instance, because every one of them is ending.
+    ///    every channel instance whose feed carries it, because every one of
+    ///    them is ending. Order-intent's does not: its specification signals a
+    ///    publisher going away by a `Reset Count` change on its return, so its
+    ///    channel ends with the final manifest.
     ///
     /// The order is a **per channel instance** order — every message in it is a
     /// statement about one channel — and it is held here by phase rather than
@@ -2531,6 +2535,9 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             if let Some(pipeline) = shard.depth_mut() {
                 let _ = pipeline.send_manifest(&manifest, now_mono, now_unix);
             }
+            if let Some(pipeline) = shard.order_intent_mut() {
+                let _ = pipeline.send_manifest(&manifest, now_mono, now_unix);
+            }
         }
         steps.push(TeardownStep::FinalManifestSent);
 
@@ -2551,6 +2558,12 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
                 let _ = pipeline.finish_snapshot(now_unix);
                 let _ = pipeline.send_end_of_session(now_mono, now_unix);
             }
+            // Called on this feed too, and it sends nothing: the pipeline
+            // knows its own `CARRIES`, and a second list here of which feeds
+            // end sessions could disagree with it.
+            if let Some(pipeline) = shard.order_intent_mut() {
+                let _ = pipeline.send_end_of_session(now_mono, now_unix);
+            }
         }
         steps.push(TeardownStep::EndOfSessionSent);
 
@@ -2559,6 +2572,9 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
                 let _ = pipeline.flush(now_unix);
             }
             if let Some(pipeline) = shard.depth_mut() {
+                let _ = pipeline.flush(now_unix);
+            }
+            if let Some(pipeline) = shard.order_intent_mut() {
                 let _ = pipeline.flush(now_unix);
             }
         }
