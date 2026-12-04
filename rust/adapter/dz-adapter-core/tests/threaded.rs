@@ -10,9 +10,9 @@ use dz_adapter_core::threaded::{
     ThreadedAdapter, IDENTITY_WINDOW, MAX_TRACKED_INSTRUMENTS,
 };
 use dz_adapter_core::{
-    Adapter, Aggressor, ClearScope, ConnectionId, Event, EventSink, InstrumentRef, LiquidatedSide,
-    Liquidation, LiquidationMethod, ListingSink, ParseError, Payload, Presence, Scalar, Side,
-    SideUpdate, TradeFlags,
+    Adapter, Aggressor, CancelReason, ClearScope, ConnectionId, Event, EventSink, ExecFlags,
+    InstrumentRef, LiquidatedSide, Liquidation, LiquidationMethod, ListingSink, OrderFlags,
+    ParseError, Payload, Presence, Scalar, Side, SideUpdate, TradeFlags,
 };
 
 fn instrument(index: u32) -> InstrumentRef {
@@ -54,6 +54,19 @@ fn liquidation(mark_px: Scalar<'static>) -> Liquidation<'static> {
         method: LiquidationMethod::Market,
         mark_px: Some(mark_px),
         user: Some([7; 20]),
+    }
+}
+
+/// An order resting at a fixed price, which the threaded queue refuses.
+fn order_add(index: u32, px: i64, order_id: u64) -> Event<'static> {
+    Event::OrderAdd {
+        instrument: instrument(index),
+        source_ts_ns: 0,
+        order_id,
+        side: Side::Bid,
+        px: Scalar::fixed(px, -2),
+        qty: Scalar::fixed(1, 0),
+        flags: OrderFlags::NONE,
     }
 }
 
@@ -250,7 +263,31 @@ fn push_carries_quotes_and_trades_with_fixed_scalars_only() {
         flags: TradeFlags::NONE,
         liquidation: None,
     };
-    for refused in [level, clear, text_quote, text_volume] {
+    let cancel = Event::OrderCancel {
+        instrument: instrument(1),
+        source_ts_ns: 0,
+        order_id: 7,
+        reason: CancelReason::UserCancel,
+    };
+    let execute = Event::OrderExecute {
+        instrument: instrument(1),
+        source_ts_ns: 0,
+        order_id: 7,
+        px: Scalar::fixed(1, 0),
+        qty: Scalar::fixed(1, 0),
+        aggressor: Aggressor::Buy,
+        trade_id: Some(3),
+        flags: ExecFlags::NONE,
+    };
+    for refused in [
+        level,
+        clear,
+        text_quote,
+        text_volume,
+        order_add(1, 100, 7),
+        cancel,
+        execute,
+    ] {
         assert!(
             matches!(carried(&refused), Err(ParseError::Schema { .. })),
             "{refused:?}"
@@ -349,6 +386,10 @@ impl Decoder for FixtureDecoder {
                 "L" => {
                     let px = field(&mut fields)? as i64;
                     out.push(liquidation_trade(index, px, key), Order::Identity(key));
+                }
+                "a" => {
+                    let px = field(&mut fields)? as i64;
+                    out.push(order_add(index, px, key), Order::None);
                 }
                 "l" => out.push(
                     Event::Level {
@@ -487,6 +528,24 @@ fn a_refused_push_is_a_parse_error_and_the_rest_of_the_payload_still_applies() {
         out.events,
         vec![format!("{:?}", quote(1, 100)), format!("{:?}", quote(2, 5))]
     );
+}
+
+#[test]
+fn an_order_event_is_refused_at_push_and_never_reaches_on_decoded() {
+    // An order event is a delta, and no dedupe rule applies a delta exactly
+    // once, in order. So the queue refuses it, and the quote beside it still
+    // applies.
+    let mut adapter = Fixture::new(false);
+    let mut out = Recorded::default();
+    let result = adapter.on_payload(&payload("a:1:1:100 q:1:2:100", "a"), &mut out);
+    assert_eq!(
+        result,
+        Err(ParseError::schema(
+            "the threaded model carries no order events: an order event is a delta"
+        ))
+    );
+    assert_eq!(adapter.decoded, 1, "only the quote reaches on_decoded");
+    assert_eq!(out.events, vec![format!("{:?}", quote(1, 100))]);
 }
 
 #[test]
