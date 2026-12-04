@@ -16,8 +16,9 @@ use dz_adapter_core::{
 use dz_publisher_lowering::SourceId;
 use dz_publisher_refdata::{
     encode_line, seed, symbol_field, CycleSchedule, Entry, IdAllocation, ManualClock, MemoryStore,
-    PublishedDefinition, RecordError, RecordSourceIds, RefdataError, Registry, RegistryConfig,
-    Seed, SeedError, SelectionPolicy, ShardConfig, StateRecord, VenueKeys,
+    PublishedDefinition, RecordError, RecordSourceIds, RefdataError, Refusal, Registry,
+    RegistryConfig, Seed, SeedError, SelectionPolicy, ShardConfig, StateRecord, VenueKeys,
+    COMPACTION_FLOOR,
 };
 
 const ALPHA: &str = "alpha";
@@ -472,4 +473,84 @@ fn a_torn_layout_5_append_is_dropped() {
             assert_eq!(loaded.record, record, "`{cut}` (keyed: {keyed:?})");
         }
     }
+}
+
+/// Two symbols whose derived IDs collide, as `derived.rs` finds them.
+const COLLIDES: (&str, &str) = ("plumless", "buckeroo");
+
+#[test]
+fn a_shard_dropped_and_restored_recalls_its_ids() {
+    // An operator takes `beta` out of the document for a while and puts it
+    // back. Its entries stay in the record under 32769, in a space no offer
+    // is recalled in, and a base written meanwhile keeps them. Dropping them
+    // at open would hand `beta`'s instruments new IDs on its return, while
+    // subscribers still hold books keyed on the old ones.
+    let store = MemoryStore::new();
+    let mut registry = opened(&store, two_engines(32_769));
+    let on_alpha = admit(&mut registry, ALPHA, "AAA");
+    let on_beta = admit(&mut registry, BETA, "BBB");
+    drop(registry);
+
+    // `alpha` alone, listing and delisting until the appended lines set a
+    // compaction off, which writes the base.
+    let mut registry = opened(&store, vec![shard(ALPHA, 0, 32_768)]);
+    let stores = store.stores();
+    for n in 0..=COMPACTION_FLOOR {
+        let handle = registry
+            .offer(ALPHA, &spec(&format!("W-{n}")))
+            .expect("admitted");
+        registry.delist(handle);
+    }
+    assert!(store.stores() > stores, "a base was written");
+    drop(registry);
+
+    let mut registry = opened(&store, two_engines(32_769));
+    assert_eq!(admit(&mut registry, BETA, "BBB"), on_beta);
+    assert_eq!(admit(&mut registry, ALPHA, "AAA"), on_alpha);
+    drop(registry);
+
+    // Under derived allocation the held ID stays taken while `beta` is out:
+    // `alpha` offering a symbol that derives it is declined, not issued, or
+    // one ID would name two instruments once `beta` is back.
+    let derived = |shards| RegistryConfig {
+        id_allocation: IdAllocation::Derived,
+        ..config(shards)
+    };
+    let (held, newcomer) = COLLIDES;
+    let store = MemoryStore::new();
+    let mut registry = Registry::open(
+        derived(two_engines(32_769)),
+        store.clone(),
+        ManualClock::new(),
+    )
+    .expect("a cold start");
+    registry.seeding_complete();
+    let held_id = admit(&mut registry, BETA, held);
+    drop(registry);
+
+    let mut registry = Registry::open(
+        derived(vec![shard(ALPHA, 0, 32_768)]),
+        store.clone(),
+        ManualClock::new(),
+    )
+    .expect("the record is this configuration's");
+    registry.seeding_complete();
+    assert_eq!(
+        registry.offer(ALPHA, &spec(newcomer)),
+        Err(Refusal::IdUnavailable)
+    );
+    let reported = registry.take_unavailable_ids();
+    assert_eq!(reported.len(), 1);
+    assert_eq!(reported[0].instrument_id, held_id);
+    assert_eq!(reported[0].holder, Some(symbol_field(held).0));
+    drop(registry);
+
+    let mut registry = Registry::open(
+        derived(two_engines(32_769)),
+        store.clone(),
+        ManualClock::new(),
+    )
+    .expect("the record is this configuration's");
+    registry.seeding_complete();
+    assert_eq!(admit(&mut registry, BETA, held), held_id);
 }
