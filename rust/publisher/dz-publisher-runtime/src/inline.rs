@@ -22,13 +22,19 @@
 //! this loop asks whether the tick is due before every turn. So:
 //!
 //! - **The tick body starts within one turn of the moment it is due**: within
-//!   `TURN_BUDGET` plus one `on_payload` call, however many inputs are ready.
+//!   `TURN_BUDGET` plus one receive and its `on_payload` call, however many
+//!   inputs are ready. Neither is cut short, so the bound is only as tight as
+//!   the longest of them.
 //! - **One input's backlog delays another input's next payload by at most one
 //!   turn.** Between two turns of its own, an input that stays ready waits for
-//!   at most one turn of each other input and one tick body.
+//!   at most one turn of each other input, and one tick body for each tick
+//!   that falls due meanwhile. That is one tick body while a pass over every
+//!   input's turn takes less than [`TICK`], and one more for each further
+//!   `TICK` a pass takes: ten inputs at the full budget are one `TICK`.
 //! - **Heartbeats keep their interval under a backlog.** Two heartbeats on a
 //!   channel with nothing else to send are at most `heartbeat_interval +`
-//!   [`TICK`] `+` one tick body `+ TURN_BUDGET +` one `on_payload` apart.
+//!   [`TICK`] `+` one tick body `+ TURN_BUDGET +` one receive `+` one
+//!   `on_payload` apart.
 //!
 //! `dz_publisher_tick_lateness_seconds` is the measure of the first.
 //!

@@ -101,9 +101,9 @@ pub const LISTING_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 /// Draining is the flush that packs well, and it is not enough on its own.
 /// While `recv` stays ready the input never drains, so a datagram opened by
 /// one delta waits for the MTU to fill or for the tick, which flushes too. The
-/// tick does run while an input stays ready, within
-/// [`TURN_BUDGET`](dz_ingress_core::TURN_BUDGET) of being due, because the
-/// driver ends its turn and the loop checks the tick between turns (see
+/// tick does run while an input stays ready, within one turn of being due
+/// ([`TURN_BUDGET`](dz_ingress_core::TURN_BUDGET) and the step that crossed
+/// it), because the driver ends its turn and the loop checks the tick between turns (see
 /// [`crate::inline`]). But it is due only every [`TICK`](crate::run::TICK), and
 /// on a sparse shard, or while the connection's payloads publish no depth, a
 /// datagram that waits that long is a delta a subscriber sees late, with every

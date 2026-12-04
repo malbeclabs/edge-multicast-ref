@@ -115,16 +115,21 @@ pub const UPSTREAM_POLL: Duration = Duration::from_secs(5);
 /// # The bound it gives, and why this value
 ///
 /// A runtime that checks its tick before every driver's turn starts the tick
-/// body within this budget plus one `on_payload` call of the moment it is due,
-/// however many inputs are ready. One millisecond is a tenth of the runtime's
-/// 10 ms tick, so a backlog moves the tick's start by at most a tenth of its
-/// period, and it costs the backlog about that much of its drain rate. The
-/// yield itself is a task wake and one pass of the runtime's loop, a few
+/// body within this budget plus one step of the moment it is due, however many
+/// inputs are ready. The step is the one that crossed the budget: one receive
+/// and the `on_payload` call for what it returned, and the adapter's upstream
+/// ask and its writes when one fell due, once per [`UPSTREAM_POLL`]. One
+/// millisecond is a tenth of the runtime's 10 ms tick, so a backlog moves the
+/// tick's start by at most about a tenth of its period. What the backlog pays
+/// for that is the tick bodies that now run between its turns, and a yield
+/// per turn: a task wake and one pass of the runtime's loop, a few
 /// microseconds.
 ///
 /// The check reads the steady clock the driver already reads after every
-/// payload, and runs only between payloads: one payload is never cut short,
-/// so a payload that costs more than this costs what it costs.
+/// payload, and runs only between payloads: no step is cut short, so a step
+/// that costs more than this costs what it costs. The bound is only as tight
+/// as the longest step, and a transport whose one receive can run long, such
+/// as a file read, yields on its own rather than make the step long.
 pub const TURN_BUDGET: Duration = Duration::from_millis(1);
 
 /// The most payloads one driver handles in a turn, whatever the clock says.

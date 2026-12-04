@@ -86,10 +86,12 @@ The tick sends heartbeats, manifests, definitions and snapshots, and flushes wha
 
 | Model | The tick body starts within | And between inputs |
 |---|---|---|
-| Inline | `TURN_BUDGET` plus one `on_payload` call of the moment it is due, however many inputs are ready: the loop checks the tick before every driver's turn | one input's backlog delays another input's next payload by at most one turn |
+| Inline | `TURN_BUDGET` plus one receive and its `on_payload` call of the moment it is due, however many inputs are ready: the loop checks the tick before every driver's turn | one input's backlog delays another input's next payload by at most one turn |
 | Threaded | one batch of `BATCH` (32) `on_decoded` calls, as before | connection tasks sharing a worker thread take turns, but the queue is shared and first in, first out: one connection's backlog can put up to `QUEUE_DEPTH` events ahead of another's |
 
-Under the inline model, two heartbeats on a channel with nothing else to send are at most `heartbeat_interval + TICK + one tick body + TURN_BUDGET + one on_payload` apart. A backlog drains about 10% slower than it would with the tick starved, because the tick takes its turns. A venue that starts a file tail far behind under the threaded model will see the queue wait grow for every connection while it drains.
+No receive and no `on_payload` call is cut short, so the bound is only as tight as the longest of them; a transport whose one receive can run long, such as a file read, yields on its own. Once every `UPSTREAM_POLL` (5 s) the adapter's upstream ask and its writes join that step.
+
+Under the inline model, two heartbeats on a channel with nothing else to send are at most `heartbeat_interval + TICK + one tick body + TURN_BUDGET + one receive + one on_payload` apart. A backlog drains slower than it would with the tick starved by what the tick bodies that now run between its turns cost, plus a task wake per turn. A venue that starts a file tail far behind under the threaded model will see the queue wait grow for every connection while it drains.
 
 `dz_publisher_tick_lateness_seconds` measures how late each tick body started. Its README entry in [`dz-publisher-metrics`](dz-publisher-metrics/) carries the alerting rule.
 
