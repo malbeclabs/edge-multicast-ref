@@ -11,6 +11,7 @@ use common::{
     pack, payloads, refdata_datagrams, DatagramLog, FailingPayloads, FailingSource, Framing,
     LineAdapter, Listed, Msg, SOURCE_ID,
 };
+use dz_adapter_core::DEFAULT_SHARD;
 use dz_edge_core::PortRole;
 use dz_edge_mbp::{LevelUpdate, MarketByPrice, MAGIC_MBP};
 use dz_recorder_relower::{compare_archives, relower, Caveat, RelowerError, WireCapture};
@@ -63,8 +64,14 @@ fn datagrams_from_another_stream_are_counted_and_never_decoded() {
 
     let mut adapter = LineAdapter::over(&[AAA]);
     let mut upstream = payloads(&["l AAA 1000000001 bid 99.50 12 new"]);
-    let report = compare_archives(&mut adapter, &mut upstream, &mut archive, MAGIC_MBP)
-        .expect("both archives are complete");
+    let report = compare_archives(
+        &mut adapter,
+        &mut upstream,
+        &mut archive,
+        MAGIC_MBP,
+        DEFAULT_SHARD,
+    )
+    .expect("both archives are complete");
 
     assert!(report.is_clean(), "{:?}", report.findings);
     assert_eq!(report.skipped.foreign_magic, foreign_count);
@@ -88,8 +95,14 @@ fn a_heartbeat_is_skipped_rather_than_reported_as_an_invented_message() {
     let mut adapter = LineAdapter::over(&[AAA]);
     let mut upstream = payloads(&["l AAA 1000000001 bid 99.50 12 new"]);
 
-    let report = compare_archives(&mut adapter, &mut upstream, &mut archive, MAGIC_MBP)
-        .expect("both archives are complete");
+    let report = compare_archives(
+        &mut adapter,
+        &mut upstream,
+        &mut archive,
+        MAGIC_MBP,
+        DEFAULT_SHARD,
+    )
+    .expect("both archives are complete");
 
     assert!(report.is_clean(), "{:?}", report.findings);
     assert_eq!(report.skipped.control, 1);
@@ -114,8 +127,14 @@ fn a_window_whose_depth_numbering_does_not_start_at_one_is_reported() {
         "l AAA 1000000002 bid 99.60 12 new",
     ]);
 
-    let report = compare_archives(&mut adapter, &mut upstream, &mut archive, MAGIC_MBP)
-        .expect("both archives are complete");
+    let report = compare_archives(
+        &mut adapter,
+        &mut upstream,
+        &mut archive,
+        MAGIC_MBP,
+        DEFAULT_SHARD,
+    )
+    .expect("both archives are complete");
 
     assert!(report
         .caveats
@@ -204,8 +223,14 @@ fn a_torn_payload_archive_is_an_error_and_not_a_clean_report() {
         ]),
     );
     let mut adapter = LineAdapter::over(&[AAA]);
-    let error = relower(&mut adapter, &mut torn, capture.refdata(), source_id)
-        .expect_err("a torn payload archive is refused");
+    let error = relower(
+        &mut adapter,
+        &mut torn,
+        capture.refdata(),
+        source_id,
+        DEFAULT_SHARD,
+    )
+    .expect_err("a torn payload archive is refused");
     assert!(matches!(error, RelowerError::PayloadArchive(_)));
 }
 
@@ -226,8 +251,14 @@ fn a_payload_the_adapter_cannot_parse_is_counted_and_is_not_a_finding() {
         "z AAA 1000000002 nonsense",
     ]);
 
-    let report = compare_archives(&mut adapter, &mut upstream, &mut archive, MAGIC_MBP)
-        .expect("both archives are complete");
+    let report = compare_archives(
+        &mut adapter,
+        &mut upstream,
+        &mut archive,
+        MAGIC_MBP,
+        DEFAULT_SHARD,
+    )
+    .expect("both archives are complete");
 
     assert!(report.is_clean(), "{:?}", report.findings);
     assert_eq!(report.parse_failures.len(), 1);
@@ -249,8 +280,14 @@ fn a_value_the_archived_exponent_cannot_state_is_a_refusal_and_the_report_says_s
     let mut adapter = LineAdapter::over(&[AAA]);
     let mut upstream = payloads(&["l AAA 1000000001 bid 99.505 12 new"]);
 
-    let report = compare_archives(&mut adapter, &mut upstream, &mut archive, MAGIC_MBP)
-        .expect("both archives are complete");
+    let report = compare_archives(
+        &mut adapter,
+        &mut upstream,
+        &mut archive,
+        MAGIC_MBP,
+        DEFAULT_SHARD,
+    )
+    .expect("both archives are complete");
 
     assert_eq!(report.refusals.len(), 1);
     assert_eq!(report.refusals[0].message_type, "LevelUpdate");
@@ -284,8 +321,14 @@ fn a_snapshot_is_skipped_because_the_archive_cannot_say_when_it_was_asked_for() 
 
     let mut adapter = LineAdapter::over(&[AAA]);
     let mut upstream = payloads(&["l AAA 1000000001 bid 99.50 12 new"]);
-    let report = compare_archives(&mut adapter, &mut upstream, &mut archive, MAGIC_MBP)
-        .expect("both archives are complete");
+    let report = compare_archives(
+        &mut adapter,
+        &mut upstream,
+        &mut archive,
+        MAGIC_MBP,
+        DEFAULT_SHARD,
+    )
+    .expect("both archives are complete");
 
     assert!(report.is_clean(), "{:?}", report.findings);
     assert_eq!(report.skipped.snapshot, 1);

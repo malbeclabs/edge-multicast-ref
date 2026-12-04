@@ -7,10 +7,17 @@ use common::{
     pack, pack_on, payloads, refdata_datagrams, refdata_datagrams_on, DatagramLog, Framing,
     LineAdapter, Listed, Msg, CHANNEL_ID, SOURCE_ID,
 };
+use dz_adapter_core::{
+    Adapter, AssetClass, Event, EventSink, InstrumentRef, InstrumentSpec, ListingSink, MarketModel,
+    ParseError, Payload, PriceBound, Scalar, SettleType, SideUpdate, DEFAULT_SHARD,
+};
 use dz_edge_core::PortRole;
 use dz_edge_mbp::{LevelUpdate, MarketByPrice, MAGIC_MBP};
 use dz_edge_refdata::ManifestSummary;
-use dz_recorder_relower::{compare_archives, Caveat, Finding, RelowerError, WireCapture};
+use dz_edge_tob::{TopOfBook, MAGIC_TOB};
+use dz_recorder_relower::{
+    compare_archives, relower, Caveat, Finding, MessageBody, RelowerError, WireCapture,
+};
 
 /// Prices at two decimal places, quantities at none.
 const AAA: Listed = Listed::new("AAA", 11, -2, 0);
@@ -102,8 +109,14 @@ fn the_exponents_the_archive_states_are_the_ones_the_re_lowering_uses() {
     ));
     let mut upstream = payloads(&["l AAA 1000000003 bid 99.50 12 new"]);
 
-    let report = compare_archives(&mut adapter, &mut upstream, &mut archive, MAGIC_MBP)
-        .expect("both archives are complete");
+    let report = compare_archives(
+        &mut adapter,
+        &mut upstream,
+        &mut archive,
+        MAGIC_MBP,
+        DEFAULT_SHARD,
+    )
+    .expect("both archives are complete");
 
     assert!(report.is_clean(), "{:?}", report.findings);
     assert_eq!(report.summary.identical, 1);
@@ -139,8 +152,14 @@ fn an_instrument_with_no_definition_in_the_archive_is_reported_rather_than_guess
     let mut adapter = LineAdapter::over(&[AAA, BBB]);
     let mut upstream = payloads(&["l BBB 1000000009 bid 0.000001 0.001 new"]);
 
-    let report = compare_archives(&mut adapter, &mut upstream, &mut archive, MAGIC_MBP)
-        .expect("both archives are complete");
+    let report = compare_archives(
+        &mut adapter,
+        &mut upstream,
+        &mut archive,
+        MAGIC_MBP,
+        DEFAULT_SHARD,
+    )
+    .expect("both archives are complete");
 
     assert_eq!(report.missing_definitions.len(), 1);
     assert_eq!(report.missing_definitions[0].symbol, "BBB");
@@ -467,4 +486,133 @@ fn a_channel_with_no_manifest_of_its_own_borrows_no_other_channels_count() {
         capture.refdata().caveats()
     );
     assert_eq!(capture.refdata().channels().collect::<Vec<_>>(), vec![1]);
+}
+
+/// An adapter in front of two matching engines that both list `AAA`.
+///
+/// Each engine is its own shard, and each payload carries one quote per
+/// engine at a bid only that engine shows: `1.00` on `engine-a`, `2.00` on
+/// `engine-b`. So a re-lowered quote says by its price which engine's book it
+/// came from.
+#[derive(Debug, Default)]
+struct TwoEngines {
+    handles: Vec<(&'static str, InstrumentRef)>,
+}
+
+impl TwoEngines {
+    const SHARDS: [(&'static str, &'static str); 2] = [("engine-a", "1.00"), ("engine-b", "2.00")];
+}
+
+impl Adapter for TwoEngines {
+    fn message_types(&self) -> &[&'static str] {
+        &["quote"]
+    }
+
+    fn poll_listings(&mut self, out: &mut dyn ListingSink) {
+        for (shard, _bid) in Self::SHARDS {
+            if self.handles.iter().any(|(held, _)| *held == shard) {
+                continue;
+            }
+            let spec = InstrumentSpec {
+                symbol: AAA.symbol,
+                venue_key: None,
+                leg1: None,
+                leg2: None,
+                asset_class: AssetClass::CryptoSpot,
+                price_exponent: AAA.price_exponent,
+                qty_exponent: AAA.qty_exponent,
+                market_model: MarketModel::Clob,
+                tick_size: Scalar::text("0.01"),
+                lot_size: Scalar::text("1"),
+                contract_value: None,
+                quoted_per_contract: None,
+                expiry_ns: None,
+                settle_type: SettleType::NotApplicable,
+                price_bound: PriceBound::NonNegative,
+            };
+            if let Some(handle) = out.list_on(shard, &spec) {
+                self.handles.push((shard, handle));
+            }
+        }
+    }
+
+    fn on_payload(
+        &mut self,
+        _payload: &Payload<'_>,
+        out: &mut dyn EventSink,
+    ) -> Result<(), ParseError> {
+        for (shard, bid) in Self::SHARDS {
+            out.upstream_message("quote");
+            let Some((_, instrument)) = self.handles.iter().find(|(held, _)| *held == shard) else {
+                continue;
+            };
+            out.event(Event::Quote {
+                instrument: *instrument,
+                source_ts_ns: 1_000_000_001,
+                bid: SideUpdate::Present {
+                    px: Scalar::text(bid),
+                    qty: Scalar::text("5"),
+                    source_count: None,
+                },
+                ask: SideUpdate::Gone,
+                venue_update_id: None,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn two_engines_listing_one_symbol_relower_only_the_archives_shard() {
+    // Two engines behind one upstream both list `AAA`, each on its own shard,
+    // and the archive holds `engine-b`'s feed. Its definitions name `AAA`
+    // once, as `Instrument ID` 11. Resolving the offers by symbol alone would
+    // hand both engines that one instrument, and `engine-a`'s quote would be
+    // re-lowered as an 11 that `engine-b` never published. Only the archive's
+    // shard is admitted, and the other engine's offer is declined without
+    // being reported as a definition the archive is missing: the archive was
+    // never meant to carry it.
+    let mut archive = DatagramLog::new(refdata_datagrams::<TopOfBook>(&[AAA], 1));
+    let mut capture = WireCapture::new();
+    capture
+        .absorb(&mut archive, MAGIC_TOB)
+        .expect("the archive is complete");
+    let source_id = capture.source_id().expect("the definitions state one");
+
+    let mut adapter = TwoEngines::default();
+    let mut upstream = payloads(&["one quote per engine"]);
+    let re_lowered = relower(
+        &mut adapter,
+        &mut upstream,
+        capture.refdata(),
+        source_id,
+        "engine-b",
+    )
+    .expect("the payload archive is complete");
+
+    let quotes: Vec<_> = re_lowered
+        .messages()
+        .iter()
+        .map(|message| match message.body {
+            MessageBody::Quote(quote) => (quote.instrument_id, quote.source_id, quote.bid_price),
+            other => panic!("only quotes were emitted, got {other:?}"),
+        })
+        .collect();
+    // 2.00 at the archive's exponent of -2, by hand: `engine-b`'s bid.
+    assert_eq!(quotes, vec![(11, SOURCE_ID, 200)]);
+    assert!(
+        re_lowered.missing_definitions().is_empty(),
+        "another shard's offer is not a missing definition: {:?}",
+        re_lowered.missing_definitions()
+    );
+    assert!(
+        re_lowered.refusals().is_empty(),
+        "{:?}",
+        re_lowered.refusals()
+    );
+    assert!(
+        re_lowered.caveats().is_empty(),
+        "{:?}",
+        re_lowered.caveats()
+    );
 }

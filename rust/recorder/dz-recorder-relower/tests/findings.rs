@@ -17,6 +17,7 @@ use common::{
     pack, payloads, refdata_datagrams, DatagramLog, Framing, LineAdapter, Listed, Msg, CHANNEL_ID,
     SOURCE_ID,
 };
+use dz_adapter_core::DEFAULT_SHARD;
 use dz_edge_mbp::{BookClear, LevelUpdate, MarketByPrice, MAGIC_MBP};
 use dz_edge_tob::{Quote, TopOfBook, Trade, MAGIC_TOB};
 use dz_recorder_relower::{compare_archives, Finding, JoinKey, Outcome, TopOfBookTie};
@@ -126,8 +127,14 @@ fn framing_and_pacing_differences_alone_produce_no_finding() {
     let mut adapter = LineAdapter::over(&[AAA]);
     let mut upstream = payloads(&DEPTH_PAYLOADS);
 
-    let report = compare_archives(&mut adapter, &mut upstream, &mut archive, MAGIC_MBP)
-        .expect("both archives are complete");
+    let report = compare_archives(
+        &mut adapter,
+        &mut upstream,
+        &mut archive,
+        MAGIC_MBP,
+        DEFAULT_SHARD,
+    )
+    .expect("both archives are complete");
 
     assert!(
         report.is_clean(),
@@ -160,8 +167,14 @@ fn a_message_the_publisher_did_not_send_is_reported_as_re_lowered_not_on_wire() 
     let mut adapter = LineAdapter::over(&[AAA]);
     let mut upstream = payloads(&DEPTH_PAYLOADS);
 
-    let report = compare_archives(&mut adapter, &mut upstream, &mut archive, MAGIC_MBP)
-        .expect("both archives are complete");
+    let report = compare_archives(
+        &mut adapter,
+        &mut upstream,
+        &mut archive,
+        MAGIC_MBP,
+        DEFAULT_SHARD,
+    )
+    .expect("both archives are complete");
 
     assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
     match &report.findings[0] {
@@ -208,8 +221,14 @@ fn a_message_the_venue_never_sent_is_reported_as_on_wire_not_re_lowered() {
     let mut adapter = LineAdapter::over(&[AAA]);
     let mut upstream = payloads(&DEPTH_PAYLOADS);
 
-    let report = compare_archives(&mut adapter, &mut upstream, &mut archive, MAGIC_MBP)
-        .expect("both archives are complete");
+    let report = compare_archives(
+        &mut adapter,
+        &mut upstream,
+        &mut archive,
+        MAGIC_MBP,
+        DEFAULT_SHARD,
+    )
+    .expect("both archives are complete");
 
     assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
     match &report.findings[0] {
@@ -252,8 +271,14 @@ fn a_price_scaled_at_the_wrong_exponent_is_reported_by_field() {
     let mut adapter = LineAdapter::over(&[AAA]);
     let mut upstream = payloads(&DEPTH_PAYLOADS);
 
-    let report = compare_archives(&mut adapter, &mut upstream, &mut archive, MAGIC_MBP)
-        .expect("both archives are complete");
+    let report = compare_archives(
+        &mut adapter,
+        &mut upstream,
+        &mut archive,
+        MAGIC_MBP,
+        DEFAULT_SHARD,
+    )
+    .expect("both archives are complete");
 
     assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
     match &report.findings[0] {
@@ -301,8 +326,14 @@ fn an_action_table_numbered_from_new_is_reported_by_field() {
     let mut adapter = LineAdapter::over(&[AAA]);
     let mut upstream = payloads(&DEPTH_PAYLOADS);
 
-    let report = compare_archives(&mut adapter, &mut upstream, &mut archive, MAGIC_MBP)
-        .expect("both archives are complete");
+    let report = compare_archives(
+        &mut adapter,
+        &mut upstream,
+        &mut archive,
+        MAGIC_MBP,
+        DEFAULT_SHARD,
+    )
+    .expect("both archives are complete");
 
     assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
     let Finding::FieldsDiffer { fields, .. } = &report.findings[0] else {
@@ -326,8 +357,14 @@ fn a_book_clear_where_the_venue_said_a_level_is_one_finding_naming_the_type() {
     let mut adapter = LineAdapter::over(&[AAA]);
     let mut upstream = payloads(&DEPTH_PAYLOADS);
 
-    let report = compare_archives(&mut adapter, &mut upstream, &mut archive, MAGIC_MBP)
-        .expect("both archives are complete");
+    let report = compare_archives(
+        &mut adapter,
+        &mut upstream,
+        &mut archive,
+        MAGIC_MBP,
+        DEFAULT_SHARD,
+    )
+    .expect("both archives are complete");
 
     assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
     let Finding::FieldsDiffer { fields, .. } = &report.findings[0] else {
@@ -405,8 +442,14 @@ fn a_top_of_book_window_that_agrees_produces_no_finding() {
     let mut adapter = LineAdapter::over(&[AAA]);
     let mut upstream = payloads(&TOB_PAYLOADS);
 
-    let report = compare_archives(&mut adapter, &mut upstream, &mut archive, MAGIC_TOB)
-        .expect("both archives are complete");
+    let report = compare_archives(
+        &mut adapter,
+        &mut upstream,
+        &mut archive,
+        MAGIC_TOB,
+        DEFAULT_SHARD,
+    )
+    .expect("both archives are complete");
 
     assert!(report.is_clean(), "{:?}", report.findings);
     assert_eq!(report.summary.identical, 3);
@@ -424,8 +467,14 @@ fn a_quote_joins_on_instrument_timestamp_and_update_flags() {
     let mut adapter = LineAdapter::over(&[AAA]);
     let mut upstream = payloads(&TOB_PAYLOADS);
 
-    let report = compare_archives(&mut adapter, &mut upstream, &mut archive, MAGIC_TOB)
-        .expect("both archives are complete");
+    let report = compare_archives(
+        &mut adapter,
+        &mut upstream,
+        &mut archive,
+        MAGIC_TOB,
+        DEFAULT_SHARD,
+    )
+    .expect("both archives are complete");
 
     assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
     assert_eq!(
@@ -453,8 +502,14 @@ fn a_venue_update_id_the_publisher_did_not_write_is_one_finding_naming_the_field
     let mut adapter = LineAdapter::over(&[AAA]);
     let mut upstream = payloads(&payloads_with_id);
 
-    let report = compare_archives(&mut adapter, &mut upstream, &mut archive, MAGIC_TOB)
-        .expect("both archives are complete");
+    let report = compare_archives(
+        &mut adapter,
+        &mut upstream,
+        &mut archive,
+        MAGIC_TOB,
+        DEFAULT_SHARD,
+    )
+    .expect("both archives are complete");
 
     assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
     let Finding::FieldsDiffer { fields, .. } = &report.findings[0] else {
@@ -482,8 +537,14 @@ fn a_quote_whose_gone_side_the_publisher_wrote_as_updated_is_two_findings_not_on
     let mut adapter = LineAdapter::over(&[AAA]);
     let mut upstream = payloads(&TOB_PAYLOADS);
 
-    let report = compare_archives(&mut adapter, &mut upstream, &mut archive, MAGIC_TOB)
-        .expect("both archives are complete");
+    let report = compare_archives(
+        &mut adapter,
+        &mut upstream,
+        &mut archive,
+        MAGIC_TOB,
+        DEFAULT_SHARD,
+    )
+    .expect("both archives are complete");
 
     assert_eq!(report.findings.len(), 2, "{:?}", report.findings);
     let outcomes: Vec<Outcome> = report
