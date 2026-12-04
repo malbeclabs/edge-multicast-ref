@@ -7,6 +7,9 @@
 
 mod harness;
 
+#[path = "../examples/loopback/document.rs"]
+mod loopback;
+
 use std::time::Duration;
 
 use dz_adapter_core::{
@@ -256,5 +259,65 @@ fn a_definition_with_a_strike_goes_out_alone_on_market_by_order() {
     assert!(
         tob.type_ids().contains(&TYPE_STRIKE),
         "top-of-book still sends the pair"
+    );
+}
+
+/// The loopback example's second form, over its own composition with
+/// recording sinks: one adapter, one shard, top-of-book and market-by-order,
+/// each with its own messages, the trade on both, and the batch boundary and
+/// the order snapshot on the order feed.
+///
+/// **The revert:** omit the market-by-order block from the example's
+/// document. No `0x10` is published.
+#[test]
+fn the_loopback_example_publishes_both_feeds_from_one_adapter() {
+    let feeds = loopback::feeds(
+        loopback::Form::WithOrders,
+        loopback::Destinations {
+            group: harness::GROUP,
+            mktdata_port: harness::MKTDATA_PORT,
+            refdata_port: harness::REFDATA_PORT,
+            order_mktdata_port: harness::DEPTH_MKTDATA_PORT,
+            order_refdata_port: harness::DEPTH_REFDATA_PORT,
+            order_snapshot_port: harness::DEPTH_SNAPSHOT_PORT,
+        },
+    );
+    let mut h = harness::harness_of(&feeds);
+    let mut adapter = loopback::Fixture::new(loopback::Form::WithOrders);
+    h.publisher.poll_listings(&mut adapter);
+    let payload = Payload {
+        bytes: b"go",
+        recv_ts_ns: 0,
+        connection: dz_adapter_core::ConnectionId::new("fixture"),
+    };
+    adapter
+        .on_payload(&payload, &mut h.publisher)
+        .expect("the fixture parses anything");
+    h.publisher.drained();
+    let instrument = adapter.handle().expect("admitted");
+    let captured = h
+        .publisher
+        .snapshot(&adapter, instrument)
+        .expect("the fixture holds an order book");
+    assert_eq!(captured.count, 1);
+
+    let tob = h.tob.as_ref().expect("a top-of-book feed");
+    assert_eq!(tob.mktdata.type_ids(), [TYPE_QUOTE, TYPE_QUOTE, TYPE_TRADE]);
+    let mbo = h.mbo.as_ref().expect("the example's market-by-order block");
+    assert_eq!(
+        mbo.mktdata.type_ids(),
+        [
+            TYPE_ORDER_ADD,
+            TYPE_ORDER_ADD,
+            TYPE_ORDER_ADD,
+            TYPE_ORDER_EXECUTE,
+            TYPE_TRADE,
+            TYPE_ORDER_CANCEL,
+            0x13
+        ]
+    );
+    assert_eq!(
+        mbo.snapshot.as_ref().expect("a snapshot port").type_ids(),
+        [0x20, 0x21, 0x22]
     );
 }
