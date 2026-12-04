@@ -16,7 +16,7 @@ use dz_edge_core::{
 use dz_edge_mbo::{OrderAdd, OrderCancel, OrderExecute};
 use dz_publisher_lowering::{
     lower_batch_boundary, DepthLowering, Instrument, InstrumentTable, LoweringError, OrderLowering,
-    SourceId,
+    OrderLoweringError, SourceId,
 };
 
 fn source_id() -> SourceId {
@@ -45,7 +45,7 @@ fn add(
     instruments: &InstrumentTable,
     instrument: InstrumentRef,
     px: &str,
-) -> Result<OrderAdd, LoweringError> {
+) -> Result<OrderAdd, OrderLoweringError> {
     lowering.lower_add(
         instruments,
         instrument,
@@ -62,7 +62,7 @@ fn cancel(
     lowering: &mut OrderLowering,
     instruments: &InstrumentTable,
     instrument: InstrumentRef,
-) -> Result<OrderCancel, LoweringError> {
+) -> Result<OrderCancel, OrderLoweringError> {
     lowering.lower_cancel(instruments, instrument, 1_701, 9_001, CancelReason::Unknown)
 }
 
@@ -71,7 +71,7 @@ fn execute(
     instruments: &InstrumentTable,
     instrument: InstrumentRef,
     qty: &str,
-) -> Result<OrderExecute, LoweringError> {
+) -> Result<OrderExecute, OrderLoweringError> {
     lowering.lower_execute(
         instruments,
         instrument,
@@ -83,6 +83,15 @@ fn execute(
         None,
         ExecFlags::NONE,
     )
+}
+
+/// The per-event refusal inside an order lowering's error, or a panic for an
+/// exhausted sequence, which none of these tests expects.
+fn refusal(error: OrderLoweringError) -> LoweringError {
+    match error {
+        OrderLoweringError::Refused(refused) => refused,
+        OrderLoweringError::SequenceExhausted { .. } => panic!("{error}"),
+    }
 }
 
 /// Encode and decode through the codec, so an assertion reads what a
@@ -105,8 +114,10 @@ fn a_refused_order_event_spends_no_number() {
     let first = add(&mut lowering, &instruments, handle(), "100.25").expect("exact at -2");
     assert_eq!(first.per_instrument_seq, 1);
 
-    let refused = add(&mut lowering, &instruments, handle(), "100.255")
-        .expect_err("three decimals at exponent -2");
+    let refused = refusal(
+        add(&mut lowering, &instruments, handle(), "100.255")
+            .expect_err("three decimals at exponent -2"),
+    );
     assert!(
         matches!(refused, LoweringError::Scale { field: "price", .. }),
         "{refused:?}"
@@ -119,8 +130,9 @@ fn a_refused_order_event_spends_no_number() {
         "the refused add must not have taken a number"
     );
 
-    let refused =
-        execute(&mut lowering, &instruments, handle(), "-1").expect_err("a negative quantity");
+    let refused = refusal(
+        execute(&mut lowering, &instruments, handle(), "-1").expect_err("a negative quantity"),
+    );
     assert!(
         matches!(
             refused,
@@ -338,6 +350,54 @@ fn order_messages_carry_their_instruments_source_id() {
     }
 }
 
+/// The series takes `u32::MAX` once, then refuses every order delta rather
+/// than repeat it. A repeated number is a duplicate to a subscriber, which
+/// would discard every later delta and keep a book that no longer moves.
+///
+/// **The revert:** stamp with the saturating `PerInstrumentSeq::stamp`. The
+/// delta after `u32::MAX` lowers, numbered `u32::MAX` again.
+#[test]
+fn an_order_delta_past_the_last_number_is_refused_and_the_number_never_repeats() {
+    let instruments = table();
+    let mut lowering = OrderLowering::new();
+    lowering.sequence_mut().set_last(handle(), u32::MAX - 1);
+
+    let last = add(&mut lowering, &instruments, handle(), "100.25").expect("one number is left");
+    assert_eq!(last.per_instrument_seq, u32::MAX);
+
+    let exhausted = OrderLoweringError::SequenceExhausted { instrument_id: 41 };
+    assert_eq!(
+        cancel(&mut lowering, &instruments, handle()),
+        Err(exhausted),
+        "the delta after u32::MAX must be refused, not stamped u32::MAX again"
+    );
+    assert_eq!(
+        add(&mut lowering, &instruments, handle(), "100.25"),
+        Err(exhausted)
+    );
+    assert_eq!(
+        execute(&mut lowering, &instruments, handle(), "1"),
+        Err(exhausted)
+    );
+    assert_eq!(
+        lowering.sequence_mut().last(handle()),
+        u32::MAX,
+        "a refusal stamps nothing and does not wrap the series"
+    );
+
+    // A refusal of the event itself still comes first: an event that could
+    // not be lowered anyway is counted under its own reason.
+    assert!(matches!(
+        add(&mut lowering, &instruments, handle(), "100.255"),
+        Err(OrderLoweringError::Refused(LoweringError::Scale { .. }))
+    ));
+
+    // The era's end is the only way on, and it starts the series at 1.
+    lowering.sequence_mut().end_era();
+    let restarted = cancel(&mut lowering, &instruments, handle()).expect("a new era");
+    assert_eq!(restarted.per_instrument_seq, 1);
+}
+
 #[test]
 fn an_order_event_for_an_unheld_handle_is_unknown_and_spends_nothing() {
     let instruments = table();
@@ -346,15 +406,15 @@ fn an_order_event_for_an_unheld_handle_is_unknown_and_spends_nothing() {
 
     assert_eq!(
         add(&mut lowering, &instruments, forged, "1.00"),
-        Err(LoweringError::UnknownInstrument)
+        Err(LoweringError::UnknownInstrument.into())
     );
     assert_eq!(
         cancel(&mut lowering, &instruments, forged),
-        Err(LoweringError::UnknownInstrument)
+        Err(LoweringError::UnknownInstrument.into())
     );
     assert_eq!(
         execute(&mut lowering, &instruments, forged, "1"),
-        Err(LoweringError::UnknownInstrument)
+        Err(LoweringError::UnknownInstrument.into())
     );
     assert_eq!(
         lowering.sequence_mut().last(forged),
@@ -375,34 +435,38 @@ fn a_refusal_names_its_field_and_reason_for_each_scaled_field() {
     let instruments = table();
     let mut lowering = OrderLowering::new();
 
-    let qty = lowering
-        .lower_add(
-            &instruments,
-            handle(),
-            1,
-            1,
-            Side::Bid,
-            Scalar::text("1"),
-            Scalar::text("1.5"),
-            OrderFlags::NONE,
-        )
-        .expect_err("a fractional quantity at exponent 0");
+    let qty = refusal(
+        lowering
+            .lower_add(
+                &instruments,
+                handle(),
+                1,
+                1,
+                Side::Bid,
+                Scalar::text("1"),
+                Scalar::text("1.5"),
+                OrderFlags::NONE,
+            )
+            .expect_err("a fractional quantity at exponent 0"),
+    );
     assert_eq!(qty.field(), Some("qty"));
     assert_eq!(qty.reason(), "too_precise");
 
-    let exec_price = lowering
-        .lower_execute(
-            &instruments,
-            handle(),
-            1,
-            1,
-            Scalar::text("not a number"),
-            Scalar::text("1"),
-            Aggressor::Buy,
-            None,
-            ExecFlags::NONE,
-        )
-        .expect_err("not a decimal");
+    let exec_price = refusal(
+        lowering
+            .lower_execute(
+                &instruments,
+                handle(),
+                1,
+                1,
+                Scalar::text("not a number"),
+                Scalar::text("1"),
+                Aggressor::Buy,
+                None,
+                ExecFlags::NONE,
+            )
+            .expect_err("not a decimal"),
+    );
     assert_eq!(exec_price.field(), Some("exec_price"));
     assert!(matches!(
         exec_price,

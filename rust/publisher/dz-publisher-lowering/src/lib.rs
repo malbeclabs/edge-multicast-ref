@@ -76,7 +76,7 @@ pub mod trade;
 pub use batch::lower_batch_boundary;
 pub use contract::ContractSize;
 pub use depth::DepthLowering;
-pub use error::LoweringError;
+pub use error::{LoweringError, OrderLoweringError};
 pub use instrument::{Instrument, InstrumentTable};
 pub use order::OrderLowering;
 pub use order_snapshot::{OrderSnapshot, OrderSnapshotFramer};

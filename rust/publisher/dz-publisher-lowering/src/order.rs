@@ -7,7 +7,7 @@ use dz_adapter_core::{
 use dz_edge_mbo::{InstrumentReset, OrderAdd, OrderCancel, OrderExecute};
 use dz_edge_tob::{Liquidation, Trade};
 
-use crate::error::LoweringError;
+use crate::error::{LoweringError, OrderLoweringError};
 use crate::flags::{cancel_reason, exec_flags, order_aggressor, order_flags, order_side};
 use crate::instrument::InstrumentTable;
 use crate::reset::reset_reason;
@@ -31,6 +31,15 @@ use crate::seq::PerInstrumentSeq;
 /// instance, and a shard that published both depth feeds from one counter
 /// would put a gap on one feed for every number the other took. The runtime
 /// refuses that shard at load today, and this lowering does not depend on it.
+///
+/// # The end of the series
+///
+/// The series never repeats a number. A delta that would need one past
+/// `u32::MAX` is refused with [`OrderLoweringError::SequenceExhausted`] and
+/// stamps nothing, where the depth feed's series saturates. A repeated
+/// number is a duplicate to every subscriber, which would discard each later
+/// delta and keep a book that no longer moves. The refusal is the runtime's
+/// to act on: the book cannot go on in this era.
 ///
 /// Both lowerings index their series by `InstrumentRef`, which one instrument
 /// table mints for the whole process, so one `OrderLowering` serves every
@@ -83,6 +92,23 @@ impl OrderLowering {
         &self.seq
     }
 
+    /// The next `Per-Instrument Seq` for an order delta that is otherwise
+    /// ready for the wire, or the refusal that stamps nothing.
+    ///
+    /// Not [`PerInstrumentSeq::stamp`], which saturates: the depth feed's
+    /// choice, kept there. On this feed a repeated `u32::MAX` would be read
+    /// as a duplicate on every later delta, and the book would stop on every
+    /// subscriber with no gap to report it.
+    fn take_seq(
+        &mut self,
+        instrument: InstrumentRef,
+        instrument_id: u32,
+    ) -> Result<u32, OrderLoweringError> {
+        self.seq
+            .try_stamp(instrument)
+            .ok_or(OrderLoweringError::SequenceExhausted { instrument_id })
+    }
+
     /// Mint the next `Snapshot ID`, for the framer.
     ///
     /// One counter for every instrument and shard this lowering serves, which
@@ -101,12 +127,16 @@ impl OrderLowering {
     ///
     /// # Errors
     ///
+    /// [`OrderLoweringError::Refused`] with
     /// [`LoweringError::UnknownInstrument`] for a handle the table does not
-    /// hold; [`LoweringError::Scale`] or [`LoweringError::InexactContract`]
+    /// hold, or [`LoweringError::Scale`] or [`LoweringError::InexactContract`]
     /// naming `price` or `qty` for a value that cannot be stated exactly. The
     /// sequence number is taken **after** all of them, so a refused add spends
     /// none: a number spent on a message that never reached the wire is a gap
     /// every subscriber reads as loss.
+    ///
+    /// [`OrderLoweringError::SequenceExhausted`] once the instrument's series
+    /// has stated `u32::MAX` in this era. Nothing is stamped.
     ///
     /// A refused add is an order subscribers never see. Its later cancel names
     /// an `Order ID` they do not hold, which the wire tells them to discard.
@@ -125,18 +155,19 @@ impl OrderLowering {
         px: Scalar<'_>,
         qty: Scalar<'_>,
         flags: OrderFlags,
-    ) -> Result<OrderAdd, LoweringError> {
+    ) -> Result<OrderAdd, OrderLoweringError> {
         let inst = *instruments.get(instrument)?;
 
         let price_raw = price_for(&inst, px, "price")?;
         let qty_raw = qty_for(&inst, qty, "qty")?;
+        let per_instrument_seq = self.take_seq(instrument, inst.instrument_id)?;
 
         Ok(OrderAdd {
             instrument_id: inst.instrument_id,
             source_id: inst.source_id.get(),
             side: order_side(side),
             order_flags: order_flags(flags),
-            per_instrument_seq: self.seq.stamp(instrument),
+            per_instrument_seq,
             order_id,
             enter_timestamp_ns: source_ts_ns,
             price_raw,
@@ -151,8 +182,10 @@ impl OrderLowering {
     ///
     /// # Errors
     ///
+    /// [`OrderLoweringError::Refused`] with
     /// [`LoweringError::UnknownInstrument`] for a handle the table does not
-    /// hold.
+    /// hold, and [`OrderLoweringError::SequenceExhausted`] as on
+    /// [`lower_add`](Self::lower_add).
     pub fn lower_cancel(
         &mut self,
         instruments: &InstrumentTable,
@@ -160,14 +193,15 @@ impl OrderLowering {
         source_ts_ns: u64,
         order_id: u64,
         reason: CancelReason,
-    ) -> Result<OrderCancel, LoweringError> {
+    ) -> Result<OrderCancel, OrderLoweringError> {
         let inst = *instruments.get(instrument)?;
+        let per_instrument_seq = self.take_seq(instrument, inst.instrument_id)?;
 
         Ok(OrderCancel {
             instrument_id: inst.instrument_id,
             source_id: inst.source_id.get(),
             reason: cancel_reason(reason),
-            per_instrument_seq: self.seq.stamp(instrument),
+            per_instrument_seq,
             order_id,
             timestamp_ns: source_ts_ns,
         })
@@ -196,18 +230,19 @@ impl OrderLowering {
         aggressor: Aggressor,
         trade_id: Option<u64>,
         flags: ExecFlags,
-    ) -> Result<OrderExecute, LoweringError> {
+    ) -> Result<OrderExecute, OrderLoweringError> {
         let inst = *instruments.get(instrument)?;
 
         let exec_price_raw = price_for(&inst, px, "exec_price")?;
         let exec_qty_raw = qty_for(&inst, qty, "exec_qty")?;
+        let per_instrument_seq = self.take_seq(instrument, inst.instrument_id)?;
 
         Ok(OrderExecute {
             instrument_id: inst.instrument_id,
             source_id: inst.source_id.get(),
             aggressor: order_aggressor(aggressor),
             exec_flags: exec_flags(flags),
-            per_instrument_seq: self.seq.stamp(instrument),
+            per_instrument_seq,
             order_id,
             trade_id: trade_id.unwrap_or(OrderExecute::UNGROUPED),
             timestamp_ns: source_ts_ns,
