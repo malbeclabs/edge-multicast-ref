@@ -2306,7 +2306,7 @@ fn a_backoff_pair_made_wrong_by_one_blocks_override_is_refused_naming_that_block
     let error = resolve(&doc).expect_err("an inverted pair");
 
     assert!(
-        matches!(&error, StartupError::SourcePolicy { name, .. } if name == "slow"),
+        matches!(&error, StartupError::ConnectionPolicy { name, .. } if name == "slow"),
         "{error:?}"
     );
     let message = error.to_string();
@@ -2327,7 +2327,7 @@ fn a_zero_idle_timeout_in_a_block_is_refused_naming_that_block() {
     let error = resolve(&doc).expect_err("a zero guard");
 
     assert!(
-        matches!(&error, StartupError::SourcePolicy { name, .. } if name == "quiet"),
+        matches!(&error, StartupError::ConnectionPolicy { name, .. } if name == "quiet"),
         "{error:?}"
     );
     assert!(error.to_string().contains("idle_timeout"), "{error}");

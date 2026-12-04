@@ -266,7 +266,7 @@ pub enum StartupError {
         "`[[source]]` block `{name}`: its connection policy, its own keys over `[ingress]`'s, \
          is refused: {cause}"
     )]
-    SourcePolicy {
+    ConnectionPolicy {
         name: String,
         #[source]
         cause: dz_ingress_core::ConfigError,

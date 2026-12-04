@@ -295,7 +295,7 @@ pub struct SourceSection {
 
 /// Each enabled `[[source]]` block's connection, beside the policy its driver
 /// runs, in block order.
-type SourcePolicies = Vec<(ConnectionId, Policy)>;
+type ConnectionPolicies = Vec<(ConnectionId, Policy)>;
 
 impl SourceSection {
     /// The connection policy keys this block states for itself.
@@ -1032,7 +1032,7 @@ pub struct Config {
     /// Each enabled `[[source]]` block's connection policy, in block order:
     /// its own keys laid over `[ingress]`'s, validated. Read it through
     /// [`policy_for`](Self::policy_for).
-    pub source_policies: Vec<(ConnectionId, Policy)>,
+    pub connection_policies: Vec<(ConnectionId, Policy)>,
     pub adapter: AdapterConfig,
 }
 
@@ -1198,7 +1198,7 @@ impl Document {
             (None, self.ingress.policy()?)
         };
 
-        let (sources, source_policies) = resolve_sources(self.sources, &self.ingress)?;
+        let (sources, connection_policies) = resolve_sources(self.sources, &self.ingress)?;
 
         check_credentials(&self.adapter.credentials)?;
         for source in &sources {
@@ -1230,7 +1230,7 @@ impl Document {
             ingress,
             decode_threads,
             sources,
-            source_policies,
+            connection_policies,
             adapter: self.adapter,
         })
     }
@@ -1244,7 +1244,7 @@ impl Config {
     /// a replay's one input under a name no block carries.
     #[must_use]
     pub fn policy_for(&self, connection: ConnectionId) -> Policy {
-        self.source_policies
+        self.connection_policies
             .iter()
             .find(|(named, _)| *named == connection)
             .map_or(self.ingress, |(_, policy)| *policy)
@@ -1259,10 +1259,10 @@ impl Config {
     /// in force may have been written in the block or inherited.
     #[must_use]
     pub fn lockstep_lines(&self) -> Vec<String> {
-        if self.source_policies.is_empty() {
+        if self.connection_policies.is_empty() {
             return self.ingress.backoff.lockstep_line().into_iter().collect();
         }
-        self.source_policies
+        self.connection_policies
             .iter()
             .filter_map(|(connection, policy)| {
                 policy
@@ -1897,7 +1897,7 @@ fn check_shards_carry_the_same_specifications(feeds: &[Feed]) -> Result<(), Star
 fn resolve_sources(
     sections: Vec<SourceSection>,
     ingress: &IngressConfig,
-) -> Result<(Vec<Source>, SourcePolicies), StartupError> {
+) -> Result<(Vec<Source>, ConnectionPolicies), StartupError> {
     let mut sources: Vec<Source> = Vec::new();
     let mut policies: Vec<(ConnectionId, Policy)> = Vec::new();
     let mut seen: BTreeMap<String, ()> = BTreeMap::new();
@@ -1943,7 +1943,7 @@ fn resolve_sources(
         // for an enabled block: a disabled one runs no driver.
         let policy = ingress
             .policy_with(&section.policy_overrides())
-            .map_err(|cause| StartupError::SourcePolicy {
+            .map_err(|cause| StartupError::ConnectionPolicy {
                 name: section.name.clone(),
                 cause,
             })?;
