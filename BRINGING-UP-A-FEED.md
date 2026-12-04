@@ -140,7 +140,10 @@ Three rules that are easy to get wrong and expensive to get wrong:
 - **A whole book lost is `book_lost`, not a reset per instrument.**
   `desynchronised(instrument, reason)` is for one instrument's book. When the
   adapter no longer trusts any of it, call `out.book_lost(reason)`: the runtime
-  ends the session, and the restart begins a new era.
+  ends the session, and the restart begins a new era. The exit ends **every
+  shard of the process**, not only the one whose engine lost its book: the era
+  is the process. A venue whose engines fail independently and cannot afford
+  that runs one process per engine.
 
 **A market-by-order venue states order events.** `Event::OrderAdd`,
 `Event::OrderCancel` and `Event::OrderExecute` state each change its book makes
@@ -580,6 +583,18 @@ definition_cycle = "30s"
 manifest_cadence = "5s"
 idle_guard = "30s"
 
+# A depth feed on the same shard: market-by-price or market-by-order, never
+# both. The three ports and the cycle are the same keys for either.
+# [[feed]]
+# spec = "market-by-order"
+# channel_id = 1
+# source_id = 1
+# multicast_group = "233.252.0.10"
+# mktdata_port = 41003
+# refdata_port = 41004
+# snapshot_port = 41005
+# snapshot_cycle = "15s"
+
 # A second matching engine behind the same upstream: its own shard, its own
 # source_id, the same channel_id, and destination ports of its own.
 # [[feed]]
@@ -666,6 +681,13 @@ kind = "a-venue-tob"
   carries, and a document leaving one out is refused at load naming the shard
   and the specification it has no block for: an instrument admitted to a shard
   with no top-of-book block would have quotes that reach no wire.
+
+  A shard carries **at most one depth feed**: `market-by-price` or
+  `market-by-order`, beside `top-of-book`. A shard naming both is refused at
+  load as `TwoDepthFeedsOnOneShard`, naming the shard and both. The runtime
+  keeps one snapshot rotation, one list of owed recoveries and one book shape
+  per shard. A venue that publishes both depth feeds runs them on separate
+  shards, or in separate processes.
 
   A shard is one matching engine's partition of the instrument set, and it
   carries that engine's `source_id`: every definition, quote, trade, level and
@@ -1413,6 +1435,7 @@ infrastructure repositories, and each of those owns its own review.
 - [ ] an offline replay run publishes, and this repository's Go parser reads the values back
 - [ ] config reviewed for `pin`, `source_id`, `channel_id`, group and ports — and `shard`, for a venue whose instrument set is sharded across channels or which runs several matching engines, each shard stating its own engine's `source_id`
 - [ ] for a depth feed: `snapshot_cycle` set, and the adapter's `DepthBound` checked against what its book actually holds
+- [ ] for market-by-order: one depth feed per shard, beside top-of-book if the venue publishes it; `snapshot_orders` writes the book as emitted; `full_fill` is the venue's statement; a batching venue states `batch_boundary`; and the venue accepts that `book_lost` restarts every shard of the process
 - [ ] a recorder is configured for the feed before the publisher is pointed at production
 - [ ] the recorder's arrangement is a decision, and the configuration states it: the two `[archive]` directories for a feed being recorded for evidence, `--inline-config` only where nobody was going to keep the bytes. `--check` prints which one on its first line, and refuses if the configuration states both or neither. In inline mode, the alert on the age of the oldest unposted window exists, and nothing on this host expects `event`, `instrument` or `book_top` rows
 - [ ] metrics scraped, and the connection-state alert exists

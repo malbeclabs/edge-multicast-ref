@@ -29,21 +29,25 @@
 //! which is the difference between this and the publisher that shipped 1448
 //! bytes to production from a key exactly like the one that is missing.
 //!
-//! # Market-by-price packs its live path, and nothing waits past the hold
+//! # The depth feeds pack their live path, and nothing waits past the hold
 //!
-//! - **Market-by-price** (rule 7 is a MUST) packs live messages and flushes when
+//! - **Market-by-price** (rule 7 is a MUST) and **market-by-order** (its
+//!   specification requires packing too) pack live messages and flush when
 //!   the input drains ([`EventSink::drained`](dz_adapter_core::EventSink::drained)),
-//!   on the MTU, on the tick, or once its first message has waited
-//!   [`MAX_LIVE_HOLD`](crate::publisher::MAX_LIVE_HOLD). A datagram holds only
-//!   messages that arrived together; `Send Timestamp` and the number are stamped
-//!   at the flush.
+//!   on the MTU, on the tick, at a batch boundary, or once the first message
+//!   has waited [`MAX_LIVE_HOLD`](crate::publisher::MAX_LIVE_HOLD). A datagram
+//!   holds only messages that arrived together; `Send Timestamp` and the
+//!   number are stamped at the flush. The boundary flushes because the batch
+//!   is complete, and holding its last datagram delays all of it.
 //! - **Top-of-book** (batching is a MAY), heartbeat, `EndOfSession` and
 //!   `InstrumentReset` send at once.
 //! - **The definition cycle and a snapshot pack.** Both are bulk state the
 //!   publisher chose the moment of, both are already paced or bounded by
 //!   something else, and a snapshot in particular is *one book state* — a
 //!   subscriber applies all of it or none of it, so splitting it one level per
-//!   datagram would cost a sequence number per level for nothing.
+//!   datagram would cost a sequence number per level for nothing. A snapshot
+//!   still leaves whole, in the tick that captured it; pacing one across
+//!   ticks is not built yet.
 //! - **A trade and its liquidation go as a pair**, on either kind of path:
 //!   both into the open datagram, or it is sent and both start the next one.
 //!   On a path that sends at once, the pair is its own datagram. Subscribers
