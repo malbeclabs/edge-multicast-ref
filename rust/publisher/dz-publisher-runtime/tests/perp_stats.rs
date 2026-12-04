@@ -57,7 +57,8 @@ fn perp_stats_only(count: usize) -> (Harness, PerpStatsAdapter) {
 }
 
 fn perp_stats_of(feed: dz_publisher_runtime::Feed, count: usize) -> (Harness, PerpStatsAdapter) {
-    let mut h = harness::harness(feed);
+    // Above the harness's usual sixteen, for a pass of twenty.
+    let mut h = harness::harness_publishing(&[feed], 64);
     let symbols: Vec<String> = (0..count).map(|n| format!("PERP-{n}")).collect();
     let symbols: Vec<&str> = symbols.iter().map(String::as_str).collect();
     let mut adapter = PerpStatsAdapter::new(&symbols);
@@ -152,6 +153,252 @@ fn shut_down_ends_the_perp_stats_session() {
         .filter_map(|line| line.rsplit(' ').next()?.parse::<f64>().ok())
         .sum();
     assert_eq!(errors, 0.0, "nothing refused on the way down");
+}
+
+// ---------------------------------------------------------------------------
+// The pass, packed
+// ---------------------------------------------------------------------------
+
+/// The perp-stats messages on one recorder, decoded, in wire order.
+fn passes(recorder: &Recorder) -> Vec<dz_edge_perp_stats::PerpStats> {
+    recorder
+        .messages()
+        .into_iter()
+        .filter(|(type_id, _)| *type_id == 0x30)
+        .map(|(_, bytes)| dz_edge_perp_stats::PerpStats::decode(&bytes).expect("decodes"))
+        .collect()
+}
+
+/// The message count of each datagram, in order.
+fn counts(recorder: &Recorder) -> Vec<u8> {
+    recorder
+        .datagrams()
+        .iter()
+        .map(|datagram| {
+            dz_edge_core::Datagram::decode(datagram, MAGIC_PERP_STATS)
+                .expect("composed")
+                .header()
+                .msg_count
+        })
+        .collect()
+}
+
+fn rendered(exposition: &str, prefix: &str) -> f64 {
+    exposition
+        .lines()
+        .filter(|line| line.starts_with(prefix))
+        .filter_map(|line| line.rsplit(' ').next()?.parse::<f64>().ok())
+        .sum()
+}
+
+/// One poll of twenty perpetuals is one payload whose adapter emits twenty
+/// events. They pack nine to a datagram, the most 1,208 bytes hold of
+/// 124-byte messages: the MTU sends the two full ones as the next message
+/// arrives, and the last two leave when the input drains. The three take
+/// `Sequence Number`s 0, 1 and 2, and every message states the payload's
+/// fetch time.
+///
+/// **The revert:** leave `PerpStats` out of `packs_live`. Twenty datagrams
+/// of one leave.
+#[test]
+fn a_pass_of_twenty_perpetuals_leaves_as_nine_nine_and_two_at_drain() {
+    let (mut h, mut adapter) = perp_stats_only(20);
+    let fetched = h.clock.unix_ns();
+
+    adapter.poll("", fetched, &mut h.publisher);
+    let mktdata = h.perp_stats.clone().expect("perp-stats").mktdata;
+    assert_eq!(
+        counts(&mktdata),
+        [9, 9],
+        "only full datagrams before the drain"
+    );
+
+    dz_adapter_core::EventSink::drained(&mut h.publisher);
+    assert_eq!(counts(&mktdata), [9, 9, 2]);
+    let sequence: Vec<u64> = mktdata.headers().iter().map(|(seq, _)| *seq).collect();
+    assert_eq!(sequence, [0, 1, 2]);
+    let messages = passes(&mktdata);
+    assert_eq!(messages.len(), 20);
+    assert!(
+        messages
+            .iter()
+            .all(|message| message.fetched_ts_ns == fetched),
+        "every message of one pass carries its fetch time"
+    );
+    let instruments: Vec<u32> = messages
+        .iter()
+        .map(|message| message.instrument_id)
+        .collect();
+    assert_eq!(
+        instruments,
+        (1..=20).collect::<Vec<u32>>(),
+        "in listing order"
+    );
+    assert_perp_stats_magic(&mktdata);
+}
+
+/// A day's notional with three decimals cannot be carried at the fixed
+/// exponent of `-2`. That one field leaves as `0`, the wire's marker for
+/// unavailable, the others leave as stated, and one `too_precise` refusal is
+/// counted.
+///
+/// **The revert:** drop the message on a field refusal. Nothing leaves.
+#[test]
+fn a_refused_field_publishes_unavailable_and_counts_one_refusal() {
+    let (mut h, mut adapter) = perp_stats_only(1);
+    let fetched = h.clock.unix_ns();
+
+    adapter.poll("notional 0 1234.567", fetched, &mut h.publisher);
+    dz_adapter_core::EventSink::drained(&mut h.publisher);
+
+    let messages = passes(&h.perp_stats.as_ref().expect("perp-stats").mktdata);
+    assert_eq!(messages.len(), 1, "the message is sent");
+    let message = messages[0];
+    assert_eq!(message.day_notional_volume_raw, 0, "published unavailable");
+    assert_eq!(message.mark_price_raw, 100_025, "the others as stated");
+    assert_eq!(message.open_interest_raw, 1_234_567);
+    assert_eq!(message.funding_raw, 12_500_000);
+    assert_eq!(h.publisher.refusals().too_precise, 1);
+    assert_eq!(
+        rendered(
+            &h.metrics.render(),
+            "dz_publisher_lowering_refusals_total{reason=\"too_precise\""
+        ),
+        1.0
+    );
+}
+
+/// Perp-stats goes to the instrument's own shard and no other. On a shard
+/// with no perp-stats feed it is counted unroutable and nothing is sent, even
+/// with a perp-stats feed on another shard; and a quote or an order event for
+/// a perpetual on a perp-stats shard is unroutable too.
+///
+/// No document resolves this pair of shards, since a perp-stats shard names
+/// no other feed and every shard carries the same specifications. It is
+/// stated as structs because what it holds is the routing, which asks the
+/// instrument's own shard.
+///
+/// **The revert:** send on any shard's perp-stats pipeline. The spot
+/// instrument's statistics leave on the other shard.
+#[test]
+fn perp_stats_on_a_process_without_the_feed_are_unroutable_and_order_events_on_a_perp_stats_process_too(
+) {
+    let spot_shard = dz_publisher_runtime::ShardName::new(harness::SHARD_A).expect("a name");
+    let perp_shard = dz_publisher_runtime::ShardName::new(harness::SHARD_B).expect("a name");
+    let feeds = [
+        dz_publisher_runtime::Feed {
+            shard: spot_shard,
+            ..harness::feed()
+        },
+        dz_publisher_runtime::Feed {
+            shard: perp_shard,
+            ..harness::perp_stats_feed()
+        },
+    ];
+    let mut h = harness::harness_of(&feeds);
+    let mut spot = harness::FakeAdapter::on_shards(&[("SPOT-0", harness::SHARD_A)]);
+    h.publisher.poll_listings(&mut spot);
+    let spot = spot.handles()[0];
+    let mut perps = PerpStatsAdapter::new(&["PERP-0"]).on_shard(harness::SHARD_B);
+    h.publisher.poll_listings_now(&mut perps);
+    let perp = perps.handles()[0];
+
+    let fetched = h.clock.unix_ns();
+    let stats = harness::perp_stats_stated(0, fetched);
+    dz_adapter_core::EventSink::event(
+        &mut h.publisher,
+        dz_adapter_core::Event::PerpStats {
+            instrument: spot,
+            stats: &stats,
+        },
+    );
+    dz_adapter_core::EventSink::drained(&mut h.publisher);
+    assert_eq!(
+        h.publisher.unroutable(),
+        1,
+        "no perp-stats feed on its shard"
+    );
+    let perp_recorders = h.shards[1].perp_stats.clone().expect("perp-stats on beta");
+    assert!(
+        passes(&perp_recorders.mktdata).is_empty(),
+        "not on the other shard"
+    );
+
+    // A quote and an order event for a perpetual on the perp-stats shard.
+    dz_adapter_core::EventSink::event(&mut h.publisher, harness::quote(perp, fetched));
+    dz_adapter_core::EventSink::event(&mut h.publisher, harness::order_add(perp, 7, fetched));
+    dz_adapter_core::EventSink::drained(&mut h.publisher);
+    assert_eq!(
+        h.publisher.unroutable(),
+        3,
+        "neither has a feed on its shard"
+    );
+    let spot_recorders = h.shards[0].tob.clone().expect("top-of-book on alpha");
+    assert_eq!(spot_recorders.mktdata.len(), 0, "nothing on the spot shard");
+    assert_eq!(perp_recorders.mktdata.len(), 0, "nor on the perp-stats one");
+}
+
+/// A pass records no latency arrival: a perp-stats message carries only our
+/// fetch time, and `venue_to_recv` needs the venue's. Filed under
+/// `book_update` it would move a histogram an operator reads for book
+/// latency. The channel's last-published gauge still moves.
+///
+/// **The revert:** call `arrival` in the branch and pack it. Each latency
+/// family observes the pass.
+#[test]
+fn perp_stats_record_no_latency_arrival() {
+    let (mut h, mut adapter) = perp_stats_only(3);
+    let fetched = h.clock.unix_ns();
+
+    dz_adapter_core::EventSink::payload_scope(&mut h.publisher, Some(fetched));
+    adapter.poll("", fetched, &mut h.publisher);
+    dz_adapter_core::EventSink::payload_scope(&mut h.publisher, None);
+    h.clock.advance(Duration::from_millis(3));
+    dz_adapter_core::EventSink::drained(&mut h.publisher);
+
+    assert_eq!(
+        passes(&h.perp_stats.as_ref().expect("perp-stats").mktdata).len(),
+        3
+    );
+    let exposition = h.metrics.render();
+    for family in [
+        "dz_publisher_recv_to_send_latency_seconds_count",
+        "dz_publisher_venue_to_recv_latency_seconds_count",
+    ] {
+        assert_eq!(rendered(&exposition, family), 0.0, "{family}");
+    }
+    assert!(
+        rendered(
+            &exposition,
+            "dz_publisher_channel_last_published_timestamp_seconds{"
+        ) > 0.0,
+        "the channel still shows it published"
+    );
+}
+
+/// Statistics for a handle the instrument table does not hold refuse the
+/// whole message, since there is no `Instrument ID` to publish under: one
+/// `unknown_instrument` refusal, and nothing sent.
+///
+/// **The revert:** send `PerpStats::unavailable` for it. A message leaves.
+#[test]
+fn an_unknown_instrument_counts_one_refusal_and_sends_nothing() {
+    let (mut h, _adapter) = perp_stats_only(1);
+    let fetched = h.clock.unix_ns();
+    let stats = harness::perp_stats_stated(0, fetched);
+
+    dz_adapter_core::EventSink::event(
+        &mut h.publisher,
+        dz_adapter_core::Event::PerpStats {
+            instrument: dz_adapter_core::InstrumentRef::from_admission(99),
+            stats: &stats,
+        },
+    );
+    dz_adapter_core::EventSink::drained(&mut h.publisher);
+
+    assert_eq!(h.publisher.refusals().unknown_instrument, 1);
+    assert_eq!(h.publisher.unroutable(), 0, "refused, not unroutable");
+    assert!(passes(&h.perp_stats.as_ref().expect("perp-stats").mktdata).is_empty());
 }
 
 // ---------------------------------------------------------------------------

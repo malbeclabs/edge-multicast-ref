@@ -75,6 +75,7 @@ use dz_edge_core::{
 use dz_edge_mbo::{MarketByOrder, OrderAdd, OrderCancel, OrderExecute, SnapshotOrder};
 use dz_edge_mbp::{BookClear, InstrumentReset, LevelUpdate, MarketByPrice};
 use dz_edge_order_intent::OrderIntent;
+use dz_edge_perp_stats::{PerpStats, PerpStatsFeed};
 use dz_edge_refdata::{ManifestSummary, StrikeInterval};
 use dz_edge_tob::{Liquidation, Quote, Trade};
 use dz_publisher_egress::{
@@ -1455,6 +1456,35 @@ impl FeedPipeline<OrderIntent> {
                 send_ts_ns,
             ),
         }
+    }
+}
+
+/// The perp-stats feed's one message: one per perpetual per poll, packed.
+impl FeedPipeline<PerpStatsFeed> {
+    /// One lowered `0x30 PerpStats`, packed on mktdata.
+    ///
+    /// Packed and not sent, nine to a datagram: the MTU sends each full one as
+    /// the next message arrives, and the last partial one leaves when the
+    /// input drains, on the tick or at [`MAX_LIVE_HOLD`]. Nothing paces a
+    /// pass: its specification asks for it promptly per poll.
+    ///
+    /// [`MAX_LIVE_HOLD`]: crate::publisher::MAX_LIVE_HOLD
+    ///
+    /// # Errors
+    ///
+    /// As [`send_quote`](Self::send_quote).
+    pub fn send_perp_stats(
+        &mut self,
+        message: &PerpStats,
+        now_mono_ns: u64,
+        send_ts_ns: u64,
+    ) -> Result<(), EgressError> {
+        self.live_mktdata(
+            message,
+            EgressMessageType::PerpStats,
+            now_mono_ns,
+            send_ts_ns,
+        )
     }
 }
 

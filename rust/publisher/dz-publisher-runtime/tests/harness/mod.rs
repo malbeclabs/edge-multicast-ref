@@ -2643,6 +2643,9 @@ pub fn perp_stats_stated(index: usize, fetched_ts_ns: u64) -> dz_adapter_core::P
 /// [`PerpStatsAdapter::with_spot`], which offers the named ones as spot.
 pub struct PerpStatsAdapter {
     symbols: Vec<String>,
+    /// The shard every offer names, or `None` to offer through
+    /// [`ListingSink::list`].
+    shard: Option<String>,
     spot: Vec<String>,
     handles: Vec<InstrumentRef>,
     declined: usize,
@@ -2653,10 +2656,18 @@ impl PerpStatsAdapter {
     pub fn new(symbols: &[&str]) -> Self {
         Self {
             symbols: symbols.iter().map(|s| (*s).to_owned()).collect(),
+            shard: None,
             spot: Vec::new(),
             handles: Vec::new(),
             declined: 0,
         }
+    }
+
+    /// Name `shard` in every offer.
+    #[must_use]
+    pub fn on_shard(mut self, shard: &str) -> Self {
+        self.shard = Some(shard.to_owned());
+        self
     }
 
     /// Offer each of `symbols`, too, as a spot instrument.
@@ -2710,14 +2721,19 @@ impl Adapter for PerpStatsAdapter {
     fn poll_listings(&mut self, out: &mut dyn ListingSink) {
         self.handles.clear();
         self.declined = 0;
+        let shard = self.shard.as_deref();
+        let mut offer = |spec: &InstrumentSpec<'_>| match shard {
+            Some(shard) => out.list_on(shard, spec),
+            None => out.list(spec),
+        };
         for symbol in &self.symbols {
-            match out.list(&perpetual(symbol)) {
+            match offer(&perpetual(symbol)) {
                 Some(handle) => self.handles.push(handle),
                 None => self.declined += 1,
             }
         }
         for symbol in &self.spot {
-            if out.list(&spec(symbol)).is_none() {
+            if offer(&spec(symbol)).is_none() {
                 self.declined += 1;
             }
         }
