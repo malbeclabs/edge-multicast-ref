@@ -43,6 +43,10 @@
 //!   its specification asks a publisher to pack several messages into one
 //!   datagram, up to the MTU. A datagram holds intents in the order the
 //!   adapter emitted them.
+//! - **Perp-stats** packs its live path the same way: one poll's pass of one
+//!   message per perpetual leaves nine to a datagram, and the last partial one
+//!   at the drain. Nothing paces it, since its specification asks for the
+//!   pass promptly per poll.
 //! - **Top-of-book** (batching is a MAY), heartbeat, `EndOfSession` and
 //!   `InstrumentReset` send at once.
 //! - **The definition cycle and a snapshot pack.** Both are bulk state the

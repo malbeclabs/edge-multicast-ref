@@ -1128,7 +1128,8 @@ pub struct Refusals {
     pub unknown_instrument: u64,
     /// The instrument's contract size does not divide the value exactly.
     pub inexact_contract: u64,
-    /// More precision than the instrument's exponent can state.
+    /// More precision than the field's exponent can state: the instrument's,
+    /// or for a perp-stats rate or notional the one the specification fixes.
     pub too_precise: u64,
     /// Not a decimal number in the accepted grammar.
     pub malformed: u64,
