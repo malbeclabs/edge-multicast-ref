@@ -132,7 +132,7 @@ fn framing_and_pacing_differences_alone_produce_no_finding() {
         &mut upstream,
         &mut archive,
         MAGIC_MBP,
-        DEFAULT_SHARD,
+        &[DEFAULT_SHARD],
     )
     .expect("both archives are complete");
 
@@ -172,7 +172,7 @@ fn a_message_the_publisher_did_not_send_is_reported_as_re_lowered_not_on_wire() 
         &mut upstream,
         &mut archive,
         MAGIC_MBP,
-        DEFAULT_SHARD,
+        &[DEFAULT_SHARD],
     )
     .expect("both archives are complete");
 
@@ -226,7 +226,7 @@ fn a_message_the_venue_never_sent_is_reported_as_on_wire_not_re_lowered() {
         &mut upstream,
         &mut archive,
         MAGIC_MBP,
-        DEFAULT_SHARD,
+        &[DEFAULT_SHARD],
     )
     .expect("both archives are complete");
 
@@ -276,7 +276,7 @@ fn a_price_scaled_at_the_wrong_exponent_is_reported_by_field() {
         &mut upstream,
         &mut archive,
         MAGIC_MBP,
-        DEFAULT_SHARD,
+        &[DEFAULT_SHARD],
     )
     .expect("both archives are complete");
 
@@ -331,7 +331,7 @@ fn an_action_table_numbered_from_new_is_reported_by_field() {
         &mut upstream,
         &mut archive,
         MAGIC_MBP,
-        DEFAULT_SHARD,
+        &[DEFAULT_SHARD],
     )
     .expect("both archives are complete");
 
@@ -362,7 +362,7 @@ fn a_book_clear_where_the_venue_said_a_level_is_one_finding_naming_the_type() {
         &mut upstream,
         &mut archive,
         MAGIC_MBP,
-        DEFAULT_SHARD,
+        &[DEFAULT_SHARD],
     )
     .expect("both archives are complete");
 
@@ -447,7 +447,7 @@ fn a_top_of_book_window_that_agrees_produces_no_finding() {
         &mut upstream,
         &mut archive,
         MAGIC_TOB,
-        DEFAULT_SHARD,
+        &[DEFAULT_SHARD],
     )
     .expect("both archives are complete");
 
@@ -472,7 +472,7 @@ fn a_quote_joins_on_instrument_timestamp_and_update_flags() {
         &mut upstream,
         &mut archive,
         MAGIC_TOB,
-        DEFAULT_SHARD,
+        &[DEFAULT_SHARD],
     )
     .expect("both archives are complete");
 
@@ -507,7 +507,7 @@ fn a_venue_update_id_the_publisher_did_not_write_is_one_finding_naming_the_field
         &mut upstream,
         &mut archive,
         MAGIC_TOB,
-        DEFAULT_SHARD,
+        &[DEFAULT_SHARD],
     )
     .expect("both archives are complete");
 
@@ -542,7 +542,7 @@ fn a_quote_whose_gone_side_the_publisher_wrote_as_updated_is_two_findings_not_on
         &mut upstream,
         &mut archive,
         MAGIC_TOB,
-        DEFAULT_SHARD,
+        &[DEFAULT_SHARD],
     )
     .expect("both archives are complete");
 

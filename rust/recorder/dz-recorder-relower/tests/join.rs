@@ -76,7 +76,7 @@ fn a_key_absent_from_the_wire_is_one_finding_and_never_a_pairing_with_its_neighb
         &mut upstream,
         &mut archive,
         MAGIC_MBP,
-        DEFAULT_SHARD,
+        &[DEFAULT_SHARD],
     )
     .expect("both archives are complete");
 
@@ -121,7 +121,7 @@ fn a_key_the_wire_carries_twice_pairs_one_copy_and_declares_the_ambiguity() {
         &mut upstream,
         &mut archive,
         MAGIC_MBP,
-        DEFAULT_SHARD,
+        &[DEFAULT_SHARD],
     )
     .expect("both archives are complete");
 
@@ -176,7 +176,7 @@ fn a_key_both_sides_carry_twice_is_paired_in_order_and_stays_clean() {
         &mut upstream,
         &mut archive,
         MAGIC_TOB,
-        DEFAULT_SHARD,
+        &[DEFAULT_SHARD],
     )
     .expect("both archives are complete");
 
@@ -209,7 +209,7 @@ fn a_key_neither_side_carries_is_not_in_the_report_at_all() {
         &mut upstream,
         &mut archive,
         MAGIC_MBP,
-        DEFAULT_SHARD,
+        &[DEFAULT_SHARD],
     )
     .expect("both archives are complete");
 
@@ -265,7 +265,7 @@ fn a_quote_and_a_trade_the_venue_stamped_at_one_instant_do_not_join_to_each_othe
         &mut upstream,
         &mut archive,
         MAGIC_TOB,
-        DEFAULT_SHARD,
+        &[DEFAULT_SHARD],
     )
     .expect("both archives are complete");
 
@@ -319,7 +319,7 @@ fn the_two_windows_can_be_read_from_separate_archives_and_their_overlap_reported
         &mut upstream,
         capture.refdata(),
         source_id,
-        DEFAULT_SHARD,
+        &[DEFAULT_SHARD],
     )
     .expect("the payload archive is complete");
 

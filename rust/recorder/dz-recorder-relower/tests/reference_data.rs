@@ -114,7 +114,7 @@ fn the_exponents_the_archive_states_are_the_ones_the_re_lowering_uses() {
         &mut upstream,
         &mut archive,
         MAGIC_MBP,
-        DEFAULT_SHARD,
+        &[DEFAULT_SHARD],
     )
     .expect("both archives are complete");
 
@@ -157,7 +157,7 @@ fn an_instrument_with_no_definition_in_the_archive_is_reported_rather_than_guess
         &mut upstream,
         &mut archive,
         MAGIC_MBP,
-        DEFAULT_SHARD,
+        &[DEFAULT_SHARD],
     )
     .expect("both archives are complete");
 
@@ -488,39 +488,52 @@ fn a_channel_with_no_manifest_of_its_own_borrows_no_other_channels_count() {
     assert_eq!(capture.refdata().channels().collect::<Vec<_>>(), vec![1]);
 }
 
-/// An adapter in front of two matching engines that both list `AAA`.
-///
-/// Each engine is its own shard, and each payload carries one quote per
-/// engine at a bid only that engine shows: `1.00` on `engine-a`, `2.00` on
-/// `engine-b`. So a re-lowered quote says by its price which engine's book it
-/// came from.
-#[derive(Debug, Default)]
-struct TwoEngines {
+/// An adapter that lists one instrument on each of several shards, and whose
+/// every payload carries one quote per shard at a bid only that shard shows.
+/// So a re-lowered quote says by its price which shard's book it came from.
+#[derive(Debug)]
+struct OnePerShard {
+    offers: &'static [(&'static str, Listed, &'static str)],
     handles: Vec<(&'static str, InstrumentRef)>,
 }
 
-impl TwoEngines {
-    const SHARDS: [(&'static str, &'static str); 2] = [("engine-a", "1.00"), ("engine-b", "2.00")];
+impl OnePerShard {
+    /// Two matching engines that both list `AAA`, each on its own shard: bid
+    /// `1.00` on `engine-a` and `2.00` on `engine-b`.
+    const TWO_ENGINES: &'static [(&'static str, Listed, &'static str)] =
+        &[("engine-a", AAA, "1.00"), ("engine-b", AAA, "2.00")];
+
+    /// One engine's two shards: `AAA` at bid `1.00` on `alpha` and `CCC` at
+    /// `3.000` on `beta`.
+    const ONE_ENGINE: &'static [(&'static str, Listed, &'static str)] =
+        &[("alpha", AAA, "1.00"), ("beta", CCC, "3.000")];
+
+    const fn new(offers: &'static [(&'static str, Listed, &'static str)]) -> Self {
+        Self {
+            offers,
+            handles: Vec::new(),
+        }
+    }
 }
 
-impl Adapter for TwoEngines {
+impl Adapter for OnePerShard {
     fn message_types(&self) -> &[&'static str] {
         &["quote"]
     }
 
     fn poll_listings(&mut self, out: &mut dyn ListingSink) {
-        for (shard, _bid) in Self::SHARDS {
-            if self.handles.iter().any(|(held, _)| *held == shard) {
+        for (shard, listed, _bid) in self.offers {
+            if self.handles.iter().any(|(held, _)| held == shard) {
                 continue;
             }
             let spec = InstrumentSpec {
-                symbol: AAA.symbol,
+                symbol: listed.symbol,
                 venue_key: None,
                 leg1: None,
                 leg2: None,
                 asset_class: AssetClass::CryptoSpot,
-                price_exponent: AAA.price_exponent,
-                qty_exponent: AAA.qty_exponent,
+                price_exponent: listed.price_exponent,
+                qty_exponent: listed.qty_exponent,
                 market_model: MarketModel::Clob,
                 tick_size: Scalar::text("0.01"),
                 lot_size: Scalar::text("1"),
@@ -541,9 +554,9 @@ impl Adapter for TwoEngines {
         _payload: &Payload<'_>,
         out: &mut dyn EventSink,
     ) -> Result<(), ParseError> {
-        for (shard, bid) in Self::SHARDS {
+        for (shard, _listed, bid) in self.offers {
             out.upstream_message("quote");
-            let Some((_, instrument)) = self.handles.iter().find(|(held, _)| *held == shard) else {
+            let Some((_, instrument)) = self.handles.iter().find(|(held, _)| held == shard) else {
                 continue;
             };
             out.event(Event::Quote {
@@ -579,14 +592,14 @@ fn two_engines_listing_one_symbol_relower_only_the_archives_shard() {
         .expect("the archive is complete");
     let source_id = capture.source_id().expect("the definitions state one");
 
-    let mut adapter = TwoEngines::default();
+    let mut adapter = OnePerShard::new(OnePerShard::TWO_ENGINES);
     let mut upstream = payloads(&["one quote per engine"]);
     let re_lowered = relower(
         &mut adapter,
         &mut upstream,
         capture.refdata(),
         source_id,
-        "engine-b",
+        &["engine-b"],
     )
     .expect("the payload archive is complete");
 
@@ -614,5 +627,49 @@ fn two_engines_listing_one_symbol_relower_only_the_archives_shard() {
         re_lowered.caveats().is_empty(),
         "{:?}",
         re_lowered.caveats()
+    );
+}
+
+#[test]
+fn two_shards_of_one_engine_on_one_archive_are_both_relowered() {
+    // One engine may put two shards on one port set, each on a `Channel ID`
+    // of its own, so one archive holds both: `AAA` on 1 for `alpha`, `CCC` on
+    // 2 for `beta`. Both are listed, and both are admitted. Comparing only
+    // the first listed shard would decline `beta`'s offer, and every message
+    // the publisher sent for `CCC` would read as one it invented.
+    let mut datagrams = refdata_datagrams_on::<TopOfBook>(1, &[AAA], 1, 1);
+    datagrams.extend(refdata_datagrams_on::<TopOfBook>(2, &[CCC], 1, 1));
+    let mut archive = DatagramLog::new(datagrams);
+    let mut capture = WireCapture::new();
+    capture
+        .absorb(&mut archive, MAGIC_TOB)
+        .expect("the archive is complete");
+    let source_id = capture.source_id().expect("the definitions state one");
+
+    let mut adapter = OnePerShard::new(OnePerShard::ONE_ENGINE);
+    let mut upstream = payloads(&["one quote per shard"]);
+    let re_lowered = relower(
+        &mut adapter,
+        &mut upstream,
+        capture.refdata(),
+        source_id,
+        &["alpha", "beta"],
+    )
+    .expect("the payload archive is complete");
+
+    let quotes: Vec<_> = re_lowered
+        .messages()
+        .iter()
+        .map(|message| match message.body {
+            MessageBody::Quote(quote) => (quote.instrument_id, quote.bid_price),
+            other => panic!("only quotes were emitted, got {other:?}"),
+        })
+        .collect();
+    // 1.00 at `AAA`'s exponent of -2, and 3.000 at `CCC`'s of -3, by hand.
+    assert_eq!(quotes, vec![(11, 100), (13, 3000)]);
+    assert!(
+        re_lowered.missing_definitions().is_empty(),
+        "{:?}",
+        re_lowered.missing_definitions()
     );
 }

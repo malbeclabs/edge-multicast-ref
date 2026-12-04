@@ -207,12 +207,14 @@ impl ReLowered {
 /// Neither has a live counterpart in this signature, which is the enforcement of
 /// Mode C's third requirement rather than a note about it.
 ///
-/// `shard` is the name the publisher document gives the shard whose feed the
-/// archive holds: [`DEFAULT_SHARD`] for a document that names no shards. An
-/// archive is one feed, so one shard, and an adapter fronting several matching
-/// engines may list one symbol on each of them. Only the offers on `shard` are
-/// resolved against the archive; the others are declined, because admitting
-/// them would lower another engine's events as this archive's instrument.
+/// `shards` are the shards the archived feed carries, as the publisher
+/// document names them: `&[DEFAULT_SHARD]` for a document that names none.
+/// An archive is one group and one port set, which one matching engine may
+/// give two of its shards on two `Channel ID`s, so it may carry several. An
+/// adapter fronting several engines may list one symbol on each of them.
+/// Only the offers on a listed shard are resolved against the archive; the
+/// others are declined, because admitting them would lower another engine's
+/// events as this archive's instrument.
 ///
 /// [`DEFAULT_SHARD`]: dz_adapter_core::DEFAULT_SHARD
 ///
@@ -227,9 +229,9 @@ pub fn relower<A: Adapter + ?Sized, P: PayloadArchive + ?Sized>(
     payloads: &mut P,
     refdata: &ArchivedRefdata,
     source_id: SourceId,
-    shard: &str,
+    shards: &[&str],
 ) -> Result<ReLowered, RelowerError> {
-    let mut admissions = Admissions::new(refdata, source_id, shard);
+    let mut admissions = Admissions::new(refdata, source_id, shards);
     let tob = Lowering::new();
     // One for the whole window: it carries `Per-Instrument Seq`, and rebuilding
     // it would restart the series the depth join key *is*.
@@ -293,9 +295,9 @@ struct Admissions<'a> {
     refdata: &'a ArchivedRefdata,
     /// The archive's `Source ID`, stamped on every instrument admitted here.
     source_id: SourceId,
-    /// The shard whose feed the archive holds. An offer on any other shard is
+    /// The shards the archived feed carries. An offer on any other shard is
     /// another matching engine's instrument and is declined.
-    shard: &'a str,
+    shards: &'a [&'a str],
     table: InstrumentTable,
     handles: BTreeMap<[u8; SYMBOL_LEN], InstrumentRef>,
     missing: BTreeMap<String, u64>,
@@ -306,11 +308,11 @@ struct Admissions<'a> {
 }
 
 impl<'a> Admissions<'a> {
-    fn new(refdata: &'a ArchivedRefdata, source_id: SourceId, shard: &'a str) -> Self {
+    fn new(refdata: &'a ArchivedRefdata, source_id: SourceId, shards: &'a [&'a str]) -> Self {
         Self {
             refdata,
             source_id,
-            shard,
+            shards,
             table: InstrumentTable::new(),
             handles: BTreeMap::new(),
             missing: BTreeMap::new(),
@@ -336,11 +338,11 @@ impl<'a> Admissions<'a> {
 }
 
 impl ListingSink for Admissions<'_> {
-    /// Only an offer on the archive's own shard is resolved.
+    /// Only an offer on a shard the archive carries is resolved.
     ///
     /// Two matching engines may list one symbol, each on its own shard, and
-    /// their events are two different books. The archive holds one shard's
-    /// feed, so an offer on another shard is declined. It is not a missing
+    /// their events are two different books. The archive holds one engine's
+    /// shards, so an offer on any other shard is declined. It is not a missing
     /// definition: the archive was never meant to carry it. Resolving it by
     /// symbol instead would hand both engines one handle, and the other
     /// engine's events would be lowered as this archive's instrument.
@@ -349,7 +351,7 @@ impl ListingSink for Admissions<'_> {
     /// is the archive's own record, and re-deciding it here would be
     /// re-deciding reference data the capture has already settled.
     fn list_on(&mut self, shard: &str, spec: &InstrumentSpec<'_>) -> Option<InstrumentRef> {
-        if shard != self.shard {
+        if !self.shards.contains(&shard) {
             return None;
         }
         let (field, _fit) = dz_edge_core::pad_text::<SYMBOL_LEN>(spec.symbol);

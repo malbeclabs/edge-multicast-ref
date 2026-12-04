@@ -69,7 +69,7 @@ fn datagrams_from_another_stream_are_counted_and_never_decoded() {
         &mut upstream,
         &mut archive,
         MAGIC_MBP,
-        DEFAULT_SHARD,
+        &[DEFAULT_SHARD],
     )
     .expect("both archives are complete");
 
@@ -100,7 +100,7 @@ fn a_heartbeat_is_skipped_rather_than_reported_as_an_invented_message() {
         &mut upstream,
         &mut archive,
         MAGIC_MBP,
-        DEFAULT_SHARD,
+        &[DEFAULT_SHARD],
     )
     .expect("both archives are complete");
 
@@ -132,7 +132,7 @@ fn a_window_whose_depth_numbering_does_not_start_at_one_is_reported() {
         &mut upstream,
         &mut archive,
         MAGIC_MBP,
-        DEFAULT_SHARD,
+        &[DEFAULT_SHARD],
     )
     .expect("both archives are complete");
 
@@ -228,7 +228,7 @@ fn a_torn_payload_archive_is_an_error_and_not_a_clean_report() {
         &mut torn,
         capture.refdata(),
         source_id,
-        DEFAULT_SHARD,
+        &[DEFAULT_SHARD],
     )
     .expect_err("a torn payload archive is refused");
     assert!(matches!(error, RelowerError::PayloadArchive(_)));
@@ -256,7 +256,7 @@ fn a_payload_the_adapter_cannot_parse_is_counted_and_is_not_a_finding() {
         &mut upstream,
         &mut archive,
         MAGIC_MBP,
-        DEFAULT_SHARD,
+        &[DEFAULT_SHARD],
     )
     .expect("both archives are complete");
 
@@ -285,7 +285,7 @@ fn a_value_the_archived_exponent_cannot_state_is_a_refusal_and_the_report_says_s
         &mut upstream,
         &mut archive,
         MAGIC_MBP,
-        DEFAULT_SHARD,
+        &[DEFAULT_SHARD],
     )
     .expect("both archives are complete");
 
@@ -326,7 +326,7 @@ fn a_snapshot_is_skipped_because_the_archive_cannot_say_when_it_was_asked_for() 
         &mut upstream,
         &mut archive,
         MAGIC_MBP,
-        DEFAULT_SHARD,
+        &[DEFAULT_SHARD],
     )
     .expect("both archives are complete");
 
