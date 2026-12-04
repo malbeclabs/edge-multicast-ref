@@ -1,0 +1,343 @@
+//! A snapshot is captured once and sent over ticks at its channel's rate.
+//!
+//! An order snapshot of 10,000 orders is 371 datagrams. Sent in the tick that
+//! captured it, it is a line-rate burst from one sender, which a buffer on the
+//! path drops part of. So a capture is held in its channel's slot and each
+//! tick sends what `[[feed]] snapshot_rate` allows: at the default 800 a
+//! second, 8 datagrams per 10 ms tick. A recovery is sent whole, because its
+//! instrument is held until its end leaves (design, Part 3, Decision 12).
+
+mod harness;
+
+use std::cell::RefCell;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use dz_adapter_core::{Adapter, Desync, EventSink, Side};
+use dz_edge_mbo::{SnapshotBegin, SnapshotEnd, SnapshotOrder};
+use dz_publisher_runtime::run::{Listings, Snapshots, Tick, Ticker, TICK};
+use harness::{
+    depth_feed, harness, order_add, order_feed, order_feed_with_rotation, Arrive as _, FakeAdapter,
+    Recorder,
+};
+
+const TYPE_SNAPSHOT_BEGIN: u8 = 0x20;
+const TYPE_SNAPSHOT_ORDER: u8 = 0x21;
+const TYPE_SNAPSHOT_END: u8 = 0x22;
+const TYPE_SNAPSHOT_LEVEL: u8 = 0x42;
+
+/// Orders in a deep book, and the datagrams its snapshot takes: 26 beside the
+/// begin, 369 datagrams of 27, then 11 and the end (design, Part 3, 3.3).
+const DEEP: u64 = 10_000;
+const DEEP_DATAGRAMS: usize = 371;
+
+/// One tick's worth at the default rate: 800 a second over 10 ms.
+const PER_TICK: usize = 8;
+
+/// An adapter offering `symbols`, each resting `orders` orders with IDs from 1.
+fn book_of(symbols: &[&str], orders: u64) -> FakeAdapter {
+    let rows: Vec<(u64, Side, String, String)> = (1..=orders)
+        .map(|id| (id, Side::Bid, "100.25".to_owned(), "2.500".to_owned()))
+        .collect();
+    let rows: Vec<(u64, Side, &str, &str)> = rows
+        .iter()
+        .map(|(id, side, px, qty)| (*id, *side, px.as_str(), qty.as_str()))
+        .collect();
+    FakeAdapter::new(symbols).with_orders(&rows)
+}
+
+/// Every snapshot message's `Type ID`, grouped by datagram.
+fn groups(recorder: &Recorder) -> Vec<Vec<u8>> {
+    recorder.datagram_type_ids()
+}
+
+/// What one datagram of a deep order snapshot holds: the begin and 26
+/// orders, 27 orders, or the last 11 and the end.
+fn deep_layout() -> Vec<Vec<u8>> {
+    let mut layout = Vec::with_capacity(DEEP_DATAGRAMS);
+    let mut first = vec![TYPE_SNAPSHOT_BEGIN];
+    first.extend([TYPE_SNAPSHOT_ORDER; 26]);
+    layout.push(first);
+    for _ in 0..369 {
+        layout.push(vec![TYPE_SNAPSHOT_ORDER; 27]);
+    }
+    let mut last = vec![TYPE_SNAPSHOT_ORDER; 11];
+    last.push(TYPE_SNAPSHOT_END);
+    layout.push(last);
+    layout
+}
+
+/// The value of one counter series, summed over the lines that carry every
+/// stated label.
+fn counter(metrics: &dz_publisher_metrics::PublisherMetrics, name: &str, labels: &[&str]) -> u64 {
+    metrics
+        .render()
+        .lines()
+        .filter(|line| line.starts_with(name) && labels.iter().all(|l| line.contains(l)))
+        .filter_map(|line| line.rsplit(' ').next())
+        .filter_map(|value| value.parse::<u64>().ok())
+        .sum()
+}
+
+/// A deep book's snapshot, captured by the rotation in the real tick body,
+/// leaves over 47 ticks, at most 8 per tick, in order, as one group, and the
+/// egress series count every datagram and order of it.
+///
+/// **The revert:** send the whole slot in the capture tick. All 371 leave in
+/// one tick.
+#[test]
+fn a_deep_order_snapshot_leaves_at_or_under_the_stated_rate() {
+    let h = harness(order_feed_with_rotation(Duration::from_secs(1)));
+    let clock = h.clock.clone();
+    let snapshot = h.snapshot().clone();
+    let metrics = Arc::clone(&h.metrics);
+    let publisher = RefCell::new(h.publisher);
+    let adapter: Arc<Mutex<Box<dyn Adapter>>> =
+        Arc::new(Mutex::new(Box::new(book_of(&["A-B"], DEEP))));
+    let mut ticker = Ticker::new();
+
+    // One instrument on a one-second cycle: the first tick schedules it a
+    // second on, and the next capture is a second after that, well after
+    // this one's end.
+    let mut per_tick = Vec::new();
+    for _ in 0..(1_600 / TICK.as_millis()) {
+        clock.advance(TICK);
+        let before = snapshot.len();
+        let tick = Tick {
+            now_ns: Some(publisher.borrow().unix_ns()),
+            late: Duration::ZERO,
+            listings: Listings::Gate,
+            snapshots: Snapshots::Clock,
+        };
+        assert!(ticker.tick(&publisher, &adapter, tick).is_none());
+        per_tick.push(snapshot.len() - before);
+    }
+
+    let first = per_tick.iter().position(|n| *n > 0).expect("a capture");
+    let sending: Vec<usize> = per_tick[first..]
+        .iter()
+        .copied()
+        .take_while(|n| *n > 0)
+        .collect();
+    assert_eq!(sending.len(), 47, "{sending:?}");
+    assert!(sending.iter().all(|n| *n <= PER_TICK), "{sending:?}");
+    assert_eq!(sending[..46], [PER_TICK; 46]);
+    assert_eq!(sending[46], 3);
+    assert!(
+        per_tick[first + 47..].iter().all(|n| *n == 0),
+        "a second capture came before the next lap"
+    );
+
+    // In order, one group, every datagram but the last full, numbered
+    // densely on the snapshot series.
+    assert_eq!(groups(&snapshot), deep_layout());
+    let sequences: Vec<u64> = snapshot.headers().iter().map(|(seq, _)| *seq).collect();
+    assert_eq!(sequences, (0..DEEP_DATAGRAMS as u64).collect::<Vec<_>>());
+    let ids: Vec<u64> = snapshot
+        .messages()
+        .into_iter()
+        .filter(|(type_id, _)| *type_id == TYPE_SNAPSHOT_ORDER)
+        .map(|(_, bytes)| SnapshotOrder::decode(&bytes).expect("composed").order_id)
+        .collect();
+    assert_eq!(ids, (1..=DEEP).collect::<Vec<_>>());
+
+    // The series for the snapshot port read what left.
+    assert_eq!(
+        counter(
+            &metrics,
+            "dz_publisher_egress_datagrams_total",
+            &["port_role=\"snapshot\""]
+        ),
+        DEEP_DATAGRAMS as u64
+    );
+    assert_eq!(
+        counter(
+            &metrics,
+            "dz_publisher_egress_messages_total",
+            &["port_role=\"snapshot\"", "message_type=\"snapshot_order\""]
+        ),
+        DEEP
+    );
+}
+
+/// A level snapshot of three datagrams is under one tick's worth, so it
+/// leaves whole in the call that captured it, as every snapshot did before
+/// pacing.
+///
+/// **The revert:** an allowance of 1 per tick. One datagram leaves in the
+/// capture and the group is open.
+#[test]
+fn a_small_level_snapshot_leaves_in_its_capture_tick() {
+    let mut h = harness(depth_feed());
+    // 100 levels: 36 beside the 40-byte begin, then 37, then 27 and the end.
+    let prices: Vec<String> = (0..100)
+        .map(|i| format!("{}.{:02}", 90 + i / 100, i % 100))
+        .collect();
+    let levels: Vec<(Side, &str, &str)> = prices
+        .iter()
+        .map(|px| (Side::Bid, px.as_str(), "2.500"))
+        .collect();
+    let mut adapter = FakeAdapter::new(&["A-B"]).with_book(&levels);
+    h.publisher.poll_listings(&mut adapter);
+    let instrument = adapter.handles()[0];
+
+    let captured = h
+        .publisher
+        .snapshot(&adapter, instrument)
+        .expect("the adapter holds a book");
+    assert_eq!(captured.count, 100);
+    let datagrams = groups(h.snapshot());
+    assert_eq!(datagrams.len(), 3, "{datagrams:?}");
+    assert_eq!(datagrams[0][0], TYPE_SNAPSHOT_BEGIN);
+    assert_eq!(datagrams[0].len(), 37);
+    assert_eq!(datagrams[1], vec![TYPE_SNAPSHOT_LEVEL; 37]);
+    assert_eq!(datagrams[2].len(), 28);
+    assert_eq!(datagrams[2].last(), Some(&TYPE_SNAPSHOT_END));
+
+    // Nothing is left in flight: a tick sends nothing more.
+    h.clock.advance(TICK);
+    assert!(h.publisher.pace_snapshots().is_empty());
+    assert_eq!(h.snapshot().len(), 3);
+}
+
+/// A recovery of a deep book is sent whole in the call that captured it,
+/// drawing nothing from the pacer, and the held instrument's next delta
+/// leaves after the recovery's end.
+///
+/// **The revert:** route recoveries through the paced send. Eight datagrams
+/// leave, the hold is released, and the next delta goes out while the
+/// recovery is still in flight.
+#[test]
+fn a_recovery_is_sent_whole_even_when_deep() {
+    let mut h = harness(order_feed());
+    let mut adapter = book_of(&["A-B"], DEEP);
+    h.publisher.poll_listings(&mut adapter);
+    let instrument = adapter.handles()[0];
+    h.publisher.arrive(order_add(instrument, 1, 1));
+    h.publisher.desynchronised(instrument, Desync::UpstreamGap);
+
+    assert!(h.publisher.recover_owed(&adapter).is_empty());
+    assert_eq!(
+        h.snapshot().len(),
+        DEEP_DATAGRAMS,
+        "the recovery left whole, in one call"
+    );
+    assert_eq!(groups(h.snapshot()), deep_layout());
+    assert!(!h.publisher.is_held(instrument));
+
+    h.publisher.arrive(order_add(instrument, DEEP + 1, 2));
+    assert_eq!(
+        h.snapshot().len(),
+        DEEP_DATAGRAMS,
+        "the recovery's end left before the next delta"
+    );
+    assert_eq!(h.mktdata().type_ids().last(), Some(&0x10));
+}
+
+/// A recovery waits while another instrument's snapshot is in flight on its
+/// channel: its instrument stays held, nothing is refused, and it goes out
+/// after the other group's end, at its reset's anchor.
+///
+/// **The revert:** capture the recovery while the slot is busy. The deep
+/// snapshot is finished in one burst and the recovery follows it at once.
+#[test]
+fn a_recovery_waits_for_another_instruments_snapshot_in_flight() {
+    let mut h = harness(order_feed());
+    let mut deep = book_of(&["A-B", "C-D"], DEEP);
+    h.publisher.poll_listings(&mut deep);
+    let (a, b) = (deep.handles()[0], deep.handles()[1]);
+    let small = FakeAdapter::new(&["A-B", "C-D"]).with_orders(&[(7, Side::Ask, "100.75", "1.250")]);
+
+    h.publisher
+        .snapshot(&deep, a)
+        .expect("the adapter holds a book");
+    assert_eq!(h.snapshot().len(), PER_TICK);
+    h.publisher.arrive(order_add(b, 1, 1));
+    h.publisher.desynchronised(b, Desync::UpstreamGap);
+    let reset_anchor = h.mktdata().headers().last().expect("the reset").0;
+
+    assert!(h.publisher.recover_owed(&small).is_empty());
+    assert!(h.publisher.is_held(b), "the recovery did not wait");
+    assert_eq!(h.snapshot().len(), PER_TICK);
+
+    // The tick body's order: the recoveries, then the paced sends.
+    let mut ticks = 0;
+    while h.publisher.is_held(b) {
+        ticks += 1;
+        assert!(ticks < 100, "the recovery never went out");
+        h.clock.advance(TICK);
+        assert!(h.publisher.recover_owed(&small).is_empty());
+        assert!(h.publisher.pace_snapshots().is_empty());
+    }
+    assert_eq!(h.publisher.snapshot_refusals().total(), 0);
+
+    let messages = h.snapshot().messages();
+    let begins: Vec<SnapshotBegin> = messages
+        .iter()
+        .filter(|(type_id, _)| *type_id == TYPE_SNAPSHOT_BEGIN)
+        .map(|(_, bytes)| SnapshotBegin::decode(bytes).expect("composed"))
+        .collect();
+    assert_eq!(begins.len(), 2);
+    assert_eq!(begins[1].anchor_seq, reset_anchor);
+    // Two groups, the second wholly after the first's end.
+    let type_ids: Vec<u8> = messages.iter().map(|(type_id, _)| *type_id).collect();
+    let first_end = type_ids
+        .iter()
+        .position(|t| *t == TYPE_SNAPSHOT_END)
+        .expect("the deep snapshot's end");
+    assert_eq!(first_end, DEEP as usize + 1);
+    assert_eq!(
+        type_ids[first_end + 1..],
+        [TYPE_SNAPSHOT_BEGIN, TYPE_SNAPSHOT_ORDER, TYPE_SNAPSHOT_END]
+    );
+    let end =
+        SnapshotEnd::decode(&messages.last().expect("the recovery's end").1).expect("composed");
+    assert_eq!(end.anchor_seq, reset_anchor);
+}
+
+/// A snapshot still in flight when the process ends is sent to its end
+/// before `EndOfSession`: its group has begun, and a group with no end is
+/// one the checker grades a violation.
+///
+/// **The revert:** leave the slot alone in the teardown. The group stops at
+/// the eight datagrams the capture sent.
+#[test]
+fn a_teardown_ends_a_snapshot_in_flight() {
+    let mut h = harness(order_feed());
+    let mut adapter = book_of(&["A-B"], DEEP);
+    h.publisher.poll_listings(&mut adapter);
+    let instrument = adapter.handles()[0];
+    h.publisher
+        .snapshot(&adapter, instrument)
+        .expect("the adapter holds a book");
+    assert_eq!(h.snapshot().len(), PER_TICK);
+
+    h.publisher.shut_down(dz_publisher_runtime::Exit::Signal);
+    assert_eq!(groups(h.snapshot()), deep_layout());
+}
+
+/// A capture called directly while its channel's slot is busy sends the
+/// snapshot in flight to its end first, so the two groups never interleave
+/// and the order capture does not clear the buffer the first is sent from.
+/// The tick body never does this: its rotation waits for the slot.
+///
+/// **The revert:** capture without freeing the slot. The first group never
+/// ends.
+#[test]
+fn a_capture_on_a_busy_channel_ends_the_snapshot_in_flight_first() {
+    let mut h = harness(order_feed());
+    let mut adapter = book_of(&["A-B", "C-D"], DEEP);
+    h.publisher.poll_listings(&mut adapter);
+    let (a, b) = (adapter.handles()[0], adapter.handles()[1]);
+    h.publisher.snapshot(&adapter, a).expect("a book");
+    h.publisher.snapshot(&adapter, b).expect("a book");
+
+    // The first group whole; the second waits for the pacer, which the
+    // first capture spent at this same reading.
+    assert_eq!(groups(h.snapshot()), deep_layout());
+    h.clock.advance(TICK);
+    assert!(h.publisher.pace_snapshots().is_empty());
+    let datagrams = groups(h.snapshot());
+    assert_eq!(datagrams.len(), DEEP_DATAGRAMS + PER_TICK);
+    assert_eq!(datagrams[DEEP_DATAGRAMS][0], TYPE_SNAPSHOT_BEGIN);
+}
