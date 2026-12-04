@@ -386,20 +386,34 @@ impl PathPattern {
     ///
     /// # Errors
     ///
-    /// The root, or a directory or file below it, could not be read. See
-    /// [`newer_than`](Self::newer_than).
+    /// The root, or a directory or file below it, could not be read; or the
+    /// newest place has two names. See [`newer_than`](Self::newer_than).
     pub fn newest(&self, watch: &mut dyn FnMut(&Path)) -> io::Result<Option<Found>> {
         let entries = self.list(&self.root, 0, watch)?;
-        self.newest_among(entries, 0, watch)
+        let Some(newest) = self.newest_among(entries, 0, watch)? else {
+            return Ok(None);
+        };
+        // The descent stops at the first file it finds, so a second name for
+        // the same place is found by walking from it.
+        self.newer_than(&newest.key, &newest.path, watch)?;
+        Ok(Some(newest))
     }
 
-    /// Every file of the series newer than `key`, in key order.
+    /// Every file of the series newer than `key`, the key of the file at
+    /// `current`, in key order.
     ///
     /// At each level it lists only the entries whose partial key is at least
     /// `key` cut to that level, so a directory of older files is never
     /// listed and the cost does not grow with what the writer retains.
     ///
     /// # Errors
+    ///
+    /// Two files at `key` or after it are one place in the series: `{seq}`
+    /// takes leading zeros, so `part-9.log` and `part-09.log` have one key.
+    /// Which the writer wrote first is unknown, and once either is current
+    /// the other is not newer than it and would never be read. The error is
+    /// [`io::ErrorKind::InvalidData`] and names both. Files before `key` are
+    /// not listed, so two names there are not seen.
     ///
     /// The root, or a directory or file below it, could not be read, with the
     /// path in the message. A directory or file that vanished since its
@@ -410,13 +424,34 @@ impl PathPattern {
     pub fn newer_than(
         &self,
         key: &FileKey,
+        current: &Path,
         watch: &mut dyn FnMut(&Path),
     ) -> io::Result<Vec<Found>> {
         let mut out = Vec::new();
         let entries = self.list(&self.root, 0, watch)?;
-        self.newer_among(entries, 0, key, watch, &mut out)?;
+        self.newer_among(entries, 0, key, current, watch, &mut out)?;
         out.sort_by(|a, b| (a.key, &a.path).cmp(&(b.key, &b.path)));
+        if let Some(same) = out.iter().find(|found| found.key == *key) {
+            return Err(self.one_place(current, &same.path));
+        }
+        if let Some(pair) = out.windows(2).find(|pair| pair[0].key == pair[1].key) {
+            return Err(self.one_place(&pair[0].path, &pair[1].path));
+        }
         Ok(out)
+    }
+
+    /// Two files whose names give one key.
+    fn one_place(&self, first: &Path, second: &Path) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} and {} are one place in {}, a field written with and without leading \
+                 zeros, so which comes first is unknown; remove or rename one",
+                first.display(),
+                second.display(),
+                self.text
+            ),
+        )
     }
 
     fn newer_among(
@@ -424,6 +459,7 @@ impl PathPattern {
         entries: Vec<(FileKey, PathBuf)>,
         depth: usize,
         key: &FileKey,
+        current: &Path,
         watch: &mut dyn FnMut(&Path),
         out: &mut Vec<Found>,
     ) -> io::Result<()> {
@@ -432,7 +468,9 @@ impl PathPattern {
                 continue;
             }
             if depth + 1 == self.levels.len() {
-                if partial > *key {
+                // At the key too, for a second name of the current file's
+                // place, which `newer_than` refuses.
+                if partial >= *key && path != current {
                     out.extend(found_file(path, partial)?);
                 }
             } else if let Some(below) = self.list_below(&path, depth + 1, watch)? {
@@ -440,7 +478,7 @@ impl PathPattern {
                     .into_iter()
                     .map(|(more, path)| (partial.merged(more), path))
                     .collect();
-                self.newer_among(below, depth + 1, key, watch, out)?;
+                self.newer_among(below, depth + 1, key, current, watch, out)?;
             }
         }
         Ok(())

@@ -389,7 +389,7 @@ impl FileTailInput {
                 .map_or(0, |(found, _)| found.size.saturating_sub(position.cursor));
             let between: u64 = self
                 .pattern
-                .newer_than(&position.key, &mut |_| {})
+                .newer_than(&position.key, &position.path, &mut |_| {})
                 .unwrap_or_default()
                 .iter()
                 .filter(|found| found.key < newest.key)
@@ -434,7 +434,7 @@ impl FileTailInput {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let newer = self
                     .pattern
-                    .newer_than(&position.key, &mut |_| {})
+                    .newer_than(&position.key, &position.path, &mut |_| {})
                     .map_err(|error| self.walk_failed(&error))?;
                 let Some(next) = newer.into_iter().next() else {
                     return Err(IngressError::connect(
@@ -626,8 +626,9 @@ impl FileTailInput {
             }
         }
         let key = current.key;
+        let path = current.path.clone();
         let wake = &mut self.wake;
-        let walked = self.pattern.newer_than(&key, &mut |dir| {
+        let walked = self.pattern.newer_than(&key, &path, &mut |dir| {
             if let Some(wake) = wake.as_mut() {
                 wake.watch(dir);
             }
