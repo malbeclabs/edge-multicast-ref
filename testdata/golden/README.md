@@ -135,7 +135,8 @@ two byte for byte, so they are one file each, read by both depth parsers.
 and 36 here, so `snapshot-begin-v3.bin` keeps naming market-by-price's and this
 feed's adds the feed's name. The canonical values join across files:
 `order-execute-v3.bin` carries `trade-v3.bin`'s `Trade ID`, `Instrument ID`,
-`Source ID` and buy `Aggressor Side`, and fills the ask `order-add-v3.bin` adds.
+`Source ID`, buy `Aggressor Side`, price and quantity, and fully fills the ask
+`order-add-v3.bin` adds at that same price and quantity.
 
 `instrument-definition-v1.bin` and `instrument-definition-v3.bin` carry the
 same logical field values apart from `source_id`, which schema 1 has no field

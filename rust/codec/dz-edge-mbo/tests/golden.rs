@@ -11,8 +11,9 @@
 //! that started failing.
 //!
 //! The canonical values join across files: `order-execute-v3.bin` carries
-//! `trade-v3.bin`'s `Trade ID`, `Instrument ID`, `Source ID` and buy
-//! `Aggressor Side`, and fills the ask `order-add-v3.bin` adds.
+//! `trade-v3.bin`'s `Trade ID`, `Instrument ID`, `Source ID`, buy
+//! `Aggressor Side`, price and quantity, and fully fills the ask
+//! `order-add-v3.bin` adds at that price and quantity.
 
 use dz_edge_core::{
     AppMessage, BatchBoundary, InstrumentReset, PortRole, FLAG_SNAPSHOT, RESET_UPSTREAM_GAP,
@@ -41,8 +42,8 @@ pub fn canonical_order_add() -> OrderAdd {
         per_instrument_seq: 4244,
         order_id: 5_000_000_001,
         enter_timestamp_ns: 1_700_000_000_000_000_006,
-        price_raw: 10_000_500,
-        qty_raw: 7_250,
+        price_raw: 10_000_000,
+        qty_raw: 500,
     }
 }
 
@@ -500,5 +501,29 @@ fn the_execution_joins_the_trade_vector() {
     assert_eq!(
         add.side, side_hit,
         "order-add-v3.bin's order rests on the side the aggressor hits"
+    );
+    // A fill trades at the resting order's price, and this trade is that one
+    // fill, so all three state one price.
+    let i64_at = |at: usize| i64::from_le_bytes(trade[at..at + 8].try_into().expect("8 bytes"));
+    assert_eq!(
+        execute.exec_price_raw, add.price_raw,
+        "the fill's price is the resting order's"
+    );
+    assert_eq!(
+        execute.exec_price_raw,
+        i64_at(20),
+        "trade-v3.bin's Trade Price"
+    );
+    assert_eq!(
+        execute.exec_qty_raw,
+        u64_at(28),
+        "trade-v3.bin's Trade Quantity: the trade is this one fill"
+    );
+    // Full-fill says the order leaves the book, which is true exactly when the
+    // fill took all of what the add rested.
+    assert_eq!(
+        execute.exec_flags.contains(ExecFlags::FULL_FILL),
+        execute.exec_qty_raw == add.qty_raw,
+        "Exec Flags full-fill must agree with the fill taking the whole order"
     );
 }
