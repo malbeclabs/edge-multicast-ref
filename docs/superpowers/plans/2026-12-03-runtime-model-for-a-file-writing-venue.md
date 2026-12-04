@@ -31,10 +31,10 @@ Five pull requests, each based on the one before it:
 
 ### Constraints for this pull request
 
-- **Vocabulary.** `.github/skills/code-review/GLOSSARY.md` governs identifiers, comments, test names and messages. The new identifiers are `ShardSourceIdsDisagree`, `ChannelLabels`, `RecallSpace`, `RecordSources`, `ShardServedUnderAnotherSource`, `StateBelongsToNoConfiguredSource`, `SourceIdNotInRecord`.
+- **Vocabulary.** `.github/skills/code-review/GLOSSARY.md` governs identifiers, comments, test names and messages. The new identifiers are `ShardSourceIdsDisagree`, `ChannelLabels`, `RecallSpace`, `RecordSourceIds`, `ShardServedUnderAnotherSourceId`, `StateBelongsToNoConfiguredSourceId`, `SourceIdNotInRecord`.
 - **Every new test fails under a named mutation.** Each task names its central test and its mutation; the mutation for each other new test is found, run and listed in the PR.
 - **A one-ID document keeps its output.** The goldens in `rust/codec/*/tests/golden.rs`, `rust/publisher/dz-publisher-lowering/tests/golden.rs` and the record bytes asserted in `rust/publisher/dz-publisher-refdata/tests/persistence.rs` do not change. Tests change only where a constructor or a struct literal changed shape.
-- **Order.** Tasks 1 to 4 change no document's meaning: a document with two `Source ID`s is still refused by `SeveralSourceIds` until task 5. Task 1 lands before task 2 (task 2's `compose` writes `Instrument::source_id`). Task 3 is independent of 1 and 2. Task 4 needs 1 to 3. Tasks 5 and 6 land in one pull request, so `main` never accepts a two-ID document without the test that proves it. Task 7 lands with task 5. A commit that accepts two `Source ID`s while anything still stamps one must not exist on `main`.
+- **Order.** Tasks 1 to 4 change no document's meaning: a document with two `Source ID`s is still refused by `SeveralSourceIds` until task 5. Task 1 lands before task 2 (task 2's `compose` writes `Instrument::source_id`). Task 3 is independent of 1 and 2. Task 4 needs 1 to 3. Tasks 5 and 6 land in one pull request, so `main` never accepts a two-ID document without the test that proves it. Task 7 lands with task 5. Task 8 needs task 1. A commit that accepts two `Source ID`s while anything still stamps one must not exist on `main`.
 
 ---
 
@@ -56,12 +56,12 @@ Five pull requests, each based on the one before it:
 
 - [ ] `registry.rs`: `ShardConfig::source_id`; `default_shard(channel_id, source_id)`; remove `RegistryConfig::source_id`. `admit`, `reoffer` and `restate_strike` compose with `self.config.shards[shard].source_id` (`registry.rs:1174`, `:1184`, `:1451`, `:1532`).
 - [ ] `RecallSpace`, `spaces` and `shard_space`; `slot_keys` and `in_use` carry the space index. `offer` looks up in its shard's space by `&[u8]`.
-- [ ] `state.rs`: `RecordSources`; `Entry::source_id`; layout 5 in `encode`, `encode_line`, `encode_keyed_line`, `decode` and `load`; layouts 1 to 4 fill `Entry::source_id` from the header and encode exactly as today. `Loaded::needs_rewrite` is also true when the map must change.
-- [ ] `Registry::open` (`registry.rs:586-596`): the table in the design. `error.rs`: `ShardServedUnderAnotherSource`, `StateBelongsToNoConfiguredSource`.
+- [ ] `state.rs`: `RecordSourceIds`; `Entry::source_id`; layout 5 in `encode`, `encode_line`, `encode_keyed_line`, `decode` and `load`; layouts 1 to 4 fill `Entry::source_id` from the header and encode exactly as today. `Loaded::needs_rewrite` is also true when the map must change.
+- [ ] `Registry::open` (`registry.rs:586-596`): the table in the design. `error.rs`: `ShardServedUnderAnotherSourceId`, `StateBelongsToNoConfiguredSourceId`.
 - [ ] `seed.rs`: the `PerShard` rule and `SeedError::SourceIdNotInRecord`.
 - [ ] Every `RegistryConfig` and `ShardConfig` literal in `dz-publisher-refdata/tests/`, `dz-publisher-runtime/tests/harness/mod.rs:719-741`, `examples/loopback_publisher.rs`, and `run.rs:577-591` (one ID, from `identity`, until task 4).
 
-**Test** (`dz-publisher-refdata/tests/source_ids.rs`, `a_shard_restated_under_another_source_id_is_refused_naming_it`): open a registry on a `MemoryStore` with shards `alpha` (32768) and `beta` (32769); admit one instrument on each; reopen the same store with `beta` at 32770. `Registry::open` returns `ShardServedUnderAnotherSource { shard: "beta", persisted: 32769, configured: 32770 }`. Reopened with both IDs as first stated, it opens and recalls both IDs.
+**Test** (`dz-publisher-refdata/tests/source_ids.rs`, `a_shard_restated_under_another_source_id_is_refused_naming_it`): open a registry on a `MemoryStore` with shards `alpha` (32768) and `beta` (32769); admit one instrument on each; reopen the same store with `beta` at 32770. `Registry::open` returns `ShardServedUnderAnotherSourceId { shard: "beta", persisted: 32769, configured: 32770 }`. Reopened with both IDs as first stated, it opens and recalls both IDs.
 
 **Mutation:** skip the per-shard comparison in `Registry::open`. The reopen succeeds and the test fails.
 
@@ -69,7 +69,7 @@ Further tests, each with its mutation found and listed in the PR:
 - `each_shards_definitions_carry_its_source_id`: `definition_tick` and the strike path emit `InstrumentDefinition` and `StrikeInterval` with 32768 on `alpha` and 32769 on `beta`.
 - `one_ticker_on_two_engines_is_two_instruments`: one symbol offered on `alpha` and on `beta` mints two IDs, both admitted, and after a reopen each shard recalls its own.
 - `a_one_source_id_record_is_written_as_before`: a one-ID registry's stored bytes equal a committed layout 2 literal.
-- `a_one_source_id_record_is_continued_by_several`: a layout 2 record under 32768 opened with `alpha` 32768 and `beta` 32769 keeps `alpha`'s IDs, mints `beta`'s above `next_id`, and is stored as layout 5. Opened with 32769 and 32770 only, it is refused as `StateBelongsToNoConfiguredSource`.
+- `a_one_source_id_record_is_continued_by_several`: a layout 2 record under 32768 opened with `alpha` 32768 and `beta` 32769 keeps `alpha`'s IDs, mints `beta`'s above `next_id`, and is stored as layout 5. Opened with 32769 and 32770 only, it is refused as `StateBelongsToNoConfiguredSourceId`.
 - `a_seed_names_a_source_id_the_record_holds`: a seed under 32770 into a layout 5 record mapping 32768 and 32769 is refused as `SourceIdNotInRecord`.
 
 ---
@@ -117,7 +117,7 @@ Further tests:
 **Test** (`tests/config_document.rs`, `two_engines_on_one_channel_id_resolve_and_a_shared_port_between_them_is_refused`):
 - Shard `engine-a` (32768) and shard `engine-b` (32769), each with Top-of-Book and Market-by-Price, all four blocks on `channel_id = 0` with ten distinct ports on two groups: resolves, and `Config::source_ids()` is `[32768, 32769]`.
 - The same with `engine-b`'s Top-of-Book `mktdata_port` equal to `engine-a`'s: `ChannelInstancePortShared` naming both shards.
-- The same with both shards on 32768: `ChannelIdOnTwoShards` carrying `source_id = 32768`.
+- The same with both shards on 32768: as ordered, `engine-b`'s Top-of-Book meets `engine-a`'s first, so `DuplicateChannelId` carrying `source_id = 32768` (rule 1 comes before rule 2). With `engine-b`'s depth block first, it meets `engine-a`'s Top-of-Book: `ChannelIdOnTwoShards` carrying `source_id = 32768`.
 - `engine-b`'s two blocks on 32769 and 32770: `ShardSourceIdsDisagree` naming `engine-b`.
 
 **Mutation:** apply rule 3 only when the `Source ID`s are equal. The shared-port document resolves and the test fails. Run also: apply rule 2 whatever the `Source ID`, and the first document is refused.
@@ -139,6 +139,14 @@ Further tests:
 
 - [ ] Every file under "Docs to update".
 - [ ] `docs/README.md`: the row for this design, beside the channel-ID row.
+
+### 8. The re-lowering admits only its archive's shard
+
+- [ ] `dz-recorder-relower/src/relower.rs`: `relower` and `compare_archives` take `shard: &str`. `Admissions::list_on` declines an offer on another shard and does not count it missing. Every caller and test passes the archive's shard.
+
+**Test** (`two_engines_listing_one_symbol_relower_only_the_archives_shard`): an adapter lists `A-B` on `engine-a` and on `engine-b`, and emits a distinct quote for each. Re-lowered against `engine-b`'s archive, only `engine-b`'s quote is lowered, at the archive's `Instrument ID`, and nothing is reported missing.
+
+**Mutation:** ignore the shard in `list_on`, and `engine-a`'s quote is lowered as `engine-b`'s instrument.
 
 ---
 
@@ -173,8 +181,8 @@ Further tests:
 
 ### 2. Lines out of reads
 
-- [ ] `src/buffer.rs`: `LineBuffer` with `next_line(&mut self) -> Option<Range<usize>>`, `space_for_read(&mut self, read_chunk) -> &mut [u8]` (compacts, then grows up to the cap), `commit(n, stamp)`, `partial_len()`, `clear()`. Empty lines are skipped. The cap check returns `Oversize` when a partial line reaches `max_line_bytes`.
-- [ ] Unit tests feed bytes directly: a line split over three reads, a `\r\n` line keeps its `\r`, an empty line is skipped, growth to exactly the cap, the cap plus one byte.
+- [ ] `src/buffer.rs`: `LineBuffer` with `next_line(&mut self) -> Option<Range<usize>>`, `space_for_read(&mut self, read_chunk) -> &mut [u8]` (compacts, then grows up to the cap), `commit(n, stamp)`, `partial_len()`, `clear()`. Empty lines are skipped. The cap is on the bytes before the `\n`: `Oversize` when a partial line holds `max_line_bytes + 1` bytes with no `\n`, or when a whole line is longer than `max_line_bytes`.
+- [ ] Unit tests feed bytes directly: a line split over three reads, a `\r\n` line keeps its `\r`, an empty line is skipped; a line of exactly the cap whose `\n` arrives in the next read is delivered; a partial line of the cap plus one byte is refused; a whole line of the cap plus one byte already in the buffer is refused.
 
 **Test:** `a_line_split_across_reads_is_delivered_once_and_whole`: `"ab"`, then `"cd"`, then `"e\nf"` yields exactly one line, `"abcde"`, and `"f"` stays held.
 
@@ -205,7 +213,7 @@ Further tests:
 ### 4. Rotation, the grace and the wake
 
 - [ ] `src/pattern.rs`: the walk (newer files after a key, and the newest file), pruned by partial key, returning sizes and `(device, inode)`.
-- [ ] `src/tail.rs`: `recv` step 5; the previous file with its own `LineBuffer`, swapped at rotation; the grace deadline moved by every byte the previous file yields; `abandoned_bytes` at close; a removed file drained when a newer one exists; a replaced file ends the connection.
+- [ ] `src/tail.rs`: `recv` step 5; up to `MAX_FILES_IN_GRACE` files in grace, each with its own `LineBuffer` from a per-connection pool; each one's grace deadline moved by every byte it yields; the connection ended by a rotation that would put a fifth in grace; `abandoned_bytes` at close; a removed file drained when a newer one exists; a replaced file ends the connection.
 - [ ] `src/wake.rs`: on Linux an inotify instance created in `connect`, the directory watches the walk asks for, the fixed-buffer event read, `AsyncFd` readiness; elsewhere the 10 ms sleep. The wait in `recv` races it against `Clock::sleep` with `poll_fn`.
 - [ ] `tests/rotation.rs`:
   - a day boundary: `20261203/23` to `20261204/0`, the new directory created after the reader reached the end of the old file;
@@ -214,6 +222,10 @@ Further tests:
   - a line appended to the old file after its grace is not delivered and counts in `abandoned_bytes`;
   - a writer that creates the next file early and keeps writing the old one for longer than `rotation_grace`: every line of both is delivered;
   - a partial line at the old file's end, completed during the grace, arrives whole;
+  - three files inside one grace (`a_line_finished_late_in_a_file_two_rotations_back_is_delivered`): `A`, `B` and `C` rotate within `rotation_grace`, and a line completed in `A` after `C` is current is delivered;
+  - one more file in grace than the cap (`one_more_file_in_grace_than_the_cap_ends_the_connection`), all recently written: the connection ends naming `rotation_grace`, and the next connect resumes at the cursor;
+  - a backlog of finished files with old mtimes (`a_backlog_of_finished_files_is_read_through_without_filling_the_grace`) is read through with no `Ended` and nothing kept in grace;
+  - a fixed `path` with no field connects and delivers its lines;
   - the current file removed while a newer one exists: the rest of it is delivered, then the newer file, with no `Ended`;
   - (Linux) a line written to a caught-up file is delivered without the clock advancing: the wake came from inotify.
 
@@ -240,8 +252,8 @@ Further tests:
 
 ### 6. The yield
 
-- [ ] `src/tail.rs`: `YIELD_AFTER_BYTES`, `YIELD_AFTER_LINES`, and a private `yield_once()` future (wake its own waker, return `Pending` once). If Part 3 adds a shared helper to `dz-ingress-core`, use it instead.
-- [ ] `tests/yield.rs`: a 4 MiB backlog of 64-byte lines polled by hand with a counting waker; and a 3 MiB single line with `max_line_bytes` above it, which yields after that one line.
+- [ ] `src/tail.rs`: `YIELD_AFTER_BYTES` (bytes read), `YIELD_AFTER_LINES` (lines found, empty ones included), checked before each read and after each line, and a private `yield_once()` future (wake its own waker, return `Pending` once). If Part 3 adds a shared helper to `dz-ingress-core`, use it instead.
+- [ ] `tests/yield.rs`: a 4 MiB backlog of 64-byte lines polled by hand with a counting waker; a 3 MiB single line with `max_line_bytes` above it, which yields at least twice before the line is delivered; and 4,096 empty lines then one line, which yields at least once.
 - [ ] A driver-level test: one `FileTailInput` with a backlog and a second future that counts its polls, both polled from one `poll_fn` as `run.rs:773-787` polls drivers. The second future is polled at least once per 1,024 payloads.
 
 **Test:** `a_backlog_yields_at_least_once_per_budget`: draining 65,536 lines returns `Pending` at least 64 times, never more than 1,024 payloads apart, and each `Pending` is followed by a wake.
@@ -349,12 +361,17 @@ Task 6 lands before task 8. Task 7 lands before task 8. Task 9 needs nothing fro
 ### 6. The driver ends a turn and yields
 
 - [ ] `dz-ingress-core/src/driver.rs`: `TURN_BUDGET`, `TURN_PAYLOADS`, a private `YieldOnce`, and the turn accounting in `pump` per Decision 2. The reset on a first-poll `Pending` sits beside `events.drained()` (`driver.rs:584-587`).
+- [ ] `pump`'s first-poll `Pending` branch returns `Pending` to the task once before it awaits `recv`, and resets the turn there (Decision 2).
 - [ ] `Driver`'s doc gains a bullet under "What it decides": a turn, and why.
 - [ ] `dz-ingress-core/tests/driver.rs:62-74` and `dz-ingress-poll/tests/polling.rs:98-108`: `block_on` re-polls while the future woke itself, and still panics on a `Pending` with no wake, so the suites still catch an await on something outside the process.
 
 **Test:** `an_input_that_stays_ready_ends_its_turn_on_the_clock_and_on_the_count`. Drive `Driver::run` by hand with a waker that counts wakes. (a) A scripted connection of 1,000 ready payloads whose adapter advances the `TestClock` by 200 µs per payload: `run` returns `Pending` with a self-wake after at most 5 payloads each time. (b) The same with a clock that never moves: `Pending` after exactly `TURN_PAYLOADS` payloads each time.
 
 **Mutation:** remove the time check, and (a) runs 256 payloads per turn. Remove the count check, and (b) never returns `Pending`.
+
+**Test:** `a_transport_that_yields_on_its_own_hands_the_task_back_every_time`: an `Input` whose `recv` wakes itself and returns `Pending` once, then a payload, every time. `Driver::run` polled by hand returns `Pending` to its caller once per such yield, and every payload arrives.
+
+**Mutation:** await `recv` straight after `drained()`, and `run` never returns `Pending`.
 
 ### 7. `dz_publisher_tick_lateness_seconds`
 
@@ -368,7 +385,7 @@ Task 6 lands before task 8. Task 7 lands before task 8. Task 9 needs nothing fro
 
 ### 8. The inline loop checks the tick between turns
 
-- [ ] `dz-publisher-runtime/src/inline.rs` (new, `pub mod inline` in `lib.rs`): `publish` per Decision 2, with the module note stating the bound. It is generic over the event sink and the driver `Clock`, and takes its ticks from a crate-private `TickSource`, as the design's overview states. `WallTicks` is the live source. #256 adds a recorded one, so keep the seam narrow and do not read the clock for the tick anywhere but in `WallTicks`.
+- [ ] `dz-publisher-runtime/src/inline.rs` (new, `pub mod inline` in `lib.rs`): `publish` per Decision 2, with the module note stating the bound. It is generic over the event sink and the driver `Clock`, and takes its ticks from a crate-private `TickSource`, as the design's overview states. `WallTicks` is the live tick implementation. #256 adds a recorded one, so keep the seam narrow and do not read the clock for the tick anywhere but in `WallTicks`.
 - [ ] `run.rs`: `poll_run` and `RunStep`; `poll_first_fatal_run_to_give_up` becomes a loop over `poll_run`. `tick_loop` is deleted. `compose_and_run` selects `inline::publish` against `signalled()`.
 - [ ] `Ticker::tick(publisher, adapter, late: Duration)` records `late` through `publisher.metrics().process().observe_tick_lateness`.
 - [ ] `threaded.rs`: `publish` keeps `due_ns`, computes the lateness when the tick branch fires, and passes it.
@@ -385,7 +402,7 @@ Second test, `tests/fairness.rs`, `heartbeats_keep_their_interval_while_an_input
 
 - [ ] `dz-ingress-core/src/config.rs`: `PolicyOverrides`, `IngressConfig::policy_with`; `policy` delegates.
 - [ ] `dz-publisher-runtime/src/config.rs`: the five keys on `SourceSection`; `resolve_sources` (`config.rs:1718`) builds each block's `PolicyOverrides` and resolves it against `[ingress]`; `Config::source_policies` and `Config::policy_for`.
-- [ ] `error.rs`: `StartupError::SourcePolicy { name: String, source: ConfigError }`, whose message names the block.
+- [ ] `error.rs`: `StartupError::SourcePolicy { name: String, #[source] cause: ConfigError }`, whose message names the block.
 - [ ] `run.rs`: each driver gets `policy_for(input.connection())`; the lockstep line per block. `threaded.rs`: `spawn` takes the policy per input; `threaded::run` passes it; `tests/threaded.rs` updated.
 
 **Test:** `tests/config_document.rs`, `a_block_overrides_ingress_for_its_own_connection_and_no_other`. `[ingress] idle_timeout = "60s"`, block `a` states nothing, block `b` states `idle_timeout = "15m"` and `connect_timeout = "10s"`: `policy_for(a)` is `[ingress]`'s policy, `policy_for(b)` has 15 min and 10 s and `[ingress]`'s backoff.
@@ -409,7 +426,7 @@ Further tests: a document stating the keys once in `[ingress]` and two blocks re
 
 ### Constraints for this pull request
 
-- **Vocabulary:** `GLOSSARY.md` governs. Say `[[source]]` block or upstream source, never bare "source", in new prose and identifiers. The key `[adapter.tee]` is cited as a key, and prose says fan-out.
+- **Vocabulary:** `GLOSSARY.md` governs. Say `[[source]]` block or upstream source, never bare "source", in new prose and identifiers. Say fan-out, never `tee`, and do not cite the `[adapter.tee]` key in new prose.
 - **Every new test fails under a named mutation.** Each task names the central one. Other tests' mutations are found and listed in the PR.
 - **The directory replay keeps its output.** Task 1's golden stays green, unchanged, through every later task.
 - **Order.** Task 1 lands first, alone. Task 2 needs nothing else. Task 3 needs task 2. Task 4 needs task 3. Task 5 needs task 4. Tasks 6 and 7 need task 5 and can land in either order. #254 and #255 have landed below this pull request, so task 4 calls the hook and uses `inline::publish`.
@@ -434,10 +451,13 @@ Further tests: a document stating the keys once in `[ingress]` and two blocks re
 - [ ] Version 2: `UpstreamRecord`, the kind byte, `write_connected`, `write_disconnected`, `next_record`, and `next_message` skipping connection records. Reader accepts versions 1 and 2. `UPSTREAM_FORMAT_VERSION = 2`, `OLDEST_UPSTREAM_FORMAT_VERSION = 1`. The two new error variants; `Truncated` inside a connection record.
 - [ ] Move `UPSTREAM-OBJECT-FORMAT.md` and the layout tests; document version 2 and the reason codes.
 - [ ] Commit a version 1 object written by the current writer as `tests/fixtures/version-1.dzus`, before the version changes.
+- [ ] The message bound: 1 GiB in version 2, 8 MiB for a version 1 record on read; the writer refuses longer. A test pins the file tail's most `max_line_bytes` at or below it.
 
 **Test:** `connection_records_round_trip`: write connected, message, disconnected (`rate_limit`), connected, message; `next_record` returns the five in order with their stamps and reason; `next_message` returns the two messages. Beside it: `a_version_1_object_still_reads` against the fixture, and `reason_codes_are_the_position_in_disconnect_reason_all`, pinning `0..=3` to the four tokens.
 
 **Mutation:** decode kind `2` without reading its reason byte, and the round trip misreads every record after it.
+
+**Test:** `each_version_admits_its_bound_and_refuses_one_byte_more`: the length check accepts 1 GiB and refuses 1 GiB plus one byte in version 2, and accepts 8 MiB and refuses one byte more in version 1, without allocating either. Beside it: the round trip carries a 9 MiB message in version 2; `a_version_1_record_over_its_bound_is_refused`; and `the_bound_is_the_most_a_file_tail_line_may_be` with `the_most_a_line_may_be_is_the_upstream_objects_bound` in the file tail, pinning both at 1 GiB, since no crate depends on both. **Mutation:** set the version 2 bound back to 8 MiB, and the round trip and the pin fail.
 
 ---
 
@@ -463,18 +483,19 @@ Further tests: a document stating the keys once in `[ingress]` and two blocks re
 - [ ] `replay.rs`: the cursor; `RecordingInput` (`Input`); `RecordedClock` (`dz_ingress_core::Clock`); `RecordedTickSource`; `Recording::into_parts`. The pass-over rule for a connection the driver dropped.
 - [ ] `replay.rs`: `RecordedTickSource` implements #255's `TickSource` from the cursor, as the design's overview states. Its `Tick` steps come from `dz_adapter_core::RecordedTicks`, tail included.
 - [ ] The tick body calls `Adapter::on_tick` with the tick's adapter time when it has one, and skips the hook when it has none.
-- [ ] Unit tests in `replay.rs`, paused tokio clock, an adapter that logs every call (`poll_listings`, `on_connected`, `on_payload` with connection and `recv_ts_ns`, `on_disconnected` with reason, `poll_upstream`), driven by `inline::publish` with a tick body that calls `poll_listings`.
+- [ ] `Tick` gains `listings: Listings` (`Gate`, `Now`, `Skip`) and `Publisher` gains `poll_listings_now`. `WallTicks` says `Gate`. `RecordedTickSource` says `Now` on a recorded tick `LISTING_POLL` after the last poll, `Skip` on other recorded ticks, and `Skip` on every wall tick.
+- [ ] Unit tests in `replay.rs`, paused tokio clock, an adapter that logs every call (`poll_listings`, `on_connected`, `on_payload` with connection and `recv_ts_ns`, `on_disconnected` with reason, `poll_upstream`), driven by `inline::publish` with the real tick body (`Ticker::tick_at` on a harness `Publisher`), so the listings gate is the one a run uses.
 
-**Test:** `the_adapter_sees_the_recordings_order`: two connections, interleaved payloads and one tie. The log, after the startup poll the test makes and the settle ticks (collapsed), is: `on_connected(a)`, `on_connected(b)`, then payloads in step order with their recorded stamps, then `poll_listings` exactly where the ticks fall, then `on_disconnected(a)`, `on_disconnected(b)`. Beside it:
-- `nothing_connects_before_the_settle_ticks`: at least one tick's `poll_listings` and no `on_connected` or `on_payload` come before the settle deadline. (The startup poll before every driver is `compose_and_run`'s, unchanged at `run.rs:663-678`.)
-- `a_catalogue_payload_is_admitted_at_the_next_recorded_tick` (#152): an adapter that offers what its first payload listed. A market-data payload `TICK / 2` after the catalogue emits nothing; one `2 * TICK` after it emits an event.
+**Test:** `the_adapter_sees_the_recordings_order`: two connections, interleaved payloads and one tie. The log, after the startup poll the test makes and the settle ticks (collapsed), is: `on_connected(a)`, `on_connected(b)`, then payloads in step order with their recorded stamps, then `poll_listings` exactly at the recorded ticks `LISTING_POLL` apart, then `on_disconnected(a)`, `on_disconnected(b)`. Beside it:
+- `no_adapter_call_but_the_startup_poll_comes_before_the_settle_deadline`: the settle ticks run and a definition reaches the reference-data port, and the adapter sees no call but the startup poll before the settle deadline. (The startup poll before every driver is `compose_and_run`'s, unchanged at `run.rs:663-678`.)
+- `a_catalogue_payload_is_admitted_at_the_next_recorded_listings_poll` (#152): an adapter that offers what its first payload listed, on a harness `Publisher`. A market-data payload 0.5 s after the catalogue emits nothing; one after the first recorded tick `LISTING_POLL` past the startup poll emits an event.
 - `a_connection_that_closes_and_reopens_mid_window`: `b` gets `on_disconnected(b, timeout)` and `on_connected(b)` at their recorded places, `a`'s payloads in between are delivered, and none of `b`'s are.
 - `a_refused_connect_passes_the_connection_over`: `on_connected(b)` errs once; `b`'s payloads until its next recorded connect are not delivered, and the stderr count names them.
 - `every_close_is_delivered_before_the_process_ends`: the run returns the consistency guard only after both closing `on_disconnected` calls.
-- `two_replays_log_the_same_calls`.
+- `two_replays_at_different_host_speeds_log_the_same_calls`: the harness `Publisher`'s clock gains 0 ms per payload in one run and 300 ms in the other, and the adapter call logs are equal.
 - `the_time_hook_sees_recorded_times`: the hook is called at `t_first + k * TICK`, between the same payloads, and never during the settle ticks.
 
-**Mutation:** let `RecordingInput::recv` take the next payload step whoever owns it, and `the_adapter_sees_the_recordings_order` fails. Return as soon as no `Connected` remains in `connect`, without waiting for the cursor to be spent, and `every_close_is_delivered_before_the_process_ends` fails.
+**Mutation:** let `RecordingInput::recv` take the next payload step whoever owns it, and `the_adapter_sees_the_recordings_order` fails. Return as soon as no `Connected` remains in `connect`, without waiting for the cursor to be spent, and `every_close_is_delivered_before_the_process_ends` fails. Make recorded ticks say `Listings::Gate`, and the #152 test and `two_replays_at_different_host_speeds_log_the_same_calls` fail.
 
 ---
 
@@ -547,7 +568,7 @@ These tasks belong to later issues, not to this stack. Each issue cites the sect
 
 #### 3. Admission under `"stated"`
 
-- [ ] `registry.rs`: `offer_with`, `offer_stated`, the `list_stated` override; the declaration check; the moved-ID check in `reoffer` and `admit`; `StatedIdReserved`; `in_use` under `Stated`; `below_floor: false` under `Stated`; the `IdSpaceExhausted` guard exempts `Stated`; `MovedId`, `take_moved_ids`, `MAX_REPORTED_MOVED_IDS = 64`; `Counts::declined_stated_id_mismatch` and `declined_id_moved`; `count_refusal` arms.
+- [ ] `registry.rs`: `offer_with`, `offer_stated`, the `list_stated` override; the declaration check; the moved-ID check in `reoffer` and `admit`; `StatedIdReserved`; `in_use` under `Stated`; `below_floor: false` under `Stated`; the `IdSpaceExhausted` guard exempts `Stated`; `MovedId`, `take_moved_ids`, `MAX_REPORTED_MOVED_IDS = 64`; `Counts::declined_stated_id_mismatch` and `declined_id_moved`; `count_refusal` branches.
 - [ ] `Registry::open`: `StatedWithoutVenueKey`, `ForgettingUnderStatedIds`, `StatedAllocationChanged`; `next_id` 0 for a missing record under `Stated`.
 - [ ] `refusal.rs`: the four variants with docs; `IdUnavailable`'s doc and message cover a stated ID.
 - [ ] New `dz-publisher-refdata/tests/stated.rs`.
@@ -593,9 +614,9 @@ These tasks belong to later issues, not to this stack. Each issue cites the sect
 - [ ] The rule's text replaces "may not allocate" at `adapter.rs:25-29`, `adapter.rs:254-256`, `lib.rs:47-54`, `rust/adapter/README.md:52`, `threaded.rs:219-223`, `driver.rs:5` and `driver.rs:41-46`; `dz-ingress-poll/src/lib.rs:3-8` names a catalogue payload as the exempt kind.
 - [ ] `BRINGING-UP-A-FEED.md` checklist: run `check_allocations` over a fixture of the venue's own payloads.
 
-**Test:** `dz-adapter-check/tests/rule.rs`, with the allocator installed and four toy adapters: one that formats a `String` per payload is reported on every payload after the first; one that pushes each payload's first byte onto a `Vec` passes; one that holds levels in a `BTreeMap` and adds and removes one level per payload at a steady size is reported; the formatting adapter passes when its connection is named by `is_catalogue`. A fifth test in a binary with no `#[global_allocator]` asserts the install probe panics.
+**Test:** `dz-adapter-check/tests/rule.rs`, with the allocator installed and four toy adapters: one that formats a `String` per payload is reported on every payload after the first; one that pushes each payload's first byte onto a `Vec` passes; one that holds levels in a `BTreeMap` and adds and removes one level per payload at a steady size is reported; the formatting adapter passes when its connection is named by `is_catalogue`; an adapter that formats a `String` in `on_tick` is reported on every `Step::Tick` after the first. A fifth test in a binary with no `#[global_allocator]` asserts the install probe panics.
 
-**Mutation:** stop counting `alloc` (count only `realloc`), and the formatting adapter is not reported, and the test fails. Stop resetting `high_water` after a catalogue step, and the catalogue case fails.
+**Mutation:** stop counting `alloc` (count only `realloc`), and the formatting adapter is not reported, and the test fails. Stop resetting `high_water` after a catalogue step, and the catalogue case fails. Treat `Step::Tick` as a resetting step, and the tick case fails.
 
 #### A2. The workspace's own adapter
 
