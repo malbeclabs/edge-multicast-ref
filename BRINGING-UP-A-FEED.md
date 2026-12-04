@@ -392,9 +392,9 @@ and the tick take their turn from one cursor over these steps:
 |---|---|
 | A listings poll before any driver | The same call, unchanged |
 | A listings poll every second of the publisher's clock | A listings poll at the first tick at least a second of recorded time after the last, counting from the startup poll at the window's first stamp |
-| Ticks on a 10 ms wall-clock grid | Wall ticks for 1.5 s while definitions go out, calling no adapter method, then a tick every 10 ms of recorded time, from the first payload's stamp, interleaved by stamp |
+| Ticks on a 10 ms wall-clock grid | Wall ticks for 1.5 s while definitions go out, calling no adapter method, then a tick every 10 ms of recorded time, from the first payload's stamp, between the records |
 | `on_connected(c)` when `c`'s network answers | `on_connected(c)` for each connection up at the window's start, in document order |
-| Payloads across connections in wake order | Merged by receive stamp; each connection keeps its own order, and a tie goes to the record written first |
+| Payloads across connections in wake order | Record order, the order the recorder wrote them, whatever their stamps say |
 | `on_disconnected(c, reason)` and a reconnect | At the recorded `disconnected` and `connected` records |
 | `poll_upstream` every 5 s after a payload | Every 5 s of recorded time |
 | A periodic snapshot rotation on the publisher's clock | The same rotation on recorded time, from the first tick that carries it; none on a wall tick |

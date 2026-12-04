@@ -28,8 +28,8 @@
 //!   stamps and the connects and disconnects between them. Every connection
 //!   replays under the `[[source]]` name it was recorded under.
 //!   [`Recording::steps`] is the single statement of the order it replays in:
-//!   opening connects, the recorded steps merged by stamp with ties to the
-//!   earlier record, ticks from [`RecordedTicks`] starting at the first
+//!   opening connects, the recorded steps in the order they were written,
+//!   ticks from [`RecordedTicks`] starting at the first
 //!   payload's stamp, the tail, and the closing disconnects.
 //!
 //! # Why a recording has a cursor
@@ -60,8 +60,6 @@
 //! `BRINGING-UP-A-FEED.md` states both shapes for a venue planning an offline
 //! proof, the exit code a spent recording produces included.
 
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -407,21 +405,25 @@ impl Step {
 /// 1. **Opening connects.** A `Connected` at the object's smallest stamp for
 ///    every connection that starts the window up, in declared order. A
 ///    connection starts up unless its first record is `connected`.
-/// 2. **Recorded steps, merged.** Each connection's records keep their
-///    recorded order. At each step, the head with the smallest stamp goes
-///    next; between equal stamps, the record earlier in the object goes next.
-///    A global sort on stamp is not used: when a connection's stamps go
-///    backwards (a wall-clock step, or a kernel stamp on a socket read late),
-///    a sort reorders that connection's payloads, which its transport never
-///    did, and a book built from them is corrupt. For an object written in
-///    yield order with stamps that never decrease, the merge is record order.
+/// 2. **Recorded steps, in record order.** Every record, in the order the
+///    object holds them, whatever their stamps say. The format fixes that
+///    order at the writer: records are in the order the transport yielded
+///    them (`UPSTREAM-OBJECT-FORMAT.md`, "A record"), and the venue
+///    derivation reads them in that order too, so one object reaches an
+///    adapter in one order whichever tool reads it. Neither a merge by stamp
+///    nor a sort is used. Stamps of different kinds disagree: a connection
+///    stamped by the kernel and read late beside one stamped by the
+///    application can be written `a1`@105, `b1`@110, `a2`@100, and a merge by
+///    stamp gives `a1`, `a2`, `b1`, an order neither the live run nor the
+///    derivation saw. A tool that writes one object from several captures
+///    orders them as it writes, and that order is then the object's.
 /// 3. **Ticks.** The `Tick` steps come from one
 ///    [`RecordedTicks`], the one definition
 ///    of when an offline run ticks. **The grid starts at the first payload's
 ///    stamp**, in replay order, as the re-lowering's does, so one object
 ///    ticks on one grid in both places. Connection steps before the first
 ///    payload get no ticks. From the first payload on, every recorded step's
-///    stamp is fed to it in merged order. So ticks fall at
+///    stamp is fed to it in record order. So ticks fall at
 ///    `t_payload + k * TICK_INTERVAL`, a tick at exactly a step's stamp comes
 ///    before that step, and ticks never go backwards. After the last recorded
 ///    step, the ticks through the largest stamp plus
@@ -444,7 +446,7 @@ pub struct Recording {
     payloads: Vec<Vec<u8>>,
     /// Declared indices of the connections up at the window's start.
     opening: Vec<usize>,
-    /// The recorded steps, merged, without ticks.
+    /// The recorded steps, in record order, without ticks.
     recorded: Vec<Step>,
     /// Declared indices of the connections still up after their last record.
     closing: Vec<usize>,
@@ -455,8 +457,8 @@ pub struct Recording {
 impl Recording {
     /// Read and check an upstream object against the declared connections.
     ///
-    /// The whole file is read at once. A replay needs every connection's head
-    /// to merge, and a window is what one segment holds.
+    /// The whole file is read at once: a window is what one segment holds,
+    /// and the replay checks the whole window before its first step.
     ///
     /// # Errors
     ///
@@ -1222,8 +1224,6 @@ struct Builder<'d> {
     state: Vec<State>,
     starts_up: Vec<bool>,
     payload_counts: Vec<usize>,
-    /// Each declared connection's records, as positions in `records`.
-    per_connection: Vec<Vec<usize>>,
     /// Every record, as the step it becomes, in object order.
     records: Vec<Step>,
     payloads: Vec<Vec<u8>>,
@@ -1270,7 +1270,6 @@ impl<'d> Builder<'d> {
             state: vec![State::Unseen; n],
             starts_up: vec![true; n],
             payload_counts: vec![0; n],
-            per_connection: vec![Vec::new(); n],
             records: Vec::new(),
             payloads: Vec::new(),
             first_ns: u64::MAX,
@@ -1355,7 +1354,6 @@ impl<'d> Builder<'d> {
 
         self.first_ns = self.first_ns.min(step.at_ns());
         self.last_ns = self.last_ns.max(step.at_ns());
-        self.per_connection[index].push(position);
         self.records.push(step);
         Ok(())
     }
@@ -1364,7 +1362,7 @@ impl<'d> Builder<'d> {
         if self.payloads.is_empty() {
             return Err(ReplayError::NoPayload);
         }
-        let recorded = merge(&self.records, &self.per_connection);
+        let recorded = self.records;
         let opening = (0..self.declared.len())
             .filter(|&i| self.starts_up[i])
             .collect();
@@ -1385,32 +1383,6 @@ impl<'d> Builder<'d> {
             last_ns: self.last_ns,
         })
     }
-}
-
-/// The recorded steps, merged: each connection in its own record order, the
-/// head with the smallest stamp next, and between equal stamps the record
-/// earlier in the object.
-///
-/// A heap of each connection's head, keyed on `(stamp, position)`. The
-/// position makes the key unique, so the order is total and the same on every
-/// run.
-fn merge(records: &[Step], per_connection: &[Vec<usize>]) -> Vec<Step> {
-    let head = |connection: usize, at: usize| {
-        per_connection[connection]
-            .get(at)
-            .map(|&position| Reverse((records[position].at_ns(), position, connection, at)))
-    };
-    let mut heads: BinaryHeap<_> = (0..per_connection.len())
-        .filter_map(|connection| head(connection, 0))
-        .collect();
-    let mut merged = Vec::with_capacity(records.len());
-    while let Some(Reverse((_, position, connection, at))) = heads.pop() {
-        merged.push(records[position]);
-        if let Some(next) = head(connection, at + 1) {
-            heads.push(next);
-        }
-    }
-    merged
 }
 
 #[cfg(test)]
@@ -1522,7 +1494,6 @@ mod recording_tests {
 
     const A: ConnectionId = ConnectionId::new("a");
     const B: ConnectionId = ConnectionId::new("b");
-    const C: ConnectionId = ConnectionId::new("c");
 
     /// A receive stamp in the range a recorder writes.
     const T0: u64 = 1_700_000_000_000_000_000;
@@ -1614,116 +1585,55 @@ mod recording_tests {
             .collect()
     }
 
-    /// **Records written connection by connection come out in stamp order.**
+    /// **The steps follow the records in the order they were written,
+    /// whatever their stamps say.**
     ///
-    /// A tool that writes an object from several captures may write all of one
-    /// connection, then the next. The replay interleaves them by stamp. The
-    /// header lists the connections in another order than the document, and
-    /// the opening and closing steps follow the document's.
+    /// `a` is stamped by the kernel and read late beside `b`, so the object
+    /// holds `a1`@105, `b1`@110, `a2`@100. That is the order the transport
+    /// yielded and the venue derivation reads; a merge by stamp would give
+    /// `a1`, `a2`, `b1`, which neither saw. The header lists the connections
+    /// in another order than the document, and the opening and closing steps
+    /// follow the document's.
     #[test]
-    fn three_connections_interleave_by_stamp() {
+    fn steps_follow_record_order_whatever_the_stamps() {
         let recording = recording(
-            &["c", "b", "a"],
+            &["b", "a"],
             vec![
-                message("a", T0 + 1, b"a1"),
-                message("a", T0 + 4, b"a4"),
-                message("a", T0 + 7, b"a7"),
-                message("b", T0 + 2, b"b2"),
-                message("b", T0 + 5, b"b5"),
-                message("b", T0 + 8, b"b8"),
-                message("c", T0 + 3, b"c3"),
-                message("c", T0 + 6, b"c6"),
-                message("c", T0 + 9, b"c9"),
+                message("a", T0 + 105, b"a1"),
+                message("b", T0 + 110, b"b1"),
+                message("a", T0 + 100, b"a2"),
             ],
-            &[A, B, C],
+            &[A, B],
         );
 
         assert_eq!(
             payloads(&recording),
             vec![
-                (A, T0 + 1, &b"a1"[..]),
-                (B, T0 + 2, b"b2"),
-                (C, T0 + 3, b"c3"),
-                (A, T0 + 4, b"a4"),
-                (B, T0 + 5, b"b5"),
-                (C, T0 + 6, b"c6"),
-                (A, T0 + 7, b"a7"),
-                (B, T0 + 8, b"b8"),
-                (C, T0 + 9, b"c9"),
+                (A, T0 + 105, &b"a1"[..]),
+                (B, T0 + 110, b"b1"),
+                (A, T0 + 100, b"a2"),
             ]
         );
         let steps = without_ticks(&recording);
         assert_eq!(
-            steps[..3],
-            [
-                Step::Connected {
-                    connection: A,
-                    at_ns: T0 + 1
-                },
-                Step::Connected {
-                    connection: B,
-                    at_ns: T0 + 1
-                },
-                Step::Connected {
-                    connection: C,
-                    at_ns: T0 + 1
-                },
-            ],
-            "the opening connects are at the smallest stamp, in the document's order"
+            steps[..2],
+            [A, B].map(|connection| Step::Connected {
+                connection,
+                at_ns: T0 + 100
+            }),
+            "the opening connects are in the document's order"
         );
         assert_eq!(
-            steps[steps.len() - 3..],
-            [A, B, C].map(|connection| Step::Disconnected {
+            steps[steps.len() - 2..],
+            [A, B].map(|connection| Step::Disconnected {
                 connection,
-                at_ns: T0 + 9,
+                at_ns: T0 + 110,
                 reason: DisconnectReason::RemoteClose,
             }),
             "the closing ends are at the largest stamp, in the document's order"
         );
-        assert_eq!(recording.payload_count(B), Some(3));
-        assert_eq!(recording.window(), (T0 + 1, T0 + 9));
-    }
-
-    /// **Between equal stamps, the record earlier in the object goes first**,
-    /// whatever order the document declares the connections in.
-    #[test]
-    fn a_tie_goes_to_the_earlier_record() {
-        let recording = recording(
-            &["a", "b"],
-            vec![message("b", T0, b"b"), message("a", T0, b"a")],
-            &[A, B],
-        );
-        assert_eq!(
-            payloads(&recording),
-            vec![(B, T0, &b"b"[..]), (A, T0, b"a")]
-        );
-    }
-
-    /// **A connection whose stamps go backwards keeps its own order.**
-    ///
-    /// `a`'s head is 100 until it is taken, so `b`@95 goes first, then `a`'s
-    /// two in their recorded order. A sort on stamp would put `a`@90 ahead of
-    /// `a`@100, which `a`'s transport never did.
-    #[test]
-    fn a_stamp_that_goes_back_keeps_its_connection_order() {
-        let recording = recording(
-            &["a", "b"],
-            vec![
-                message("a", T0 + 100, b"a100"),
-                message("a", T0 + 90, b"a90"),
-                message("b", T0 + 95, b"b95"),
-            ],
-            &[A, B],
-        );
-        assert_eq!(
-            payloads(&recording),
-            vec![
-                (B, T0 + 95, &b"b95"[..]),
-                (A, T0 + 100, b"a100"),
-                (A, T0 + 90, b"a90"),
-            ]
-        );
-        assert_eq!(recording.window(), (T0 + 90, T0 + 100));
+        assert_eq!(recording.payload_count(A), Some(2));
+        assert_eq!(recording.window(), (T0 + 100, T0 + 110));
     }
 
     /// **The ticks are `RecordedTicks`'s**: a tick at exactly a payload's
@@ -1819,70 +1729,6 @@ mod recording_tests {
                 },
                 Step::Tick {
                     at_ns: first + 2 * TICK
-                },
-            ]
-        );
-    }
-
-    /// **An object written in yield order with stamps that never decrease
-    /// replays in record order.** The merge is a statement about objects that
-    /// were not written that way, and changes nothing for those that were.
-    #[test]
-    fn a_yield_order_object_replays_in_record_order() {
-        let records = vec![
-            message("b", T0, b"0"),
-            message("a", T0, b"1"),
-            message("a", T0 + 2, b"2"),
-            disconnected("b", T0 + 2, DisconnectReason::Timeout),
-            message("a", T0 + 2, b"3"),
-            connected("b", T0 + 5),
-            message("b", T0 + 5, b"4"),
-            message("a", T0 + 6, b"5"),
-        ];
-        let recording = recording(&["a", "b"], records, &[A, B]);
-        let steps = without_ticks(&recording);
-        // The two opening connects, then the records, then the two closes.
-        assert_eq!(
-            steps[2..steps.len() - 2],
-            [
-                Step::Payload {
-                    connection: B,
-                    at_ns: T0,
-                    payload: 0
-                },
-                Step::Payload {
-                    connection: A,
-                    at_ns: T0,
-                    payload: 1
-                },
-                Step::Payload {
-                    connection: A,
-                    at_ns: T0 + 2,
-                    payload: 2
-                },
-                Step::Disconnected {
-                    connection: B,
-                    at_ns: T0 + 2,
-                    reason: DisconnectReason::Timeout
-                },
-                Step::Payload {
-                    connection: A,
-                    at_ns: T0 + 2,
-                    payload: 3
-                },
-                Step::Connected {
-                    connection: B,
-                    at_ns: T0 + 5
-                },
-                Step::Payload {
-                    connection: B,
-                    at_ns: T0 + 5,
-                    payload: 4
-                },
-                Step::Payload {
-                    connection: A,
-                    at_ns: T0 + 6,
-                    payload: 5
                 },
             ]
         );
