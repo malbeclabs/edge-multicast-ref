@@ -775,10 +775,15 @@ impl FileTailInput {
     /// The checks at the end of the current file, by `fstat`: a file shorter
     /// than what was read was truncated, and a file with no links left was
     /// removed. A removed file with a newer one beside it was rotated away
-    /// from, which is not an ending: `Ok(true)` says to rotate.
-    fn check_current(&mut self, now: u64) -> Result<bool, IngressError> {
+    /// from, which is not an ending: the rotation that follows moves on.
+    ///
+    /// Run before every rotation, not only at the live edge. A file
+    /// truncated just as a newer one appears would otherwise be rotated
+    /// away from unchecked, and the newer file's lines delivered across the
+    /// bytes the truncation took.
+    fn check_current(&mut self, now: u64) -> Result<(), IngressError> {
         let Some(current) = self.current.as_ref() else {
-            return Ok(false);
+            return Ok(());
         };
         let metadata = match current.file.metadata() {
             Ok(metadata) => metadata,
@@ -806,7 +811,7 @@ impl FileTailInput {
                 self.rescan(now)?;
             }
             if !self.pending.is_empty() {
-                return Ok(true);
+                return Ok(());
             }
             let detail = format!(
                 "{} was removed and no newer file matches {}",
@@ -818,7 +823,7 @@ impl FileTailInput {
             );
             return Err(self.end(detail));
         }
-        Ok(false)
+        Ok(())
     }
 
     /// The live edge with `at_end = "stop"`: the series is spent.
@@ -996,11 +1001,8 @@ impl Input for FileTailInput {
                 if self.pending.is_empty() && self.rescan_due(now) {
                     self.rescan(now)?;
                 }
+                self.check_current(now)?;
                 if self.rotate(now)? {
-                    continue;
-                }
-                if self.check_current(now)? {
-                    self.rotate(now)?;
                     continue;
                 }
                 // The live edge: no newer file known, and every open file read

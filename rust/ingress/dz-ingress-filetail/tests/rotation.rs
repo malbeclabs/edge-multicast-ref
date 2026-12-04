@@ -432,3 +432,37 @@ fn a_next_file_that_cannot_be_opened_ends_the_connection_and_is_not_passed_over(
     assert_eq!(next_line(&mut harness, &mut input), "b");
     assert_eq!(next_line(&mut harness, &mut input), "c");
 }
+
+#[test]
+fn a_current_file_truncated_as_a_newer_one_appears_ends_before_the_newer_one_is_read() {
+    // Rotating first would put the truncated file in grace and check only
+    // the new one, and the new file's lines would arrive across the bytes
+    // the truncation took.
+    let series = Series::new();
+    series.append("20261203/14", b"a\nb\n");
+    let clock = TestClock::new();
+    let mut harness = Harness::new();
+    let mut input = series.input(&clock, "start = \"beginning\"");
+    connect(&mut harness, &mut input).expect("connects");
+    assert_eq!(next_line(&mut harness, &mut input), "a");
+    assert_eq!(next_line(&mut harness, &mut input), "b");
+
+    common::truncate(&series.file("20261203/14"), 0);
+    series.append("20261203/15", b"c\n");
+    // A rescan falls due, so the walk finds the newer file at once.
+    clock.advance(Duration::from_secs(2));
+    match common::recv(&mut harness, &mut input, None) {
+        Err(IngressError::Ended {
+            reason: DisconnectReason::RemoteClose,
+            detail,
+        }) => {
+            assert!(detail.contains("20261203/14"), "{detail}");
+            assert!(detail.contains("truncated"), "{detail}");
+        }
+        other => panic!("expected the connection to end, got {other:?}"),
+    }
+    shutdown(&mut harness, &mut input);
+
+    connect(&mut harness, &mut input).expect("reconnects");
+    assert_eq!(next_line(&mut harness, &mut input), "c");
+}
