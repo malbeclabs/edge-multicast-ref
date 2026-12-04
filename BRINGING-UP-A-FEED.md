@@ -401,12 +401,19 @@ and the tick take their turn from one cursor over these steps:
 | Runs until a guard or a signal | Ticks through one second after the last stamp, closing disconnects in document order, then wall ticks with no hook, no listings poll and no periodic snapshot until the failing exit below |
 
 A tick at exactly a payload's stamp comes before it, and `on_tick` is handed the
-tick's recorded time, so an adapter that closes units by time gives one output
-per recording, the same one the recorder's re-lowering of that object gives.
+tick's recorded time, so an adapter that closes units by time sees the same
+ticks between the same payloads as the recorder's re-lowering of that object.
 Because the listings are polled on recorded time too, a catalogue that arrives
 as a payload is admitted at the next poll, at most a second of recorded time
 later, as it would be live, and payloads before that poll are dropped as they
 would be live. How fast the host runs the replay changes neither.
+
+**The output can still differ from the re-lowering's where an instrument is
+listed inside the window.** The re-lowering polls listings after every payload,
+because the archive does not record the runtime's cadence. So a market-data
+payload less than a second after the catalogue payload that lists its
+instrument is dropped here, as live, and admitted there. The re-lowering
+reports that case as the caveat `InstrumentAdmittedInsideWindow`.
 
 **A threaded venue replays a recording on the inline model.** The order across
 worker threads is the order they reach a queue, which no recording can fix, so
