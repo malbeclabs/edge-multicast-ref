@@ -1659,6 +1659,16 @@ pub enum Snapshots {
     /// Not at all: the rotation is neither read nor advanced, and no
     /// snapshot in flight is sent, on this tick.
     Skip,
+    /// The last tick of a replay, at this reading of recorded time: every
+    /// channel's snapshot in flight is sent to its end, whole, before the
+    /// recoveries owed are served, and no periodic snapshot is captured.
+    ///
+    /// The run ends after this tick. Paced, a snapshot still in flight would
+    /// be cut short by the teardown, and a recovery owed on its channel waits
+    /// for the slot and would never be sent. The datagrams sent to finish a
+    /// snapshot call no adapter method, so the adapter's calls are the same
+    /// whichever host ran the replay.
+    Drain(u64),
 }
 
 /// One tick body, and what it remembers between ticks.
@@ -1834,6 +1844,13 @@ impl Ticker {
                 // `NotReady`, which is filtered here as it is below because a
                 // book that has not bootstrapped is the expected refusal and the
                 // count is where it is recorded.
+                // The last tick of a replay ends every snapshot in flight
+                // first, so the recoveries waiting on those slots go out now.
+                if let Snapshots::Drain(_) = tick.snapshots {
+                    for error in publisher.finish_snapshots() {
+                        report_snapshot_refusal("a drained", &error, &publisher);
+                    }
+                }
                 for error in publisher.recover_owed(&**held) {
                     report_snapshot_refusal("a recovery", &error, &publisher);
                 }
@@ -1852,7 +1869,7 @@ impl Ticker {
                 let periodic = match tick.snapshots {
                     Snapshots::Clock => publisher.periodic_snapshot(&**held),
                     Snapshots::At(now_ns) => publisher.periodic_snapshot_at(&**held, now_ns),
-                    Snapshots::Skip => None,
+                    Snapshots::Skip | Snapshots::Drain(_) => None,
                 };
                 if let Some(Err(error)) = periodic {
                     report_snapshot_refusal("a periodic", &error, &publisher);
@@ -1863,7 +1880,9 @@ impl Ticker {
                 // on a tick that skips the rotation. See `crate::pacing`.
                 let paced = match tick.snapshots {
                     Snapshots::Clock => publisher.pace_snapshots(),
-                    Snapshots::At(now_ns) => publisher.pace_snapshots_at(now_ns),
+                    Snapshots::At(now_ns) | Snapshots::Drain(now_ns) => {
+                        publisher.pace_snapshots_at(now_ns)
+                    }
                     Snapshots::Skip => Vec::new(),
                 };
                 for error in paced {

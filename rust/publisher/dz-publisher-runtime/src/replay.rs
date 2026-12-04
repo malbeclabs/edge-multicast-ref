@@ -819,6 +819,12 @@ impl Cursor {
         self.head.as_ref().map(|step| self.owner(step))
     }
 
+    /// Whether every `Tick` step has been taken: what is left is the closing
+    /// disconnects, or nothing.
+    const fn ticks_spent(&self) -> bool {
+        matches!(self.order.phase, Phase::Closing(_))
+    }
+
     /// The end of the settle window: [`SETTLE`] after the first time anything
     /// asks.
     ///
@@ -1143,6 +1149,13 @@ impl Future for YieldOnce {
 ///   **The periodic snapshot rotation is paced on recorded time too**, so a
 ///   snapshot falls between the same payloads on every host, and so is each
 ///   channel's snapshot pacer, so each of its datagrams does too.
+/// - **The last `Tick` step drains.** The run ends once the closing
+///   disconnects are taken, with no tick after them, so a snapshot still in
+///   flight would be cut short and a recovery waiting behind it never sent.
+///   That tick sends each channel's snapshot in flight to its end, then the
+///   recoveries owed, and captures no periodic snapshot. The drain's
+///   datagrams call no adapter method, so the adapter's calls are the same on
+///   every host. See [`Snapshots::Drain`].
 /// - **After every step is taken:** a tick every `TICK` of wall time again,
 ///   with no hook, no listings poll and no periodic snapshot, until the
 ///   process exits. A recovery snapshot that the last steps obliged is
@@ -1169,6 +1182,7 @@ impl TickSource for RecordedTickSource {
             match cursor.head {
                 Some(Step::Tick { at_ns }) => {
                     cursor.take();
+                    let last = cursor.ticks_spent();
                     self.last_was_wall = false;
                     self.wall_due = None;
                     let listings = if at_ns.saturating_sub(self.listed_ns) >= listing_poll_ns() {
@@ -1177,11 +1191,18 @@ impl TickSource for RecordedTickSource {
                     } else {
                         Listings::Skip
                     };
+                    // The last recorded tick drains: the run ends once the
+                    // closing disconnects are taken, with no tick after it.
+                    let snapshots = if last {
+                        Snapshots::Drain(at_ns)
+                    } else {
+                        Snapshots::At(at_ns)
+                    };
                     return Some(Tick {
                         now_ns: Some(at_ns),
                         late: Duration::ZERO,
                         listings,
-                        snapshots: Snapshots::At(at_ns),
+                        snapshots,
                     });
                 }
                 // A driver's step is next: the tick waits for it.
@@ -2313,6 +2334,12 @@ mod replay_tests {
             }
             if payload.connection.as_str() == "catalogue" {
                 self.catalogue.push(text);
+            } else if let Some(&instrument) = text
+                .strip_prefix("reset ")
+                .and_then(|symbol| self.handles.get(symbol))
+            {
+                out.desynchronised(instrument, dz_adapter_core::Desync::UpstreamGap);
+                line(&self.log, text);
             } else if let Some(&instrument) = self.handles.get(&text) {
                 out.upstream_message("quote");
                 out.event(Event::Quote {
@@ -3025,6 +3052,86 @@ mod replay_tests {
             }
         }
         assert_eq!(quick, slow);
+    }
+
+    /// **A replay drains its last snapshot.** At 10 datagrams a second, a
+    /// book of 1,000 levels is 28 datagrams, which the second of recorded
+    /// tail cannot carry, and the reset on the last payload owes a recovery
+    /// that waits behind it. The last recorded tick finishes the snapshot in
+    /// flight and serves the recovery, at the reset's anchor, and starts no
+    /// new capture. The drain calls no adapter method but the recovery's, so
+    /// two hosts of different speeds log the same calls.
+    ///
+    /// **The revert:** pace the last recorded tick as any other. The run
+    /// ends with the snapshot 11 datagrams in and the recovery never sent.
+    #[tokio::test(start_paused = true)]
+    async fn a_replay_drains_its_last_snapshot_and_serves_the_recovery_behind_it() {
+        const MS: u64 = 1_000_000;
+        let records = || {
+            vec![
+                message("book", 0, b"X-Y"),
+                message("book", 150 * MS, b"X-Y"),
+                message("book", 160 * MS, b"reset X-Y"),
+            ]
+        };
+        let declared = [ConnectionId::new("book")];
+        let on_a_host = |per_payload| {
+            let feed = crate::config::Feed {
+                snapshot_rate: std::num::NonZeroU32::new(10),
+                ..depth_feed_with_rotation(Duration::from_millis(100))
+            };
+            let h = harness(feed);
+            let recorders = h.mbp.clone().expect("a market-by-price feed");
+            async move {
+                let replayed = replay_through(
+                    h,
+                    recording(&declared, records()),
+                    Logs {
+                        catalogue: vec!["X-Y".to_owned()],
+                        levels: 1_000,
+                        ..Logs::default()
+                    },
+                    per_payload,
+                )
+                .await;
+                (replayed.log, recorders)
+            }
+        };
+        let (quick, recorders) = on_a_host(Duration::ZERO).await;
+        let (slow, _) = on_a_host(Duration::from_millis(300)).await;
+        assert_eq!(quick, slow);
+
+        // One periodic capture, which held the slot to the end, and the
+        // recovery: no capture on the drained tick.
+        let captures = quick.iter().filter(|l| *l == "snapshot").count();
+        assert_eq!(captures, 2, "{quick:?}");
+
+        let messages = recorders
+            .snapshot
+            .as_ref()
+            .expect("a snapshot port")
+            .messages();
+        let type_ids: Vec<u8> = messages.iter().map(|(t, _)| *t).collect();
+        const BEGIN: u8 = 0x20;
+        const END: u8 = 0x22;
+        let begins: Vec<usize> = (0..type_ids.len())
+            .filter(|&i| type_ids[i] == BEGIN)
+            .collect();
+        let ends: Vec<usize> = (0..type_ids.len())
+            .filter(|&i| type_ids[i] == END)
+            .collect();
+        assert_eq!(begins, [0, 1_002], "two whole groups, one after the other");
+        assert_eq!(ends, [1_001, type_ids.len() - 1]);
+
+        let reset = recorders
+            .mktdata
+            .messages()
+            .into_iter()
+            .find(|(t, _)| *t == 0x14)
+            .map(|(_, bytes)| dz_edge_core::InstrumentReset::decode(&bytes).expect("composed"))
+            .expect("the reset");
+        let recovery = dz_edge_mbp::SnapshotBegin::decode(&messages[1_002].1).expect("composed");
+        assert_eq!(recovery.anchor_seq, reset.new_anchor_seq);
     }
 
     /// **The time hook sees recorded times**: at `t_payload + k * TICK`,
