@@ -21,8 +21,9 @@
 //! test says why and is ignored until the checker can.
 //!
 //! Without the tool, the suite still holds what needs none: each port role's
-//! series is dense, and a paced snapshot keeps to its rate and its anchor
-//! splits the deltas where its `Last Instrument Seq` does.
+//! series is dense, a paced snapshot keeps to its rate and its anchor splits
+//! the deltas where its `Last Instrument Seq` does, and a restart starts
+//! every series again.
 
 #![forbid(unsafe_code)]
 
@@ -61,7 +62,6 @@ const UPSTREAM: ConnectionId = ConnectionId::new("upstream");
 const TYPE_ORDER_ADD: u8 = 0x10;
 const TYPE_ORDER_CANCEL: u8 = 0x11;
 const TYPE_ORDER_EXECUTE: u8 = 0x12;
-#[cfg_attr(not(feature = "conformance"), allow(dead_code))]
 const TYPE_BATCH_BOUNDARY: u8 = 0x13;
 const TYPE_SNAPSHOT_BEGIN: u8 = 0x20;
 const TYPE_SNAPSHOT_END: u8 = 0x22;
@@ -211,8 +211,6 @@ impl Recording {
     }
 
     /// Every `Batch ID` on mktdata, in order.
-    // For the rule set, behind `conformance`.
-    #[cfg_attr(not(feature = "conformance"), allow(dead_code))]
     fn batch_ids(&self) -> Vec<u32> {
         self.messages(PortRole::Mktdata)
             .into_iter()
@@ -539,6 +537,56 @@ fn full_cycle() -> (Recording, Paced) {
     (session.recording(), paced)
 }
 
+/// Two runs into one capture: the first loses its book and exits through the
+/// consistency guard, and the supervisor's restart begins the second in the
+/// next era over the same venue, whose books kept their orders. Returns the
+/// recording and the index of the second run's first datagram.
+fn restart() -> (Recording, usize) {
+    let books = OrderBooks::new();
+    let mut first = Session::start(0, &books, 0);
+    first.warm_up();
+    trade_rounds(&mut first, 0, "batch\n");
+    // Three laps of quiet: the checker classifies a datagram once the reorder
+    // window behind it has filled, so the era's last order messages need
+    // heartbeats after them to be judged in their own era.
+    first.run(CYCLE * 3);
+    first.send("lost\n");
+    let exit = first.tick().expect("a lost book ends the process");
+    assert!(
+        matches!(
+            exit,
+            Exit::ConsistencyGuard(dz_publisher_runtime::Inconsistency::BookLost { .. })
+        ),
+        "{exit:?}"
+    );
+    first.publisher.borrow_mut().shut_down(exit);
+    first.drain();
+    let ended_at = first.now_ns() + 1_000_000_000;
+    let first = first.recording();
+    let split = first.sent.len();
+
+    let mut second = Session::start(1, &books, ended_at);
+    second.recv_ts_ns = first.sent.last().map_or(0, |dg| dg.recv_ts_ns + 1_000);
+    second.warm_up();
+    trade_rounds(&mut second, 1, "batch\n");
+    // Orders the first era left resting, cancelled in the second: the
+    // second era's snapshots carry them, at `Last Instrument Seq` 0.
+    let mut cancels = String::new();
+    for (n, symbol) in SYMBOLS.iter().enumerate() {
+        cancels.push_str(&format!(
+            "cancel {symbol} {}\n",
+            order_id(0, n, ROUNDS - 1, 3)
+        ));
+    }
+    second.send(&format!("{cancels}batch\n"));
+    second.run(CYCLE * 2);
+    let second = second.recording();
+
+    let mut both = first;
+    both.sent.extend(second.sent);
+    (both, split)
+}
+
 /// The capture holds every datagram the feed sent, on every port role, and
 /// each role's series is dense from 0.
 #[test]
@@ -631,6 +679,54 @@ fn a_paced_cycle_stays_under_the_rate_and_anchors_split_the_deltas() {
         groups += 1;
     }
     assert!(groups > SYMBOLS.len(), "{groups} snapshot groups");
+}
+
+/// The second run of a restart starts every series again: its datagrams carry
+/// the next era, its mktdata series starts at 0, each instrument's first
+/// order message is `Per-Instrument Seq` 1, and its first minted `Batch ID`
+/// is 1.
+///
+/// **The revert:** hand the second run the first run's `OrderLowering`. The
+/// second era's first order messages carry the first era's next numbers.
+#[test]
+fn a_restart_starts_every_series_again() {
+    let (recording, split) = restart();
+    let second = &recording.sent[split..];
+    let headers: Vec<DatagramHeader> = second
+        .iter()
+        .filter(|dg| dg.role == PortRole::Mktdata)
+        .map(|dg| DatagramHeader::decode(&dg.payload).expect("sent"))
+        .collect();
+    assert_eq!(headers[0].sequence_number, 0);
+    assert!(headers
+        .iter()
+        .all(|header| header.reset_count == harness::MBO_ERA + 1));
+    assert!(recording.sent[..split].iter().all(|dg| {
+        DatagramHeader::decode(&dg.payload)
+            .expect("sent")
+            .reset_count
+            == harness::MBO_ERA
+    }));
+
+    let mut first_seen = std::collections::BTreeMap::new();
+    for (_, instrument, seq) in order_messages(&recording, split) {
+        first_seen.entry(instrument).or_insert(seq);
+    }
+    assert_eq!(first_seen.len(), SYMBOLS.len());
+    assert!(
+        first_seen.values().all(|seq| *seq == 1),
+        "the second era's first order messages: {first_seen:?}"
+    );
+
+    let second_era = Recording {
+        sent: second.to_vec(),
+    };
+    assert_eq!(second_era.batch_ids().first(), Some(&1));
+    assert_eq!(
+        recording.batch_ids().len(),
+        2 * (ROUNDS as usize) + 1,
+        "every round's boundary in both eras, and the cancels'"
+    );
 }
 
 #[cfg(feature = "conformance")]
@@ -803,6 +899,18 @@ mod by_the_rule_set {
                 ("SNAP.SNAPSHOT_ID_MONOTONIC", 3),
                 ("SNAP.ANCHOR_MONOTONIC_PER_INSTRUMENT", 3),
                 ("SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT", 3),
+            ],
+        );
+    }
+
+    #[test]
+    fn the_rule_set_passes_a_restart_into_a_new_era() {
+        let (recording, _) = restart();
+        judge(
+            &recording,
+            &[
+                ("FIELD.ORDERADD_PRICE_BOUND", 1),
+                ("SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT", 6),
             ],
         );
     }
