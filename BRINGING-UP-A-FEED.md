@@ -383,7 +383,10 @@ for the whole window and delivers nothing.
 
 The object must be uncompressed. The recorder publishes `.dzus.zst` by default,
 and the runtime does not link `zstd`: decompress with `zstd -d` first. A
-compressed object is refused with that instruction.
+compressed object is refused with that instruction. An object whose stamps span more
+than 24 hours, from the smallest to the largest, is refused too: a replay ticks
+through every 10 ms of its window, and one stamp from an unsynced clock would
+make that window decades long.
 
 **The order is a property of the recording, not of the scheduler.** Every input
 and the tick take their turn from one cursor over these steps:

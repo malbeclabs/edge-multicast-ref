@@ -284,6 +284,16 @@ impl Input for ReplayInput {
     }
 }
 
+/// The longest window a recording may span, from its smallest stamp to its
+/// largest.
+///
+/// A replay ticks through every `TICK_INTERVAL` of its window and skips none,
+/// because nothing above the adapter can know which ticks change its state.
+/// So the window is bounded instead: 24 hours is 8.64 million ticks. No
+/// recorder writes a longer window, and one stamp from a clock read before
+/// the host synced, near 1970, would otherwise mean about 1.8e11 of them.
+pub const MAX_REPLAY_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// The four bytes at the front of a zstd frame.
 ///
 /// The recorder publishes objects compressed by default, and this crate does
@@ -351,6 +361,15 @@ pub enum ReplayError {
     /// The object holds no message, as an empty fixture directory is refused.
     #[error("it holds no message to replay; record a window with traffic in it")]
     NoPayload,
+
+    /// The object's stamps span more than [`MAX_REPLAY_WINDOW`].
+    #[error(
+        "its stamps run from {smallest_ns} to {largest_ns} ns since the Unix epoch, \
+         more than the {bound_hours} hours a replay ticks through; cut a shorter \
+         window, and look for a record stamped by a clock that was not yet synced",
+        bound_hours = MAX_REPLAY_WINDOW.as_secs() / 3600
+    )]
+    WindowTooLong { smallest_ns: u64, largest_ns: u64 },
 }
 
 /// One step of a recording's replay, in [`Recording::steps`] order.
@@ -495,7 +514,9 @@ impl Recording {
     /// declared names are different sets; [`ReplayError::ConnectedTwice`] and
     /// [`ReplayError::RecordWhileDisconnected`] when a record contradicts its
     /// connection's state, naming its 0-based position;
-    /// [`ReplayError::NoPayload`] when there is no message.
+    /// [`ReplayError::NoPayload`] when there is no message;
+    /// [`ReplayError::WindowTooLong`] when its stamps span more than
+    /// [`MAX_REPLAY_WINDOW`].
     pub fn from_records<'a>(
         header: &[UpstreamConnection],
         records: impl IntoIterator<Item = UpstreamRecord<'a>>,
@@ -1363,6 +1384,13 @@ impl<'d> Builder<'d> {
         if self.payloads.is_empty() {
             return Err(ReplayError::NoPayload);
         }
+        let bound_ns = u64::try_from(MAX_REPLAY_WINDOW.as_nanos()).unwrap_or(u64::MAX);
+        if self.last_ns - self.smallest_ns > bound_ns {
+            return Err(ReplayError::WindowTooLong {
+                smallest_ns: self.smallest_ns,
+                largest_ns: self.last_ns,
+            });
+        }
         // There is a payload, so there is a record.
         let t0_ns = self.records[0].at_ns();
         let recorded = self.records;
@@ -1911,6 +1939,45 @@ mod recording_tests {
             &[A],
         );
         assert!(matches!(error, ReplayError::NoPayload), "{error:?}");
+    }
+
+    /// **A window longer than a day is refused**, naming both stamps and the
+    /// bound; a window of exactly a day opens.
+    #[test]
+    fn a_window_longer_than_a_day_is_refused() {
+        let day = u64::try_from(super::MAX_REPLAY_WINDOW.as_nanos()).expect("a day fits");
+        assert_eq!(day, 86_400_000_000_000);
+
+        let error = refusal(
+            &["a"],
+            vec![message("a", T0, b"0"), message("a", T0 + day + 1, b"1")],
+            &[A],
+        );
+        let ReplayError::WindowTooLong {
+            smallest_ns,
+            largest_ns,
+        } = error
+        else {
+            panic!("refused for another reason: {error:?}");
+        };
+        assert_eq!((smallest_ns, largest_ns), (T0, T0 + day + 1));
+        let said = error.to_string();
+        for named in [
+            T0.to_string(),
+            (T0 + day + 1).to_string(),
+            "24 hours".to_owned(),
+        ] {
+            assert!(said.contains(&named), "{said}");
+        }
+
+        // The bound is inclusive, and record order does not matter: the
+        // smallest stamp may come last.
+        let recording = recording(
+            &["a"],
+            vec![message("a", T0 + day, b"0"), message("a", T0, b"1")],
+            &[A],
+        );
+        assert_eq!(recording.window(), (T0, T0 + day));
     }
 
     /// **A compressed object is refused as compressed**, with the command that
