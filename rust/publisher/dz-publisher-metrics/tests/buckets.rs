@@ -3,8 +3,8 @@ use dz_publisher_metrics::{
     messages_per_datagram_buckets, PublisherMetrics, PublisherMetricsConfig,
     CANCELS_BY_CLIENT_ID_PER_DATAGRAM, INGRESS_BATCH_SIZE_BUCKETS, INTENT_CANCELS_PER_DATAGRAM,
     LATENCY_BUCKETS, ORDER_CANCELS_PER_DATAGRAM, ORDER_EXECUTES_PER_DATAGRAM,
-    ORDER_MODIFIES_PER_DATAGRAM, ORDER_NEWS_PER_DATAGRAM, QUOTES_PER_DATAGRAM,
-    SNAPSHOT_ORDERS_PER_DATAGRAM, TICK_LATENESS_BUCKETS, TRADES_PER_DATAGRAM,
+    ORDER_MODIFIES_PER_DATAGRAM, ORDER_NEWS_PER_DATAGRAM, PERP_STATS_PER_DATAGRAM,
+    QUOTES_PER_DATAGRAM, SNAPSHOT_ORDERS_PER_DATAGRAM, TICK_LATENESS_BUCKETS, TRADES_PER_DATAGRAM,
 };
 
 #[test]
@@ -170,6 +170,37 @@ fn a_full_datagram_of_each_intent_has_a_bound_of_its_own() {
     }
     for pair in buckets.windows(2) {
         assert!(pair[0] < pair[1], "sorted and deduplicated: {buckets:?}");
+    }
+}
+
+/// A full datagram of perp-stats has its bound and one below it, and they are
+/// order-intent's: a `PerpStats` and an `OrderNew` are both 124 bytes, 9 to a
+/// datagram (`perp-stats/spec.md`, "Cadence"). The ladder holds each once.
+///
+/// **The revert:** state `PERP_STATS_PER_DATAGRAM` as 9 and set
+/// `PerpStats::SIZE` to 140. The derivation gives 8, and the constant stays
+/// at 9.
+#[test]
+fn a_full_datagram_of_perp_stats_has_a_bound_of_its_own() {
+    use dz_edge_perp_stats::PerpStats;
+    let room = MAX_DATAGRAM_SIZE - DATAGRAM_HEADER_SIZE;
+    assert_eq!(
+        PERP_STATS_PER_DATAGRAM,
+        room / <PerpStats as AppMessage>::SIZE
+    );
+    assert_eq!(PERP_STATS_PER_DATAGRAM, 9, "the spec's nine per datagram");
+    assert_eq!(
+        PERP_STATS_PER_DATAGRAM, ORDER_NEWS_PER_DATAGRAM,
+        "the same capacity as an order new, so no bound of its own"
+    );
+
+    let buckets = messages_per_datagram_buckets();
+    for bound in [8.0, 9.0] {
+        assert_eq!(
+            buckets.iter().filter(|b| **b == bound).count(),
+            1,
+            "{bound} once in {buckets:?}"
+        );
     }
 }
 

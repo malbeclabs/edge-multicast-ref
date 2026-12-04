@@ -108,8 +108,8 @@ pub use buckets::{
     messages_per_datagram_buckets, CANCELS_BY_CLIENT_ID_PER_DATAGRAM, INGRESS_BATCH_SIZE_BUCKETS,
     INTENT_CANCELS_PER_DATAGRAM, LATENCY_BUCKETS, ORDER_CANCELS_PER_DATAGRAM,
     ORDER_EXECUTES_PER_DATAGRAM, ORDER_MODIFIES_PER_DATAGRAM, ORDER_NEWS_PER_DATAGRAM,
-    QUOTES_PER_DATAGRAM, REFDATA_LOAD_DURATION_BUCKETS, SNAPSHOT_ORDERS_PER_DATAGRAM,
-    TICK_LATENESS_BUCKETS, TRADES_PER_DATAGRAM,
+    PERP_STATS_PER_DATAGRAM, QUOTES_PER_DATAGRAM, REFDATA_LOAD_DURATION_BUCKETS,
+    SNAPSHOT_ORDERS_PER_DATAGRAM, TICK_LATENESS_BUCKETS, TRADES_PER_DATAGRAM,
 };
 pub use error::MetricsError;
 pub use labels::{
@@ -172,7 +172,8 @@ pub struct PublisherMetricsConfig<'a> {
     /// distinct `(source_id, channel_id)`.
     ///
     /// The feed is the specification's name, the codec's `Feed::NAME`
-    /// (`top-of-book`, `market-by-price`, `market-by-order`, `order-intent`).
+    /// (`top-of-book`, `market-by-price`, `market-by-order`, `order-intent`,
+    /// `perp-stats`).
     /// A shard's feeds may share a Channel ID, and each is a channel instance
     /// of its own, so one entry per feed the publisher sends. Two engines may each publish on one Channel
     /// ID, and their entries differ by `source_id`.
