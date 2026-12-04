@@ -81,6 +81,8 @@ struct Tap {
 struct FeedCapture {
     taps: Vec<Tap>,
     sent: Vec<OwnedDatagram>,
+    /// Where each of `sent` fell in the runtime's send order, parallel to it.
+    order: Vec<u64>,
 }
 
 impl FeedCapture {
@@ -114,29 +116,42 @@ impl FeedCapture {
                 })
                 .collect(),
             sent: Vec::new(),
+            order: Vec::new(),
         }
     }
 
+    /// Stamps what every port role sent since the last drain, merged in the
+    /// order the runtime sent it. A tick body can send a snapshot before its
+    /// last mktdata flush, so taking one role at a time would hand the checker
+    /// a chronology the runtime never emitted.
     fn drain(&mut self, recv_ts_ns: &mut u64) {
+        let mut pending = Vec::new();
         for tap in &mut self.taps {
             let all = tap.recorder.datagrams();
-            for payload in &all[tap.taken..] {
-                let wire_payload_len = u32::try_from(payload.len()).expect("a datagram is small");
-                self.sent.push(OwnedDatagram {
-                    payload: payload.clone(),
-                    src: SocketAddrV4::new(harness::SOURCE, EGRESS_PORT),
-                    dst: SocketAddrV4::new(harness::GROUP, tap.port),
-                    role: tap.role,
-                    recv_ts_ns: *recv_ts_ns,
-                    recv_ts_kind: RecvTsKind::KernelSoftware,
-                    drop_delta: 0,
-                    ttl: Some(4),
-                    link_headers: None,
-                    wire_payload_len,
-                });
-                *recv_ts_ns += 1_000;
+            let order = tap.recorder.sent_order();
+            assert_eq!(all.len(), order.len());
+            let taken = std::mem::replace(&mut tap.taken, all.len());
+            for (payload, at) in all.into_iter().zip(order).skip(taken) {
+                pending.push((at, tap.role, tap.port, payload));
             }
-            tap.taken = all.len();
+        }
+        pending.sort_by_key(|&(at, ..)| at);
+        for (at, role, port, payload) in pending {
+            let wire_payload_len = u32::try_from(payload.len()).expect("a datagram is small");
+            self.sent.push(OwnedDatagram {
+                payload,
+                src: SocketAddrV4::new(harness::SOURCE, EGRESS_PORT),
+                dst: SocketAddrV4::new(harness::GROUP, port),
+                role,
+                recv_ts_ns: *recv_ts_ns,
+                recv_ts_kind: RecvTsKind::KernelSoftware,
+                drop_delta: 0,
+                ttl: Some(4),
+                link_headers: None,
+                wire_payload_len,
+            });
+            self.order.push(at);
+            *recv_ts_ns += 1_000;
         }
     }
 
@@ -153,6 +168,8 @@ impl FeedCapture {
 /// What a recorder host joined to the feed's three port roles kept.
 struct Recording {
     sent: Vec<OwnedDatagram>,
+    /// Where each of `sent` fell in the runtime's send order, parallel to it.
+    order: Vec<u64>,
     /// Every payload the venue was handed, with its receive stamp: what an
     /// upstream recorder beside the publisher would have archived.
     payloads: Vec<(String, u64)>,
@@ -356,6 +373,7 @@ impl Session {
     fn recording(self) -> Recording {
         Recording {
             sent: self.capture.sent,
+            order: self.capture.order,
             payloads: self.payloads,
         }
     }
@@ -588,8 +606,26 @@ fn restart() -> (Recording, usize) {
 
     let mut both = first;
     both.sent.extend(second.sent);
+    both.order.extend(second.order);
     both.payloads.extend(second.payloads);
     (both, split)
+}
+
+/// The capture stamps datagrams in the order the runtime sent them across
+/// port roles, so the chronology the checker judges is the runtime's own. A
+/// paced cycle sends snapshots and mktdata in the same tick bodies.
+#[test]
+fn the_capture_keeps_the_runtimes_send_order_across_port_roles() {
+    let (recording, _) = full_cycle();
+    assert_eq!(recording.order.len(), recording.sent.len());
+    let snapshots = recording.on(PortRole::Snapshot).count();
+    assert!(snapshots > 0 && recording.on(PortRole::Mktdata).count() > 0);
+    let out_of_order = recording.order.windows(2).filter(|w| w[0] > w[1]).count();
+    assert_eq!(out_of_order, 0, "datagrams stamped out of send order");
+    assert!(recording
+        .sent
+        .windows(2)
+        .all(|w| w[0].recv_ts_ns < w[1].recv_ts_ns));
 }
 
 /// The capture holds every datagram the feed sent, on every port role, and
@@ -725,6 +761,7 @@ fn a_restart_starts_every_series_again() {
 
     let second_era = Recording {
         sent: second.to_vec(),
+        order: recording.order[split..].to_vec(),
         payloads: Vec::new(),
     };
     assert_eq!(second_era.batch_ids().first(), Some(&1));
