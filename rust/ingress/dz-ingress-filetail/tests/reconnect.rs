@@ -71,6 +71,34 @@ fn a_stall_longer_than_jump_after_reconnects_at_the_end_of_the_newest_file() {
 }
 
 #[test]
+fn a_reconnect_after_a_backoff_longer_than_jump_after_resumes_at_the_cursor() {
+    // The driver's backoff grows to 30 s by default and `jump_after` is 10 s.
+    // Counting the time disconnected toward the stall would jump after any
+    // long backoff, and after a quiet writer's idle timeout, and skip lines
+    // a resume would have delivered.
+    let series = Series::new();
+    series.append("20261203/14", b"a\n");
+    let clock = TestClock::new();
+    let mut harness = Harness::new();
+    let mut input = series.input(&clock, "start = \"beginning\"\njump_after = \"10s\"");
+    connect(&mut harness, &mut input).expect("connects");
+    assert_eq!(next_line(&mut harness, &mut input), "a");
+    shutdown(&mut harness, &mut input);
+
+    clock.advance(Duration::from_secs(21));
+    series.append("20261203/14", b"b\nc\n");
+    series.append("20261203/15", b"d\n");
+    connect(&mut harness, &mut input).expect("reconnects");
+    let lines: Vec<String> = (0..3)
+        .map(|_| next_line(&mut harness, &mut input))
+        .collect();
+    assert_eq!(lines, ["b", "c", "d"]);
+    let counts = input.stats().read();
+    assert_eq!(counts.jumps, 0);
+    assert_eq!(counts.skipped_bytes, 0);
+}
+
+#[test]
 fn a_reconnect_resumes_at_the_cursor_with_no_line_lost_or_repeated() {
     // Every ending saves the cursor the same way, whether a read failed or
     // the driver gave up on the connection. The lines a read brought in and

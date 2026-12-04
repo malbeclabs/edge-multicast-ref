@@ -105,8 +105,10 @@ pub enum JumpAfter {
     /// Never jump. A reader behind the writer reads everything, however
     /// late.
     Off,
-    /// Jump to the live edge at the next connect once the reader has not
-    /// stood there for this long.
+    /// Jump to the live edge at the next connect once the reader, while
+    /// connected, has not stood there for this long. Time disconnected does
+    /// not count, so a reconnect after a backoff of any length resumes at the
+    /// cursor.
     After(Duration),
 }
 

@@ -99,6 +99,11 @@ enum Restart {
     /// A line was longer than `max_line_bytes`: the cursor, which is that
     /// line's start, then forward past its `\n`.
     SkipLine,
+    /// The reader stayed behind the live edge for `jump_after` while
+    /// connected: the newest file, at its end. Only the stall check in
+    /// [`recv`](Input::recv) sets it, so whether to jump is decided on
+    /// connected time alone, and connect compares no times.
+    Jump,
 }
 
 /// One open file of the series.
@@ -182,7 +187,9 @@ enum Step {
 /// # What a reconnect keeps
 ///
 /// The cursor and its file's identity, and the restart flag a previous
-/// ending left. Those are the series' position. The open files, what their
+/// ending left. Those are the series' position. The time the reader last
+/// stood at the live edge is not: each connect restarts the stall clock, so
+/// a backoff of any length resumes at the cursor. The open files, what their
 /// buffers hold, the files in grace and the watches are the connection's,
 /// and go in [`shutdown`](Input::shutdown); the buffers keep their
 /// allocation.
@@ -201,10 +208,15 @@ pub struct FileTailInput {
 
     position: Option<Position>,
     restart: Option<Restart>,
-    /// When the reader last stood at the live edge, on
-    /// [`Clock::steady_ns`]. The position of the series, kept across a
-    /// reconnect, because a stall is measured across the outage too.
-    last_at_edge_ns: Option<u64>,
+    /// Where the stall clock starts, on [`Clock::steady_ns`]: the later of
+    /// this connection's connect and the last moment the reader stood at the
+    /// live edge. The connection's, not the series': every connect sets it,
+    /// so time disconnected never counts toward `jump_after`. Counted across
+    /// a reconnect, the driver's backoff, up to 30 s by default against a
+    /// `jump_after` of 10 s, would turn an outage the cursor could resume
+    /// from into a jump, and so would a quiet writer reconnecting after
+    /// `idle_timeout`.
+    stall_from_ns: u64,
     /// `at_end = "stop"` read the series to its end.
     spent: bool,
 
@@ -264,7 +276,7 @@ impl FileTailInput {
             stats: FileTailStats::default(),
             position: None,
             restart: None,
-            last_at_edge_ns: None,
+            stall_from_ns: 0,
             spent: false,
             current: None,
             current_buf: LineBuffer::new(max_line),
@@ -290,19 +302,15 @@ impl FileTailInput {
     /// Chooses where this connection starts, opens that file, and leaves the
     /// buffer ready for it.
     ///
-    /// In this order: a restart the previous ending flagged; a jump, when the
-    /// reader has not stood at the live edge for `jump_after`; `start` on the
-    /// first connect; and otherwise the cursor.
-    fn attach(&mut self, now: u64) -> Result<(), IngressError> {
+    /// In this order: a restart the previous ending flagged, a jump among
+    /// them; `start` on the first connect; and otherwise the cursor. No time
+    /// is compared here: a stall was decided while connected.
+    fn attach(&mut self) -> Result<(), IngressError> {
         let (file, offset, skip) = match (self.restart, self.position.clone()) {
             (Some(Restart::FromZero), Some(position)) => self.restart_from_zero(&position)?,
             (Some(Restart::SkipLine), Some(position)) => self.resume(&position, true)?,
-            (None, Some(position)) if self.stalled(now) => {
-                let jumped = self.jump(&position)?;
-                self.last_at_edge_ns = Some(now);
-                jumped
-            }
-            (_, Some(position)) => self.resume(&position, false)?,
+            (Some(Restart::Jump), Some(position)) => self.jump(&position)?,
+            (None, Some(position)) => self.resume(&position, false)?,
             (_, None) => self.first()?,
         };
         let (found, file) = file;
@@ -370,12 +378,11 @@ impl FileTailInput {
         }
     }
 
-    /// Whether the reader has been away from the live edge for `jump_after`.
+    /// Whether the reader has been away from the live edge for `jump_after`
+    /// of this connection's time.
     fn stalled(&self, now: u64) -> bool {
-        match (self.jump_after_ns, self.last_at_edge_ns) {
-            (Some(jump_after), Some(at_edge)) => now.saturating_sub(at_edge) >= jump_after,
-            _ => false,
-        }
+        self.jump_after_ns
+            .is_some_and(|jump_after| now.saturating_sub(self.stall_from_ns) >= jump_after)
     }
 
     /// The jump after a stall: the newest file, at its end, aligned as
@@ -404,7 +411,8 @@ impl FileTailInput {
         let skip = mid_line(&file, size)?;
         self.stats.jump(skipped);
         eprintln!(
-            "dz-ingress-filetail: `{}` fell behind the writer and jumps from {} at byte {} to the              end of {}, skipping {skipped} bytes",
+            "dz-ingress-filetail: `{}` fell behind the writer and jumps from {} at byte {} to the \
+             end of {}, skipping {skipped} bytes",
             self.connection,
             position.path.display(),
             position.cursor,
@@ -960,8 +968,8 @@ impl Input for FileTailInput {
             })?;
             self.wake = Some(wake);
             let now = self.clock.steady_ns();
-            self.attach(now)?;
-            self.last_at_edge_ns.get_or_insert(now);
+            self.attach()?;
+            self.stall_from_ns = now;
             self.rescan(now)?;
             self.liveness_from_ns = now;
             Ok(())
@@ -1006,15 +1014,15 @@ impl Input for FileTailInput {
                     self.since_yield_lines = 0;
                     YieldToTask(0).await;
                 }
-                if self.stalled(clock.steady_ns()) {
-                    let behind = clock
-                        .steady_ns()
-                        .saturating_sub(self.last_at_edge_ns.unwrap_or_default())
-                        / 1_000_000_000;
-                    return Err(self.end(format!(
+                let now = clock.steady_ns();
+                if self.stalled(now) {
+                    let behind = now.saturating_sub(self.stall_from_ns) / 1_000_000_000;
+                    let error = self.end(format!(
                         "fell {behind} s behind the writer; the next connect jumps to the newest \
                          file"
-                    )));
+                    ));
+                    self.restart = Some(Restart::Jump);
+                    return Err(error);
                 }
                 match self.step()? {
                     Step::Line(which, line) => {
@@ -1051,7 +1059,7 @@ impl Input for FileTailInput {
                 }
                 // The live edge: no newer file known, and every open file read
                 // to its end.
-                self.last_at_edge_ns = Some(now);
+                self.stall_from_ns = now;
                 if self.at_end == AtEnd::Stop {
                     return Err(self.stop());
                 }
@@ -1080,7 +1088,7 @@ impl Input for FileTailInput {
                 }
                 // The wait began at the live edge and found nothing newer
                 // before it ended, so the reader stood there throughout.
-                self.last_at_edge_ns = Some(clock.steady_ns());
+                self.stall_from_ns = clock.steady_ns();
                 self.woke();
             }
         })
