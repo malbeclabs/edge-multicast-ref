@@ -3,6 +3,8 @@
 //! transports and a recording sink, on real worker threads, because the
 //! property worth asserting is what survives a real race.
 
+mod harness;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,14 +29,53 @@ use dz_venue_composition::SharedThreadedAdapter;
 /// Messages separated by spaces: `q:<instrument>:<update id>` a quote under
 /// `Supersedes`, claimed before anything else is read, `t:<instrument>:<trade
 /// id>` a trade under `Identity`, and `i:<instrument>:<action tag>` an order
-/// intent, pushed owned under `Order::None` with no claim.
+/// intent, pushed owned under `Order::None` with no claim. `w` waits on the
+/// fixture's [`Latch`] mid-payload, which a decoder must never do and a test
+/// does to hold a decode where it wants it.
 #[derive(Default)]
 struct Fixture {
     inline: Option<Inline>,
+    latch: Option<Arc<Latch>>,
+}
+
+/// Where a test holds a decoder mid-payload: `w` counts itself in and waits
+/// until the test opens it.
+#[derive(Default)]
+struct Latch {
+    reached: AtomicUsize,
+    open: Mutex<bool>,
+    opened: std::sync::Condvar,
+}
+
+impl Latch {
+    fn wait(&self) {
+        self.reached.fetch_add(1, Ordering::SeqCst);
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        while !*open {
+            open = self.opened.wait(open).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn open(&self) {
+        *self.open.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.opened.notify_all();
+    }
+}
+
+/// Opens the latch when the test ends, however it ends, so a failed
+/// assertion does not leave a worker thread waiting and the runtime's drop
+/// with it.
+struct OpensOnDrop(Arc<Latch>);
+
+impl Drop for OpensOnDrop {
+    fn drop(&mut self) {
+        self.0.open();
+    }
 }
 
 struct FixtureDecoder {
     claims: ClaimTable,
+    latch: Option<Arc<Latch>>,
     /// Two decoders' generations in one, so a test can order them:
     /// `g:<view>:<instrument>:<counter>` claims through one of them, and
     /// `r:<view>:<instrument>:<counter>` has it judge a restart first.
@@ -109,6 +150,12 @@ impl Decoder for FixtureDecoder {
         for message in text.split(' ') {
             let mut fields = message.split(':');
             let kind = fields.next().ok_or(ParseError::truncated("kind"))?;
+            if kind == "w" {
+                if let Some(latch) = &self.latch {
+                    latch.wait();
+                }
+                continue;
+            }
             if kind == "g" || kind == "r" {
                 let mut number = || {
                     fields
@@ -166,6 +213,7 @@ impl ThreadedAdapter for Fixture {
     fn decoder(&self, _conn: ConnectionId, claims: ClaimTable) -> Box<dyn Decoder> {
         Box::new(FixtureDecoder {
             claims,
+            latch: self.latch.clone(),
             views: Default::default(),
         })
     }
@@ -351,6 +399,10 @@ struct Bench {
 
 impl Bench {
     fn new() -> Self {
+        Self::over(Fixture::default())
+    }
+
+    fn over(adapter: impl ThreadedAdapter + 'static) -> Self {
         Self {
             workers: tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -361,7 +413,7 @@ impl Bench {
                 .enable_all()
                 .build()
                 .expect("loop"),
-            adapter: Arc::new(Mutex::new(Box::new(Fixture::default()))),
+            adapter: Arc::new(Mutex::new(Box::new(adapter))),
             metrics: metrics(),
         }
     }
@@ -1107,4 +1159,254 @@ fn shutdown_publishes_held_intents_after_queued_ones() {
         [1, 2, 3, 4, 5, 6],
         "an intent held on the connection was lost"
     );
+}
+
+/// The sink the loop applies into, recording what reached the publisher in
+/// order and passing every call on to it.
+struct Tap<'a> {
+    publisher: &'a mut dyn EventSink,
+    /// `('q', update id)`, `('t', trade id)` or `('i', action tag)`.
+    sequence: Vec<(char, u64)>,
+}
+
+impl EventSink for Tap<'_> {
+    fn upstream_message(&mut self, message_type: &'static str) {
+        self.publisher.upstream_message(message_type);
+    }
+
+    fn upstream_identity(&mut self, sid: Option<u64>, seq: Option<u64>) {
+        self.publisher.upstream_identity(sid, seq);
+    }
+
+    fn event(&mut self, event: Event<'_>) {
+        self.sequence.push(match event {
+            Event::Quote {
+                venue_update_id: Some(id),
+                ..
+            } => ('q', id),
+            Event::Trade {
+                trade_id: Some(id), ..
+            } => ('t', id),
+            Event::Intent(intent) => ('i', intent.action_tag.get()),
+            other => panic!("the fixture emits no {other:?}"),
+        });
+        self.publisher.event(event);
+    }
+
+    fn batch_boundary(&mut self, batch_id: Option<u64>, batch_ts_ns: u64) {
+        self.publisher.batch_boundary(batch_id, batch_ts_ns);
+    }
+
+    fn payload_scope(&mut self, recv_ts_ns: Option<u64>) {
+        self.publisher.payload_scope(recv_ts_ns);
+    }
+
+    fn drained(&mut self) {
+        self.publisher.drained();
+    }
+
+    fn desynchronised(&mut self, instrument: InstrumentRef, reason: dz_adapter_core::Desync) {
+        self.publisher.desynchronised(instrument, reason);
+    }
+
+    fn book_lost(&mut self, reason: dz_adapter_core::Desync) {
+        self.publisher.book_lost(reason);
+    }
+}
+
+/// Ten payloads of ten intents each, a quote after the fourth and a trade
+/// after the eighth, on two instruments; and the order they were pushed in.
+/// The first payload waits on the latch after six items, four of which fill
+/// a queue of four.
+fn interleaved_script(first_tag: u64) -> (Vec<String>, Vec<(char, u64)>) {
+    let mut payloads = Vec::new();
+    let mut pushed = Vec::new();
+    for p in 0..10u64 {
+        let mut messages = Vec::new();
+        for j in 0..10u64 {
+            let tag = first_tag + p * 10 + j;
+            messages.push(format!("i:{}:{tag}", p % 2));
+            pushed.push(('i', tag));
+            if j == 3 {
+                messages.push(format!("q:{}:{}", p % 2, p + 1));
+                pushed.push(('q', p + 1));
+            }
+            if j == 4 && p == 0 {
+                messages.push("w".to_owned());
+            }
+            if j == 7 {
+                messages.push(format!("t:{}:{}", p % 2, p + 1));
+                pushed.push(('t', p + 1));
+            }
+        }
+        payloads.push(messages.join(" "));
+    }
+    (payloads, pushed)
+}
+
+/// Hold every decoder of `connections` at its latch with the queue of four
+/// full, take one batch, then open the latch. A decoder resumes with items
+/// held behind a queue that now has room: the moment an `Outbox` that sent a
+/// new item ahead of them would reorder its connection.
+async fn hold_then_release(
+    drain: &mut Drain,
+    latch: &Latch,
+    connections: usize,
+    apply: &mut dyn FnMut(&mut Drain),
+) {
+    until(
+        "every decoder held at the latch with the queue full",
+        || latch.reached.load(Ordering::SeqCst) == connections && drain.queued() == 4,
+    )
+    .await;
+    assert_eq!(drain.recv().await, 4);
+    apply(drain);
+    latch.open();
+}
+
+#[test]
+fn a_threaded_adapter_publishes_intents_in_push_order() {
+    // One connection on a real worker thread, a queue of four, quotes and
+    // trades among a hundred intents. The publisher is handed them in push
+    // order, each feed's wire carries its own in that order, and the two
+    // feeds' messages keep their order relative to each other in the sink.
+    let latch = Arc::new(Latch::default());
+    let bench = Bench::over(Fixture {
+        inline: None,
+        latch: Some(Arc::clone(&latch)),
+    });
+    let _opens = OpensOnDrop(Arc::clone(&latch));
+    let mut h = harness::harness_publishing(&[harness::feed(), harness::order_intent_feed()], 16);
+    let mut listings = harness::FakeAdapter::new(&["A-B", "C-D"]);
+    h.publisher.poll_listings(&mut listings);
+    h.publisher.send_live_per_batch();
+
+    let (payloads, pushed) = interleaved_script(1);
+    let payloads: Vec<&str> = payloads.iter().map(String::as_str).collect();
+    let (script, _progress) = Script::new("a", &payloads);
+    let (mut connections, mut drain) = bench.spawn(vec![script], 4);
+    let mut tap = Tap {
+        publisher: &mut h.publisher,
+        sequence: Vec::new(),
+    };
+    bench.publisher_loop.block_on(async {
+        hold_then_release(&mut drain, &latch, 1, &mut |drain| {
+            drain.apply(&bench.adapter, &mut tap);
+        })
+        .await;
+        while tap.sequence.len() < pushed.len() {
+            let taken = tokio::time::timeout(Duration::from_secs(10), drain.recv())
+                .await
+                .expect("the rest arrives");
+            assert!(taken > 0);
+            drain.apply(&bench.adapter, &mut tap);
+        }
+        connections.stop().await;
+    });
+    assert_eq!(
+        tap.sequence, pushed,
+        "the publisher was handed them out of order"
+    );
+
+    let intents_pushed: Vec<u64> = pushed
+        .iter()
+        .filter(|(kind, _)| *kind == 'i')
+        .map(|(_, tag)| *tag)
+        .collect();
+    assert_eq!(intents_pushed.len(), 100);
+    let on_the_wire: Vec<u64> = h
+        .intent
+        .as_ref()
+        .expect("an order-intent feed")
+        .mktdata
+        .messages()
+        .into_iter()
+        .filter(|(type_id, _)| *type_id == 0x30)
+        .map(|(_, bytes)| {
+            dz_edge_order_intent::OrderNew::decode(&bytes)
+                .expect("composed")
+                .action_tag
+        })
+        .collect();
+    assert_eq!(on_the_wire, intents_pushed);
+
+    let book_pushed: Vec<(char, u64)> = pushed
+        .iter()
+        .copied()
+        .filter(|(kind, _)| *kind != 'i')
+        .collect();
+    let book_on_the_wire: Vec<(char, u64)> = h
+        .tob
+        .as_ref()
+        .expect("a top-of-book feed")
+        .mktdata
+        .messages()
+        .into_iter()
+        .filter_map(|(type_id, bytes)| match type_id {
+            0x03 => {
+                let quote = dz_edge_tob::Quote::decode(&bytes).expect("composed");
+                // The fixture's bid is the update id, at exponent 0.
+                Some(('q', quote.bid_price as u64 / 100))
+            }
+            0x04 => Some((
+                't',
+                dz_edge_tob::Trade::decode(&bytes)
+                    .expect("composed")
+                    .trade_id,
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(book_on_the_wire, book_pushed);
+}
+
+#[test]
+fn intents_from_two_connections_keep_each_connections_order() {
+    // Two connections, each held mid-payload with intents behind a full
+    // queue. Across connections the order is arrival; within each, it is the
+    // order its decoder pushed.
+    let latch = Arc::new(Latch::default());
+    let bench = Bench::over(Fixture {
+        inline: None,
+        latch: Some(Arc::clone(&latch)),
+    });
+    let _opens = OpensOnDrop(Arc::clone(&latch));
+    let (a, pushed_a) = interleaved_script(1);
+    let (b, pushed_b) = interleaved_script(1_001);
+    let a: Vec<&str> = a.iter().map(String::as_str).collect();
+    let b: Vec<&str> = b.iter().map(String::as_str).collect();
+    let (script_a, _) = Script::new("a", &a);
+    let (script_b, _) = Script::new("b", &b);
+    let (mut connections, mut drain) = bench.spawn(vec![script_a, script_b], 4);
+    let mut out = Applied::default();
+    bench.publisher_loop.block_on(async {
+        hold_then_release(&mut drain, &latch, 2, &mut |drain| {
+            drain.apply(&bench.adapter, &mut out);
+        })
+        .await;
+        while out.intents.len() < 200 {
+            let taken = tokio::time::timeout(Duration::from_secs(10), drain.recv())
+                .await
+                .expect("the rest arrives");
+            assert!(taken > 0);
+            drain.apply(&bench.adapter, &mut out);
+        }
+        connections.stop().await;
+    });
+    let tags = |pushed: &[(char, u64)]| -> Vec<u64> {
+        pushed
+            .iter()
+            .filter(|(kind, _)| *kind == 'i')
+            .map(|(_, tag)| *tag)
+            .collect()
+    };
+    let from_a: Vec<u64> = out.intents.iter().copied().filter(|t| *t < 1_001).collect();
+    let from_b: Vec<u64> = out
+        .intents
+        .iter()
+        .copied()
+        .filter(|t| *t >= 1_001)
+        .collect();
+    assert_eq!(from_a, tags(&pushed_a), "connection a's intents reordered");
+    assert_eq!(from_b, tags(&pushed_b), "connection b's intents reordered");
 }
