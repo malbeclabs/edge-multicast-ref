@@ -665,3 +665,34 @@ fn a_reset_waits_for_the_end_of_a_paced_snapshot_on_its_channel() {
     );
     assert_eq!(h.publisher.snapshot_refusals().total(), 0);
 }
+
+/// An order sequence that runs out while a paced snapshot is in flight on
+/// the channel: the channel ends, but the group that began ends first,
+/// whole, because the teardown sends nothing on an ended channel.
+///
+/// **The revert:** end the channel with the snapshot in flight. The group
+/// stops at the eight datagrams the capture sent.
+#[test]
+fn an_exhausted_channel_ends_its_snapshot_in_flight_first() {
+    let mut h = harness(order_feed());
+    let mut adapter = book_of(&["A-B"], DEEP);
+    h.publisher.poll_listings(&mut adapter);
+    let instrument = adapter.handles()[0];
+    h.publisher.snapshot(&adapter, instrument).expect("a book");
+    assert_eq!(h.snapshot().len(), PER_TICK, "the snapshot is in flight");
+
+    h.publisher
+        .order_lowering_mut()
+        .sequence_mut()
+        .set_last(instrument, u32::MAX);
+    h.publisher.arrive(order_add(instrument, DEEP + 1, 1));
+    let exit = h.publisher.tick().expect("the guard ends the process");
+    let _ = h.publisher.shut_down(exit);
+
+    assert_eq!(groups(h.snapshot()), deep_layout());
+    assert_eq!(
+        h.mktdata().type_ids(),
+        [0x01],
+        "only the heartbeat the capture anchored on: nothing after the series ran out"
+    );
+}

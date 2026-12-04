@@ -2434,7 +2434,10 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// depth feed sends nothing more from here, its teardown included.
     ///
     /// What was packed before the refused delta is true and leaves first: it
-    /// is what subscribers were owed before the series ran out.
+    /// is what subscribers were owed before the series ran out. So does the
+    /// rest of a paced snapshot in flight, whose group has begun: a group
+    /// with no end is one the checker grades a violation, and the teardown
+    /// that would otherwise end it sends nothing on this channel.
     fn sequence_exhausted(&mut self, shard: Option<usize>, instrument_id: u32) {
         // The lowering resolved the instrument before it looked at the
         // series, so the handle is on a shard.
@@ -2445,6 +2448,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         let now_unix = self.clock.unix_ns();
         if let Some(pipeline) = self.feeds.depth_on_mut(shard) {
             let _ = pipeline.flush_mktdata(now_mono, now_unix);
+            let _ = pipeline.finish_snapshot(now_unix);
         }
         self.settle_live(Some(shard));
         let channel_id = self
