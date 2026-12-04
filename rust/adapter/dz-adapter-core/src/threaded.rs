@@ -161,6 +161,7 @@ use crate::adapter::Adapter;
 use crate::error::ParseError;
 use crate::event::{Event, SideUpdate};
 use crate::instrument::InstrumentRef;
+use crate::intent::{Intent, IntentKind, OrderTerms, OrderType};
 use crate::payload::{ConnectionId, Payload};
 use crate::scalar::Scalar;
 use crate::sink::EventSink;
@@ -223,6 +224,19 @@ pub trait ThreadedAdapter: Adapter {
     fn on_decoded(&mut self, decoded: &Decoded, out: &mut dyn EventSink) {
         out.event(decoded.event);
     }
+
+    /// One decoded order intent, on the publisher loop.
+    ///
+    /// Defaulted to forward, as [`on_decoded`](Self::on_decoded) is. Called
+    /// for every intent a decoder pushed, in push order, with no dedupe: the
+    /// runtime holds no identity rule for an intent, so the adapter dedupes in
+    /// its decoder, before it pushes. Interleaved with `on_decoded` in the
+    /// order the decoder pushed the two kinds. `out` is scoped to
+    /// `decoded`'s own payload, as for `on_decoded`, and the same rules hold
+    /// for an intent the adapter holds and releases later.
+    fn on_decoded_intent(&mut self, decoded: &DecodedIntent, out: &mut dyn EventSink) {
+        out.event(Event::Intent(&decoded.intent));
+    }
 }
 
 /// One connection's decode.
@@ -268,7 +282,24 @@ pub trait DecodedSink {
     /// Only [`Event::Quote`] and [`Event::Trade`], and no [`Scalar::Text`] in
     /// either. Anything else, a level, a clear or an order event, is dropped
     /// and the payload is counted as a parse error: see [`carried`] for why.
+    /// An order intent is pushed owned, with
+    /// [`push_intent`](Self::push_intent).
     fn push(&mut self, event: Event<'static>, order: Order);
+
+    /// Emit one order intent, owned.
+    ///
+    /// Only [`Order::None`]: the runtime holds no identity rule for an
+    /// intent, and the adapter dedupes before it pushes. Applied in push
+    /// order, interleaved with [`push`](Self::push)'s events, by
+    /// [`ThreadedAdapter::on_decoded_intent`]. No [`Scalar::Text`] anywhere
+    /// in it. Anything else is dropped and the payload is counted as a parse
+    /// error: see [`carried_intent`].
+    ///
+    /// By value, because an [`Event::Intent`] borrows its struct and a queued
+    /// event borrows nothing. Not defaulted: a default could only drop the
+    /// intent without a word, so a sink outside this workspace states what it
+    /// does with one.
+    fn push_intent(&mut self, intent: Intent<'static>, order: Order);
 
     /// A copy dropped by a lost claim, before it was fully decoded.
     ///
@@ -296,6 +327,10 @@ pub trait DecodedSink {
 #[non_exhaustive]
 pub enum Order {
     /// No cross-connection identity. Forwarded as delivered.
+    ///
+    /// The only order an intent is pushed under. Its dedupe is the adapter's,
+    /// claimed in the decoder by the venue's own identity for the action:
+    /// see [`DecodedSink::push_intent`].
     None,
     /// State: a strictly increasing per-instrument key, newest wins.
     ///
@@ -332,6 +367,23 @@ pub struct Decoded {
     pub recv_ts_ns: u64,
 }
 
+/// One decoded order intent, as the publisher loop applies it.
+///
+/// Public fields, and not `#[non_exhaustive]`, for the reason [`Decoded`]
+/// has them: a venue's own tests build one to drive
+/// [`ThreadedAdapter::on_decoded_intent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodedIntent {
+    /// The intent, owned, with no [`Scalar::Text`] in it.
+    pub intent: Intent<'static>,
+    /// [`Order::None`], the only order [`carried_intent`] accepts.
+    pub order: Order,
+    /// The connection that delivered it.
+    pub connection: ConnectionId,
+    /// [`Payload::recv_ts_ns`] of the payload it was decoded from.
+    pub recv_ts_ns: u64,
+}
+
 /// The instrument a pushed event belongs to, or why `push` refuses it.
 ///
 /// The one rule both sides of [`DecodedSink::push`] apply, so a runtime and the
@@ -346,9 +398,10 @@ pub struct Decoded {
 /// order event is a delta, and no [`Order`] applies one exactly once, in
 /// order. An adapter emits them from the loop half instead. For an
 /// [`Event::Intent`], whatever its kind: it borrows its struct, and an
-/// `Event<'static>` cannot hold a reference to one built at run time, so this
-/// model carries no intent yet and an adapter emits intents from the loop
-/// half. An account-wide intent names no instrument to return either. And for a
+/// `Event<'static>` cannot hold a reference to one built at run time, so an
+/// intent crosses by value through [`DecodedSink::push_intent`], under
+/// [`carried_intent`]. It has no dedupe key to return either, and an
+/// account-wide one names no instrument. And for a
 /// [`Scalar::Text`] anywhere in a
 /// quote or a trade, a liquidation's mark price included: the decode stage
 /// exists to parse the decimal, and a text scalar is that work handed back to
@@ -405,9 +458,60 @@ pub fn carried(event: &Event<'_>) -> Result<InstrumentRef, ParseError> {
             ))
         }
         Event::Intent(_) => Err(ParseError::schema(
-            "the threaded model carries no intent: an intent borrows its struct, and a decoded event is owned",
+            "an order intent is pushed owned, with `push_intent`",
         )),
     }
+}
+
+/// Why [`DecodedSink::push_intent`] refuses an intent, if it does.
+///
+/// The one rule both sides of `push_intent` apply, as [`carried`] is for
+/// `push`, so a runtime and the inline helper refuse the same intents. An
+/// account-wide intent is carried like any other: it names no instrument,
+/// and nothing here needs one.
+///
+/// # Errors
+///
+/// [`ParseError::Schema`] for an [`Order`] other than [`Order::None`]: the
+/// runtime holds no identity rule for an intent, and its dedupe is the
+/// adapter's. [`Order::Identity`] keyed by an action tag would pass every test
+/// of one intent and drop nearly every intent live, because its window drops
+/// any key at or below the highest it let go and an action tag is a hash.
+/// Refused here, it is a parse error on the first payload instead. And for a
+/// [`Scalar::Text`] in any price or quantity: the decode stage exists to parse
+/// the decimal, and a text scalar is that work handed back to the loop.
+pub fn carried_intent(intent: &Intent<'_>, order: Order) -> Result<(), ParseError> {
+    fn text(scalar: Scalar<'_>) -> bool {
+        matches!(scalar, Scalar::Text(_))
+    }
+    fn terms_text(terms: &OrderTerms<'_>) -> bool {
+        let prices = match terms.order_type {
+            OrderType::Unknown { px } => px.is_some_and(text),
+            OrderType::Limit { px } => text(px),
+            OrderType::TriggerMarket { px, trigger_px, .. } => {
+                px.is_some_and(text) || text(trigger_px)
+            }
+            OrderType::TriggerLimit { px, trigger_px, .. } => text(px) || text(trigger_px),
+        };
+        prices || text(terms.qty)
+    }
+    if order != Order::None {
+        return Err(ParseError::schema(
+            "an order intent is pushed under `Order::None`: its dedupe is the adapter's",
+        ));
+    }
+    let has_text = match &intent.kind {
+        IntentKind::New { terms, .. } | IntentKind::Modify { terms, .. } => terms_text(terms),
+        IntentKind::Cancel { .. }
+        | IntentKind::CancelByClientId { .. }
+        | IntentKind::ScheduleCancel { .. } => false,
+    };
+    if has_text {
+        return Err(ParseError::schema(
+            "the threaded model carries no text scalar: decode it to a fixed one",
+        ));
+    }
+    Ok(())
 }
 
 /// Instruments per [`ClaimTable`] segment.
@@ -903,6 +1007,17 @@ impl<A: ThreadedAdapter + ?Sized> DecodedSink for InPlace<'_, A> {
                 }
             }
         }
+    }
+
+    /// Refused whole, as `push` refused an intent before: the inline helper
+    /// applies none yet.
+    fn push_intent(&mut self, intent: Intent<'static>, order: Order) {
+        let refusal = carried_intent(&intent, order)
+            .err()
+            .unwrap_or(ParseError::schema(
+                "the inline helper applies no order intent yet",
+            ));
+        self.refused.get_or_insert(refusal);
     }
 
     fn duplicate(&mut self) {}

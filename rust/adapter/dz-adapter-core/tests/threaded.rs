@@ -6,8 +6,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use dz_adapter_core::threaded::{
-    self, carried, Admission, ClaimTable, Decoded, DecodedSink, Decoder, Dedupe, Inline, Order,
-    ThreadedAdapter, IDENTITY_WINDOW, MAX_TRACKED_INSTRUMENTS,
+    self, carried, carried_intent, Admission, ClaimTable, Decoded, DecodedSink, Decoder, Dedupe,
+    Inline, Order, ThreadedAdapter, IDENTITY_WINDOW, MAX_TRACKED_INSTRUMENTS,
 };
 use dz_adapter_core::{
     ActionEntry, ActionTag, Adapter, Aggressor, CancelReason, CancelSchedule, ClearScope,
@@ -317,47 +317,78 @@ fn push_carries_a_liquidation_with_its_trade_and_refuses_a_text_mark_price() {
     );
 }
 
-#[test]
-fn the_threaded_model_refuses_an_intent_until_it_carries_one() {
-    let terms = OrderTerms {
-        side: Some(Side::Ask),
-        order_type: OrderType::Limit {
-            px: Scalar::fixed(100, 0),
-        },
-        tif: TimeInForce::Gtc,
-        grouping: Grouping::NotApplicable,
-        reduce_only: false,
-        qty: Scalar::fixed(1, 0),
-    };
-    let new = Intent {
+/// A limit order at `px` cents for one unit, with fixed scalars, tagged
+/// `tag` so a test can tell intents apart.
+fn intent_new(index: u32, px: i64, tag: u64) -> Intent<'static> {
+    intent_new_at(index, Scalar::fixed(px, -2), tag)
+}
+
+fn intent_new_at(index: u32, px: Scalar<'static>, tag: u64) -> Intent<'static> {
+    Intent {
         source_ts_ns: 1,
-        action_tag: ActionTag::Primary(2),
-        nonce: 3,
+        action_tag: ActionTag::Primary(tag),
+        nonce: tag,
         signer: None,
         vault: None,
         kind: IntentKind::New {
-            instrument: instrument(4),
+            instrument: instrument(index),
             entry: ActionEntry::SINGLE,
-            terms,
+            terms: OrderTerms {
+                side: Some(Side::Ask),
+                order_type: OrderType::Limit { px },
+                tif: TimeInForce::Gtc,
+                grouping: Grouping::NotApplicable,
+                reduce_only: false,
+                qty: Scalar::fixed(1, 0),
+            },
             client_order_id: None,
         },
-    };
-    let schedule_cancel = Intent {
+    }
+}
+
+/// The account's dead-man switch, cleared: an intent with no instrument.
+fn schedule_cancel(tag: u64) -> Intent<'static> {
+    Intent {
         kind: IntentKind::ScheduleCancel {
             schedule: CancelSchedule::Clear,
         },
-        ..new
-    };
-    // Fixed scalars only, so the refusal is the intent's and not the text's.
-    for intent in [new, schedule_cancel] {
+        ..intent_new(0, 0, tag)
+    }
+}
+
+#[test]
+fn an_intent_crosses_only_as_order_none_and_only_without_text() {
+    let new = intent_new(4, 100, 2);
+    assert_eq!(carried_intent(&new, Order::None), Ok(()));
+    // The runtime holds no identity rule for an intent: a key would put it
+    // through a window that drops a hash below the highest key it let go.
+    for order in [Order::Identity(7), Order::Supersedes(7)] {
         assert!(
-            matches!(
-                carried(&Event::Intent(&intent)),
-                Err(ParseError::Schema { .. })
-            ),
-            "{intent:?}"
+            matches!(carried_intent(&new, order), Err(ParseError::Schema { .. })),
+            "{order:?}"
         );
     }
+    let text = intent_new_at(4, Scalar::text("1.00"), 2);
+    assert!(
+        matches!(
+            carried_intent(&text, Order::None),
+            Err(ParseError::Schema { .. })
+        ),
+        "a text price is decode work handed back to the loop"
+    );
+    // Pushed as a borrowed event, it is refused and pointed at `push_intent`.
+    assert_eq!(
+        carried(&Event::Intent(&new)),
+        Err(ParseError::schema(
+            "an order intent is pushed owned, with `push_intent`"
+        ))
+    );
+}
+
+#[test]
+fn an_account_wide_intent_is_carried() {
+    // It names no instrument, and the rule needs none.
+    assert_eq!(carried_intent(&schedule_cancel(9), Order::None), Ok(()));
 }
 
 /// Payloads of space-separated messages, each `<kind>:<instrument>:<key>:<px>`:
