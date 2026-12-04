@@ -2814,6 +2814,19 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
         self.payload_recv_ts_ns = recv_ts_ns;
     }
 
+    /// The adapter lost its whole book. Recorded in the consistency guard, so
+    /// the next tick ends the process and the restart begins a new era; see
+    /// [`Inconsistency::BookLost`].
+    ///
+    /// Not one reset per instrument: the wire forbids that for a channel-wide
+    /// loss, because a subscriber cannot tell a burst of resets from many
+    /// independent ones. Recorded rather than acted on here, because the
+    /// teardown sends a manifest and `EndOfSession` on every channel and
+    /// belongs between ticks, not inside an adapter's callback.
+    fn book_lost(&mut self, reason: Desync) {
+        self.consistency.found(Inconsistency::BookLost { reason });
+    }
+
     /// The input has nothing more ready, so what is packed goes out now.
     fn drained(&mut self) {
         self.flush_live();

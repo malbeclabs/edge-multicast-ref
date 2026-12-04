@@ -3084,6 +3084,42 @@ mod tests {
         assert_eq!(mktdata.type_ids(), [0x13]);
     }
 
+    /// A lost book stated through the driver's `SharedSink` ends the process
+    /// at the next tick through the consistency guard, and the teardown sends
+    /// `EndOfSession` on every channel of every shard, whichever depth feed it
+    /// carries: the loss is channel-wide, and the restart is one era for the
+    /// whole process.
+    ///
+    /// **The revert:** count `book_lost` as unroutable. The tick returns
+    /// `None`.
+    #[test]
+    fn a_lost_book_ends_the_process_through_the_consistency_guard() {
+        let crate::harness::Harness {
+            publisher, shards, ..
+        } = crate::harness::harness_mixed_depth();
+        let publisher = RefCell::new(publisher);
+
+        SharedSink(&publisher).book_lost(Desync::UpstreamGap);
+        let exit = publisher.borrow_mut().tick();
+
+        let exit = exit.expect("the guard ends the process");
+        assert_eq!(
+            exit,
+            Exit::ConsistencyGuard(crate::Inconsistency::BookLost {
+                reason: Desync::UpstreamGap
+            })
+        );
+        publisher.borrow_mut().shut_down(exit);
+        let mut channels = 0;
+        for shard in &shards {
+            for feed in [&shard.tob, &shard.mbp, &shard.mbo].into_iter().flatten() {
+                assert_eq!(feed.mktdata.type_ids().last(), Some(&0x06));
+                channels += 1;
+            }
+        }
+        assert_eq!(channels, 4, "two shards of two feeds each");
+    }
+
     /// A block closed by its grace states its boundary from the hook, so the
     /// hook's sink has to pass it on.
     #[test]
