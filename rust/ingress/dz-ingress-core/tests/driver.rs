@@ -2355,6 +2355,23 @@ fn an_input_that_stays_ready_ends_its_turn_on_the_clock_and_on_the_count() {
 }
 
 #[test]
+fn keepalives_that_stay_ready_end_the_turn_on_the_count() {
+    // A transport that answers a keepalive every time it is polled, on a
+    // clock that never moves. Only the count can end these turns, so it has
+    // to count keepalives as well as payloads, or the driver holds the task
+    // for all thousand.
+    let reads = (0..1_000)
+        .map(|_| Read::Keepalive(Duration::ZERO))
+        .collect();
+    let polled = polls(Duration::ZERO, reads);
+    assert_eq!(
+        polled.len(),
+        1_000 / TURN_PAYLOADS + 1,
+        "a yield every {TURN_PAYLOADS} keepalives, then the poll that ends: {polled:?}"
+    );
+}
+
+#[test]
 fn a_transport_that_yields_on_its_own_hands_the_task_back_every_time() {
     // A transport that yields as the file tail does: it wakes itself and
     // returns `Pending` once, then has the next payload ready. Every one of

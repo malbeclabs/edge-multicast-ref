@@ -109,8 +109,8 @@ pub const UPSTREAM_POLL: Duration = Duration::from_secs(5);
 /// so while one driver drains a backlog nothing else in that task runs: no
 /// heartbeat, no manifest, no snapshot, and no payload from another input. So
 /// a driver ends its turn after this much steady time, or after
-/// [`TURN_PAYLOADS`] payloads, whichever comes first, wakes itself and returns
-/// `Pending` once.
+/// [`TURN_PAYLOADS`] answers from its receive, whichever comes first, wakes
+/// itself and returns `Pending` once.
 ///
 /// # The bound it gives, and why this value
 ///
@@ -132,14 +132,16 @@ pub const UPSTREAM_POLL: Duration = Duration::from_secs(5);
 /// as a file read, yields on its own rather than make the step long.
 pub const TURN_BUDGET: Duration = Duration::from_millis(1);
 
-/// The most payloads one driver handles in a turn, whatever the clock says.
+/// The most answers one driver takes from its receive in a turn, whatever the
+/// clock says.
 ///
-/// It binds only when payloads are cheap: at about a microsecond each, 256
-/// take a quarter of [`TURN_BUDGET`]. Its job is a turn that ends where the
-/// clock does not move between payloads, which is every test clock in this
-/// workspace. A count alone would bound nothing in time, because the cost of
-/// one payload is the adapter's: one line of a file can carry thousands of
-/// rows.
+/// A payload and a [`Received::Liveness`] both count, since either can keep
+/// a receive ready. It binds only when answers are cheap: at about a
+/// microsecond each, 256 take a quarter of [`TURN_BUDGET`]. Its job is a turn
+/// that ends where the clock does not move between answers, which is every
+/// test clock in this workspace. A count alone would bound nothing in time,
+/// because the cost of one payload is the adapter's: one line of a file can
+/// carry thousands of rows.
 pub const TURN_PAYLOADS: usize = 256;
 
 /// `Pending` once, then `Ready`.
@@ -673,10 +675,10 @@ impl<'a> Driver<'a> {
         // adapter held at logon, and asking again immediately would invite a
         // second copy of it.
         let mut last_upstream_ns = last_payload_ns;
-        // This turn: when it started, and how many payloads it has handled.
-        // See `TURN_BUDGET`.
+        // This turn: when it started, and how many answers it has taken, a
+        // payload or a keepalive. See `TURN_BUDGET` and `TURN_PAYLOADS`.
         let mut turn_started_ns = last_payload_ns;
-        let mut turn_payloads: usize = 0;
+        let mut turn_answers: usize = 0;
         loop {
             // Recomputed every time round, because the budget is what is left
             // of the guard and not the whole of it: a connection answering a
@@ -708,7 +710,7 @@ impl<'a> Driver<'a> {
                         // each poll of it, so the work the poll that answers
                         // does (a file read) is charged to the turn and the
                         // time spent parked between polls is not.
-                        turn_payloads = 0;
+                        turn_answers = 0;
                         let clock = self.clock;
                         std::future::poll_fn(|cx| {
                             turn_started_ns = clock.steady_ns();
@@ -748,7 +750,6 @@ impl<'a> Driver<'a> {
                         }
                     }
                     delivered = true;
-                    turn_payloads += 1;
                     last_payload_ns = self.clock.steady_ns();
                 }
                 // The socket is alive and the subscription may not be. Nothing
@@ -763,6 +764,10 @@ impl<'a> Driver<'a> {
                     return (Stop::Reason(reason), delivered);
                 }
             }
+            // A payload or a keepalive: every other arm has returned. Both
+            // count, or a transport answering keepalives as fast as it is
+            // polled would hold the task on a clock that does not move.
+            turn_answers += 1;
 
             // Whatever the adapter has outstanding for *this* connection, on
             // the cadence. Reached only after a payload or a keepalive: every
@@ -825,13 +830,13 @@ impl<'a> Driver<'a> {
             // ask when there was one. Not `drained`: the input is not empty,
             // it is only taking its turn.
             if Duration::from_nanos(now_ns.saturating_sub(turn_started_ns)) >= TURN_BUDGET
-                || turn_payloads >= TURN_PAYLOADS
+                || turn_answers >= TURN_PAYLOADS
             {
                 YieldOnce::ending_a_turn().await;
                 // From when the driver runs again, so the time the rest of
                 // the task took is not charged to the next turn.
                 turn_started_ns = self.clock.steady_ns();
-                turn_payloads = 0;
+                turn_answers = 0;
             }
         }
     }
