@@ -885,3 +885,56 @@ fn one_feeds_route_down_does_not_freeze_another_channels_freshness() {
         "the depth channel's datagram did not leave:\n{exposition}"
     );
 }
+
+/// An adapter whose whole book is gone, and which says so from its time hook.
+struct LosesItsBook;
+
+impl dz_adapter_core::Adapter for LosesItsBook {
+    fn message_types(&self) -> &[&'static str] {
+        &[]
+    }
+
+    fn poll_listings(&mut self, _out: &mut dyn dz_adapter_core::ListingSink) {}
+
+    fn on_payload(
+        &mut self,
+        _payload: &dz_adapter_core::Payload<'_>,
+        _out: &mut dyn EventSink,
+    ) -> Result<(), dz_adapter_core::ParseError> {
+        Ok(())
+    }
+
+    fn on_tick(&mut self, _now_ns: u64, out: &mut dyn EventSink) {
+        out.book_lost(dz_adapter_core::Desync::VenueResync);
+    }
+}
+
+/// A lost book stated from the adapter's time hook reaches the publisher
+/// through the hook's sink, and the same tick body ends the process through
+/// the consistency guard.
+///
+/// **The revert:** an empty `TickSink::book_lost`. The tick returns `None`.
+#[test]
+fn a_lost_book_from_a_tick_ends_the_process() {
+    use dz_publisher_runtime::run::{Listings, Snapshots, Tick, Ticker};
+
+    let h = harness::harness_with_orders();
+    let publisher = std::cell::RefCell::new(h.publisher);
+    let adapter: std::sync::Arc<std::sync::Mutex<Box<dyn dz_adapter_core::Adapter>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Box::new(LosesItsBook)));
+    let tick = Tick {
+        now_ns: Some(publisher.borrow().unix_ns()),
+        late: Duration::ZERO,
+        listings: Listings::Gate,
+        snapshots: Snapshots::Clock,
+    };
+
+    let exit = Ticker::new().tick(&publisher, &adapter, tick);
+
+    assert_eq!(
+        exit,
+        Some(Exit::ConsistencyGuard(Inconsistency::BookLost {
+            reason: dz_adapter_core::Desync::VenueResync
+        }))
+    );
+}
