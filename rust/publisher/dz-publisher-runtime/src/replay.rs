@@ -40,7 +40,8 @@
 //! shared cursor over the steps, and a step is released only to its owner. The
 //! adapter then sees one sequence of calls per recording on every run. The
 //! drivers read [`RecordedClock`], so backoffs and `poll_upstream` run on
-//! recorded time too, and the tick hands the adapter's hook recorded time. A
+//! recorded time too, and the tick hands the adapter's hook recorded time and
+//! polls listings once per second of it. A
 //! recording runs the inline loop, [`crate::inline`]'s, and never worker
 //! threads, whose order across a queue no recording can fix.
 //!
@@ -79,7 +80,8 @@ use thiserror::Error;
 use tokio::time::{Instant, Sleep};
 
 use crate::inline::TickSource;
-use crate::run::Tick;
+use crate::publisher::LISTING_POLL;
+use crate::run::{Listings, Tick};
 
 /// One recorded upstream payload.
 struct Recorded {
@@ -553,6 +555,7 @@ impl Recording {
             wall_due: None,
             last_was_wall: false,
             sleep: None,
+            listed_ns: recording.first_ns,
         };
         (inputs, clock, ticks)
     }
@@ -1068,6 +1071,13 @@ impl Future for YieldOnce {
 ///   so polling listings during them changes nothing a later step sees.
 /// - **From the deadline until every step is taken:** one tick per `Tick`
 ///   step, taken from the cursor, the hook handed that step's recorded time.
+///   **The listings are polled on recorded time**, as a live run polls them
+///   once per [`LISTING_POLL`] of its clock: on the first `Tick` step at least
+///   `LISTING_POLL` after the last poll, and not on the others. The count
+///   starts from the startup poll, at the recorded clock's reading before the
+///   first step, the object's smallest stamp. On the publisher's own clock,
+///   how many polls fell inside the recording, and so which payloads found
+///   their instrument admitted, would depend on how fast the host ran it.
 /// - **After every step is taken:** a tick every `TICK` of wall time again,
 ///   with no hook time, until the process exits.
 pub struct RecordedTickSource {
@@ -1078,6 +1088,9 @@ pub struct RecordedTickSource {
     /// tick, so [`ran`](TickSource::ran) schedules the next one.
     last_was_wall: bool,
     sleep: Option<Pin<Box<Sleep>>>,
+    /// The recorded time of the last listings poll: the object's smallest
+    /// stamp, for the startup poll, until a `Tick` step polls.
+    listed_ns: u64,
 }
 
 impl TickSource for RecordedTickSource {
@@ -1090,9 +1103,16 @@ impl TickSource for RecordedTickSource {
                     cursor.take();
                     self.last_was_wall = false;
                     self.wall_due = None;
+                    let listings = if at_ns.saturating_sub(self.listed_ns) >= listing_poll_ns() {
+                        self.listed_ns = at_ns;
+                        Listings::Now
+                    } else {
+                        Listings::Skip
+                    };
                     return Some(Tick {
                         now_ns: Some(at_ns),
                         late: Duration::ZERO,
+                        listings,
                     });
                 }
                 // A driver's step is next: the tick waits for it.
@@ -1107,6 +1127,7 @@ impl TickSource for RecordedTickSource {
             Tick {
                 now_ns: None,
                 late: now - due,
+                listings: Listings::Gate,
             }
         })
     }
@@ -1158,6 +1179,11 @@ impl TickSource for RecordedTickSource {
 /// The wall-time tick of a replay's settle window and of its end: the
 /// runtime's live cadence.
 const SETTLE_TICK: Duration = TICK_INTERVAL;
+
+/// [`LISTING_POLL`] in nanoseconds of recorded time.
+fn listing_poll_ns() -> u64 {
+    u64::try_from(LISTING_POLL.as_nanos()).unwrap_or(u64::MAX)
+}
 
 /// Whether a connection is up, as the records read so far say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2087,8 +2113,12 @@ mod recording_tests {
 mod replay_tests {
     use super::{RecordedClock, Recording};
     use crate::guard::Exit;
+    use crate::harness::{feed, harness};
     use crate::inline::publish_with;
+    use crate::run::{SharedSink, Ticker};
+    use crate::ManualClock;
 
+    use std::cell::RefCell;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -2134,11 +2164,11 @@ mod replay_tests {
 
     /// Admits every symbol offered, one handle per symbol.
     #[derive(Default)]
-    struct Listings {
+    struct AdmitsAll {
         admitted: HashMap<String, InstrumentRef>,
     }
 
-    impl ListingSink for Listings {
+    impl ListingSink for AdmitsAll {
         fn list_on(&mut self, _shard: &str, spec: &InstrumentSpec<'_>) -> Option<InstrumentRef> {
             let next = u32::try_from(self.admitted.len()).expect("few");
             Some(
@@ -2156,15 +2186,19 @@ mod replay_tests {
     ///
     /// A payload on `catalogue` lists the symbols its bytes name; the next
     /// `poll_listings` offers them. A payload on any other connection is a
-    /// symbol: it emits a quote when the symbol has been admitted and logs a
-    /// drop when it has not. `refuse` names a connection whose next
-    /// `on_connected` errs.
+    /// symbol: it emits a quote and logs `quoted` when the symbol has been
+    /// admitted, and logs a drop when it has not. `refuse` names a connection
+    /// whose next `on_connected` errs.
+    ///
+    /// `host` is how slow the host is: each payload moves the publisher's own
+    /// clock on by that much, as decoding it would take wall time live.
     #[derive(Default)]
     struct Logs {
         log: Log,
         catalogue: Vec<String>,
         handles: HashMap<String, InstrumentRef>,
         refuse: Option<ConnectionId>,
+        host: Option<(ManualClock, Duration)>,
     }
 
     impl Adapter for Logs {
@@ -2226,6 +2260,9 @@ mod replay_tests {
                     payload.recv_ts_ns - T0
                 ),
             );
+            if let Some((clock, cost)) = &self.host {
+                clock.advance(*cost);
+            }
             if payload.connection.as_str() == "catalogue" {
                 self.catalogue.push(text);
             } else if let Some(&instrument) = self.handles.get(&text) {
@@ -2237,6 +2274,7 @@ mod replay_tests {
                     ask: SideUpdate::Gone,
                     venue_update_id: None,
                 });
+                line(&self.log, format!("quoted {text}"));
             } else {
                 line(&self.log, format!("dropped {text}"));
             }
@@ -2245,17 +2283,6 @@ mod replay_tests {
 
         fn on_tick(&mut self, now_ns: u64, _out: &mut dyn EventSink) {
             line(&self.log, format!("on_tick {}", now_ns - T0));
-        }
-    }
-
-    /// Logs every event the adapter emits.
-    struct LogsEvents(Log);
-
-    impl EventSink for LogsEvents {
-        fn upstream_message(&mut self, _message_type: &'static str) {}
-
-        fn event(&mut self, event: Event<'_>) {
-            line(&self.0, format!("event {event:?}"));
         }
     }
 
@@ -2322,51 +2349,84 @@ mod replay_tests {
         Recording::from_records(&header, records, declared).expect("a valid recording")
     }
 
-    /// One replay, as `compose_and_run` runs one: a startup poll, then the
-    /// inline loop with a tick body that polls listings and calls the hook
-    /// when the tick has a time. The log starts after the startup poll.
+    /// One replay, as `compose_and_run` runs one: a harness publisher, its
+    /// startup poll, then the inline loop with the real tick body. The log
+    /// starts after the startup poll.
     struct Replayed {
         log: Vec<String>,
         exit: Exit,
         clock: RecordedClock,
+        /// How long the log was when the first definition had reached the
+        /// refdata port role, if one did.
+        defined_at: Option<usize>,
     }
 
+    /// The `Type ID` of an `InstrumentDefinition`.
+    const DEFINITION: u8 = 0x02;
+
     async fn replay(recording: Recording, adapter: Logs) -> Replayed {
+        replay_on_a_host(recording, adapter, Duration::ZERO).await
+    }
+
+    /// [`replay`] on a host that spends `per_payload` of its own clock on
+    /// every payload.
+    ///
+    /// The publisher's clock is the host's: it follows the paused tokio
+    /// clock, which the settle window passes, and moves on by `per_payload`
+    /// at each payload, which the recorded phase never waits for. So a
+    /// schedule read from it differs between two hosts, and one read from the
+    /// recording does not.
+    async fn replay_on_a_host(
+        recording: Recording,
+        mut adapter: Logs,
+        per_payload: Duration,
+    ) -> Replayed {
+        let h = harness(feed());
+        let host = h.clock.clone();
+        let refdata = h.refdata().clone();
+        let publisher = RefCell::new(h.publisher);
+        adapter.host = Some((host.clone(), per_payload));
         let log = Arc::clone(&adapter.log);
         let (inputs, clock, mut ticks) = recording.into_parts();
         let adapter: Arc<Mutex<Box<dyn Adapter>>> = Arc::new(Mutex::new(Box::new(adapter)));
-        let mut listings = Listings::default();
-        adapter
-            .lock()
-            .expect("the adapter")
-            .poll_listings(&mut listings);
+        publisher
+            .borrow_mut()
+            .poll_listings(&mut **adapter.lock().expect("the adapter"));
         log.lock().expect("the log").clear();
 
         let inputs: Vec<(Box<dyn Input>, bool, Policy)> = inputs
             .into_iter()
             .map(|input| (Box::new(input) as Box<dyn Input>, true, policy()))
             .collect();
-        let tick_adapter = Arc::clone(&adapter);
-        let mut tick_sink = LogsEvents(Arc::clone(&log));
+        let mut ticker = Ticker::new();
+        let mut defined_at = None;
+        let mut synced = tokio::time::Instant::now();
         let exit = publish_with(
             &adapter,
             inputs,
-            || LogsEvents(Arc::clone(&log)),
+            || SharedSink(&publisher),
             &clock,
             &NoMetrics,
             &mut ticks,
             |tick| {
-                let mut held = tick_adapter.lock().expect("the adapter");
-                held.poll_listings(&mut listings);
-                if let Some(now_ns) = tick.now_ns {
-                    held.on_tick(now_ns, &mut tick_sink);
+                let now = tokio::time::Instant::now();
+                host.advance(now - synced);
+                synced = now;
+                let exit = ticker.tick(&publisher, &adapter, tick);
+                if defined_at.is_none() && refdata.type_ids().contains(&DEFINITION) {
+                    defined_at = Some(log.lock().expect("the log").len());
                 }
-                None
+                exit
             },
         )
         .await;
         let log = log.lock().expect("the log").clone();
-        Replayed { log, exit, clock }
+        Replayed {
+            log,
+            exit,
+            clock,
+            defined_at,
+        }
     }
 
     /// The settle ticks' polls, then everything after them, with every run of
@@ -2415,16 +2475,16 @@ mod replay_tests {
     }
 
     /// **The adapter sees the recording's order**: the opening connects in
-    /// declared order, payloads in step order with their recorded stamps,
-    /// `poll_listings` exactly where the ticks fall, then the closing
-    /// disconnects.
+    /// declared order, payloads in step order with their recorded stamps, the
+    /// hook exactly where the ticks fall, then the closing disconnects. The
+    /// listings are polled once a second of recorded time, so once in this
+    /// recording, in the tail.
     #[tokio::test(start_paused = true)]
     async fn the_adapter_sees_the_recordings_order() {
         let replayed = replay(interleaved(), Logs::default()).await;
-        let (settle, log) = collapsed(&replayed.log);
-        assert!(settle > 0, "no settle tick ran");
+        let (_, log) = collapsed(&replayed.log);
         assert_eq!(
-            log[..12],
+            log[..11],
             strings(&[
                 "on_connected a",
                 "on_connected b",
@@ -2433,19 +2493,28 @@ mod replay_tests {
                 "on_payload b 1 b1",
                 "dropped b1",
                 // The tick at `t + TICK`, between the payloads it falls
-                // between.
-                "poll_listings x1",
+                // between. No poll: a second of recorded time has not passed
+                // since the startup poll.
                 "on_tick 10000000",
                 "on_payload a 10000005 a2",
                 "dropped a2",
                 "on_payload b 10000005 b3",
                 "dropped b3",
-                // The tail: 100 ticks, through the last stamp plus one second,
-                // each a poll and a hook. Collapsed by the hook lines between.
+                // The tail: 100 ticks, through the last stamp plus one second.
             ])[..],
         );
-        let tail = &log[12..log.len() - 2];
-        assert_eq!(tail.len(), 200, "{tail:?}");
+        let tail = &log[11..log.len() - 2];
+        let ticks: Vec<&String> = tail.iter().filter(|l| l.starts_with("on_tick")).collect();
+        assert_eq!(ticks.len(), 100, "{tail:?}");
+        // One poll, at the tick one second after the startup poll, before
+        // that tick's hook.
+        let poll = tail
+            .iter()
+            .position(|l| l.starts_with("poll_listings"))
+            .expect("a poll in the tail");
+        assert_eq!(tail[poll], "poll_listings x1");
+        assert_eq!(tail[poll + 1], "on_tick 1000000000");
+        assert_eq!(tail.len(), 101, "{tail:?}");
         assert_eq!(
             log[log.len() - 2..],
             strings(&[
@@ -2455,59 +2524,91 @@ mod replay_tests {
         );
     }
 
-    /// **Nothing connects before the settle ticks.** At least one tick's
-    /// `poll_listings` runs first, and no `on_connected` or `on_payload`.
-    /// The startup poll before every driver is `compose_and_run`'s; this test
-    /// makes it and starts the log after it.
+    /// **Nothing connects before the settle ticks**, and the definitions of
+    /// what the startup poll admitted go out during them, which is what the
+    /// settle window is for. Before the first connect, no `on_connected` or
+    /// `on_payload`. The startup poll before every driver is
+    /// `compose_and_run`'s; this test makes it and starts the log after it.
     #[tokio::test(start_paused = true)]
     async fn nothing_connects_before_the_settle_ticks() {
         let started = tokio::time::Instant::now();
-        let replayed = replay(interleaved(), Logs::default()).await;
+        let adapter = Logs {
+            catalogue: vec!["X-Y".to_owned()],
+            ..Logs::default()
+        };
+        let replayed = replay(interleaved(), adapter).await;
         let first_connect = replayed
             .log
             .iter()
             .position(|l| l.starts_with("on_connected"))
             .expect("a connect");
-        assert!(first_connect > 0, "a connect came before every settle tick");
         assert!(replayed.log[..first_connect]
             .iter()
             .all(|l| l == "poll_listings"));
+        assert!(
+            replayed.defined_at.is_some_and(|at| at <= first_connect),
+            "no definition went out before the first connect: {:?}",
+            replayed.defined_at
+        );
         assert!(
             tokio::time::Instant::now() - started >= super::SETTLE,
             "the replay ended inside the settle window"
         );
     }
 
-    /// **A catalogue payload is admitted at the next recorded tick** (#152),
-    /// as a live run would admit it. A market-data payload half a tick after
-    /// the catalogue is dropped; one two ticks after it is quoted.
+    /// **A catalogue payload is admitted at the next listings poll on
+    /// recorded time** (#152), as a live run admits it at its next poll. The
+    /// startup poll is at the first stamp, and the next at the first tick a
+    /// second of recorded time after it. So a market-data payload half a
+    /// second after the catalogue is dropped, as is one just before that
+    /// tick, and one after it is quoted.
+    ///
+    /// The tick body is the real one, against a harness publisher whose own
+    /// clock has passed the settle window: on that clock the listings gate is
+    /// open at the first recorded tick, which would admit the catalogue at
+    /// 10 ms.
     #[tokio::test(start_paused = true)]
-    async fn a_catalogue_payload_is_admitted_at_the_next_recorded_tick() {
+    async fn a_catalogue_payload_is_admitted_at_the_next_recorded_listings_poll() {
         const CATALOGUE: ConnectionId = ConnectionId::new("catalogue");
         const BOOK: ConnectionId = ConnectionId::new("book");
+        const SECOND: u64 = 1_000_000_000;
         let recording = recording(
             &[CATALOGUE, BOOK],
             vec![
                 message("catalogue", 0, b"X-Y"),
-                message("book", TICK / 2, b"X-Y"),
-                message("book", 2 * TICK, b"X-Y"),
+                message("book", SECOND / 2, b"X-Y"),
+                message("book", SECOND - TICK + 5, b"X-Y"),
+                message("book", SECOND + 5, b"X-Y"),
             ],
         );
         let replayed = replay(recording, Logs::default()).await;
         let (_, log) = collapsed(&replayed.log);
-        let book: Vec<&String> = log
+        let book: Vec<&str> = log
             .iter()
+            .map(String::as_str)
             .filter(|l| {
                 l.starts_with("on_payload book")
                     || l.starts_with("dropped")
-                    || l.starts_with("event")
+                    || l.starts_with("quoted")
+                    || l.starts_with("poll_listings")
             })
             .collect();
-        assert_eq!(book.len(), 4, "{log:?}");
-        assert_eq!(book[0], "on_payload book 5000000 X-Y");
-        assert_eq!(book[1], "dropped X-Y", "admitted before the next tick");
-        assert_eq!(book[2], "on_payload book 20000000 X-Y");
-        assert!(book[3].starts_with("event Quote"), "{}", book[3]);
+        assert_eq!(
+            book,
+            [
+                "on_payload book 500000000 X-Y",
+                "dropped X-Y",
+                "on_payload book 990000005 X-Y",
+                "dropped X-Y",
+                // The tick at one second.
+                "poll_listings x1",
+                "on_payload book 1000000005 X-Y",
+                "quoted X-Y",
+                // The tail's own poll, a second after the last.
+                "poll_listings x1",
+            ],
+            "{log:?}"
+        );
     }
 
     /// **A connection that closes and reopens mid-window** gets its
@@ -2647,14 +2748,19 @@ mod replay_tests {
         );
     }
 
-    /// **Two replays of one object log the same calls.**
+    /// **Two replays of one object on hosts of different speeds log the same
+    /// calls.** One host spends nothing on a payload, the other 300 ms of its
+    /// own clock, which is the publisher's. A listings poll read from that
+    /// clock falls between different payloads on the two, so which payloads
+    /// are quoted would differ. The recording spans more than two seconds and
+    /// its catalogue grows in the middle, so the polls decide what is quoted.
     ///
     /// Compared up to the last closing disconnect. After it every step is
-    /// taken, the ticks are wall ticks again, and how many of their
-    /// `poll_listings` run before a driver gives up is the host's, not the
-    /// recording's.
+    /// taken and the ticks are wall ticks again, as many as the host runs
+    /// before a driver gives up.
     #[tokio::test(start_paused = true)]
-    async fn two_replays_log_the_same_calls() {
+    async fn two_replays_at_different_host_speeds_log_the_same_calls() {
+        const MS: u64 = 1_000_000;
         let records = || {
             vec![
                 message("catalogue", 0, b"X-Y"),
@@ -2663,7 +2769,11 @@ mod replay_tests {
                 disconnected("book", 3 * TICK, DisconnectReason::RateLimit),
                 connected("book", 4 * TICK),
                 message("book", 4 * TICK + 1, b"X-Y"),
-                message("catalogue", 4 * TICK + 1, b"Z-W"),
+                message("book", 1_200 * MS, b"X-Y"),
+                message("catalogue", 1_300 * MS, b"Z-W"),
+                message("book", 1_500 * MS, b"Z-W"),
+                message("book", 2_100 * MS, b"Z-W"),
+                message("book", 2_100 * MS, b"X-Y"),
             ]
         };
         let declared = [ConnectionId::new("catalogue"), ConnectionId::new("book")];
@@ -2674,18 +2784,42 @@ mod replay_tests {
                 .expect("a close");
             log[..=last].to_vec()
         };
-        let first = until_closed(
-            replay(recording(&declared, records()), Logs::default())
-                .await
-                .log,
+        let quick = until_closed(
+            replay_on_a_host(
+                recording(&declared, records()),
+                Logs::default(),
+                Duration::ZERO,
+            )
+            .await
+            .log,
         );
-        let second = until_closed(
-            replay(recording(&declared, records()), Logs::default())
-                .await
-                .log,
+        let slow = until_closed(
+            replay_on_a_host(
+                recording(&declared, records()),
+                Logs::default(),
+                Duration::from_millis(300),
+            )
+            .await
+            .log,
         );
-        assert_eq!(collapsed(&first).1, collapsed(&second).1);
-        assert!(first.iter().any(|l| l.starts_with("event Quote")));
+        assert_eq!(quick, slow);
+        let outcomes: Vec<&str> = quick
+            .iter()
+            .map(String::as_str)
+            .filter(|l| l.starts_with("quoted") || l.starts_with("dropped"))
+            .collect();
+        assert_eq!(
+            outcomes,
+            [
+                "dropped X-Y",
+                "dropped X-Y",
+                "dropped X-Y",
+                "quoted X-Y",
+                "dropped Z-W",
+                "quoted Z-W",
+                "quoted X-Y",
+            ]
+        );
     }
 
     /// **The time hook sees recorded times**: at `t_payload + k * TICK`,
@@ -3018,7 +3152,7 @@ mod replay_tests {
         let log: Log = Arc::default();
         let adapter: Arc<Mutex<Box<dyn Adapter>>> =
             Arc::new(Mutex::new(Box::new(Joins::default())));
-        let mut listings = Listings::default();
+        let mut listings = AdmitsAll::default();
         adapter.lock().expect("held").poll_listings(&mut listings);
         let tick_adapter = Arc::clone(&adapter);
         let mut ticks = crate::inline::WallTicks::new(&clock);
@@ -3064,7 +3198,7 @@ mod replay_tests {
         let log: Log = Arc::default();
         let adapter: Arc<Mutex<Box<dyn Adapter>>> =
             Arc::new(Mutex::new(Box::new(Joins::default())));
-        let mut listings = Listings::default();
+        let mut listings = AdmitsAll::default();
         adapter.lock().expect("held").poll_listings(&mut listings);
         let tick_adapter = Arc::clone(&adapter);
         publish_with(

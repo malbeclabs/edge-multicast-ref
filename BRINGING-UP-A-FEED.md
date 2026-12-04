@@ -391,6 +391,7 @@ and the tick take their turn from one cursor over these steps:
 | Live run | Replay of a recording |
 |---|---|
 | A listings poll before any driver | The same call, unchanged |
+| A listings poll every second of the publisher's clock | A listings poll at the first tick at least a second of recorded time after the last, counting from the startup poll at the window's first stamp |
 | Ticks on a 10 ms wall-clock grid | Wall ticks for 1.5 s while definitions go out, then a tick every 10 ms of recorded time, from the first payload's stamp, interleaved by stamp |
 | `on_connected(c)` when `c`'s network answers | `on_connected(c)` for each connection up at the window's start, in document order |
 | Payloads across connections in wake order | Merged by receive stamp; each connection keeps its own order, and a tie goes to the record written first |
@@ -401,9 +402,10 @@ and the tick take their turn from one cursor over these steps:
 A tick at exactly a payload's stamp comes before it, and `on_tick` is handed the
 tick's recorded time, so an adapter that closes units by time gives one output
 per recording, the same one the recorder's re-lowering of that object gives.
-Because ticks run on recorded time, a catalogue that arrives as a payload is
-admitted at the next tick, as it would be live, and payloads inside that 10 ms
-are dropped as they would be live.
+Because the listings are polled on recorded time too, a catalogue that arrives
+as a payload is admitted at the next poll, at most a second of recorded time
+later, as it would be live, and payloads before that poll are dropped as they
+would be live. How fast the host runs the replay changes neither.
 
 **A threaded venue replays a recording on the inline model.** The order across
 worker threads is the order they reach a queue, which no recording can fix, so

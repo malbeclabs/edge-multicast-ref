@@ -68,7 +68,7 @@ use dz_publisher_refdata::StateStore;
 use crate::clock::Clock;
 use crate::guard::{Exit, Inconsistency};
 use crate::publisher::Publisher;
-use crate::run::{poll_run, RunStep, SharedAdapter, SharedSink, Tick, Ticker, TICK};
+use crate::run::{poll_run, Listings, RunStep, SharedAdapter, SharedSink, Tick, Ticker, TICK};
 
 /// Where the inline loop's ticks come from.
 ///
@@ -109,7 +109,7 @@ pub(crate) trait TickSource {
 }
 
 /// The live ticks: one every [`TICK`] of the steady clock, the hook handed the
-/// wall clock.
+/// wall clock, the listings polled through the publisher's own gate.
 ///
 /// - **Due when `steady_ns >= due_ns`.** The first is one `TICK` after this is
 ///   built.
@@ -145,6 +145,7 @@ impl<C: dz_ingress_core::Clock + ?Sized> TickSource for WallTicks<'_, C> {
         (now_ns >= self.due_ns).then(|| Tick {
             now_ns: Some(self.clock.wall_ns()),
             late: Duration::from_nanos(now_ns - self.due_ns),
+            listings: Listings::Gate,
         })
     }
 

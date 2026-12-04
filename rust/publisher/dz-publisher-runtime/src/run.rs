@@ -1489,6 +1489,28 @@ pub struct Tick {
     /// How long after the tick was due the body starts. Recorded as
     /// `dz_publisher_tick_lateness_seconds`.
     pub late: Duration,
+    /// Whether the body polls the adapter's listings.
+    pub listings: Listings,
+}
+
+/// How a tick body polls the adapter's listings.
+///
+/// The poll decides which instruments are admitted, so which payloads emit
+/// and which are dropped. Whoever decides when ticks fall decides this too:
+/// live, the publisher's own clock; in a replay of a recording, recorded time,
+/// so that what is admitted is a property of the recording and not of how
+/// fast the host ran it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Listings {
+    /// When [`Publisher::poll_listings`] calls the poll due: once per
+    /// [`LISTING_POLL`](crate::LISTING_POLL) of the publisher's own clock.
+    /// The live rule, and the inline loop's live ticks'.
+    Gate,
+    /// Now, with [`Publisher::poll_listings_now`], whatever the publisher's
+    /// clock says.
+    Now,
+    /// Not at all: the adapter's `poll_listings` is not called on this tick.
+    Skip,
 }
 
 /// One tick body, and what it remembers between ticks.
@@ -1563,7 +1585,16 @@ impl Ticker {
                 .observe_tick_lateness(tick.late.as_secs_f64());
             {
                 let mut held = adapter.lock().unwrap_or_else(|held| held.into_inner());
-                publisher.poll_listings(&mut **held);
+                // Live, on the publisher's own gate. A replay of a recording
+                // states `Now` or `Skip` from recorded time instead: see
+                // `Listings`.
+                match tick.listings {
+                    Listings::Gate => {
+                        publisher.poll_listings(&mut **held);
+                    }
+                    Listings::Now => publisher.poll_listings_now(&mut **held),
+                    Listings::Skip => {}
+                }
                 // A shard name the venue offered that this document has no
                 // channel for. Named here rather than left to the exit report,
                 // because the instruments under it are being declined *now* and

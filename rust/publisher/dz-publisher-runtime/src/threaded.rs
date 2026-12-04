@@ -78,8 +78,8 @@ use crate::guard::{Exit, Inconsistency};
 use crate::observer::MetricsObserver;
 use crate::publisher::Publisher;
 use crate::run::{
-    fatal_ends_the_process, poll_first_fatal_run_to_give_up, signalled, SharedSink, Tick, Ticker,
-    TICK,
+    fatal_ends_the_process, poll_first_fatal_run_to_give_up, signalled, Listings, SharedSink, Tick,
+    Ticker, TICK,
 };
 
 /// How many decoded events may wait between the connections and the loop.
@@ -914,6 +914,7 @@ pub(crate) fn run<S: StateStore, K: Clock + Clone + 'static>(
                         Tick {
                             now_ns: Some(now_ns),
                             late,
+                            listings: Listings::Gate,
                         },
                     )
                 },
