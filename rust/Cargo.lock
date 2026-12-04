@@ -296,6 +296,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "dz-edge-mbo"
+version = "0.10.0"
+dependencies = [
+ "dz-edge-core",
+ "dz-edge-mbp",
+ "dz-edge-refdata",
+ "dz-edge-tob",
+ "serde_json",
+]
+
+[[package]]
 name = "dz-edge-mbp"
 version = "0.10.0"
 dependencies = [
