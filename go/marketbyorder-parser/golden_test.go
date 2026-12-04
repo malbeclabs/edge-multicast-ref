@@ -297,7 +297,8 @@ func goldenVectors() []goldenVector {
 				return []goldenField{
 					{Name: "instrument_id", Got: int64(x.InstrumentID), Want: 1},
 					{Name: "source_id", Got: int64(x.SourceID), Want: 2},
-					{Name: "aggressor", Got: int64(x.AggressorSide), Want: 2},
+					// Buy, as trade-v3.bin states it: the buyer hits the ask order-add-v3.bin adds.
+					{Name: "aggressor", Got: int64(x.AggressorSide), Want: 1},
 					{Name: "exec_flags", Got: int64(x.ExecFlags), Want: 3},
 					{Name: "per_instrument_seq", Got: int64(x.PerInstrumentSeq), Want: 4246},
 					{Name: "order_id", Got: int64(x.OrderID), Want: 5000000001},

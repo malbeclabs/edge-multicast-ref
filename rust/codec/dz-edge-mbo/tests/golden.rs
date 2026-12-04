@@ -11,8 +11,8 @@
 //! that started failing.
 //!
 //! The canonical values join across files: `order-execute-v3.bin` carries
-//! `trade-v3.bin`'s `Trade ID`, `Instrument ID` and `Source ID`, and fills the
-//! order `order-add-v3.bin` adds.
+//! `trade-v3.bin`'s `Trade ID`, `Instrument ID`, `Source ID` and buy
+//! `Aggressor Side`, and fills the ask `order-add-v3.bin` adds.
 
 use dz_edge_core::{
     AppMessage, BatchBoundary, InstrumentReset, PortRole, FLAG_SNAPSHOT, RESET_UPSTREAM_GAP,
@@ -61,7 +61,7 @@ pub fn canonical_order_execute() -> OrderExecute {
     OrderExecute {
         instrument_id: 1,
         source_id: 2,
-        aggressor: Aggressor::SELL,
+        aggressor: Aggressor::BUY,
         exec_flags: ExecFlags::FULL_FILL | ExecFlags::SELF_MATCH,
         per_instrument_seq: 4246,
         order_id: 5_000_000_001,
@@ -483,5 +483,22 @@ fn the_execution_joins_the_trade_vector() {
         u16::from_le_bytes([trade[8], trade[9]]),
         "trade-v3.bin's Source ID"
     );
-    assert_eq!(execute.order_id, canonical_order_add().order_id);
+    assert_eq!(
+        execute.aggressor.get(),
+        trade[10],
+        "trade-v3.bin's Aggressor Side: a fill states the aggressor of the trade it is part of"
+    );
+    let add = canonical_order_add();
+    assert_eq!(execute.order_id, add.order_id);
+    // The aggressor takes liquidity from the other side of the book: a buyer
+    // hits an ask and a seller hits a bid.
+    let side_hit = match execute.aggressor {
+        Aggressor::BUY => Side::ASK,
+        Aggressor::SELL => Side::BID,
+        other => panic!("the canonical execution names an aggressor: {other:?}"),
+    };
+    assert_eq!(
+        add.side, side_hit,
+        "order-add-v3.bin's order rests on the side the aggressor hits"
+    );
 }
