@@ -2566,6 +2566,17 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             self.unroutable += 1;
             return;
         }
+        // A paced snapshot in flight on this channel ends first, whole, for
+        // whichever instrument. The wire allows a reset inside another
+        // instrument's group, but a checker that drops the channel's open
+        // group on any reset then grades the rest of that group a
+        // violation, so the two are never interleaved.
+        let refused = shard
+            .and_then(|shard| self.feeds.depth_on_mut(shard))
+            .and_then(|depth| depth.finish_snapshot(now_unix).err());
+        if let Some(error) = refused {
+            self.snapshot_refusals.record(&SnapshotError::Egress(error));
+        }
         // The anchor is where **this instrument's own channel** is now: the
         // reset takes effect immediately, so it is the number the datagram
         // carrying it will take, read off that shard's send path because
@@ -3238,6 +3249,10 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
     /// every dropped event, and no number was spent on them. Market-by-price
     /// is not held: its levels are absolute, and one between the reset and
     /// the recovery is harmless to a level book.
+    ///
+    /// **A paced snapshot in flight on the channel ends first**, whole,
+    /// whichever instrument it is for, so a reset never falls inside another
+    /// instrument's group on the snapshot port.
     fn desynchronised(&mut self, instrument: InstrumentRef, reason: Desync) {
         self.reset_instrument(instrument, ResetCause::Adapter(reason));
     }

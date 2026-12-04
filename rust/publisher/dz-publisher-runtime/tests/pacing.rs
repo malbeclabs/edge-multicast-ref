@@ -308,9 +308,14 @@ fn a_recovery_is_sent_whole_even_when_deep() {
     assert_eq!(h.mktdata().type_ids().last(), Some(&0x10));
 }
 
-/// A recovery waits while another instrument's snapshot is in flight on its
-/// channel: its instrument stays held, nothing is refused, and it goes out
-/// after the other group's end, at its reset's anchor.
+/// A recovery retried while another instrument's snapshot is in flight on
+/// its channel waits: its instrument stays held, nothing more is refused,
+/// and it goes out after the other group's end, at its reset's anchor.
+///
+/// The retry is how the slot comes to be busy. A reset itself ends the
+/// snapshot in flight before it is sent, so a recovery's first attempt finds
+/// the slot free; one the adapter refused is retried on a later tick, after
+/// that tick's periodic capture may have filled the slot.
 ///
 /// **The revert:** capture the recovery while the slot is busy. The deep
 /// snapshot is finished in one burst and the recovery follows it at once.
@@ -322,13 +327,17 @@ fn a_recovery_waits_for_another_instruments_snapshot_in_flight() {
     let (a, b) = (deep.handles()[0], deep.handles()[1]);
     let small = FakeAdapter::new(&["A-B", "C-D"]).with_orders(&[(7, Side::Ask, "100.75", "1.250")]);
 
+    h.publisher.arrive(order_add(b, 1, 1));
+    h.publisher.desynchronised(b, Desync::UpstreamGap);
+    let reset_anchor = h.mktdata().headers().last().expect("the reset").0;
+    // The adapter's book has not bootstrapped: refused, still owed.
+    let not_ready = FakeAdapter::new(&["A-B", "C-D"]);
+    assert_eq!(h.publisher.recover_owed(&not_ready).len(), 1);
+    assert!(h.publisher.is_held(b));
     h.publisher
         .snapshot(&deep, a)
         .expect("the adapter holds a book");
     assert_eq!(h.snapshot().len(), PER_TICK);
-    h.publisher.arrive(order_add(b, 1, 1));
-    h.publisher.desynchronised(b, Desync::UpstreamGap);
-    let reset_anchor = h.mktdata().headers().last().expect("the reset").0;
 
     assert!(h.publisher.recover_owed(&small).is_empty());
     assert!(h.publisher.is_held(b), "the recovery did not wait");
@@ -343,7 +352,11 @@ fn a_recovery_waits_for_another_instruments_snapshot_in_flight() {
         assert!(h.publisher.recover_owed(&small).is_empty());
         assert!(h.publisher.pace_snapshots().is_empty());
     }
-    assert_eq!(h.publisher.snapshot_refusals().total(), 0);
+    assert_eq!(
+        h.publisher.snapshot_refusals().total(),
+        1,
+        "only the first attempt, which the adapter refused"
+    );
 
     let messages = h.snapshot().messages();
     let begins: Vec<SnapshotBegin> = messages
@@ -613,4 +626,42 @@ fn laps_stretched_by_the_loop_s_own_timing_are_not_late() {
     // About ten seconds: nine laps of three one-datagram snapshots.
     assert!(snapshot.len() >= 27, "{}", snapshot.len());
     assert_eq!(publisher.borrow().snapshot_laps_late(), 0);
+}
+
+/// A reset for one instrument while another's paced snapshot is in flight on
+/// the channel: the snapshot is sent to its end first, whole, and the reset
+/// after its last datagram. A checker that drops the channel's open group on
+/// any reset would otherwise grade the rest of the group a violation.
+///
+/// **The revert:** send the reset with the snapshot still in flight. The
+/// reset leaves after the first eight snapshot datagrams, inside the group.
+#[test]
+fn a_reset_waits_for_the_end_of_a_paced_snapshot_on_its_channel() {
+    let mut h = harness(order_feed());
+    let mut adapter = book_of(&["A-B", "C-D"], DEEP);
+    h.publisher.poll_listings(&mut adapter);
+    let (a, b) = (adapter.handles()[0], adapter.handles()[1]);
+    h.publisher.arrive(order_add(b, 1, 1));
+    h.publisher.snapshot(&adapter, a).expect("a book");
+    assert_eq!(h.snapshot().len(), PER_TICK, "the snapshot is in flight");
+
+    h.publisher.desynchronised(b, Desync::UpstreamGap);
+
+    assert_eq!(groups(h.snapshot()), deep_layout(), "the group ended whole");
+    let reset_at = *h
+        .mktdata()
+        .sent_order()
+        .last()
+        .expect("the reset's datagram");
+    assert_eq!(h.mktdata().type_ids().last(), Some(&0x14));
+    let end_at = *h
+        .snapshot()
+        .sent_order()
+        .last()
+        .expect("the end's datagram");
+    assert!(
+        end_at < reset_at,
+        "the reset left before the snapshot's end"
+    );
+    assert_eq!(h.publisher.snapshot_refusals().total(), 0);
 }
