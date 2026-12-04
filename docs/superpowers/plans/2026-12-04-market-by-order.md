@@ -881,10 +881,10 @@ Further tests:
 
 ### Review fixes
 
-- [ ] The live pacer reads the clock after capture; `Snapshots::At` keeps its stated time. Test: a capture that advances the injected clock sends no more than the burst. Mutation: read before capture.
-- [ ] A late lap counts only the delay a busy snapshot slot caused. Test: one-datagram snapshots under a 100 µs body count no late lap, and a rate too low to carry the book does. Mutations for both.
-- [ ] A replay drains when its cursor is spent: the snapshot in flight finishes and owed recoveries are served, with no new periodic capture. Test and mutation.
-- [ ] A reset on a channel with a paced snapshot in flight finishes that snapshot whole first. Test the datagram order, with a mutation.
+- [x] The live pacer reads the clock after capture; `Snapshots::At` keeps its stated time. Test: a capture that advances the injected clock sends no more than the burst. Mutation: read before capture.
+- [x] A late lap counts only the delay a busy snapshot slot caused. Test: one-datagram snapshots under a 100 µs body count no late lap, and a rate too low to carry the book does. Mutations for both.
+- [x] A replay drains when its cursor is spent: the snapshot in flight finishes and owed recoveries are served, with no new periodic capture. Test and mutation.
+- [x] A reset on a channel with a paced snapshot in flight finishes that snapshot whole first. Test the datagram order, with a mutation.
 
 ## Pull request 8: conformance for market-by-order (#265)
 
