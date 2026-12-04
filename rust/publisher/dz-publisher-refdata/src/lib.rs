@@ -89,8 +89,8 @@ pub use pacer::{definitions_per_datagram, CycleSchedule, DefinitionPacer, TickRo
 pub use policy::{Phase, PolicyError, SelectionPolicy};
 pub use refusal::Refusal;
 pub use registry::{
-    Counts, MovedId, PublishedDefinition, Registry, RegistryConfig, ShardConfig, UnavailableId,
-    COMPACTION_FLOOR,
+    Admits, Counts, MovedId, PublishedDefinition, Registry, RegistryConfig, ShardConfig,
+    UnavailableId, COMPACTION_FLOOR,
 };
 pub use seed::{seed, seed_engines, Seed, SeedError};
 pub use state::{

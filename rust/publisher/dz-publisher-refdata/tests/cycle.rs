@@ -18,8 +18,8 @@ use dz_edge_core::AppMessage;
 use dz_edge_refdata::{InstrumentDefinition, ManifestSummary};
 use dz_publisher_lowering::SourceId;
 use dz_publisher_refdata::{
-    definitions_per_datagram, CycleSchedule, IdAllocation, ManualClock, MemoryStore, Registry,
-    RegistryConfig, SelectionPolicy, ShardConfig, LAP_PERCENT,
+    definitions_per_datagram, Admits, CycleSchedule, IdAllocation, ManualClock, MemoryStore,
+    Registry, RegistryConfig, SelectionPolicy, ShardConfig, LAP_PERCENT,
 };
 
 /// The mandated datagram size. Not derived here: every feed specification
@@ -103,11 +103,13 @@ fn seeded_on_two_shards(
                 name: ALPHA.to_string(),
                 channel_id: 3,
                 source_id: SourceId::new(7).expect("7 is an assigned production id"),
+                admits: Admits::Any,
             },
             ShardConfig {
                 name: BETA.to_string(),
                 channel_id: 4,
                 source_id: SourceId::new(7).expect("7 is an assigned production id"),
+                admits: Admits::Any,
             },
         ],
         selection: SelectionPolicy::from_seed((alpha + beta).max(1)).expect("a seed"),

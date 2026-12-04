@@ -13,7 +13,7 @@ use dz_adapter_core::{
 };
 use dz_publisher_lowering::SourceId;
 use dz_publisher_refdata::{
-    symbol_field, CycleSchedule, IdAllocation, Identity, ManualClock, MemoryStore, MovedId,
+    symbol_field, Admits, CycleSchedule, IdAllocation, Identity, ManualClock, MemoryStore, MovedId,
     RefdataError, Refusal, Registry, RegistryConfig, SelectionPolicy, ShardConfig, StateRecord,
     VenueKeys,
 };
@@ -231,6 +231,7 @@ fn two_engines_stating_one_id_collide() {
         name: name.to_owned(),
         channel_id: 0,
         source_id: SourceId::new(source_id).expect("in the private range"),
+        admits: Admits::Any,
     };
     let clock = ManualClock::new();
     let mut registry = opened(
@@ -324,6 +325,7 @@ fn one_key_moved_on_two_engines_is_named_for_each() {
         name: name.to_owned(),
         channel_id: 0,
         source_id: SourceId::new(source_id).expect("in the private range"),
+        admits: Admits::Any,
     };
     let clock = ManualClock::new();
     let mut registry = opened(

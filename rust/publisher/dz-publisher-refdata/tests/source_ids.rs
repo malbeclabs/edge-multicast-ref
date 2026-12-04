@@ -15,9 +15,9 @@ use dz_adapter_core::{
 };
 use dz_publisher_lowering::SourceId;
 use dz_publisher_refdata::{
-    encode_line, seed, seed_engines, symbol_field, CycleSchedule, Entry, IdAllocation, ManualClock,
-    MemoryStore, PublishedDefinition, RecordError, RecordSourceIds, RefdataError, Refusal,
-    Registry, RegistryConfig, Seed, SeedError, SelectionPolicy, ShardConfig, StateRecord,
+    encode_line, seed, seed_engines, symbol_field, Admits, CycleSchedule, Entry, IdAllocation,
+    ManualClock, MemoryStore, PublishedDefinition, RecordError, RecordSourceIds, RefdataError,
+    Refusal, Registry, RegistryConfig, Seed, SeedError, SelectionPolicy, ShardConfig, StateRecord,
     VenueKeys, COMPACTION_FLOOR,
 };
 
@@ -55,6 +55,7 @@ fn shard(name: &str, channel_id: u8, source_id: u16) -> ShardConfig {
         name: name.to_string(),
         channel_id,
         source_id: private(source_id),
+        admits: Admits::Any,
     }
 }
 
