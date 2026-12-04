@@ -679,6 +679,10 @@ pub trait Adapter: Send {
     /// book need not be sorted into scratch to be written, and this allocates
     /// nothing, as `snapshot` does not.
     ///
+    /// `tests/order_book.rs` in this crate is a worked example: an adapter that
+    /// holds a block to its grace, emits it with its boundary, and snapshots
+    /// the book as emitted.
+    ///
     /// # An adapter that publishes both depth feeds
     ///
     /// Implements both pulls from its one book. How it folds orders into
