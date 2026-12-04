@@ -2,7 +2,10 @@
 //! `push` refuses, and the inline helper that makes a threaded adapter an
 //! inline one.
 
+mod claimed_actions;
+
 use std::collections::HashSet;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use dz_adapter_core::threaded::{
@@ -970,4 +973,83 @@ fn a_late_pre_restart_copy_does_not_adopt_a_newer_generation() {
     assert_eq!(b.generation(one), 0, "a late copy promoted its decoder");
     // A's next update still wins: nothing was wedged above it.
     assert!(matches!(a.claim(&claims, one, 2), Claim::Won(_)));
+}
+
+/// Each intent's action tag and entry index, in the order emitted.
+#[derive(Default)]
+struct Entries(Vec<(u64, u16)>);
+
+impl EventSink for Entries {
+    fn upstream_message(&mut self, _message_type: &'static str) {}
+
+    fn event(&mut self, event: Event<'_>) {
+        if let Event::Intent(Intent {
+            action_tag,
+            kind: IntentKind::New { entry, .. },
+            ..
+        }) = event
+        {
+            self.0.push((action_tag.get(), entry.index()));
+        }
+    }
+}
+
+#[test]
+fn the_inline_form_dedupes_the_same_two_connections() {
+    // Two connections deliver the same four actions, grouped into payloads
+    // differently and interleaved. `Inline` builds both decoders from the
+    // adapter's `decoder`, so they share its table: each action is applied
+    // once, and the recovery runs once per action.
+    let mut adapter = claimed_actions::Actions::new();
+    let recoveries = adapter.recoveries();
+    let mut out = Entries::default();
+    for (bytes, connection) in [
+        ("a:1:1000:0:3", "a"),
+        ("a:1:1000:0:3 a:2:2000:1:2", "b"),
+        ("a:2:2000:1:2", "a"),
+        ("a:3:3000:0:1", "b"),
+        ("a:3:3000:0:1 a:4:3500:1:4", "a"),
+        ("a:4:3500:1:4", "b"),
+    ] {
+        adapter
+            .on_payload(&payload(bytes, connection), &mut out)
+            .expect("parses");
+    }
+    assert_eq!(
+        out.0,
+        [
+            (1, 0),
+            (1, 1),
+            (1, 2),
+            (2, 0),
+            (2, 1),
+            (3, 0),
+            (4, 0),
+            (4, 1),
+            (4, 2),
+            (4, 3)
+        ]
+    );
+    assert_eq!(recoveries.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn the_claim_window_evicts_by_stated_time_and_keeps_its_storage() {
+    use claimed_actions::{Claims, WINDOW_NS};
+    let mut claims = Claims::default();
+    for id in 0..100 {
+        assert!(claims.claim(id, 1_000 + id as u64));
+    }
+    assert!(!claims.claim(7, 2_000), "a copy inside the window");
+    let capacity = claims.capacity();
+    // A claim a whole window later on the venue's clock: every earlier claim
+    // is forgotten, the storage is kept, and an action stated again after
+    // the window is new.
+    assert!(claims.claim(1_000, 1_100 + WINDOW_NS));
+    assert_eq!(claims.len(), 1);
+    assert!(
+        claims.capacity() >= capacity,
+        "the table gave its storage back"
+    );
+    assert!(claims.claim(7, 1_200 + WINDOW_NS));
 }

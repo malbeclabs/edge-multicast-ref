@@ -5,6 +5,9 @@
 
 mod harness;
 
+#[path = "../../../adapter/dz-adapter-core/tests/claimed_actions/mod.rs"]
+mod claimed_actions;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1409,4 +1412,30 @@ fn intents_from_two_connections_keep_each_connections_order() {
         .collect();
     assert_eq!(from_a, tags(&pushed_a), "connection a's intents reordered");
     assert_eq!(from_b, tags(&pushed_b), "connection b's intents reordered");
+}
+
+#[test]
+fn two_connections_delivering_one_action_publish_it_once_and_count_the_copy() {
+    // The adapter's dedupe, through the queue: two connections deliver the
+    // same four actions, interleaved, on real worker threads. Each decoder
+    // claims an action in the table they share before its recovery. Each
+    // action's intents are published once, each lost claim is counted as a
+    // duplicate, and the recovery ran once per action.
+    let actions = claimed_actions::Actions::new();
+    let recoveries = actions.recoveries();
+    let bench = Bench::over(actions);
+    let a = ["a:1:1000:0:3", "a:2:2000:1:2", "a:3:3000:0:1 a:4:3500:1:4"];
+    let b = ["a:1:1000:0:3 a:2:2000:1:2", "a:3:3000:0:1", "a:4:3500:1:4"];
+    let (script_a, progress_a) = Script::new("a", &a);
+    let (script_b, progress_b) = Script::new("b", &b);
+    let out = run_to_the_end(
+        &bench,
+        vec![script_a, script_b],
+        vec![progress_a, progress_b],
+    );
+    let mut published = out.intents.clone();
+    published.sort_unstable();
+    assert_eq!(published, [1, 1, 1, 2, 2, 3, 4, 4, 4, 4]);
+    assert_eq!(bench.rendered("dz_publisher_ingress_duplicates_total"), 4.0);
+    assert_eq!(recoveries.load(Ordering::SeqCst), 4);
 }
