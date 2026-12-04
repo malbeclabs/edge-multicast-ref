@@ -2,13 +2,15 @@
 //! onto `0x10`, `0x11` and `0x12`.
 
 use dz_adapter_core::{
-    Aggressor, CancelReason, ExecFlags, InstrumentRef, OrderFlags, Scalar, Side,
+    Aggressor, CancelReason, Desync, ExecFlags, InstrumentRef, OrderFlags, Scalar, Side, TradeFlags,
 };
-use dz_edge_mbo::{OrderAdd, OrderCancel, OrderExecute};
+use dz_edge_mbo::{InstrumentReset, OrderAdd, OrderCancel, OrderExecute};
+use dz_edge_tob::{Liquidation, Trade};
 
 use crate::error::LoweringError;
 use crate::flags::{cancel_reason, exec_flags, order_aggressor, order_flags, order_side};
 use crate::instrument::InstrumentTable;
+use crate::reset::reset_reason;
 use crate::scale::{price_for, qty_for};
 use crate::seq::PerInstrumentSeq;
 
@@ -178,5 +180,96 @@ impl OrderLowering {
             exec_price_raw,
             exec_qty_raw,
         })
+    }
+
+    /// `Event::Trade` to `0x04 Trade`, on the order feed.
+    ///
+    /// **The same function the other two feeds call**, because `0x04` is
+    /// byte-identical across the family: see [`crate::trade`]. It stamps no
+    /// `Per-Instrument Seq`. `Trade` has no such field, and a number spent on a
+    /// message without one is a gap in a series every subscriber reads for
+    /// loss.
+    ///
+    /// # Errors
+    ///
+    /// As [`DepthLowering::lower_trade`](crate::DepthLowering::lower_trade).
+    #[allow(clippy::too_many_arguments)]
+    pub fn lower_trade(
+        &self,
+        instruments: &InstrumentTable,
+        instrument: InstrumentRef,
+        source_ts_ns: u64,
+        px: Scalar<'_>,
+        qty: Scalar<'_>,
+        aggressor: Aggressor,
+        trade_id: Option<u64>,
+        cumulative_volume: Option<Scalar<'_>>,
+        flags: TradeFlags,
+    ) -> Result<Trade, LoweringError> {
+        crate::trade::lower(
+            instruments,
+            instrument,
+            source_ts_ns,
+            px,
+            qty,
+            aggressor,
+            trade_id,
+            cumulative_volume,
+            flags,
+        )
+    }
+
+    /// `Event::Trade`'s `liquidation` to `0x08 Liquidation`, on the order
+    /// feed, for the `trade` lowered from the same event.
+    ///
+    /// The same function the other two feeds call, for the reason
+    /// [`lower_trade`](Self::lower_trade) is. It stamps no number.
+    ///
+    /// # Errors
+    ///
+    /// [`LoweringError::UnknownInstrument`], and a mark price the instrument's
+    /// exponent cannot state, named `mark_price`.
+    pub fn lower_liquidation(
+        &self,
+        instruments: &InstrumentTable,
+        instrument: InstrumentRef,
+        trade: &Trade,
+        liquidation: &dz_adapter_core::Liquidation<'_>,
+    ) -> Result<Liquidation, LoweringError> {
+        crate::liquidation::lower(instruments, instrument, trade, liquidation)
+    }
+
+    /// `EventSink::desynchronised` to `0x14 InstrumentReset`, on the order
+    /// feed.
+    ///
+    /// The same message, from the same reason mapping, as
+    /// [`DepthLowering::lower_instrument_reset`](crate::DepthLowering::lower_instrument_reset),
+    /// and the same obligation on the caller: a snapshot of this instrument
+    /// anchored at `sequence_number` before any further order message.
+    ///
+    /// The sequence is **not** touched. It restarts on a `Reset Count` change
+    /// and at no other time. The recovery snapshot declares the current value
+    /// as `Last Instrument Seq`, and the next order message takes one more,
+    /// which is what a subscriber rebuilding from that snapshot expects.
+    ///
+    /// # Errors
+    ///
+    /// [`LoweringError::UnknownInstrument`] for a handle the table does not
+    /// hold.
+    pub fn lower_instrument_reset(
+        &mut self,
+        instruments: &InstrumentTable,
+        instrument: InstrumentRef,
+        source_ts_ns: u64,
+        reason: Desync,
+        sequence_number: u64,
+    ) -> Result<InstrumentReset, LoweringError> {
+        let inst = *instruments.get(instrument)?;
+        Ok(InstrumentReset::anchored_at(
+            inst.instrument_id,
+            reset_reason(reason),
+            sequence_number,
+            source_ts_ns,
+        ))
     }
 }

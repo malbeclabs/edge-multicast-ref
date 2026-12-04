@@ -51,10 +51,11 @@
 //!
 //! Top-of-book (`0x03`, `0x04`, `0x08`), market by price (`0x40`, `0x41`, and
 //! the three snapshot messages) and market by order (`0x10`, `0x11`, `0x12`)
-//! are here.
+//! are here, with `0x13 BatchBoundary` for both depth feeds.
 
 #![forbid(unsafe_code)]
 
+pub mod batch;
 pub mod contract;
 pub mod depth;
 pub mod error;
@@ -70,6 +71,7 @@ pub mod source;
 pub mod tob;
 pub mod trade;
 
+pub use batch::lower_batch_boundary;
 pub use contract::ContractSize;
 pub use depth::DepthLowering;
 pub use error::LoweringError;
