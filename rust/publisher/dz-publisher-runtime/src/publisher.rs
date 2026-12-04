@@ -1701,6 +1701,29 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         self.pace_snapshots_at(now_mono)
     }
 
+    /// Send every channel's snapshot in flight to its end, whole, drawing
+    /// nothing from the pacers. Returns the refusals, each already counted.
+    ///
+    /// For the last tick of a replay, after which the run ends: see
+    /// [`Snapshots::Drain`](crate::run::Snapshots::Drain). A recovery owed on
+    /// a channel whose slot this frees is served by the next
+    /// [`recover_owed`](Self::recover_owed).
+    pub fn finish_snapshots(&mut self) -> Vec<SnapshotError> {
+        let now_unix = self.clock.unix_ns();
+        let mut refused = Vec::new();
+        for shard in 0..self.feeds.shard_count() {
+            let Some(depth) = self.feeds.depth_on_mut(shard) else {
+                continue;
+            };
+            if let Err(error) = depth.finish_snapshot(now_unix) {
+                let error = SnapshotError::Egress(error);
+                self.snapshot_refusals.record(&error);
+                refused.push(error);
+            }
+        }
+        refused
+    }
+
     /// [`pace_snapshots`](Self::pace_snapshots), with the pacers read at
     /// `now_ns` rather than on this publisher's clock.
     ///
