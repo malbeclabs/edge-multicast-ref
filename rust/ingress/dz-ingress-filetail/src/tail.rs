@@ -70,6 +70,11 @@ pub const MAX_FILES_IN_GRACE: usize = 4;
 /// A read slower than this is counted in `slow_reads`.
 const SLOW_READ_NS: u64 = 1_000_000;
 
+/// How many times the newest file is walked to and opened, when the file
+/// changes between the two, before a connect fails and the driver's backoff
+/// takes over.
+const OPEN_TRIES: usize = 3;
+
 /// Where the series stands, kept across a reconnect.
 ///
 /// The position of the series and not of the connection: a short fault
@@ -322,13 +327,12 @@ impl FileTailInput {
     fn first(&self) -> Result<((Found, File), u64, bool), IngressError> {
         match self.start {
             Start::End => {
-                let found = self.newest()?;
+                let (found, file) = self.open_newest()?;
                 let size = found.size;
-                let opened = open(found)?;
-                let skip = mid_line(&opened.1, size)?;
-                Ok((opened, size, skip))
+                let skip = mid_line(&file, size)?;
+                Ok(((found, file), size, skip))
             }
-            Start::Beginning => Ok((open(self.newest()?)?, 0, false)),
+            Start::Beginning => Ok((self.open_newest()?, 0, false)),
             Start::Offset => {
                 let path = self.start_file.clone().unwrap_or_default();
                 let byte = self.start_byte.unwrap_or_default();
@@ -378,7 +382,7 @@ impl FileTailInput {
     /// `start = "end"` aligns. Every byte between the cursor and the attach
     /// point is counted as skipped, and one line on stderr says so.
     fn jump(&self, position: &Position) -> Result<((Found, File), u64, bool), IngressError> {
-        let newest = self.newest()?;
+        let (newest, file) = self.open_newest()?;
         let size = newest.size;
         let skipped = if newest.path == position.path && newest.id == position.id {
             size.saturating_sub(position.cursor)
@@ -397,8 +401,6 @@ impl FileTailInput {
                 .sum();
             rest_of_old.saturating_add(between).saturating_add(size)
         };
-        let newest_path = newest.path.clone();
-        let (found, file) = open(newest)?;
         let skip = mid_line(&file, size)?;
         self.stats.jump(skipped);
         eprintln!(
@@ -406,9 +408,9 @@ impl FileTailInput {
             self.connection,
             position.path.display(),
             position.cursor,
-            newest_path.display()
+            newest.path.display()
         );
-        Ok(((found, file), size, skip))
+        Ok(((newest, file), size, skip))
     }
 
     /// The cursor, in the file it belongs to. A file that is no longer the
@@ -452,10 +454,33 @@ impl FileTailInput {
                     position.path.display(),
                     next.path.display()
                 );
-                Ok((open(next)?, 0, false))
+                // Byte 0, so the walk's size is not used, and the identity is
+                // the descriptor's.
+                let opened = open_path(&next.path, next.key)
+                    .map_err(|error| connect_error(&next.path, &error))?;
+                Ok((opened, 0, false))
             }
             Err(error) => Err(connect_error(&position.path, &error)),
         }
+    }
+
+    /// The newest file of the series, opened, with the descriptor checked
+    /// against what the walk saw (see [`open`]). When the file changed
+    /// between the two, the walk runs again, up to [`OPEN_TRIES`] times.
+    fn open_newest(&self) -> Result<(Found, File), IngressError> {
+        for _ in 0..OPEN_TRIES {
+            if let Some(opened) = open(self.newest()?)? {
+                return Ok(opened);
+            }
+        }
+        Err(IngressError::connect(
+            ConnectFailureReason::Unresolved,
+            format!(
+                "the newest file matching {} changed between the walk and the open {OPEN_TRIES} \
+                 times running; the next attempt tries again",
+                self.pattern.as_str()
+            ),
+        ))
     }
 
     /// The newest file of the series, or the connect failure that says there
@@ -1148,12 +1173,26 @@ fn written_within(file: &File, wall_ns: u64, grace_ns: u64) -> bool {
     })
 }
 
-/// Opens a file the walk found.
-fn open(found: Found) -> Result<(Found, File), IngressError> {
-    match File::open(&found.path) {
-        Ok(file) => Ok((found, file)),
-        Err(error) => Err(connect_error(&found.path, &error)),
-    }
+/// Opens a file the walk found, and checks the descriptor is that file: the
+/// same `(device, inode)`, and at least the size the walk read. A file that
+/// grew is the same file, and keeps the walk's size.
+///
+/// `None` when it is not, or when it is gone: the name was replaced, or the
+/// file truncated or removed, between the walk and the open. The walk's size
+/// and identity then describe another file. `start = "end"` and a jump would
+/// attach at that file's size, and the first rescan would take the
+/// descriptor for a replaced file, so the caller walks again.
+fn open(found: Found) -> Result<Option<(Found, File)>, IngressError> {
+    let file = match File::open(&found.path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(connect_error(&found.path, &error)),
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| connect_error(&found.path, &error))?;
+    let same = (metadata.dev(), metadata.ino()) == found.id && metadata.len() >= found.size;
+    Ok(same.then_some((found, file)))
 }
 
 /// Opens a file by name, reading its identity and size from the open
@@ -1211,4 +1250,74 @@ fn failure_reason(error: &io::Error) -> ConnectFailureReason {
 
 fn nanos(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    /// The one file of a series in a temporary directory, as the walk sees
+    /// it after `bytes` were written.
+    fn walked(bytes: &[u8]) -> (tempfile::TempDir, PathBuf, Found) {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("9");
+        std::fs::write(&path, bytes).expect("written");
+        let pattern =
+            PathPattern::parse(&format!("{}/{{H}}", dir.path().display())).expect("parses");
+        let found = pattern
+            .newest(&mut |_| {})
+            .expect("walks")
+            .expect("finds the file");
+        (dir, path, found)
+    }
+
+    #[test]
+    fn a_file_replaced_between_the_walk_and_the_open_is_walked_again() {
+        // Paired with the walk's identity and size, the descriptor would be
+        // read from the old file's size, and the first rescan would take it
+        // for a replaced file.
+        let (dir, path, found) = walked(b"old old old\n");
+        let replacement = dir.path().join("replacement");
+        std::fs::write(&replacement, b"new\n").expect("written");
+        std::fs::rename(&replacement, &path).expect("renamed over");
+        assert!(open(found).expect("opens").is_none());
+    }
+
+    #[test]
+    fn a_file_truncated_between_the_walk_and_the_open_is_walked_again() {
+        let (_dir, path, found) = walked(b"a\nb\n");
+        File::options()
+            .write(true)
+            .open(&path)
+            .expect("opens")
+            .set_len(1)
+            .expect("truncates");
+        assert!(open(found).expect("opens").is_none());
+    }
+
+    #[test]
+    fn a_file_removed_between_the_walk_and_the_open_is_walked_again() {
+        let (_dir, path, found) = walked(b"a\n");
+        std::fs::remove_file(&path).expect("removed");
+        assert!(open(found).expect("not an error").is_none());
+    }
+
+    #[test]
+    fn a_file_that_grew_between_the_walk_and_the_open_keeps_the_walks_size() {
+        // The writer appends to the newest file all the time; that is the
+        // file the walk saw, and `start = "end"` attaches where it saw the
+        // end.
+        let (_dir, path, found) = walked(b"a\n");
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("opens")
+            .write_all(b"b\n")
+            .expect("appends");
+        let (opened, file) = open(found.clone()).expect("opens").expect("the same file");
+        assert_eq!(opened, found);
+        assert_eq!(file.metadata().expect("fstat").len(), 4);
+    }
 }
