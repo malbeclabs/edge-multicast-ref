@@ -965,6 +965,17 @@ fn the_accessors_read_as_a_receiver_must() {
     bytes[10] |= 1 << 3;
     assert_eq!(OrderCancel::decode(&bytes).unwrap().signer(), None);
 
+    // An all-zero Signer with bit 3 clear is a defect, and still no account.
+    let mut bytes = encoded(&order_new());
+    bytes[84..104].fill(0);
+    let new = OrderNew::decode(&bytes).unwrap();
+    assert!(new.defect().is_some());
+    assert_eq!((new.signer, new.signer()), ([0; 20], None));
+    let mut bytes = encoded(&order_modify());
+    assert!(OrderModify::decode(&bytes).unwrap().signer().is_some());
+    bytes[108..128].fill(0);
+    assert_eq!(OrderModify::decode(&bytes).unwrap().signer(), None);
+
     // vault() follows bit 4.
     assert_eq!(schedule_cancel().vault(), Some(seq(0x41)));
     let mut bytes = encoded(&schedule_cancel());

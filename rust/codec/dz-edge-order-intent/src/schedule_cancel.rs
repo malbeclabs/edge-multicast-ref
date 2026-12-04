@@ -89,10 +89,14 @@ impl ScheduleCancel {
     }
 
     /// The recovered signing address, or `None` when bit 3 (signer
-    /// unverified) is set, whatever the bytes say.
+    /// unverified) is set, whatever the bytes say. An all-zero `Signer` is
+    /// `None` too, even with bit 3 clear: it is never a real account
+    /// (`order-intent/spec.md:210`), and the message is the defect
+    /// [`Self::defect`] names.
     #[must_use]
     pub const fn signer(&self) -> Option<[u8; 20]> {
-        if self.event_flags.contains(EventFlags::SIGNER_UNVERIFIED) {
+        if self.event_flags.contains(EventFlags::SIGNER_UNVERIFIED) || crate::is_zero(&self.signer)
+        {
             None
         } else {
             Some(self.signer)
