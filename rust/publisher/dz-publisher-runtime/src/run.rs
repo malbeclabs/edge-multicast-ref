@@ -1338,6 +1338,9 @@ pub struct Tick {
     /// timed by the host clock. The adapter must not see that time, which
     /// would make the run's output depend on how fast it ran.
     pub now_ns: Option<u64>,
+    /// How long after the tick was due the body starts. Recorded as
+    /// `dz_publisher_tick_lateness_seconds`.
+    pub late: Duration,
 }
 
 /// One tick body, and what it remembers between ticks.
@@ -1388,15 +1391,12 @@ impl Ticker {
     /// The only way into the tick body. The hook is handed the larger of
     /// `tick.now_ns` and the last time it was handed: that clamp lives here and
     /// nowhere else, so no caller can hand the adapter a time that goes back.
-    ///
-    /// `late` is how long after it was due this body starts, recorded as
-    /// `dz_publisher_tick_lateness_seconds`.
+    /// `tick.late` is recorded as `dz_publisher_tick_lateness_seconds`.
     pub fn tick<S: StateStore, K: Clock + Clone>(
         &mut self,
         publisher: &RefCell<Publisher<S, K>>,
         adapter: &Arc<Mutex<Box<dyn Adapter>>>,
         tick: Tick,
-        late: Duration,
     ) -> Option<Exit> {
         let Self {
             named_dropped,
@@ -1412,7 +1412,7 @@ impl Ticker {
             publisher
                 .metrics()
                 .process()
-                .observe_tick_lateness(late.as_secs_f64());
+                .observe_tick_lateness(tick.late.as_secs_f64());
             {
                 let mut held = adapter.lock().unwrap_or_else(|held| held.into_inner());
                 publisher.poll_listings(&mut **held);

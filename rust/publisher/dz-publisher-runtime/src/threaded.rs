@@ -889,8 +889,8 @@ pub(crate) fn run<S: StateStore, K: Clock + Clone + 'static>(
                         adapter,
                         Tick {
                             now_ns: Some(now_ns),
+                            late,
                         },
-                        late,
                     )
                 },
                 |drain| drain.apply(shared, &mut SharedSink(publisher)),

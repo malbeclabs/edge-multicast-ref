@@ -91,6 +91,7 @@ fn shared(adapter: impl Adapter + 'static) -> Arc<Mutex<Box<dyn Adapter>>> {
 fn on_the_clock(publisher: &RefCell<Publisher<MemoryStore, ManualClock>>) -> Tick {
     Tick {
         now_ns: Some(publisher.borrow().unix_ns()),
+        late: Duration::ZERO,
     }
 }
 
@@ -105,12 +106,7 @@ fn a_unit_held_from_a_payload_is_released_by_the_tick_with_no_payload_after_it()
 
     // The first tick admits the instrument.
     assert!(ticker
-        .tick(
-            &publisher,
-            &adapter,
-            on_the_clock(&publisher),
-            Duration::ZERO
-        )
+        .tick(&publisher, &adapter, on_the_clock(&publisher))
         .is_none());
 
     // One payload, delivered the way a driver delivers it: the adapter writes
@@ -139,23 +135,13 @@ fn a_unit_held_from_a_payload_is_released_by_the_tick_with_no_payload_after_it()
 
     clock.advance(Duration::from_millis(400));
     assert!(ticker
-        .tick(
-            &publisher,
-            &adapter,
-            on_the_clock(&publisher),
-            Duration::ZERO
-        )
+        .tick(&publisher, &adapter, on_the_clock(&publisher))
         .is_none());
     assert!(quotes().is_empty(), "released before its grace ended");
 
     clock.advance(Duration::from_millis(200));
     assert!(ticker
-        .tick(
-            &publisher,
-            &adapter,
-            on_the_clock(&publisher),
-            Duration::ZERO
-        )
+        .tick(&publisher, &adapter, on_the_clock(&publisher))
         .is_none());
     let released = quotes();
     assert_eq!(released.len(), 1, "the tick released the held quote, once");
@@ -200,12 +186,7 @@ fn a_tick_is_not_an_upstream_message_to_the_idle_guard() {
     let mut ticker = Ticker::new();
 
     for tick in 0..300 {
-        let exit = ticker.tick(
-            &publisher,
-            &adapter,
-            on_the_clock(&publisher),
-            Duration::ZERO,
-        );
+        let exit = ticker.tick(&publisher, &adapter, on_the_clock(&publisher));
         assert_ne!(
             exit,
             Some(Exit::IdleGuard),
@@ -248,23 +229,13 @@ fn the_clock_the_hook_reads_does_not_go_backwards() {
     let mut ticker = Ticker::new();
 
     assert!(ticker
-        .tick(
-            &publisher,
-            &adapter,
-            on_the_clock(&publisher),
-            Duration::ZERO
-        )
+        .tick(&publisher, &adapter, on_the_clock(&publisher))
         .is_none());
     // The host clock steps back a second, as a correction does.
     let before = dz_ingress_core::Clock::wall_ns(&clock);
     clock.step_unix_ns(before - 1_000_000_000);
     assert!(ticker
-        .tick(
-            &publisher,
-            &adapter,
-            on_the_clock(&publisher),
-            Duration::ZERO
-        )
+        .tick(&publisher, &adapter, on_the_clock(&publisher))
         .is_none());
 
     let seen = seen.lock().expect("uncontended");
@@ -287,7 +258,14 @@ fn a_tick_with_no_time_calls_no_hook() {
 
     for _ in 0..3 {
         assert!(ticker
-            .tick(&publisher, &adapter, Tick { now_ns: None }, Duration::ZERO)
+            .tick(
+                &publisher,
+                &adapter,
+                Tick {
+                    now_ns: None,
+                    late: Duration::ZERO
+                }
+            )
             .is_none());
         clock.advance(Duration::from_millis(10));
     }
@@ -303,9 +281,9 @@ fn a_tick_with_no_time_calls_no_hook() {
             &publisher,
             &adapter,
             Tick {
-                now_ns: Some(now_ns)
+                now_ns: Some(now_ns),
+                late: Duration::ZERO,
             },
-            Duration::ZERO,
         )
         .is_none());
     assert_eq!(*seen.lock().expect("uncontended"), vec![now_ns]);

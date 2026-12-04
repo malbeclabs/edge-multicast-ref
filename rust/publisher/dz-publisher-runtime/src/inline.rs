@@ -68,22 +68,7 @@ use dz_publisher_refdata::StateStore;
 use crate::clock::Clock;
 use crate::guard::{Exit, Inconsistency};
 use crate::publisher::Publisher;
-use crate::run::{poll_run, RunStep, SharedAdapter, SharedSink, Ticker, TICK};
-
-/// One tick, as a [`TickSource`] hands it out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Tick {
-    /// What [`Adapter::on_tick`] is handed, in nanoseconds since the Unix
-    /// epoch: the timeline of `Payload::recv_ts_ns`. `None` runs the tick body
-    /// without calling the hook at all.
-    ///
-    /// It need not be non-decreasing. The tick body never hands the hook a
-    /// time below the last one it handed, whatever this says.
-    pub(crate) now_ns: Option<u64>,
-    /// How long after the tick was due the body starts. Recorded as
-    /// `dz_publisher_tick_lateness_seconds`.
-    pub(crate) late: Duration,
-}
+use crate::run::{poll_run, RunStep, SharedAdapter, SharedSink, Tick, Ticker, TICK};
 
 /// Where the inline loop's ticks come from.
 ///
@@ -216,12 +201,7 @@ pub async fn publish<S: StateStore, K: Clock + Clone>(
         clock,
         observer,
         &mut ticks,
-        |tick| {
-            let hook = crate::run::Tick {
-                now_ns: tick.now_ns,
-            };
-            ticker.tick(publisher, adapter, hook, tick.late)
-        },
+        |tick| ticker.tick(publisher, adapter, tick),
     )
     .await
 }
