@@ -10,17 +10,18 @@
 //!
 //! - **[`Decoder::decode`] runs on the connection's own task**, one decoder per
 //!   connection, in parallel with the others. It turns a payload into owned
-//!   [`Event<'static>`](Event)s, each tagged with an [`Order`], and may drop a
-//!   copy another connection already claimed before it has paid for the rest of
-//!   the decode.
+//!   [`Event<'static>`](Event)s, each tagged with an [`Order`], and owned
+//!   [`Intent<'static>`](Intent)s, and may drop a copy another connection
+//!   already claimed before it has paid for the rest of the decode.
 //! - **[`ThreadedAdapter::on_decoded`] runs on the publisher loop**, serially,
 //!   for every event that survived the runtime's dedupe. An adapter holding a
 //!   book suppresses an unchanged quote here, as it would in `on_payload`.
+//!   [`ThreadedAdapter::on_decoded_intent`] runs there too, for every intent.
 //!
 //! Nothing a specification decided moves into the decode stage: a decoder
 //! produces the same events an adapter produces today.
 //!
-//! # Dedupe has two stages, and the runtime owns both
+//! # Dedupe has two stages, and the runtime owns both, except for an intent
 //!
 //! - **The connection stage, for [`Order::Supersedes`] only.** A decoder reads
 //!   the instrument and the key first and calls [`ClaimTable::claim`]. A lost
@@ -38,10 +39,23 @@
 //! out: a generation it advances when it judges a restart, carried in the key, which
 //! both stages then order correctly.
 //!
-//! # Only quotes and trades, and no text
+//! **An intent's dedupe is the adapter's.** No rule here fits it: an action
+//! tag is a hash, not a key that grows, so `Order::Identity` would drop it as
+//! late once its window let one go; the venue's identity is wider than a
+//! `u64`; an account-wide intent has no instrument to key on; and the loop
+//! stage runs after the signer recovery that dedupe exists to save. So the
+//! adapter computes the venue's full-precision identity for an action, claims
+//! it once in a table whose handle [`ThreadedAdapter::decoder`] gives every
+//! decoder, calls [`DecodedSink::duplicate`] on a lost claim before the
+//! recovery, and forgets claims by the venue's stated time. The runtime
+//! applies every intent it is handed, under [`Order::None`].
+//!
+//! # Quotes, trades and order intents, and no text
 //!
 //! [`DecodedSink::push`] carries [`Event::Quote`] and [`Event::Trade`], a
-//! trade's liquidation with it, as one event. A
+//! trade's liquidation with it, as one event. [`DecodedSink::push_intent`]
+//! carries an order intent, which is a point event like a trade, not a delta.
+//! A
 //! [`Event::Level`] or [`Event::Clear`] is a delta, and so is each order event,
 //! [`Event::OrderAdd`], [`Event::OrderCancel`] and [`Event::OrderExecute`]. Two
 //! connections' deltas reordered on a queue corrupt a book while every
@@ -50,18 +64,20 @@
 //! order, and a redundant upstream under [`Order::None`] adds each order twice.
 //! The loop half still may emit order events, from `on_decoded` or `on_tick`,
 //! because nothing reorders them there; only the queue refuses them. An
-//! [`Event::Intent`] is refused too, for another reason: it borrows its
-//! [`Intent`](crate::Intent), and an owned event cannot hold a reference built
-//! at run time. An intent that must cross the queue crosses as the struct
-//! itself, which this model does not carry yet. A [`Scalar::Text`] is the expensive
-//! half of the decode left undone, and an owned event cannot borrow the payload
-//! it came from anyway. Both are refused at `push`: the event is dropped and the
-//! payload is counted as a parse error. See [`carried`].
+//! [`Event::Intent`] pushed with `push` is refused too, for another reason:
+//! it borrows its [`Intent`], and an owned event cannot hold a reference
+//! built at run time. So an intent crosses as the struct itself, by value,
+//! through `push_intent`, under [`Order::None`] only. A [`Scalar::Text`] is
+//! the expensive half of the decode left undone, and an owned event cannot
+//! borrow the payload it came from anyway. Each is refused at its push: the
+//! event or the intent is dropped and the payload is counted as a parse
+//! error. See [`carried`] and [`carried_intent`].
 //!
 //! # A threaded adapter is also an inline one
 //!
 //! [`on_payload`] runs a decode and then `on_decoded` in place, through the
-//! same [`Dedupe`], and [`Inline`] keeps a decoder per connection for it. An
+//! same [`Dedupe`], and `on_decoded_intent` for each intent, with no dedupe,
+//! as the loop calls it. [`Inline`] keeps a decoder per connection for it. An
 //! implementation's [`Adapter::on_payload`] calls it, so the recorder's
 //! re-lowering, a test and a single-connection deployment drive the same code
 //! serially and replay stays a diff:
@@ -161,6 +177,7 @@ use crate::adapter::Adapter;
 use crate::error::ParseError;
 use crate::event::{Event, SideUpdate};
 use crate::instrument::InstrumentRef;
+use crate::intent::{Intent, IntentKind, OrderTerms, OrderType};
 use crate::payload::{ConnectionId, Payload};
 use crate::scalar::Scalar;
 use crate::sink::EventSink;
@@ -223,6 +240,19 @@ pub trait ThreadedAdapter: Adapter {
     fn on_decoded(&mut self, decoded: &Decoded, out: &mut dyn EventSink) {
         out.event(decoded.event);
     }
+
+    /// One decoded order intent, on the publisher loop.
+    ///
+    /// Defaulted to forward, as [`on_decoded`](Self::on_decoded) is. Called
+    /// for every intent a decoder pushed, in push order, with no dedupe: the
+    /// runtime holds no identity rule for an intent, so the adapter dedupes in
+    /// its decoder, before it pushes. Interleaved with `on_decoded` in the
+    /// order the decoder pushed the two kinds. `out` is scoped to
+    /// `decoded`'s own payload, as for `on_decoded`, and the same rules hold
+    /// for an intent the adapter holds and releases later.
+    fn on_decoded_intent(&mut self, decoded: &DecodedIntent, out: &mut dyn EventSink) {
+        out.event(Event::Intent(&decoded.intent));
+    }
 }
 
 /// One connection's decode.
@@ -239,6 +269,20 @@ pub trait ThreadedAdapter: Adapter {
 /// for ever on a quiet connection. A unit of work that ends by time is held in
 /// the loop half, fed by [`ThreadedAdapter::on_decoded`], and closed in
 /// `on_tick`.
+///
+/// # One decoder per connection; a pool lives inside it
+///
+/// The runtime runs one decoder per connection and never two, because two
+/// decoders' pushes for one connection would interleave and need a reorder
+/// stage to undo. A venue whose one connection needs more than one thread,
+/// such as a signer recovery for each of hundreds of intents in a payload,
+/// runs a pool inside its decoder. The runtime relies on three things:
+/// `decode` returns only after it has pushed every intent of the payload, in
+/// publication order; the pool and its buffers are built in
+/// [`ThreadedAdapter::decoder`], not per payload; and the pool's threads are
+/// the venue's, outside `[ingress] decode_threads`. While `decode` waits on
+/// its pool it holds its worker thread, which is the one wait allowed here,
+/// and a full queue still holds the next receive.
 pub trait Decoder: Send {
     /// One upstream payload in; zero or more owned events out.
     ///
@@ -268,7 +312,24 @@ pub trait DecodedSink {
     /// Only [`Event::Quote`] and [`Event::Trade`], and no [`Scalar::Text`] in
     /// either. Anything else, a level, a clear or an order event, is dropped
     /// and the payload is counted as a parse error: see [`carried`] for why.
+    /// An order intent is pushed owned, with
+    /// [`push_intent`](Self::push_intent).
     fn push(&mut self, event: Event<'static>, order: Order);
+
+    /// Emit one order intent, owned.
+    ///
+    /// Only [`Order::None`]: the runtime holds no identity rule for an
+    /// intent, and the adapter dedupes before it pushes. Applied in push
+    /// order, interleaved with [`push`](Self::push)'s events, by
+    /// [`ThreadedAdapter::on_decoded_intent`]. No [`Scalar::Text`] anywhere
+    /// in it. Anything else is dropped and the payload is counted as a parse
+    /// error: see [`carried_intent`].
+    ///
+    /// By value, because an [`Event::Intent`] borrows its struct and a queued
+    /// event borrows nothing. Not defaulted: a default could only drop the
+    /// intent without a word, so a sink outside this workspace states what it
+    /// does with one.
+    fn push_intent(&mut self, intent: Intent<'static>, order: Order);
 
     /// A copy dropped by a lost claim, before it was fully decoded.
     ///
@@ -296,6 +357,10 @@ pub trait DecodedSink {
 #[non_exhaustive]
 pub enum Order {
     /// No cross-connection identity. Forwarded as delivered.
+    ///
+    /// The only order an intent is pushed under. Its dedupe is the adapter's,
+    /// claimed in the decoder by the venue's own identity for the action:
+    /// see [`DecodedSink::push_intent`].
     None,
     /// State: a strictly increasing per-instrument key, newest wins.
     ///
@@ -332,6 +397,23 @@ pub struct Decoded {
     pub recv_ts_ns: u64,
 }
 
+/// One decoded order intent, as the publisher loop applies it.
+///
+/// Public fields, and not `#[non_exhaustive]`, for the reason [`Decoded`]
+/// has them: a venue's own tests build one to drive
+/// [`ThreadedAdapter::on_decoded_intent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodedIntent {
+    /// The intent, owned, with no [`Scalar::Text`] in it.
+    pub intent: Intent<'static>,
+    /// [`Order::None`], the only order [`carried_intent`] accepts.
+    pub order: Order,
+    /// The connection that delivered it.
+    pub connection: ConnectionId,
+    /// [`Payload::recv_ts_ns`] of the payload it was decoded from.
+    pub recv_ts_ns: u64,
+}
+
 /// The instrument a pushed event belongs to, or why `push` refuses it.
 ///
 /// The one rule both sides of [`DecodedSink::push`] apply, so a runtime and the
@@ -346,9 +428,10 @@ pub struct Decoded {
 /// order event is a delta, and no [`Order`] applies one exactly once, in
 /// order. An adapter emits them from the loop half instead. For an
 /// [`Event::Intent`], whatever its kind: it borrows its struct, and an
-/// `Event<'static>` cannot hold a reference to one built at run time, so this
-/// model carries no intent yet and an adapter emits intents from the loop
-/// half. An account-wide intent names no instrument to return either. And for a
+/// `Event<'static>` cannot hold a reference to one built at run time, so an
+/// intent crosses by value through [`DecodedSink::push_intent`], under
+/// [`carried_intent`]. It has no dedupe key to return either, and an
+/// account-wide one names no instrument. And for a
 /// [`Scalar::Text`] anywhere in a
 /// quote or a trade, a liquidation's mark price included: the decode stage
 /// exists to parse the decimal, and a text scalar is that work handed back to
@@ -397,7 +480,7 @@ pub fn carried(event: &Event<'_>) -> Result<InstrumentRef, ParseError> {
             }
         }
         Event::Level { .. } | Event::Clear { .. } => Err(ParseError::schema(
-            "the threaded model carries only quotes and trades",
+            "the threaded model carries no level or clear: each is a delta",
         )),
         Event::OrderAdd { .. } | Event::OrderCancel { .. } | Event::OrderExecute { .. } => {
             Err(ParseError::schema(
@@ -405,9 +488,60 @@ pub fn carried(event: &Event<'_>) -> Result<InstrumentRef, ParseError> {
             ))
         }
         Event::Intent(_) => Err(ParseError::schema(
-            "the threaded model carries no intent: an intent borrows its struct, and a decoded event is owned",
+            "an order intent is pushed owned, with `push_intent`",
         )),
     }
+}
+
+/// Why [`DecodedSink::push_intent`] refuses an intent, if it does.
+///
+/// The one rule both sides of `push_intent` apply, as [`carried`] is for
+/// `push`, so a runtime and the inline helper refuse the same intents. An
+/// account-wide intent is carried like any other: it names no instrument,
+/// and nothing here needs one.
+///
+/// # Errors
+///
+/// [`ParseError::Schema`] for an [`Order`] other than [`Order::None`]: the
+/// runtime holds no identity rule for an intent, and its dedupe is the
+/// adapter's. [`Order::Identity`] keyed by an action tag would pass every test
+/// of one intent and drop nearly every intent live, because its window drops
+/// any key at or below the highest it let go and an action tag is a hash.
+/// Refused here, it is a parse error on the first payload instead. And for a
+/// [`Scalar::Text`] in any price or quantity: the decode stage exists to parse
+/// the decimal, and a text scalar is that work handed back to the loop.
+pub fn carried_intent(intent: &Intent<'_>, order: Order) -> Result<(), ParseError> {
+    fn text(scalar: Scalar<'_>) -> bool {
+        matches!(scalar, Scalar::Text(_))
+    }
+    fn terms_text(terms: &OrderTerms<'_>) -> bool {
+        let prices = match terms.order_type {
+            OrderType::Unknown { px } => px.is_some_and(text),
+            OrderType::Limit { px } => text(px),
+            OrderType::TriggerMarket { px, trigger_px, .. } => {
+                px.is_some_and(text) || text(trigger_px)
+            }
+            OrderType::TriggerLimit { px, trigger_px, .. } => text(px) || text(trigger_px),
+        };
+        prices || text(terms.qty)
+    }
+    if order != Order::None {
+        return Err(ParseError::schema(
+            "an order intent is pushed under `Order::None`: its dedupe is the adapter's",
+        ));
+    }
+    let has_text = match &intent.kind {
+        IntentKind::New { terms, .. } | IntentKind::Modify { terms, .. } => terms_text(terms),
+        IntentKind::Cancel { .. }
+        | IntentKind::CancelByClientId { .. }
+        | IntentKind::ScheduleCancel { .. } => false,
+    };
+    if has_text {
+        return Err(ParseError::schema(
+            "the threaded model carries no text scalar: decode it to a fixed one",
+        ));
+    }
+    Ok(())
 }
 
 /// Instruments per [`ClaimTable`] segment.
@@ -841,8 +975,9 @@ impl Dedupe {
 /// The inline model for a [`ThreadedAdapter`]: `decoder` runs, every event it
 /// pushes goes through `dedupe` — the same loop stage the threaded runtime
 /// applies — and each survivor reaches [`ThreadedAdapter::on_decoded`] with
-/// `out`. Fed the same payloads in the same order, it emits what the threaded
-/// path emits.
+/// `out`. Every intent it pushes reaches [`ThreadedAdapter::on_decoded_intent`]
+/// with no dedupe, as on the loop, in push order among the events. Fed the
+/// same payloads in the same order, it emits what the threaded path emits.
 ///
 /// A duplicate is dropped here and not counted: [`EventSink`] has no method
 /// for one. The threaded runtime counts both stages.
@@ -850,8 +985,8 @@ impl Dedupe {
 /// # Errors
 ///
 /// The decoder's [`ParseError`]; or, when it pushed an event [`carried`]
-/// refuses, the first such refusal. Events pushed before or after a refused one
-/// are still applied.
+/// refuses or an intent [`carried_intent`] refuses, the first such refusal.
+/// What was pushed before or after a refused one is still applied.
 pub fn on_payload<A: ThreadedAdapter + ?Sized>(
     adapter: &mut A,
     decoder: &mut dyn Decoder,
@@ -905,6 +1040,23 @@ impl<A: ThreadedAdapter + ?Sized> DecodedSink for InPlace<'_, A> {
         }
     }
 
+    /// The loop's code path, serially: the rule the runtime applies at the
+    /// connection, then [`ThreadedAdapter::on_decoded_intent`] with no dedupe,
+    /// in push order among the payload's events.
+    fn push_intent(&mut self, intent: Intent<'static>, order: Order) {
+        if let Err(error) = carried_intent(&intent, order) {
+            self.refused.get_or_insert(error);
+            return;
+        }
+        let decoded = DecodedIntent {
+            intent,
+            order,
+            connection: self.connection,
+            recv_ts_ns: self.recv_ts_ns,
+        };
+        self.adapter.on_decoded_intent(&decoded, self.out);
+    }
+
     fn duplicate(&mut self) {}
 }
 
@@ -914,6 +1066,12 @@ impl<A: ThreadedAdapter + ?Sized> DecodedSink for InPlace<'_, A> {
 /// A connection's decoder is built from [`ThreadedAdapter::decoder`] on that
 /// connection's first payload and kept, as the runtime keeps it. See the module
 /// documentation for how an `on_payload` holds one.
+///
+/// So a venue composed inline and the same venue composed threaded run one
+/// decoder, and a replay, which runs inline, decodes intents as live does. A
+/// shared table a venue's `decoder` hands each decoder, such as the one it
+/// dedupes intents against, is shared here too: a replay of several
+/// connections dedupes as live does.
 #[derive(Default)]
 pub struct Inline {
     claims: ClaimTable,

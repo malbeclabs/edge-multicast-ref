@@ -161,6 +161,25 @@ executions, with the same `trade_id`. Order events never cross the threaded
 queue: a decoder that pushes one has the payload counted as a parse error, so
 a threaded venue emits them from its loop half.
 
+**An order intent does cross the threaded queue, owned.** It is a point
+event, not a delta, and decoding one can be the most expensive work a
+publisher does. A decoder builds the `Intent<'static>` with fixed scalars only
+and calls `out.push_intent(intent, Order::None)`; the loop hands it to
+`on_decoded_intent`, which forwards it by default. Any other `Order`, or a
+text scalar, is a parse error on the payload. **The runtime does not dedupe
+intents; the adapter does, in its decoder.** Compute the venue's
+full-precision identity for each action, claim it once in a table whose handle
+`ThreadedAdapter::decoder` gives every decoder, and on a lost claim call
+`out.duplicate()` and stop, before the signer recovery the claim exists to
+save. Claim after what is likely to fail, and forget claims by the venue's
+stated time in storage the table keeps. `Inline` builds its decoders from the
+same `decoder`, so a replay of several connections dedupes as live does.
+`rust/adapter/dz-adapter-core/tests/claimed_actions/mod.rs` is a worked
+example. One connection is one decoder: a venue that needs more threads for
+one connection runs a pool inside its decoder, built in `decoder`, and
+`decode` returns only after it has pushed the payload's intents in
+publication order.
+
 **An order snapshot writes the book as emitted.** `snapshot_orders` writes each
 resting order once, within the one call, and the runtime frames them. Write the
 book as it stands after the last order event the adapter emitted, never with a
