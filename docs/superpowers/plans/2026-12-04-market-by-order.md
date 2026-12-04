@@ -214,7 +214,7 @@ Further tests:
 ### 2. The pair in one datagram, on each feed's table
 
 - [x] `rust/codec/dz-edge-tob/tests/datagram.rs`, new.
-- [ ] `rust/codec/dz-edge-mbo/tests/datagram.rs`: the pair on market-by-order.
+- [x] `rust/codec/dz-edge-mbo/tests/datagram.rs`: the pair on market-by-order.
 - [x] `rust/publisher/dz-publisher-lowering/tests/feed_membership.rs:203-237`: `dz_edge_tob::Liquidation::TYPE_ID` joins the "every type this workspace encodes" loops for top-of-book and market-by-price.
 
 **Test** (`rust/codec/dz-edge-tob/tests/datagram.rs`, `a_trade_and_its_liquidation_go_into_one_datagram_or_neither`): a `DatagramBuilder<TopOfBook>` on mktdata filled with `Quote`s until `remaining()` is at least 52 and below 100. `push_pair(&trade, &liquidation)` returns `DatagramFull`, and `remaining()` and the message count are unchanged. On a fresh builder the pair pushes; the datagram walks back to a `Trade` and then a `Liquidation`, and `liquidation.annotates(&trade)`.
