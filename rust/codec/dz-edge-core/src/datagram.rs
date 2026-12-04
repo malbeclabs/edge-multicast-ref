@@ -256,6 +256,19 @@ impl<F: Feed> DatagramBuilder<F> {
                 type_id: M::TYPE_ID,
             });
         }
+        // Second, and for the same reason: a message of another feed's layout
+        // under a Type ID this feed shares is not this feed's message either. A
+        // feed that states no sizes checks Type IDs only.
+        if let Some(&(_, carried)) = F::SIZES.iter().find(|(listed, _)| *listed == M::TYPE_ID) {
+            if carried != M::SIZE {
+                return Err(EncodeError::NotCarriedAtSize {
+                    feed: F::NAME,
+                    type_id: M::TYPE_ID,
+                    size: M::SIZE,
+                    carried,
+                });
+            }
+        }
         // Before the port role and before the capacity check: a message that
         // may not be sent at all is not made sendable by a bigger datagram.
         msg.validate()?;

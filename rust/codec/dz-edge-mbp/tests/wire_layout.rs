@@ -6,10 +6,11 @@
 //! specification puts it at, so a transposed pair or a shifted field fails here
 //! rather than in a capture after a deploy.
 
-use dz_edge_core::{AppMessage, DecodeError, PortRole};
+use dz_edge_core::{AppMessage, DecodeError, Feed, PortRole};
 use dz_edge_mbp::{
-    BookClear, LevelUpdate, SnapshotBegin, SnapshotEnd, SnapshotLevel, CLEAR_ASK, CLEAR_BOTH,
-    MAGIC_MBP, SCOPE_ENTIRE_SIDE, SCOPE_FROM_PRICE, SIDE_ASK, SIDE_BID, U16_UNAVAILABLE,
+    BookClear, LevelUpdate, MarketByPrice, SnapshotBegin, SnapshotEnd, SnapshotLevel, CLEAR_ASK,
+    CLEAR_BOTH, MAGIC_MBP, SCOPE_ENTIRE_SIDE, SCOPE_FROM_PRICE, SIDE_ASK, SIDE_BID,
+    U16_UNAVAILABLE,
 };
 
 /// Asymmetric on purpose: every field holds a different value, so a
@@ -61,6 +62,49 @@ fn the_feed_magic_is_this_feeds_own() {
     // it.
     assert_eq!(MAGIC_MBP, 0x4442);
     assert_ne!(MAGIC_MBP, dz_edge_tob::MAGIC_TOB);
+}
+
+#[test]
+fn market_by_prices_sizes_are_its_specifications_table() {
+    // Transcribed by hand from the Type ID and Size columns of the
+    // specification's message table, not read off the messages this crate
+    // defines: four of these Type IDs have no type here at all.
+    let transcribed: &[(u8, usize)] = &[
+        (0x01, 16),
+        (0x02, 130),
+        (0x04, 52),
+        (0x06, 12),
+        (0x07, 24),
+        (0x08, 48),
+        (0x09, 40),
+        (0x13, 16),
+        (0x14, 28),
+        (0x20, 40),
+        (0x22, 20),
+        (0x40, 48),
+        (0x41, 36),
+        (0x42, 32),
+    ];
+    assert_eq!(MarketByPrice::SIZES, transcribed);
+
+    // One table, two columns: a Type ID added to one and not the other is a
+    // message the builder judges by half a rule.
+    let keys: Vec<u8> = MarketByPrice::SIZES.iter().map(|(t, _)| *t).collect();
+    assert_eq!(keys, MarketByPrice::CARRIES);
+
+    // And the types this crate defines state the sizes the table gives them.
+    for (type_id, size) in [
+        (LevelUpdate::TYPE_ID, LevelUpdate::SIZE),
+        (BookClear::TYPE_ID, BookClear::SIZE),
+        (SnapshotBegin::TYPE_ID, SnapshotBegin::SIZE),
+        (SnapshotLevel::TYPE_ID, SnapshotLevel::SIZE),
+        (SnapshotEnd::TYPE_ID, SnapshotEnd::SIZE),
+    ] {
+        assert!(
+            MarketByPrice::SIZES.contains(&(type_id, size)),
+            "{type_id:#04x} at {size} bytes"
+        );
+    }
 }
 
 #[test]
