@@ -146,6 +146,7 @@ impl Adapter for Fixture {
                 sweep: true,
                 ..TradeFlags::NONE
             },
+            liquidation: None,
         });
         Ok(())
     }

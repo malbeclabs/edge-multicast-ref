@@ -42,6 +42,7 @@ fn trade(index: u32, px: i64, trade_id: u64) -> Event<'static> {
         trade_id: Some(trade_id),
         cumulative_volume: None,
         flags: TradeFlags::NONE,
+        liquidation: None,
     }
 }
 
@@ -221,6 +222,7 @@ fn push_carries_quotes_and_trades_with_fixed_scalars_only() {
         trade_id: None,
         cumulative_volume: Some(Scalar::text("10")),
         flags: TradeFlags::NONE,
+        liquidation: None,
     };
     for refused in [level, clear, text_quote, text_volume] {
         assert!(
