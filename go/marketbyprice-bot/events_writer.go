@@ -163,6 +163,7 @@ func (w *EventsWriter) WriteWireLevel(rec Record, channelID uint8, g SnapshotGro
 // channel-scoped ones plus the instrument identity the record names.
 func buildEventRow(rec Record, channelID uint8, symbol string, now time.Time) map[string]any {
 	row := buildChannelScopedEventRow(rec, channelID, now)
+	row["scope"] = "instrument"
 	row["instrument_id"] = rec.InstrumentID
 	row["symbol"] = symbol
 	return row
@@ -176,11 +177,15 @@ func buildEventRow(rec Record, channelID uint8, symbol string, now time.Time) ma
 //
 // `events.instrument_id` and `events.symbol` are not Nullable, so ClickHouse
 // stores the type's zero value — 0 and the empty string — for the two omitted
-// columns, and that pair is what a consumer reads as "this row names no
-// instrument". What the omission buys is that the stored value does not depend
-// on the symbol the caller resolved: the writer cannot stamp one instrument's
+// columns. What the omission buys is that the stored value does not depend on
+// the symbol the caller resolved: the writer cannot stamp one instrument's
 // symbol, whichever one sits at refdata key 0, onto a row that belongs to no
 // instrument.
+//
+// `scope` is what a consumer reads as "this row names no instrument", never
+// the stored 0: a publisher keeping its venue's own Instrument IDs may publish
+// instrument 0, whose rows carry `instrument_id` 0 too. buildEventRow
+// overwrites it with "instrument".
 func buildChannelScopedEventRow(rec Record, channelID uint8, now time.Time) map[string]any {
 	row := map[string]any{
 		"recv_ts":           clickhouse.ChTime(rec.recvTime(now)),
@@ -190,6 +195,7 @@ func buildChannelScopedEventRow(rec Record, channelID uint8, now time.Time) map[
 		"mktdata_seq":       rec.SequenceNumber,
 		"reset_count":       rec.ResetCount,
 		"kind":              rec.Type,
+		"scope":             "channel",
 	}
 	if src, ok := rec.sourceTime(); ok {
 		row["source_ts"] = clickhouse.ChTime(src)

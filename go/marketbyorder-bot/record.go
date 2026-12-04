@@ -13,7 +13,7 @@ type Record struct {
 	Port           string         `json:"port"`
 	SequenceNumber uint64         `json:"seq"`
 	ResetCount     uint8          `json:"reset_count"`
-	InstrumentID   uint32         `json:"instrument_id,omitempty"`
+	InstrumentID   uint32         `json:"instrument_id"`
 	Fields         map[string]any `json:"fields,omitempty"`
 }
 
