@@ -32,6 +32,23 @@ pub trait Feed {
     /// correct rather than a duplication to factor out.
     const CARRIES: &'static [u8];
 
+    /// The Size column of the same message table: the size of each Type ID in
+    /// `CARRIES`, for a feed that shares a Type ID with another feed in the
+    /// family at another size. Empty, the default, means the builder checks the
+    /// Type ID only.
+    ///
+    /// `CARRIES` alone cannot tell two layouts under one number apart, and the
+    /// family has one: `0x20 SnapshotBegin` is 40 bytes in market-by-price and
+    /// 36 in market-by-order. Without this table the 40-byte message pushes
+    /// into a market-by-order datagram unrefused, and a subscriber that checks
+    /// the body length fails the whole datagram. The mistake is one `use` line
+    /// away, which is why the builder holds it and not a reviewer.
+    ///
+    /// A feed that lists sizes lists every Type ID it carries, so a test can
+    /// hold the keys equal to `CARRIES` and a message added to one table and
+    /// not the other fails there.
+    const SIZES: &'static [(u8, usize)] = &[];
+
     /// Whether this feed's specification carries a Type ID.
     #[must_use]
     fn carries(type_id: u8) -> bool {

@@ -6,10 +6,11 @@
 //! specification puts it at, so a transposed pair or a shifted field fails here
 //! rather than in a capture after a deploy.
 
-use dz_edge_core::{AppMessage, DecodeError, PortRole};
+use dz_edge_core::{AppMessage, DecodeError, Feed, PortRole};
 use dz_edge_mbp::{
-    BookClear, LevelUpdate, SnapshotBegin, SnapshotEnd, SnapshotLevel, CLEAR_ASK, CLEAR_BOTH,
-    MAGIC_MBP, SCOPE_ENTIRE_SIDE, SCOPE_FROM_PRICE, SIDE_ASK, SIDE_BID, U16_UNAVAILABLE,
+    BookClear, LevelUpdate, MarketByPrice, SnapshotBegin, SnapshotEnd, SnapshotLevel, CLEAR_ASK,
+    CLEAR_BOTH, MAGIC_MBP, SCOPE_ENTIRE_SIDE, SCOPE_FROM_PRICE, SIDE_ASK, SIDE_BID,
+    U16_UNAVAILABLE,
 };
 
 /// Asymmetric on purpose: every field holds a different value, so a
@@ -61,6 +62,49 @@ fn the_feed_magic_is_this_feeds_own() {
     // it.
     assert_eq!(MAGIC_MBP, 0x4442);
     assert_ne!(MAGIC_MBP, dz_edge_tob::MAGIC_TOB);
+}
+
+#[test]
+fn market_by_prices_sizes_are_its_specifications_table() {
+    // Transcribed by hand from the Type ID and Size columns of the
+    // specification's message table, not read off the messages this crate
+    // defines: four of these Type IDs have no type here at all.
+    let transcribed: &[(u8, usize)] = &[
+        (0x01, 16),
+        (0x02, 130),
+        (0x04, 52),
+        (0x06, 12),
+        (0x07, 24),
+        (0x08, 48),
+        (0x09, 40),
+        (0x13, 16),
+        (0x14, 28),
+        (0x20, 40),
+        (0x22, 20),
+        (0x40, 48),
+        (0x41, 36),
+        (0x42, 32),
+    ];
+    assert_eq!(MarketByPrice::SIZES, transcribed);
+
+    // One table, two columns: a Type ID added to one and not the other is a
+    // message the builder judges by half a rule.
+    let keys: Vec<u8> = MarketByPrice::SIZES.iter().map(|(t, _)| *t).collect();
+    assert_eq!(keys, MarketByPrice::CARRIES);
+
+    // And the types this crate defines state the sizes the table gives them.
+    for (type_id, size) in [
+        (LevelUpdate::TYPE_ID, LevelUpdate::SIZE),
+        (BookClear::TYPE_ID, BookClear::SIZE),
+        (SnapshotBegin::TYPE_ID, SnapshotBegin::SIZE),
+        (SnapshotLevel::TYPE_ID, SnapshotLevel::SIZE),
+        (SnapshotEnd::TYPE_ID, SnapshotEnd::SIZE),
+    ] {
+        assert!(
+            MarketByPrice::SIZES.contains(&(type_id, size)),
+            "{type_id:#04x} at {size} bytes"
+        );
+    }
 }
 
 #[test]
@@ -378,4 +422,62 @@ fn reset_reason_values_match_the_specification() {
     assert_eq!(dz_edge_mbp::RESET_VENUE_RESYNC, 2);
     assert_eq!(dz_edge_mbp::RESET_UPSTREAM_GAP, 3);
     assert_eq!(dz_edge_mbp::RESET_OTHER, 255);
+}
+
+#[test]
+fn the_depth_feeds_share_one_type_for_each_shared_payload() {
+    // A copy in this crate would compile, encode the same bytes and pass every
+    // layout test, and it would still be a second definition free to drift.
+    // One type is what makes the drift impossible rather than merely tested.
+    use std::any::TypeId;
+    assert_eq!(
+        TypeId::of::<dz_edge_mbp::InstrumentReset>(),
+        TypeId::of::<dz_edge_core::InstrumentReset>()
+    );
+    assert_eq!(
+        TypeId::of::<dz_edge_mbp::SnapshotEnd>(),
+        TypeId::of::<dz_edge_core::SnapshotEnd>()
+    );
+    assert_eq!(
+        TypeId::of::<dz_edge_mbp::BatchBoundary>(),
+        TypeId::of::<dz_edge_core::BatchBoundary>()
+    );
+}
+
+#[test]
+fn the_module_paths_from_before_the_move_still_name_the_shared_payloads() {
+    // InstrumentReset and SnapshotEnd lived in this crate's `instrument_reset`
+    // and `snapshot` modules before they moved to dz-edge-core, and a caller
+    // may have imported them by those paths. Naming every one here means
+    // dropping a re-export fails to compile instead of breaking a caller.
+    use dz_edge_mbp::instrument_reset::{
+        InstrumentReset, RESET_OTHER, RESET_PUBLISHER_INCONSISTENCY, RESET_UNSPECIFIED,
+        RESET_UPSTREAM_GAP, RESET_VENUE_RESYNC,
+    };
+    use dz_edge_mbp::snapshot::SnapshotEnd;
+    use std::any::TypeId;
+    assert_eq!(
+        TypeId::of::<InstrumentReset>(),
+        TypeId::of::<dz_edge_core::InstrumentReset>()
+    );
+    assert_eq!(
+        TypeId::of::<SnapshotEnd>(),
+        TypeId::of::<dz_edge_core::SnapshotEnd>()
+    );
+    assert_eq!(
+        [
+            RESET_UNSPECIFIED,
+            RESET_PUBLISHER_INCONSISTENCY,
+            RESET_VENUE_RESYNC,
+            RESET_UPSTREAM_GAP,
+            RESET_OTHER,
+        ],
+        [
+            dz_edge_core::RESET_UNSPECIFIED,
+            dz_edge_core::RESET_PUBLISHER_INCONSISTENCY,
+            dz_edge_core::RESET_VENUE_RESYNC,
+            dz_edge_core::RESET_UPSTREAM_GAP,
+            dz_edge_core::RESET_OTHER,
+        ]
+    );
 }
