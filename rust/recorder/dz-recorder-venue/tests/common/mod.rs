@@ -91,6 +91,7 @@ impl Listing {
 ///   level  <symbol> <bid|ask> <px> <qty>
 ///   clear  <symbol> <both|bid|ask|from <bid|ask> <px>>
 ///   trade  <symbol> <px> <qty>
+///   orderadd <symbol> <bid|ask> <px> <qty>   -- order ID 1, no flags
 ///   listing <symbol> <price_exp> <qty_exp>
 ///   delist <symbol>    -- withdrawn on the next poll, where `delist` lives
 ///   refuse <schema|unknown_field|malformed|truncated>
@@ -411,6 +412,30 @@ impl FixtureAdapter {
                     cumulative_volume: None,
                     flags: dz_adapter_core::TradeFlags::NONE,
                     liquidation: None,
+                });
+            }
+            // An order event, which the derivation counts and does not fold.
+            "orderadd" => {
+                let symbol = fields.next().ok_or_else(|| ParseError::truncated("sym"))?;
+                let instrument = *self
+                    .handles
+                    .get(symbol)
+                    .ok_or_else(|| ParseError::unknown_field("symbol"))?;
+                let side = match fields.next() {
+                    Some("bid") => Side::Bid,
+                    Some("ask") => Side::Ask,
+                    _ => return Err(ParseError::malformed("side")),
+                };
+                let px = fields.next().ok_or_else(|| ParseError::truncated("px"))?;
+                let qty = fields.next().ok_or_else(|| ParseError::truncated("qty"))?;
+                out.event(Event::OrderAdd {
+                    instrument,
+                    source_ts_ns: payload.recv_ts_ns.saturating_sub(1_000),
+                    order_id: 1,
+                    side,
+                    px: Scalar::text(px),
+                    qty: Scalar::text(qty),
+                    flags: dz_adapter_core::OrderFlags::NONE,
                 });
             }
             // The one op that closes the payload scope the derivation opened

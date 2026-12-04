@@ -892,8 +892,15 @@ impl EventSink for Fold {
             // emitted one, and no top-of-book row follows from it.
             Event::Trade { .. } => {}
 
+            // An order event is counted as an event, above, and not folded. A
+            // venue that publishes both depth grains from one book states each
+            // change twice, as levels and as orders, so folding the orders into
+            // the level map would apply one change twice. And how an order
+            // executed to zero counts in its level is the venue's call, which
+            // this derivation cannot make for it.
+            //
             // `Event` is `#[non_exhaustive]`: a variant added to the boundary
-            // is a variant this derivation has not been taught, and counting it
+            // later is one this derivation has not been taught, and counting it
             // as an event it could not place is the honest answer. Writing a
             // book row from a message shape nobody mapped is not.
             _ => {}
