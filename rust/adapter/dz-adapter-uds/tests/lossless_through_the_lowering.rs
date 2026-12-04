@@ -11,8 +11,8 @@
 
 use dz_adapter_core::{
     Adapter, Aggressor, AssetClass, ClearScope, ConnectionId, Event, EventSink, InstrumentRef,
-    InstrumentSpec, ListingSink, MarketModel, Payload, Presence, PriceBound, Scalar, SettleType,
-    Side, SideUpdate, TradeFlags,
+    InstrumentSpec, LiquidatedSide, Liquidation, LiquidationMethod, ListingSink, MarketModel,
+    Payload, Presence, PriceBound, Scalar, SettleType, Side, SideUpdate, TradeFlags,
 };
 use dz_adapter_uds::{decode, RecordError, RecordWriter, UdsAdapter, UdsListing, VERSION};
 use dz_edge_core::AppMessage;
@@ -125,9 +125,8 @@ impl EventSink for Lowered {
                 trade_id,
                 cumulative_volume,
                 flags,
-                // No record kind carries a liquidation yet, so every trade
-                // here has none. The kind and its lowering follow in this pull
-                // request (#259).
+                // Not lowered yet: the liquidation's lowering follows in this
+                // pull request (#259), and joins this comparison then.
                 liquidation: _,
             } => {
                 let t = lowering
@@ -685,4 +684,100 @@ fn a_tag_outside_its_range_is_malformed_and_names_what_it_was() {
 
     let error = decode(&stream, |_| Some(handle())).expect_err("nine is not a side");
     assert!(matches!(error, RecordError::Malformed { .. }));
+}
+
+/// A trade with every field set, and the liquidation the caller gives it.
+fn trade_with(liquidation: Option<Liquidation<'static>>) -> Event<'static> {
+    Event::Trade {
+        instrument: handle(),
+        source_ts_ns: 2,
+        px: Scalar::fixed(4_100, PRICE_EXPONENT),
+        qty: Scalar::text("5.00"),
+        aggressor: Aggressor::Sell,
+        trade_id: Some(0xDEAD_BEEF),
+        cumulative_volume: Some(Scalar::fixed(12_000, QTY_EXPONENT)),
+        flags: TradeFlags {
+            block: true,
+            sweep: false,
+            cross: true,
+        },
+        liquidation,
+    }
+}
+
+fn written(event: &Event<'_>) -> Vec<u8> {
+    let mut out = Vec::new();
+    RecordWriter::new()
+        .write(SYMBOL, event, &mut out)
+        .expect("the encoding covers a trade");
+    out
+}
+
+fn read_back(bytes: &[u8]) -> Result<Option<Event<'_>>, RecordError> {
+    decode(bytes, |symbol| (symbol == SYMBOL).then(handle))
+}
+
+#[test]
+fn a_trade_with_a_liquidation_round_trips_and_a_plain_trade_keeps_its_bytes() {
+    // Every field of the liquidation set, each to a value that is not its
+    // zero, and the text path for the mark price.
+    let forced = trade_with(Some(Liquidation {
+        liquidated: LiquidatedSide::Short,
+        adl: true,
+        method: LiquidationMethod::Backstop,
+        mark_px: Some(Scalar::text("0.4105")),
+        user: Some([0x5A; 20]),
+    }));
+    let bytes = written(&forced);
+    assert_eq!(read_back(&bytes), Ok(Some(forced)));
+
+    // And each absent case, which is a different path through the encoding.
+    let bare = trade_with(Some(Liquidation {
+        liquidated: LiquidatedSide::Long,
+        adl: false,
+        method: LiquidationMethod::Unknown,
+        mark_px: None,
+        user: None,
+    }));
+    assert_eq!(read_back(&written(&bare)), Ok(Some(bare)));
+
+    // A trade with no liquidation is the record it was before kind 6 existed,
+    // pinned byte for byte as the writer produced it then.
+    #[rustfmt::skip]
+    let pinned: [u8; 64] = [
+        60, 0, 0, 0,                                    // length
+        1,                                              // version
+        2,                                              // KIND_TRADE
+        9, 0, 69, 88, 65, 77, 80, 76, 69, 45, 49,       // symbol
+        2, 0, 0, 0, 0, 0, 0, 0,                         // source_ts_ns
+        1, 4, 16, 0, 0, 0, 0, 0, 0, 252,                // px, fixed 4100e-4
+        0, 4, 0, 53, 46, 48, 48,                        // qty, text "5.00"
+        2,                                              // aggressor: sell
+        1, 239, 190, 173, 222, 0, 0, 0, 0,              // trade_id
+        1, 1, 224, 46, 0, 0, 0, 0, 0, 0, 254,           // cumulative volume
+        5,                                              // flags: block, cross
+    ];
+    assert_eq!(written(&trade_with(None)), pinned);
+    assert_eq!(read_back(&pinned), Ok(Some(trade_with(None))));
+}
+
+#[test]
+fn a_liquidated_side_of_two_is_malformed() {
+    let forced = trade_with(Some(Liquidation {
+        liquidated: LiquidatedSide::Short,
+        adl: false,
+        method: LiquidationMethod::Market,
+        mark_px: None,
+        user: None,
+    }));
+    let mut bytes = written(&forced);
+    // The liquidation is the last five bytes: side, ADL, method, and two
+    // absent tags.
+    let side = bytes.len() - 5;
+    assert_eq!(bytes[side], 1, "the setup finds the liquidated side");
+    bytes[side] = 2;
+    assert!(matches!(
+        read_back(&bytes),
+        Err(RecordError::Malformed { .. })
+    ));
 }
