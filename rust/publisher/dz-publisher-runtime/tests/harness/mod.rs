@@ -593,6 +593,13 @@ pub fn harness_mixed_depth() -> Harness {
     harness_inner(&feeds, false)
 }
 
+/// A publisher composed from the stated blocks, as a document would state
+/// them: shards in first-appearance order, one depth feed per shard.
+#[must_use]
+pub fn harness_of(feeds: &[Feed]) -> Harness {
+    harness_inner(feeds, false)
+}
+
 /// A publisher emitting the stated feed and nothing else.
 #[must_use]
 pub fn harness(feed: Feed) -> Harness {
