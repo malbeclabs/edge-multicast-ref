@@ -270,6 +270,7 @@ version = "0.10.0"
 dependencies = [
  "dz-edge-mbo",
  "dz-edge-mbp",
+ "dz-edge-order-intent",
  "dz-edge-refdata",
  "dz-edge-tob",
  "thiserror 1.0.69",
