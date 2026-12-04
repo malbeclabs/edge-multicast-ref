@@ -62,6 +62,12 @@ impl Side {
     pub const fn is_assigned(self) -> bool {
         Self::assigned(self.0).is_some()
     }
+
+    /// Whatever byte arrived, for a decoder. Crate-private, so only a decode
+    /// can build a value the table does not assign.
+    pub(crate) const fn from_wire(byte: u8) -> Self {
+        Self(byte)
+    }
 }
 
 /// `OrderExecute` `Aggressor Side`: which side's order took liquidity.
@@ -104,6 +110,12 @@ impl Aggressor {
     #[must_use]
     pub const fn is_assigned(self) -> bool {
         Self::assigned(self.0).is_some()
+    }
+
+    /// Whatever byte arrived, for a decoder. Crate-private, so only a decode
+    /// can build a value the table does not assign.
+    pub(crate) const fn from_wire(byte: u8) -> Self {
+        Self(byte)
     }
 }
 
@@ -180,6 +192,12 @@ impl CancelReason {
             Self::UNKNOWN
         }
     }
+
+    /// Whatever byte arrived, for a decoder. Crate-private, so only a decode
+    /// can build a value the table does not assign.
+    pub(crate) const fn from_wire(byte: u8) -> Self {
+        Self(byte)
+    }
 }
 
 /// `OrderAdd` and `SnapshotOrder` `Order Flags` (`market-by-order/spec.md`,
@@ -244,6 +262,12 @@ impl OrderFlags {
     pub const fn reserved_bits(self) -> u8 {
         self.0 & !Self::NAMED
     }
+
+    /// Whatever byte arrived, for a decoder. Crate-private, so only a decode
+    /// can build a value the table does not assign.
+    pub(crate) const fn from_wire(byte: u8) -> Self {
+        Self(byte)
+    }
 }
 
 impl BitOr for OrderFlags {
@@ -302,6 +326,12 @@ impl ExecFlags {
     #[must_use]
     pub const fn reserved_bits(self) -> u8 {
         self.0 & !Self::NAMED
+    }
+
+    /// Whatever byte arrived, for a decoder. Crate-private, so only a decode
+    /// can build a value the table does not assign.
+    pub(crate) const fn from_wire(byte: u8) -> Self {
+        Self(byte)
     }
 }
 
