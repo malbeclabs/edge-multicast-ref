@@ -585,7 +585,7 @@ Further tests:
 
 ### Review fixes
 
-- [ ] `OrderLowering` refuses a delta that would need a number past `u32::MAX` as `LoweringError::SequenceExhausted`, stamping nothing. Test: an instrument at `u32::MAX - 1` takes one delta, numbered `u32::MAX`, and refuses the next. Mutation: saturate.
+- [x] `OrderLowering` refuses a delta that would need a number past `u32::MAX` as `LoweringError::SequenceExhausted`, stamping nothing. Test: an instrument at `u32::MAX - 1` takes one delta, numbered `u32::MAX`, and refuses the next. Mutation: saturate.
 
 ## Pull request 5: the egress labels for market-by-order (#264)
 
