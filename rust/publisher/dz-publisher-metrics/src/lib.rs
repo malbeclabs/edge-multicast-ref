@@ -96,7 +96,9 @@ use prometheus::{Registry, TextEncoder};
 
 pub use buckets::{
     messages_per_datagram_buckets, INGRESS_BATCH_SIZE_BUCKETS, LATENCY_BUCKETS,
-    QUOTES_PER_DATAGRAM, REFDATA_LOAD_DURATION_BUCKETS, TICK_LATENESS_BUCKETS, TRADES_PER_DATAGRAM,
+    ORDER_CANCELS_PER_DATAGRAM, ORDER_EXECUTES_PER_DATAGRAM, QUOTES_PER_DATAGRAM,
+    REFDATA_LOAD_DURATION_BUCKETS, SNAPSHOT_ORDERS_PER_DATAGRAM, TICK_LATENESS_BUCKETS,
+    TRADES_PER_DATAGRAM,
 };
 pub use error::MetricsError;
 pub use labels::{
@@ -159,7 +161,7 @@ pub struct PublisherMetricsConfig<'a> {
     /// distinct `(source_id, channel_id)`.
     ///
     /// The feed is the specification's name, the codec's `Feed::NAME`
-    /// (`top-of-book`, `market-by-price`). A shard's two feeds may share a
+    /// (`top-of-book`, `market-by-price`, `market-by-order`). A shard's two feeds may share a
     /// Channel ID, and each is a channel instance of its own, so one entry per
     /// feed the publisher sends. Two engines may each publish on one Channel
     /// ID, and their entries differ by `source_id`.
