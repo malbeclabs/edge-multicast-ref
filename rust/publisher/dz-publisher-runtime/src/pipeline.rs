@@ -60,7 +60,7 @@ use dz_edge_core::{
 };
 use dz_edge_mbo::{MarketByOrder, OrderAdd, OrderCancel, OrderExecute, SnapshotOrder};
 use dz_edge_mbp::{BookClear, InstrumentReset, LevelUpdate};
-use dz_edge_refdata::ManifestSummary;
+use dz_edge_refdata::{ManifestSummary, StrikeInterval};
 use dz_edge_tob::{Liquidation, Quote, Trade};
 use dz_publisher_egress::{
     ChannelEgress, DatagramSink, EgressEndpoint, EgressError, RouteState, Tee,
@@ -673,6 +673,11 @@ impl<F: EmittedFeed> FeedPipeline<F> {
     /// for the definition and not for the pair is sent first and the pair
     /// starts the next.
     ///
+    /// **A feed that does not carry `0x09` gets the definition alone.**
+    /// Market-by-order lists no `StrikeInterval`, so the builder would refuse
+    /// the pair as not carried and the definition would go with it: an
+    /// instrument with a strike would have no definition on that feed at all.
+    ///
     /// **Packed and not flushed.** The definition cycle's whole point is that a
     /// lap is spread across the cycle rather than emitted as a burst, and the
     /// pacer has already decided how many this tick owes — so the ones it owes
@@ -688,7 +693,11 @@ impl<F: EmittedFeed> FeedPipeline<F> {
         entry: &PublishedDefinition,
         send_ts_ns: u64,
     ) -> Result<(), EgressError> {
-        match &entry.strike {
+        let strike = entry
+            .strike
+            .as_ref()
+            .filter(|_| <F as dz_edge_core::Feed>::carries(StrikeInterval::TYPE_ID));
+        match strike {
             None => self.refdata.push(
                 self.channel_id,
                 &entry.definition,
