@@ -598,8 +598,11 @@ dependencies = [
  "dz-recorder-events",
  "dz-recorder-inline",
  "dz-recorder-load",
+ "dz-recorder-relower",
  "dz-recorder-replay",
  "dz-recorder-rows",
+ "dz-recorder-upstream",
+ "dz-recorder-venue",
  "serde_json",
  "tempfile",
 ]
