@@ -852,8 +852,8 @@ fn normalized_order_events_lower_to_the_canonical_order_vectors() {
             1_700_000_000_000_000_006,
             5_000_000_001,
             Side::Ask,
-            Scalar::text("1000.05"),
-            Scalar::text("72.50"),
+            Scalar::text("1000.00"),
+            Scalar::text("5.00"),
             OrderFlags {
                 post_only: true,
                 stop: true,
@@ -889,7 +889,8 @@ fn normalized_order_events_lower_to_the_canonical_order_vectors() {
     );
     assert_eq!(OrderCancel::decode(&bytes).expect("decodes"), cancel);
 
-    // `aggressor = 2` is sell; `exec_flags = 3` is full fill and self match.
+    // `aggressor = 1` is buy, hitting the ask above; `exec_flags = 3` is full
+    // fill and self match.
     let execute = orders
         .lower_execute(
             &instruments,
@@ -898,7 +899,7 @@ fn normalized_order_events_lower_to_the_canonical_order_vectors() {
             5_000_000_001,
             Scalar::text("1000.00"),
             Scalar::text("5.00"),
-            Aggressor::Sell,
+            Aggressor::Buy,
             Some(987_654_321),
             ExecFlags {
                 full_fill: true,
