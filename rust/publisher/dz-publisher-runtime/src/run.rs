@@ -1193,6 +1193,15 @@ pub fn compose_feeds(
                         opened,
                     ));
                 }
+                // Resolved by the document and not yet composed: a shard has
+                // no perp-stats slot until `ShardFeeds` holds one.
+                FeedSpec::PerpStats => {
+                    return Err(StartupError::UnsupportedFeedSpec {
+                        spec: feed.spec.as_str().to_owned(),
+                        supported: "top-of-book, market-by-price, market-by-order, order-intent"
+                            .to_owned(),
+                    });
+                }
             }
         }
         let Some(shard_feeds) = ShardFeeds::new(top_of_book, depth, order_intent) else {
