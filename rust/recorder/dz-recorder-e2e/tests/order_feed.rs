@@ -806,4 +806,57 @@ mod by_the_rule_set {
             ],
         );
     }
+
+    /// The negative control for the order rules, which state only what they
+    /// find wrong: the mktdata datagram holding AAA's second order message is
+    /// dropped and every later mktdata datagram renumbered down, so AAA's
+    /// series skips while the datagram series stays gapless. The checker must
+    /// name `DELTA.PERINSTR_DENSITY`, and the suite's judgment must fail.
+    ///
+    /// **The revert:** drop the datagram and leave the numbering. The checker
+    /// sees a datagram gap, the skip is `Unverifiable`, and no violation is
+    /// named.
+    #[test]
+    fn a_skipped_per_instrument_number_fails_the_suite() {
+        let mut recording = adds_executes_and_cancels();
+        let orders = order_messages(&recording, 0);
+        let (_, aaa, _) = orders[0];
+        let (dropped, _, _) = *orders
+            .iter()
+            .find(|(_, instrument, seq)| *instrument == aaa && *seq == 2)
+            .expect("AAA's second order message");
+        let at = recording
+            .sent
+            .iter()
+            .position(|dg| {
+                dg.role == PortRole::Mktdata
+                    && DatagramHeader::decode(&dg.payload)
+                        .expect("sent")
+                        .sequence_number
+                        == dropped
+            })
+            .expect("the datagram");
+        recording.sent.remove(at);
+        for dg in recording.sent[at..]
+            .iter_mut()
+            .filter(|dg| dg.role == PortRole::Mktdata)
+        {
+            let sequence = u64::from_le_bytes(dg.payload[4..12].try_into().expect("eight bytes"));
+            dg.payload[4..12].copy_from_slice(&(sequence - 1).to_le_bytes());
+        }
+
+        let (verdict, report) = reported(&recording);
+        assert!(
+            count(&report, "DELTA.PERINSTR_DENSITY", "violation") > 0,
+            "the checker did not name the skip: {report}"
+        );
+        assert_eq!(verdict.code, 1, "{}", verdict.stderr);
+        let judged = judgment(&recording, &[]);
+        assert!(
+            judged
+                .as_ref()
+                .is_err_and(|why| why.contains("DELTA.PERINSTR_DENSITY")),
+            "{judged:?}"
+        );
+    }
 }
