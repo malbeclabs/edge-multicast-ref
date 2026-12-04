@@ -410,6 +410,7 @@ name = "dz-publisher-egress"
 version = "0.10.0"
 dependencies = [
  "dz-edge-core",
+ "dz-edge-mbo",
  "dz-publisher-metrics",
  "thiserror 1.0.69",
 ]
