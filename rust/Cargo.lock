@@ -331,6 +331,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "dz-ingress-filetail"
+version = "0.10.0"
+dependencies = [
+ "dz-adapter-core",
+ "dz-ingress-core",
+ "nix 0.30.1",
+ "serde",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "toml",
+]
+
+[[package]]
 name = "dz-ingress-fix"
 version = "0.10.0"
 dependencies = [
@@ -722,6 +736,7 @@ dependencies = [
  "dz-edge-mbp",
  "dz-edge-tob",
  "dz-ingress-core",
+ "dz-ingress-filetail",
  "prometheus",
  "serde",
  "serde_json",

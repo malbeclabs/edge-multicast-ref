@@ -39,7 +39,8 @@ pub enum Kind {
     /// word here, and every other name in this set is a mechanism rather than
     /// an architectural style.
     Poll,
-    /// A local file or directory the venue's own process writes. Not yet built.
+    /// A local file or directory the venue's own process writes.
+    /// `dz-ingress-filetail`.
     FileTail,
     /// A Unix socket carrying a framed stream from another process, which is
     /// how a venue integration that is not Rust reaches this boundary. Not yet

@@ -49,6 +49,19 @@ thiserror = { workspace = true }
 # file and owns no section but the four `AdapterSection` names.
 toml = { workspace = true }
 
+# The file-tail transport, behind the `filetail` feature: a transport is
+# linked exactly when its crate is, so a publisher that tails no files must not
+# link it. See `filetail`.
+dz-ingress-filetail = { path = "../../ingress/dz-ingress-filetail", optional = true }
+
+[features]
+default = []
+
+# `filetail::open`, which builds every `ingress = "filetail"` block's input
+# from the document with no venue code. `dz-ingress-core/tokio` for
+# `TokioClock`, the clock those inputs wait on.
+filetail = ["dep:dz-ingress-filetail", "dz-ingress-core/tokio"]
+
 [dev-dependencies]
 # Only for `tests/dependencies.rs`, which reads `cargo metadata --offline`.
 # Dev-dependencies are not inherited by a consumer, so the graph the test

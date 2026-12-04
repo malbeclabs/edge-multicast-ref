@@ -1,0 +1,54 @@
+[package]
+name = "dz-ingress-filetail"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "A file-tail Input for dz-ingress-core: one line of a rotated file series per payload"
+
+[dependencies]
+dz-adapter-core = { path = "../../adapter/dz-adapter-core" }
+
+# `filetail` is the marker that makes `[ingress] kind = "filetail"` resolve: it
+# is on exactly when this crate is in the link, which is what lets the core
+# answer "is that transport built into this binary?" without depending on the
+# transports. `tokio` brings `TokioClock`, the production `Clock`, which this
+# crate can afford because it already has the runtime.
+dz-ingress-core = { path = "../dz-ingress-core", features = ["filetail", "tokio"] }
+
+# `[source.upstream]` is deserialized here, because a transport's own keys are
+# the transport's own to parse. `serde` and no `toml`, for the reason the core's
+# manifest gives: the runtime owns the document.
+serde = { workspace = true }
+
+# For `ConfigError`, and for nothing else. Every transport failure this crate
+# can have is one the core already names, and a load-time refusal is not one of
+# them: nothing has connected yet.
+thiserror = { workspace = true }
+
+# The wake. inotify is a Linux interface, so both entries are Linux only, and
+# every other Unix waits on a 10 ms `Clock::sleep` instead (see `wake`).
+[target.'cfg(target_os = "linux")'.dependencies]
+# `net` for `AsyncFd` over the inotify descriptor. No `rt`: this crate spawns
+# nothing and starts no runtime, so whichever one the binary runs is the one
+# it uses.
+tokio = { version = "1", default-features = false, features = ["net"] }
+# `inotify` for the instance and its watches, with no unsafe in this crate. The
+# `notify` crate is not used because it starts a thread, and the ingress crates
+# start none.
+nix = { workspace = true, features = ["inotify"] }
+
+[dev-dependencies]
+# Dev-dependencies are not inherited by a venue, which is what makes these
+# affordable.
+#
+# `toml` so that the configuration tests parse the same text an operator
+# writes. `tempfile` for the directories every behavior test writes its file
+# series into.
+toml = { workspace = true }
+tempfile = { workspace = true }
+# `rt` because `AsyncFd` registers with a reactor, so a test that connects runs
+# inside a current-thread runtime even when it polls by hand. `macros` and
+# `time` for the inotify test, which is the one that really waits.
+tokio = { version = "1", features = ["macros", "rt", "net", "time"] }

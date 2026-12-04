@@ -8,6 +8,7 @@ The transport half of the venue boundary: the half that waits.
 | [`dz-ingress-websocket`](dz-ingress-websocket/) | A WebSocket `Input` |
 | [`dz-ingress-fix`](dz-ingress-fix/) | A session `Input`: tag-value framing, the session lifecycle, and the logon the adapter composes |
 | [`dz-ingress-poll`](dz-ingress-poll/) | A polled request/response `Input`, for a catalogue that is a request rather than a subscription |
+| [`dz-ingress-filetail`](dz-ingress-filetail/) | A file-tail `Input`: one line of a rotated file series per payload |
 
 ## Why this is not in `adapter/`
 
@@ -40,6 +41,25 @@ publisher already does with two validator sources.
 It connects, lets the adapter write its subscriptions, sends them, hands every payload to `on_payload`, and reports every disconnect. `on_connected` runs on **every** successful connect, reconnects included, which is what makes a subscription that was silently lost come back.
 
 That driver is also what makes the adapter's synchronous purity possible: the adapter writes into a queue and the driver drains it afterwards.
+
+## A connection that is a directory
+
+For `dz-ingress-filetail`, a connection is one file series: the files one
+writer rotates through, matched by one path pattern such as
+`/data/book-a/hourly/{yyyy}{mm}{dd}/{H}`. Rotation happens inside the
+connection, with the old file read through a grace for the lines a writer
+finishes late. Any gap in what it delivers, such as a jump past a backlog, a
+truncated file or a line too long to deliver, ends the connection, because
+`on_disconnected` is the only way to tell an adapter its state may be stale.
+
+Reads run on whichever task polls the driver, as plain `pread` calls of at most
+256 KiB: the writer's newest data is in the page cache, so a read is a short
+memory copy. The transport yields after 1 MiB or 1,024 lines, so a backlog
+cannot hold the task that also runs every other connection and the tick. No
+thread: the ingress crates start none, a helper thread would add a message
+queue and a second buffer hand-off, and what it would buy is only on a cold or
+remote filesystem this transport does not support. inotify wakes it on Linux; a
+10 ms wait does elsewhere.
 
 ## Two HTTP clients in this workspace, and why they stay two
 

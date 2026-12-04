@@ -132,6 +132,8 @@ dz-publisher-runtime = { git = "https://github.com/malbeclabs/edge-multicast-ref
 dz-ingress-core = { git = "https://github.com/malbeclabs/edge-multicast-ref", tag = "v0.10.0", features = ["websocket"] }
 # or, for a venue whose feed arrives over a session:
 dz-ingress-fix = { git = "https://github.com/malbeclabs/edge-multicast-ref", tag = "v0.10.0" }
+# or, for a venue whose own node writes its feed to local files:
+dz-venue-composition = { git = "https://github.com/malbeclabs/edge-multicast-ref", tag = "v0.10.0", features = ["filetail"] }
 ```
 
 **Every crate from the same tag, pinned in one place.** Two tags in one graph
@@ -784,6 +786,62 @@ role = "comparison"         # connected, driven, counted — for the race
   has to be read rather than enforced. An unchanged catalogue is liveness and
   **does not reset the guard**, which is deliberate, so the guard has to be long
   enough for a poll that answers.
+- **A file-tail block states its own path pattern.** A venue whose node writes
+  its market data to files it rotates declares one `ingress = "filetail"` block
+  per file series, and `dz-ingress-filetail` reads that block's
+  `[source.upstream]`. One line is one payload, without its `\n`.
+
+  ```toml
+  [[source]]
+  name    = "book-a"
+  ingress = "filetail"
+  role    = "primary"
+
+  [source.upstream]
+  path = "/var/lib/venue-node/data/book-a/hourly/{yyyy}{mm}{dd}/{H}"
+  # start          = "end"      # "end", "beginning" or "offset" (with start_file and start_byte)
+  # max_line_bytes = 67108864   # a longer line ends the connection; never truncated
+  # rotation_grace = "5s"       # how long the old file is read after the next one appears
+  # jump_after     = "10s"      # "off" never jumps
+  # at_end         = "wait"     # "stop" reads to the end once; a test vehicle
+  ```
+
+  Files are ordered by the pattern's fields read as numbers, never by name, so
+  an unpadded `{H}` puts `9` before `10`. The venue registers the blocks with
+  `dz_venue_composition::filetail::open(cx)`, which needs no venue code:
+
+  ```rust,ignore
+  let tails = dz_venue_composition::filetail::open(cx)?;
+  Ok(Venue::new(Box::new(VenueAdapter::new(cx)?), tails.inputs)
+      .with_collectors(vec![tails.collector]))
+  ```
+
+  Series the adapter joins are one `primary` and one `upstream-partition` per
+  further series: each carries data no other carries, so a fatal error on any
+  of them must end the process. `[ingress] idle_timeout` is one value for the
+  whole document, so set it above the longest quiet spell of the quietest
+  series, or a quiet series reconnects with `timeout` while it is healthy.
+
+  **A late line** is one the writer finished in the old file after opening the
+  next. It is delivered during the grace, after lines of the new file that were
+  read first; that is the one exception to file order within a connection.
+  **A jump** happens when the reader has spent `jump_after` connected and
+  behind the end of the newest file, added up across connections and cleared
+  only when it gets there. Time disconnected does not count. The connection
+  ends, and the next connect attaches at the live edge. The adapter sees
+  `on_disconnected` then `on_connected`, and the lines between are not
+  delivered. Any other break, a truncated or replaced file, a line past
+  `max_line_bytes`, or a writer that rotates so often that a fifth old file
+  would be in its grace at once, also ends the connection, so an adapter
+  applying deltas never reads across a gap.
+
+  The transport's own series carry `connection`, and the venue registry adds
+  `venue` and `source_id`: `dz_ingress_filetail_lines_total`,
+  `bytes_read_total`, `rotations_total`, `late_lines_total`,
+  `abandoned_bytes_total`, `jumps_total`, `skipped_bytes_total`,
+  `oversize_lines_total`, `slow_reads_total`, and the gauges `lag_bytes` and
+  `lag_files`. Read `jumps_total` beside the venue-to-receive latency: a
+  backlog's lines are stale when published, and the histogram says so.
 - **The name in the file is the metric label.** `dz_publisher_ingress_*` carries
   `connection`, pre-created at 0 for every declared source, so a second upstream
   that never came up is a series sitting at zero rather than no series at all. A
