@@ -1412,6 +1412,13 @@ fn report<S: StateStore, K: Clock + Clone>(
             publisher.unroutable()
         );
     }
+    if publisher.held_for_recovery() > 0 {
+        eprintln!(
+            "dz-publisher-runtime: {} order events were dropped while their instrument waited for \
+             its recovery snapshot; each recovery carried the book they left",
+            publisher.held_for_recovery()
+        );
+    }
     if observer.adapter_errors() > 0 {
         eprintln!(
             "dz-publisher-runtime: {} adapter failures",
@@ -1725,29 +1732,27 @@ impl Ticker {
                     // that payload.
                     sink.close_scope();
                 }
-                // The recovery snapshots an `InstrumentReset` obliged. Drained
+                // The recovery snapshots an `InstrumentReset` obliged. Served
                 // here rather than inside the adapter's own callback because
                 // capturing a book is a walk of it, and because a snapshot has
                 // to be captured *after* the reset that announced it — a
                 // subscriber discards any snapshot for the instrument with an
-                // older anchor.
+                // older anchor. Whatever `tick.snapshots` says: a recovery is
+                // owed, not paced.
                 //
-                // A capture that refuses is not retried: the reset already
-                // reached the wire, so the instrument is waiting, and the next
-                // consistency check will announce it again with a fresh anchor.
-                // Retrying here would hold a tick open on a book that is not
-                // ready.
+                // Each is captured and sent whole. A market-by-price capture
+                // that refuses is not retried: the next consistency check will
+                // announce the instrument again with a fresh anchor. A
+                // market-by-order one is retried next tick at the same anchor,
+                // because its instrument stays held until it succeeds.
                 //
                 // Every refusal is counted before it is printed, and printed on
                 // the decade schedule `worth_a_line` states — including
                 // `NotReady`, which is filtered here as it is below because a
                 // book that has not bootstrapped is the expected refusal and the
                 // count is where it is recorded.
-                for (instrument, anchor) in publisher.owed_snapshots() {
-                    if let Err(error) = publisher.snapshot_anchored_at(&**held, instrument, anchor)
-                    {
-                        report_snapshot_refusal("a recovery", &error, &publisher);
-                    }
+                for error in publisher.recover_owed(&**held) {
+                    report_snapshot_refusal("a recovery", &error, &publisher);
                 }
                 // The periodic rotation, which is what a subscriber joining
                 // mid-session bootstraps from. One instrument per tick, so this

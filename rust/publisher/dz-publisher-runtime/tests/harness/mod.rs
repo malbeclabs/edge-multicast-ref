@@ -444,6 +444,10 @@ pub struct FeedRecorders {
     pub refdata_reference_refusal: Rc<Cell<bool>>,
     /// The same, on the snapshot role. Depth feeds only.
     pub snapshot_reference_refusal: Option<Rc<Cell<bool>>>,
+    /// Breaks the snapshot role's transmitter non-transiently. With its
+    /// reference stream broken too, the fan-out has no live member left and
+    /// the next snapshot datagram is refused. Depth feeds only.
+    pub snapshot_refusal: Option<Rc<Cell<bool>>>,
 }
 
 impl Harness {
@@ -818,6 +822,9 @@ pub fn ports(feed: &Feed, metrics: &Arc<PublisherMetrics>, magic: u16) -> (Ports
     let snapshot_reference_refusal = snapshot
         .as_ref()
         .map(|(_, _, (_, refusal))| Rc::clone(refusal));
+    let snapshot_refusal = snapshot
+        .as_ref()
+        .map(|(_, (_, refusal, _, _), _)| Rc::clone(refusal));
 
     (
         Ports {
@@ -836,6 +843,7 @@ pub fn ports(feed: &Feed, metrics: &Arc<PublisherMetrics>, magic: u16) -> (Ports
             reference_refusal,
             refdata_reference_refusal,
             snapshot_reference_refusal,
+            snapshot_refusal,
         },
     )
 }
