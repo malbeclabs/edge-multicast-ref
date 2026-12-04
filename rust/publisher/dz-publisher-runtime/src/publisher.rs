@@ -3274,9 +3274,10 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
 
     /// Send every packed live datagram.
     ///
-    /// The depth feed on every shard, and top-of-book where it packs, which
-    /// is under the threaded model only: an inline venue's top-of-book sent
-    /// each message as it came and has nothing open here.
+    /// The depth feed and the order-intent feed on every shard, and
+    /// top-of-book where it packs, which is under the threaded model only: an
+    /// inline venue's top-of-book sent each message as it came and has
+    /// nothing open here.
     fn flush_live(&mut self) {
         let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
         let now_unix = self.clock.unix_ns();
@@ -3288,6 +3289,9 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
                 if pipeline.packs_live() {
                     let _ = pipeline.flush_mktdata(now_mono, now_unix);
                 }
+            }
+            if let Some(pipeline) = self.feeds.order_intent_on_mut(shard) {
+                let _ = pipeline.flush_mktdata(now_mono, now_unix);
             }
             self.settle_live(Some(shard));
         }
@@ -3311,16 +3315,30 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         }
         let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
         let hold = u64::try_from(MAX_LIVE_HOLD.as_nanos()).unwrap_or(u64::MAX);
+        let expired =
+            |since: Option<u64>| since.is_some_and(|since| now_mono.saturating_sub(since) >= hold);
         for shard in 0..self.feeds.shard_count() {
-            let expired = self
-                .feeds
-                .depth_on(shard)
-                .and_then(DepthPipeline::live_held_since)
-                .is_some_and(|since| now_mono.saturating_sub(since) >= hold);
-            if expired {
+            let depth = expired(
+                self.feeds
+                    .depth_on(shard)
+                    .and_then(DepthPipeline::live_held_since),
+            );
+            let intent = expired(
+                self.feeds
+                    .order_intent_on(shard)
+                    .and_then(FeedPipeline::live_held_since),
+            );
+            if depth || intent {
                 let now_unix = self.clock.unix_ns();
-                if let Some(pipeline) = self.feeds.depth_on_mut(shard) {
-                    let _ = pipeline.flush_mktdata(now_mono, now_unix);
+                if depth {
+                    if let Some(pipeline) = self.feeds.depth_on_mut(shard) {
+                        let _ = pipeline.flush_mktdata(now_mono, now_unix);
+                    }
+                }
+                if intent {
+                    if let Some(pipeline) = self.feeds.order_intent_on_mut(shard) {
+                        let _ = pipeline.flush_mktdata(now_mono, now_unix);
+                    }
                 }
                 self.settle_live(Some(shard));
             }
@@ -3353,6 +3371,11 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
                 settle(pipeline, metrics, timestamp_kind)
             })
         });
+        // An intent is on no other feed, so it has no fallback to defer.
+        let intent = self
+            .feeds
+            .order_intent_on_mut(shard)
+            .and_then(|pipeline| settle(pipeline, metrics, timestamp_kind));
         // A trade on both feeds is measured on top-of-book where that copy
         // left, and on depth where it did not, each decided by its own
         // datagram. A fallback whose top-of-book copy is still packed waits.
@@ -3368,7 +3391,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
                 false
             });
         for (source_id, feed, channel_id, reached_wire, sent_mono_ns, sent_unix_ns) in
-            [depth, top].into_iter().flatten()
+            [depth, top, intent].into_iter().flatten()
         {
             self.published(
                 source_id,
