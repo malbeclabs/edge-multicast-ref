@@ -56,8 +56,8 @@ Five pull requests, each based on the one before it:
 
 - [ ] `registry.rs`: `ShardConfig::source_id`; `default_shard(channel_id, source_id)`; remove `RegistryConfig::source_id`. `admit`, `reoffer` and `restate_strike` compose with `self.config.shards[shard].source_id` (`registry.rs:1174`, `:1184`, `:1451`, `:1532`).
 - [ ] `RecallSpace`, `spaces` and `shard_space`; `slot_keys` and `in_use` carry the space index. `offer` looks up in its shard's space by `&[u8]`.
-- [ ] `state.rs`: `RecordSourceIds`; `Entry::source_id`; layout 5 in `encode`, `encode_line`, `encode_keyed_line`, `decode` and `load`; layouts 1 to 4 fill `Entry::source_id` from the header and encode exactly as today. `Loaded::needs_rewrite` is also true when the map must change.
-- [ ] `Registry::open` (`registry.rs:586-596`): the table in the design. `error.rs`: `ShardServedUnderAnotherSourceId`, `StateBelongsToNoConfiguredSourceId`.
+- [ ] `state.rs`: `RecordSourceIds`; `Entry::source_id`; layout 5 in `encode`, `encode_line`, `encode_keyed_line`, `decode` and `load`; layouts 1 to 4 fill `Entry::source_id` from the header and encode exactly as today. `Loaded::needs_rewrite` is also true when the map must change. In layout 5, `hold` keys on `(source_id, symbol | key)` and `starts_an_appended_line` reads the `Source ID` field.
+- [ ] `Registry::open` (`registry.rs:586-596`): the table in the design, and a recall space for every `Source ID` the record holds, configured or not. `error.rs`: `ShardServedUnderAnotherSourceId`, `StateBelongsToNoConfiguredSourceId`.
 - [ ] `seed.rs`: the `PerShard` rule and `SeedError::SourceIdNotInRecord`.
 - [ ] Every `RegistryConfig` and `ShardConfig` literal in `dz-publisher-refdata/tests/`, `dz-publisher-runtime/tests/harness/mod.rs:719-741`, `examples/loopback_publisher.rs`, and `run.rs:577-591` (one ID, from `identity`, until task 4).
 
@@ -71,6 +71,9 @@ Further tests, each with its mutation found and listed in the PR:
 - `a_one_source_id_record_is_written_as_before`: a one-ID registry's stored bytes equal a committed layout 2 literal.
 - `a_one_source_id_record_is_continued_by_several`: a layout 2 record under 32768 opened with `alpha` 32768 and `beta` 32769 keeps `alpha`'s IDs, mints `beta`'s above `next_id`, and is stored as layout 5. Opened with 32769 and 32770 only, it is refused as `StateBelongsToNoConfiguredSourceId`.
 - `a_seed_names_a_source_id_the_record_holds`: a seed under 32770 into a layout 5 record mapping 32768 and 32769 is refused as `SourceIdNotInRecord`.
+- `a_torn_layout_5_append_is_dropped`: a final line cut after the `Source ID` (`17 32768 ab12`) or inside it (`17 327`) is dropped and the record loads. Mutation: read the per-shard tail as an older layout's.
+- `one_symbol_under_two_source_ids_survives_a_reload`: a layout 5 record holding one `Symbol` (and, keyed, one venue key) under 32768 and 32769 loads. Mutation: drop the `Source ID` from `hold`'s key.
+- `a_shard_dropped_and_restored_recalls_its_ids`: `alpha` and `beta` each admit one instrument; a start with `alpha` alone rewrites the base; a start with both recalls `beta`'s old ID. Under `"derived"`, while `beta` is away, an `alpha` offer deriving `beta`'s ID is declined. Mutation: skip entries under an unconfigured `Source ID` in `Registry::open`.
 
 ---
 
@@ -110,8 +113,8 @@ Further tests:
 ### 5. The rule
 
 - [ ] `config.rs`: remove the check at `config.rs:1069-1081`. In the loop at `config.rs:1047-1064`, after `DuplicateFeedShard`, compare the block with the first earlier block on its shard: `ShardSourceIdsDisagree`.
-- [ ] `ChannelClaim` gains `source_id`. `check_channel_claim`: rules 1 and 2 only on one `Source ID`; rule 3 for every earlier block on the ID.
-- [ ] `error.rs`: remove `SeveralSourceIds`; add `ShardSourceIdsDisagree`; `source_id` on `DuplicateChannelId` and `ChannelIdOnTwoShards`; `first_shard` and `second_shard` on `ChannelInstancePortShared`. Doc comments say what each prevents and at which scope.
+- [ ] `ChannelClaim` gains `source_id` and the group. `check_channel_claim`: rules 1 and 2 only on one `Source ID`; rule 3 for every earlier block on the ID; then rule 4 for every earlier block on the group with another `Source ID`, whatever its ID.
+- [ ] `error.rs`: remove `SeveralSourceIds`; add `ShardSourceIdsDisagree`; `source_id` on `DuplicateChannelId` and `ChannelIdOnTwoShards`; `first_shard` and `second_shard` on `ChannelInstancePortShared`; add `SourceIdsShareAPort`. Doc comments say what each prevents and at which scope.
 - [ ] `tests/config_document.rs:388-408`: `two_feeds_naming_different_source_ids_are_refused` states two blocks of the default shard, and now asserts `ShardSourceIdsDisagree` naming `default`. The existing unit test at `config.rs:1925-1951` gains `source_id` on its claims and keeps its assertion.
 
 **Test** (`tests/config_document.rs`, `two_engines_on_one_channel_id_resolve_and_a_shared_port_between_them_is_refused`):
@@ -121,6 +124,8 @@ Further tests:
 - `engine-b`'s two blocks on 32769 and 32770: `ShardSourceIdsDisagree` naming `engine-b`.
 
 **Mutation:** apply rule 3 only when the `Source ID`s are equal. The shared-port document resolves and the test fails. Run also: apply rule 2 whatever the `Source ID`, and the first document is refused.
+
+Second test, `two_engines_on_one_group_may_not_share_a_port_whatever_their_channel_id`: `engine-a` (32768) on `channel_id = 0` and `engine-b` (32769) on `channel_id = 1`, one group, one port in common: `SourceIdsShareAPort`. The same with both shards on 32768 resolves, and so does the same with distinct ports. **Mutation:** drop rule 4, and the first document resolves.
 
 ---
 
@@ -140,13 +145,13 @@ Further tests:
 - [ ] Every file under "Docs to update".
 - [ ] `docs/README.md`: the row for this design, beside the channel-ID row.
 
-### 8. The re-lowering admits only its archive's shard
+### 8. The re-lowering admits only its archive's shards
 
-- [ ] `dz-recorder-relower/src/relower.rs`: `relower` and `compare_archives` take `shard: &str`. `Admissions::list_on` declines an offer on another shard and does not count it missing. Every caller and test passes the archive's shard.
+- [ ] `dz-recorder-relower/src/relower.rs`: `relower` and `compare_archives` take `shards: &[&str]`, the shards the archived feed carries. `Admissions::list_on` declines an offer on a shard not listed and does not count it missing. Every caller and test passes the archive's shards.
 
 **Test** (`two_engines_listing_one_symbol_relower_only_the_archives_shard`): an adapter lists `A-B` on `engine-a` and on `engine-b`, and emits a distinct quote for each. Re-lowered against `engine-b`'s archive, only `engine-b`'s quote is lowered, at the archive's `Instrument ID`, and nothing is reported missing.
 
-**Mutation:** ignore the shard in `list_on`, and `engine-a`'s quote is lowered as `engine-b`'s instrument.
+**Mutation:** ignore the shard in `list_on`, and `engine-a`'s quote is lowered as `engine-b`'s instrument. Beside it, `an_archive_holding_two_shards_of_one_engine_relowers_both`, whose mutation compares the first listed shard only.
 
 ---
 
@@ -237,14 +242,18 @@ Further tests:
 
 ### 5. Stall, jump, oversize line and the reconnect rule
 
-- [ ] `src/tail.rs`: the time last at the live edge, kept across reconnects; `recv` step 2; the jump in `connect` step 4 with `jumps` and `skipped_bytes`; the restart flag for truncation, replacement and oversize; the oversize ending; one stderr line per jump.
+- [ ] `src/tail.rs`: the stall clock, restarted at each connect and at the live edge, on `steady_ns`; `recv` step 2 sets the restart flag to jump; the jump in `connect` step 4 as a flagged restart, with `jumps` and `skipped_bytes`; the restart flag for truncation, replacement and oversize; the discard state for an oversize line and a mid-line start; the oversize ending; one stderr line per jump.
+- [ ] `src/buffer.rs`: a buffer grown past `INITIAL_BUFFER` shrinks back when its file closes and when its line is dropped as oversize.
 - [ ] `tests/reconnect.rs`:
   - a reconnect after a read error resumes at the cursor with no line lost or repeated;
   - an oversize line: `max_line_bytes = 1024`, a 2,000-byte line then `"next"`: `Ended { RemoteClose }` with the file and byte in the detail, `oversize_lines` is 1, the next connect's first payload is `"next"`;
   - `jump_after = "off"` reads an hour-long backlog to the end with no jump;
+  - `a_reconnect_after_a_backoff_longer_than_jump_after_resumes_at_the_cursor`: the connection ends, the clock passes `jump_after` twice over while disconnected and lines are appended, and the next connect delivers every one of them, with `jumps` 0. Mutation: count time disconnected toward the stall;
+  - `an_oversize_lines_newline_after_the_reconnect_still_ends_it`: the oversize line has no `\n` when the connection ends; its rest and `\n` are appended after the reconnect, then `"next"`; the first payload is `"next"`;
+  - in `buffer.rs`, `a_grown_buffer_shrinks_back_when_released`: after a line of 4 MiB and a release, the capacity is `INITIAL_BUFFER`;
   - a driver-level test with `dz_ingress_core::Driver`, a recording adapter and the `TestClock`: the stall shows as `on_disconnected(RemoteClose)` then `on_connected`, and `reconnects_total{reason="remote_close"}` moves once.
 
-**Test:** `a_stall_longer_than_jump_after_reconnects_at_the_end_of_the_newest_file`: the reader is at byte 0 of `14` (1,000 bytes), `15` (2,000 bytes) and `16` (500 bytes, ending in `\n`) exist; advance the clock past `jump_after`; `recv` returns `Ended`; the next `connect` and an append of `"x\n"` to `16` make `"x"` the first payload; `jumps` is 1 and `skipped_bytes` is 3,500.
+**Test:** `a_stall_longer_than_jump_after_reconnects_at_the_end_of_the_newest_file`: the reader is at byte 0 of `14` (1,000 bytes), `15` (2,000 bytes) and `16` (500 bytes, ending in `\n`) exist; advance the clock past `jump_after` while connected; `recv` returns `Ended`; the next `connect` and an append of `"x\n"` to `16` make `"x"` the first payload; `jumps` is 1 and `skipped_bytes` is 3,500.
 
 **Mutation:** resume at the cursor after a stall, and the first payload is the first line of `14`.
 
@@ -303,7 +312,7 @@ Tasks 1 to 4 land in order. Task 5 (docs) lands in the same PR.
 ### 1. `on_tick`, `TICK_INTERVAL` and `RecordedTicks` in `dz-adapter-core`
 
 - [ ] `src/tick.rs`: `TICK_INTERVAL`, `RECORDED_TICK_TAIL`, `RecordedTicks` with `new`, `up_to` and `tail`, per "Replay" rules 1 to 5. Saturating arithmetic throughout. Re-export from `src/lib.rs`.
-- [ ] `src/adapter.rs`: `fn on_tick(&mut self, now_ns: u64, out: &mut dyn EventSink)`, defaulted to nothing, after `on_disconnected`. Its docs state when it is called, the clock, the sink table, the threaded model and offline runs. The trait note at `:19-29` names both pure functions.
+- [ ] `src/adapter.rs`: `fn on_tick(&mut self, now_ns: u64, out: &mut dyn EventSink)`, defaulted to nothing, after `on_disconnected`. Its docs state when it is called, the clock, the sink table, the threaded model and offline runs, and tell an adapter to compute a deadline as `max(recv_ts_ns, the last now_ns it was handed) + grace`, because receive stamps are not clamped after a clock step. The trait note at `:19-29` names both pure functions.
 - [ ] `src/sink.rs`: `payload_scope`'s doc widened as in "Docs to update".
 - [ ] `src/threaded.rs`: `Decoder`'s doc says a decoder is never ticked.
 - [ ] `tests/adapter_is_usable.rs`: an adapter that does not implement `on_tick` still compiles and the default emits nothing.
@@ -327,12 +336,12 @@ Tasks 1 to 4 land in order. Task 5 (docs) lands in the same PR.
 - [ ] `run.rs`: `TICK` is `dz_adapter_core::TICK_INTERVAL`.
 - [ ] `run.rs`: `TickSink<'a, E: EventSink + ?Sized>`, forwarding `event`, `desynchronised` and `payload_scope` (remembering whether a scope is open), dropping `upstream_message`, `upstream_identity` and `drained`. Every method written out, per `run.rs:1631-1637`.
 - [ ] `Publisher::unix_ns(&self) -> u64`, reading its clock.
-- [ ] `Ticker`: becomes `pub`, gains `last_tick_ns: u64`. In `tick`, after `poll_listings` and before `owed_snapshots`, compute `now_ns = max(last_tick_ns, publisher.unix_ns())`, store it, call `held.on_tick(now_ns, &mut TickSink::new(&mut *publisher))`, then close any scope the adapter left open.
-- [ ] Both callers (`tick_loop`, the threaded tick closure at `threaded.rs:871-874`) are unchanged in this PR apart from `Ticker`'s new field.
+- [ ] `Ticker`: becomes `pub`, gains `last_tick_ns: u64`. `pub struct Tick { pub now_ns: Option<u64> }`. `Ticker::tick(publisher, adapter, tick: Tick)` is the one entry to the tick body: after `poll_listings` and before `owed_snapshots`, when `now_ns` is `Some`, compute `max(last_tick_ns, now_ns)`, store it, call `held.on_tick` with it and `&mut TickSink::new(&mut *publisher)`, then close any scope the adapter left open. The clamp is here and nowhere else.
+- [ ] Both callers (`tick_loop`, the threaded tick closure at `threaded.rs:871-874`) build `Tick { now_ns: Some(publisher.unix_ns()) }`.
 
 **Test:** `tests/time_hook.rs`, `a_unit_held_from_a_payload_is_released_by_the_tick_with_no_payload_after_it`. A harness publisher in a `RefCell`, a `ManualClock`, and an adapter that, on a payload naming an admitted instrument, holds a quote with deadline `recv_ts_ns + 500ms` and emits it from `on_tick` once `now_ns` reaches the deadline. Deliver one payload by calling `on_payload` with the publisher as the sink (as `examples/loopback_publisher.rs:333` does). Advance 400 ms, tick: the mktdata recorder holds no quote. Advance to 600 ms, tick: it holds exactly one quote with the payload's `source_ts_ns`.
 
-**Mutation:** remove the `on_tick` call from `Ticker::tick`, and the quote never reaches the recorder.
+**Mutation:** remove the `on_tick` call from `Ticker::tick`, and the quote never reaches the recorder. Beside it, `a_tick_with_no_time_calls_no_hook`: `Tick { now_ns: None }` runs the body and the hook count stays 0.
 
 Second test, `a_tick_is_not_an_upstream_message_to_the_idle_guard`: a feed whose `idle_guard` is 1 s, an adapter whose `on_tick` calls `upstream_message` and emits nothing, no payloads. Ticking every 10 ms across 3 s never returns `Exit::IdleGuard`. **Mutation:** forward `upstream_message` in `TickSink`, and the guard fires after one window.
 
@@ -387,8 +396,8 @@ Task 6 lands before task 8. Task 7 lands before task 8. Task 9 needs nothing fro
 
 - [ ] `dz-publisher-runtime/src/inline.rs` (new, `pub mod inline` in `lib.rs`): `publish` per Decision 2, with the module note stating the bound. It is generic over the event sink and the driver `Clock`, and takes its ticks from a crate-private `TickSource`, as the design's overview states. `WallTicks` is the live tick implementation. #256 adds a recorded one, so keep the seam narrow and do not read the clock for the tick anywhere but in `WallTicks`.
 - [ ] `run.rs`: `poll_run` and `RunStep`; `poll_first_fatal_run_to_give_up` becomes a loop over `poll_run`. `tick_loop` is deleted. `compose_and_run` selects `inline::publish` against `signalled()`.
-- [ ] `Ticker::tick(publisher, adapter, late: Duration)` records `late` through `publisher.metrics().process().observe_tick_lateness`.
-- [ ] `threaded.rs`: `publish` keeps `due_ns`, computes the lateness when the tick branch fires, and passes it.
+- [ ] `Tick` gains `late: Duration`, which `Ticker::tick` records through `publisher.metrics().process().observe_tick_lateness`.
+- [ ] `threaded.rs`: `publish` keeps `due_ns`, reads `steady_ns` before each `Drain::apply` and runs the tick body first when it is due, keeps the `Sleep` only to wake a quiet loop, and passes the lateness in the `Tick`.
 
 **Test:** `inline.rs`'s tests, `an_input_that_stays_ready_delays_the_tick_by_at_most_one_turn`. A stepped clock (`threaded.rs:983-1010`), two scripted always-ready inputs whose adapter advances the clock 200 µs per payload, 5,000 payloads each, a tick closure that records each start time and its due time. Every recorded lateness is at most `TURN_BUDGET + 200µs`. The two inputs' handed-over counts never differ by more than one turn (`TURN_BUDGET / 200µs + 1` payloads) at any tick.
 
@@ -398,24 +407,26 @@ Second test, `tests/fairness.rs`, `heartbeats_keep_their_interval_while_an_input
 
 **Mutation:** remove the yield from `pump` (task 6), and the recorder holds one heartbeat from the first tick and none during the backlog.
 
+Third test, in `threaded.rs`, `a_threaded_backlog_delays_the_tick_by_at_most_one_batch`: a real tokio runtime and clock, a queue kept full, an `apply` that spins 100 µs per batch, for 300 ms. Every recorded lateness stays under a bound well below what tokio's cooperative budget allows (about 128 batches, 12.8 ms), with margin for a loaded host. **Mutation:** tick only when the `Sleep` fires, and the lateness passes the bound.
+
 ### 9. Driver policy per `[[source]]` block
 
 - [ ] `dz-ingress-core/src/config.rs`: `PolicyOverrides`, `IngressConfig::policy_with`; `policy` delegates.
-- [ ] `dz-publisher-runtime/src/config.rs`: the five keys on `SourceSection`; `resolve_sources` (`config.rs:1718`) builds each block's `PolicyOverrides` and resolves it against `[ingress]`; `Config::source_policies` and `Config::policy_for`.
-- [ ] `error.rs`: `StartupError::SourcePolicy { name: String, #[source] cause: ConfigError }`, whose message names the block.
+- [ ] `dz-publisher-runtime/src/config.rs`: the five keys on `SourceSection`; `resolve_sources` (`config.rs:1718`) builds each block's `PolicyOverrides` and resolves it against `[ingress]`; `Config::connection_policies` and `Config::policy_for`.
+- [ ] `error.rs`: `StartupError::ConnectionPolicy { name: String, #[source] cause: ConfigError }`, whose message names the block.
 - [ ] `run.rs`: each driver gets `policy_for(input.connection())`; the lockstep line per block. `threaded.rs`: `spawn` takes the policy per input; `threaded::run` passes it; `tests/threaded.rs` updated.
 
 **Test:** `tests/config_document.rs`, `a_block_overrides_ingress_for_its_own_connection_and_no_other`. `[ingress] idle_timeout = "60s"`, block `a` states nothing, block `b` states `idle_timeout = "15m"` and `connect_timeout = "10s"`: `policy_for(a)` is `[ingress]`'s policy, `policy_for(b)` has 15 min and 10 s and `[ingress]`'s backoff.
 
 **Mutation:** have `policy_for` return `Config::ingress` for every connection, and `b`'s values are lost.
 
-Further tests: a document stating the keys once in `[ingress]` and two blocks resolves both to that policy (the compatibility case); `reconnect_backoff_initial = "40s"` in one block under the default maximum is refused with `SourcePolicy` naming that block; a block stating `idle_timeout = "0s"` is refused naming it; an unknown key in a block is still refused.
+Further tests: a document stating the keys once in `[ingress]` and two blocks resolves both to that policy (the compatibility case); `reconnect_backoff_initial = "40s"` in one block under the default maximum is refused with `ConnectionPolicy` naming that block; a block stating `idle_timeout = "0s"` is refused naming it; an unknown key in a block is still refused.
 
 ### 10. Docs for fairness
 
 - [ ] `rust/publisher/README.md`: the bound, both models, and the threaded queue limit.
 - [ ] `run.rs` module note, `MAX_LIVE_HOLD`'s doc, `TURN_BUDGET`'s doc.
-- [ ] `BRINGING-UP-A-FEED.md`: the per-block keys in "Several sources for one feed", and the polled-source paragraph at `:717-728`.
+- [ ] `BRINGING-UP-A-FEED.md`: the per-block keys in the guide's section on several upstream connections for one feed, and the polled-input paragraph at `:717-728`.
 - [ ] Close #183 from this PR.
 
 **Test:** none of its own. The README's PromQL rule for tick lateness is evaluated against an exposition in the metrics crate's tests, as the other README rules are.
@@ -465,16 +476,15 @@ Further tests: a document stating the keys once in `[ingress]` and two blocks re
 
 - [ ] `publisher/dz-publisher-runtime/Cargo.toml`: depend on `dz-recorder-upstream`.
 - [ ] `replay.rs`: `ReplayError`, `Step`, `Recording::from_records`, `Recording::open`, `Recording::steps`. Name resolution against the declared set; set equality; the validation rules; zstd magic detection.
-- [ ] The merge (step 2), opening connects (step 1), lazy ticks (step 3), closing ends (step 4).
+- [ ] Record order (step 2), opening connects at `t0` (step 1), lazy ticks from `t0` (step 3), closing ends (step 4). `MAX_REPLAY_WINDOW` and `ReplayError::WindowTooLong`.
 
-**Test:** `three_connections_interleave_by_stamp`: records written connection by connection (all of `a`, then `b`, then `c`) with interleaving stamps come out in stamp order. Beside it:
-- `a_tie_goes_to_the_earlier_record`: `b` at 100 written before `a` at 100 gives `b` first.
-- `a_stamp_that_goes_back_keeps_its_connection_order`: records `a`@100, `a`@90, `b`@95, in that order. `a`'s head is 100 until it is taken, so the merge gives `b`@95, `a`@100, `a`@90. A sort on stamp would give `a`@90, `b`@95, `a`@100, which reorders `a`.
+**Test:** `steps_follow_record_order_whatever_the_stamps`: records `a1`@105, `b1`@110, `a2`@100, in that order, give `a1`, `b1`, `a2`. A merge by stamp would give `a1`, `a2`, `b1`. Beside it:
+- `the_tick_grid_starts_at_the_first_record`: records @200, @100, @235 give ticks at 210, 220 and 230, all before the record @235, and none before the record @100.
+- `a_window_longer_than_a_day_is_refused`: two records 24 hours and 1 ns apart are `WindowTooLong` naming both stamps; 24 hours apart opens.
 - `a_tick_at_a_payloads_stamp_comes_before_it`: payloads at `t`, `t + TICK`, `t + 3 * TICK` give payload, tick(`t + TICK`), payload, tick(`t + 2 * TICK`), tick(`t + 3 * TICK`), payload, then the tail ticks through `t + 3 * TICK + RECORDED_TICK_TAIL`, then the closing disconnects.
-- `a_yield_order_object_replays_in_record_order`: monotone stamps, records in yield order, steps equal records.
 - `a_disconnect_and_reconnect_are_steps`; `connected_twice_is_refused`; `a_message_on_a_closed_connection_is_refused`; `undeclared_and_missing_names_are_refused`; `an_empty_window_is_refused`; `a_compressed_object_is_refused_by_name`.
 
-**Mutation:** replace the merge with a stable sort on stamp, and `a_stamp_that_goes_back_keeps_its_connection_order` fails. Break ties by declared connection order, and `a_tie_goes_to_the_earlier_record` fails.
+**Mutation:** merge the connections by stamp, and `steps_follow_record_order_whatever_the_stamps` fails. Start the grid at the smallest stamp, and `the_tick_grid_starts_at_the_first_record` fails. Drop the window check, and the refusal test fails.
 
 ---
 
@@ -484,16 +494,16 @@ Further tests: a document stating the keys once in `[ingress]` and two blocks re
 - [ ] `replay.rs`: `RecordedTickSource` implements #255's `TickSource` from the cursor, as the design's overview states. Its `Tick` steps come from `dz_adapter_core::RecordedTicks`, tail included.
 - [ ] The tick body calls `Adapter::on_tick` with the tick's adapter time when it has one, and skips the hook when it has none.
 - [ ] `Tick` gains `listings: Listings` (`Gate`, `Now`, `Skip`) and `Publisher` gains `poll_listings_now`. `WallTicks` says `Gate`. `RecordedTickSource` says `Now` on a recorded tick `LISTING_POLL` after the last poll, `Skip` on other recorded ticks, and `Skip` on every wall tick.
-- [ ] Unit tests in `replay.rs`, paused tokio clock, an adapter that logs every call (`poll_listings`, `on_connected`, `on_payload` with connection and `recv_ts_ns`, `on_disconnected` with reason, `poll_upstream`), driven by `inline::publish` with the real tick body (`Ticker::tick_at` on a harness `Publisher`), so the listings gate is the one a run uses.
+- [ ] Unit tests in `replay.rs`, paused tokio clock, an adapter that logs every call (`poll_listings`, `on_connected`, `on_payload` with connection and `recv_ts_ns`, `on_disconnected` with reason, `poll_upstream`), driven by `inline::publish` with the real tick body (`Ticker::tick` on a harness `Publisher`), so the listings gate is the one a run uses.
 
-**Test:** `the_adapter_sees_the_recordings_order`: two connections, interleaved payloads and one tie. The log, after the startup poll the test makes and the settle ticks (collapsed), is: `on_connected(a)`, `on_connected(b)`, then payloads in step order with their recorded stamps, then `poll_listings` exactly at the recorded ticks `LISTING_POLL` apart, then `on_disconnected(a)`, `on_disconnected(b)`. Beside it:
+**Test:** `the_adapter_sees_the_recordings_order`: two connections, interleaved payloads, one stamp shared by both and one that goes backwards. The log, after the startup poll the test makes and the settle ticks (collapsed), is: `on_connected(a)`, `on_connected(b)`, then payloads in record order with their recorded stamps, then `poll_listings` exactly at the recorded ticks `LISTING_POLL` apart, then `on_disconnected(a)`, `on_disconnected(b)`. Beside it:
 - `no_adapter_call_but_the_startup_poll_comes_before_the_settle_deadline`: the settle ticks run and a definition reaches the reference-data port, and the adapter sees no call but the startup poll before the settle deadline. (The startup poll before every driver is `compose_and_run`'s, unchanged at `run.rs:663-678`.)
 - `a_catalogue_payload_is_admitted_at_the_next_recorded_listings_poll` (#152): an adapter that offers what its first payload listed, on a harness `Publisher`. A market-data payload 0.5 s after the catalogue emits nothing; one after the first recorded tick `LISTING_POLL` past the startup poll emits an event.
 - `a_connection_that_closes_and_reopens_mid_window`: `b` gets `on_disconnected(b, timeout)` and `on_connected(b)` at their recorded places, `a`'s payloads in between are delivered, and none of `b`'s are.
 - `a_refused_connect_passes_the_connection_over`: `on_connected(b)` errs once; `b`'s payloads until its next recorded connect are not delivered, and the stderr count names them.
 - `every_close_is_delivered_before_the_process_ends`: the run returns the consistency guard only after both closing `on_disconnected` calls.
 - `two_replays_at_different_host_speeds_log_the_same_calls`: the harness `Publisher`'s clock gains 0 ms per payload in one run and 300 ms in the other, and the adapter call logs are equal.
-- `the_time_hook_sees_recorded_times`: the hook is called at `t_first + k * TICK`, between the same payloads, and never during the settle ticks.
+- `the_time_hook_sees_recorded_times`: the hook is called at `t0 + k * TICK`, between the same payloads, and never during the settle ticks.
 
 **Mutation:** let `RecordingInput::recv` take the next payload step whoever owns it, and `the_adapter_sees_the_recordings_order` fails. Return as soon as no `Connected` remains in `connect`, without waiting for the cursor to be spent, and `every_close_is_delivered_before_the_process_ends` fails. Make recorded ticks say `Listings::Gate`, and the #152 test and `two_replays_at_different_host_speeds_log_the_same_calls` fail.
 
@@ -520,7 +530,7 @@ Further tests: a document stating the keys once in `[ingress]` and two blocks re
 
 **Test:** `a_replay_emits_what_the_live_run_emitted`: the two event logs are equal. Beside it: `replaying_twice_emits_the_same_events`.
 
-**Mutation:** return `ts_ns: None` from `RecordingInput::recv`, and every quote's `source_ts_ns` differs.
+**Mutation:** return `ts_ns: None` from `RecordingInput::recv`. The driver then stamps with `RecordedClock::wall_ns`, the largest stamp taken so far, which equals a payload's own stamp while stamps rise. So the fixture holds one stamp that goes back within a connection (`a`@100, then `a`@90), and the test asserts that payload's `recv_ts_ns` is 90. Under the mutation it is 100, and the test fails.
 
 ---
 
@@ -544,16 +554,16 @@ These tasks belong to later issues, not to this stack. Each issue cites the sect
 
 ### Issue #257: stated Instrument IDs
 
-**Order.** #257 lands after Part 1's record scope (#252), because the collision rule is scoped per record. Task 1 and task 2 are independent. Task 3 needs both. Task 4 needs task 1. Task 5 needs task 3.
+**Order.** #257 lands after Part 1's record scope (#252), because the collision rule is scoped per record. Task 1 and task 2 are independent. Task 3 needs both. Task 4 needs task 1. Task 5 needs task 3. Task 6 lands before task 3, so no consumer in the repository reads instrument 0 as "none" once the runtime can publish it.
 
 #### 1. The record: version 6
 
-- [ ] `state.rs`: `IdAllocation::Stated`; `FORMAT_VERSION_STATED = 5`; `STATED_TAG = "stated"`; `version`, `tag`, `from_tag`, `layout_version` and `derivation` (`None`) cover it.
-- [ ] `StateRecord::load`: accept version 6 only with allocation `stated` and a keyed header; refuse a second number other than 0 (`Malformed`); the `ZeroId` check becomes `instrument_id == 0 && allocation != Stated`; refuse `u32::MAX` under version 6 as `RecordError::ReservedId { line }`; base entries skip `IdNotBelowNext`; appended lines mint any unheld ID whose key is unheld.
+- [ ] `state.rs`: `IdAllocation::Stated`; `FORMAT_VERSION_STATED = 6`; `STATED_TAG = "stated"`; `version`, `tag`, `from_tag`, `layout_version` and `derivation` (`None`) cover it.
+- [ ] `StateRecord::load`: accept version 6 only with allocation `stated` and a keyed header, whose last field is the shard map or `-`; a line carries a `Source ID` exactly when it is not `-`; refuse a second number other than 0 (`Malformed`); the `ZeroId` check becomes `instrument_id == 0 && allocation != Stated`; refuse `u32::MAX` under version 6 as `RecordError::ReservedId { line }`; base entries skip `IdNotBelowNext`; appended lines mint any unheld ID whose key is unheld.
 - [ ] `StateRecord::encode` writes version 6 for `Stated`. `starts_an_appended_line` needs no change (`0` is digits).
 - [ ] `FIRST_INSTRUMENT_ID`'s doc says it stays 1 for the other allocations and that `"stated"` mints nothing.
 
-**Test:** `a_stated_record_holding_instrument_id_0_round_trips`: a version-5 base with entries `0`, `7` and a delisted `3`, plus an appended line minting `1` out of order, encodes and decodes to itself. Beside it, `instrument_id_0_is_still_refused_outside_the_stated_layout`: the same entries in a version-4 `sequential` record are `RecordError::ZeroId`.
+**Test:** `a_stated_record_holding_instrument_id_0_round_trips`: a version-6 base, in both forms (shard map `-` and a map of two), with entries `0`, `7` and a delisted `3`, plus an appended line minting `1` out of order, encodes and decodes to itself. Beside it, `instrument_id_0_is_still_refused_outside_the_stated_layout`: the same entries in a version-4 `sequential` record are `RecordError::ZeroId`.
 
 **Mutation:** drop `&& allocation != Stated` from the zero check, and the round-trip test fails with `ZeroId`. Remove the condition entirely, and the version-4 test fails.
 
@@ -589,9 +599,9 @@ These tasks belong to later issues, not to this stack. Each issue cites the sect
 
 - [ ] `seed.rs`: `SeedError::RecordIsStated`, checked before anything is written.
 
-**Test:** `a_seed_into_a_stated_record_is_refused_and_writes_nothing`: a version-5 record in a store; `seed` returns `RecordIsStated`; the store's bytes are unchanged.
+**Test:** `a_seed_into_a_stated_record_is_refused_and_writes_nothing`: a version-6 record in a store; `seed` returns `RecordIsStated`; the store's bytes are unchanged.
 
-**Mutation:** remove the check, and the merge writes a version-5 record holding the seed's entries, and the test fails on the unchanged-bytes assertion.
+**Mutation:** remove the check, and the merge writes a version-6 record holding the seed's entries, and the test fails on the unchanged-bytes assertion.
 
 #### 5. The runtime
 
@@ -603,6 +613,16 @@ These tasks belong to later issues, not to this stack. Each issue cites the sect
 **Test:** in `tests/config_document.rs`, `id_allocation_stated_resolves_only_under_the_venue_key` and the forgetting refusal. In the publisher's tests, `a_moved_id_moves_the_schema_load_error_and_a_mismatch_moves_config`: a scripted adapter states a moved ID and an undeclared one; the exposition shows `refdata_load_errors_total{reason="schema"} 1` and `{reason="config"} 1`. A second case under `"derived_key"` asserts a derived collision still moves neither.
 
 **Mutation:** forward `declined_id_moved` to nothing, and the `schema` assertion fails. Forward `declined_id_unavailable` under every allocation, and the `"derived_key"` case fails.
+
+#### 6. The Go consumers read instrument 0
+
+- [ ] `go/marketbyorder-bot/shard.go:599`: mark an instrument dirty when the event is instrument-scoped, not when its ID is not 0.
+- [ ] Every parser and bot record: drop `omitempty` from `instrument_id` (`marketbyorder-parser/parser.go:21`, `marketbyprice-parser/parser.go:28`, `topofbook-parser/tob/parser.go:21`, and the rest a search for `instrument_id,omitempty` finds).
+- [ ] `go/marketbyorder-bot/events_writer.go`: `events` rows gain a `scope` column, `channel` or `instrument`; `buildChannelScopedEventRow` writes `channel`. The ClickHouse migration adds the column with `instrument` as its default, so existing rows read as before.
+
+**Test:** `TestInstrumentZeroIsAnInstrument`: an applied delta for instrument 0 marks it dirty and its snapshot is written; its parser record carries `"instrument_id":0`; its `events` row has scope `instrument`, and a batch boundary's has scope `channel`.
+
+**Mutation:** restore the `!= 0` check, and the snapshot is never written.
 
 ### Follow-up A (new issue): "adapter: check the allocation rule with a counting allocator"
 

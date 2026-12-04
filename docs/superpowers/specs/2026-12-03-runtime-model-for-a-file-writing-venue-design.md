@@ -26,12 +26,12 @@ These interact, so one design settles them before any is built. Parts 1 to 4 are
 
 1. **The `Source ID` is the shard's.** `[[feed]] source_id` stays where it is, and every block of one shard must agree. There is still one state record and one `Instrument ID` space per process. A one-ID document is byte-identical on the wire and in its metrics.
 2. **`source_id` labels per channel when a process has several.** A one-ID exposition does not change. With several, the per-channel families carry `source_id` per series and the process-wide families drop it.
-3. **The two `Channel ID` rules apply per `Source ID`.** Two engines may each publish on `Channel ID` 0. The shared-port rule stays process-wide.
+3. **The two `Channel ID` rules apply per `Source ID`.** Two engines may each publish on `Channel ID` 0. The shared-port rule stays process-wide, and two engines never share a port on one group, so whatever reads one port set reads one engine.
 4. **Every shard still carries the same feeds.** An engine on fewer feeds runs as a second process.
 5. **A file-tail transport** in a new crate, `dz-ingress-filetail`, one connection per stream, one line per payload, no thread.
 6. **Time is a defaulted method, `Adapter::on_tick(now_ns, out)`**, called on every 10 ms tick in both input models. Rejected: time payloads from a transport.
 7. **Fairness is a turn budget in the driver** (1 ms or 256 payloads) and an inline loop that checks the tick before every driver's turn. Every `[ingress]` connection policy key may also be set per `[[source]]` block.
-8. **A replay with several connections reads one upstream object** (`.dzus`, the format the recorder writes), merged by receive stamp, with ticks on recorded time.
+8. **A replay with several connections reads one upstream object** (`.dzus`, the format the recorder writes), in record order, with ticks on recorded time.
 9. **Stated Instrument IDs** travel on a new defaulted `ListingSink::list_stated`, under `[refdata] id_allocation = "stated"`, and `0` is valid in that mode only.
 10. **The allocation rule** lets a catalogue payload allocate. Any other payload may allocate only to grow the adapter's own retained state. A counting allocator in a new test crate checks it.
 11. **A polled request may carry a fixed `POST` body**, one request per `[[source]]` block.
@@ -55,7 +55,7 @@ The recorder's re-lowering (#254) and the runtime's replay of a recording (#256)
 
 Part 3 replaces `tick_loop` and the unbiased `select!` with `dz-publisher-runtime/src/inline.rs`, `inline::publish` (#255). Part 4 needs the same loop, generic over the driver clock and the tick source, and must not extract a second one. So:
 
-- **#255** writes `inline::publish` generic over the event sink, the driver `Clock`, and a crate-private `TickSource`. A `TickSource` answers three questions: is a tick due now; if so, what `now_ns` the adapter's hook gets (or none, which runs the tick body without calling the hook); and how the tick polls listings (`Listings::Gate`, the publisher's own `LISTING_POLL` gate on its clock; `Listings::Now`; or `Listings::Skip`). It also says what to wait for while no tick is due. The live implementation, `WallTicks`, is Part 3's rule: due when `steady_ns >= due_ns`, next due at the end of the body plus `TICK`, hook time from the wall clock made non-decreasing, listings by `Gate`.
+- **#255** writes `inline::publish` generic over the event sink, the driver `Clock`, and a crate-private `TickSource`. A `TickSource` answers three questions: is a tick due now; if so, what `now_ns` the adapter's hook gets (or none, which runs the tick body without calling the hook); and how the tick polls listings (`Listings::Gate`, the publisher's own `LISTING_POLL` gate on its clock; `Listings::Now`; or `Listings::Skip`). It also says what to wait for while no tick is due. The live implementation, `WallTicks`, is Part 3's rule: due when `steady_ns >= due_ns`, next due at the end of the body plus `TICK`, hook time from the wall clock, listings by `Gate`. A `TickSource`'s answer is one value, `Tick`, and `Ticker::tick(publisher, adapter, tick: Tick)` is the one way into the tick body for every loop: the inline loop's sources, the threaded loop and the tests. It is also the one place the hook time is made non-decreasing. `Tick` grows with the stack: `now_ns: Option<u64>` in #254, `late: Duration` in #255, `listings: Listings` in #256. All three ship in one release, so only the last shape is ever released.
 - **#256** adds `RecordedTickSource`, named so that `RecordedTicks` stays the `dz-adapter-core` helper's name. It answers from the replay cursor: wall ticks with no hook time and no listings before the settle deadline, then one tick per `Tick` step with that step's time and listings on the recorded `LISTING_POLL` cadence (Part 4, D5), then wall ticks with no hook time and no listings again. A recording runs `inline::publish`; there is no second loop.
 
 Fairness does not apply inside a replay: every driver waits on the cursor.
@@ -66,7 +66,7 @@ The file-tail transport (#253) yields after 1 MiB read or 1,024 lines. The drive
 
 - #253 lands before #255, and a transport that never yields would starve the tick in between.
 - After #255, the driver's budget is the one that bounds the tick's lateness. The transport's byte bound still matters, because one line can be 64 MiB and the driver checks its budget only between payloads. So the transport counts the bytes it reads, not the bytes it delivers.
-- Neither yield reaches the task until #255 changes the driver. Today a `recv` that returns `Pending` on its first poll is polled again at once, inside the same task poll (`driver.rs:658-671`).
+- Neither yield reaches the task until #255 changes the driver. Today a `recv` that returns `Pending` on its first poll is polled again at once, inside the same task poll (`driver.rs:578-588`).
 
 ### One `Instrument ID` space per process
 
@@ -76,7 +76,7 @@ So Part 5's stated IDs are unique **across the process**, not per `Source ID`. T
 
 ### Record versions
 
-Part 1 takes state-record **version 5**: the shard map in the header and a `Source ID` on each line, written only when a process holds several IDs. Part 5's stated record is **version 6**. It extends version 5's layout when a process holds several IDs, and version 4's when it holds one. Where Part 5 says version 5, read version 6. #257 settles the exact header against the code #252 merged.
+Part 1 takes state-record **version 5**: the shard map in the header and a `Source ID` on each line, written only when a process holds several IDs. Part 5's stated record is **version 6**. It extends version 5's layout when a process holds several IDs, and version 4's when it holds one. The two forms are told apart by a header field, not by guessing from a line: a version-6 header always ends with the shard-map field, `-` when the process holds one ID, and a line carries a `Source ID` exactly when that field is not `-`. Where Part 5 says version 5, read version 6. #257 settles the exact header against the code #252 merged.
 
 ### Metric labels in new families
 
@@ -91,7 +91,7 @@ Part 1 states the rule for every new `dz_publisher_*` family: a per-channel fami
 
 ## Open question for the wire spec
 
-Part 1 lets one `Channel ID` be reused under two `Source ID`s from one source IP address, on distinct destination ports. Every key the edge-feed-spec states still holds, so the code does not wait on an answer. An edge-feed-spec issue should state the case, so a subscriber author does not read a shared `Channel ID` as one instrument set.
+Part 1 lets one `Channel ID` be reused under two `Source ID`s from one source IP address, on distinct destination ports. Every key the edge-feed-spec states still holds, so the code does not wait on an answer. An edge-feed-spec issue should state the case, so a subscriber author does not read a shared `Channel ID` as one instrument set, and does not merge two port sets into one state keyed on `Channel ID` alone: two engines there have two `Reset Count`s and two snapshot cycles.
 
 ## Part 1. Shards with their own Source ID
 
@@ -209,6 +209,8 @@ dz-refdata-state 5 <next_id> <base entries> <allocation> <venue keys | -> <shard
 
 The header names the allocation with the version-4 tags (`state.rs:27`, `state.rs:39`, `state.rs:42`), then the `VenueKeys` tag for a keyed record or `-` for one keyed on the `Symbol`, then the shard map sorted by shard name. A shard name is lowercase letters, digits and hyphens (`config.rs:851-858`), so `=` and `,` cannot occur in one. Every line, base or appended, carries its entry's `Source ID` after the `Instrument ID`. The venue key field is present exactly when the header names a `VenueKeys` tag, as in version 4. A build that predates layout 5 refuses it as `UnsupportedVersion` (`state.rs:763-768`), so a rollback fails at startup and does not read it wrong.
 
+Reading layout 5 changes two checks in `StateRecord::load`. The duplicate check (`hold`, `state.rs:1038-1058`) keys on `(Source ID, Symbol)` or `(Source ID, venue key)`, because two engines may hold one ticker; keyed on the `Symbol` alone, the next start would refuse the record decision 1 wrote. And the torn-line check (`starts_an_appended_line`, `state.rs:1068-1082`) reads the `Source ID` field before the `Symbol`, so a crash mid-append that leaves `17 32768 ab12` or `17 327` drops that line, as a torn line in layouts 1 to 4 is dropped, and does not refuse the record.
+
 In code, `StateRecord::source_id: u16` becomes `source_ids: RecordSourceIds`, and `Entry` gains `pub source_id: u16`, filled from the header when a layout 1 to 4 record is read:
 
 ```rust
@@ -233,6 +235,8 @@ pub enum RecordSourceIds {
 | `One(s)` | several IDs, `s` among them | Every entry keeps `s`. The map is every configured shard with its ID. Rewritten as layout 5 before the first mint. Shards stating `s` recall the existing entries; shards stating another ID mint. |
 | `One(s)` | several IDs, `s` not among them | `StateBelongsToNoConfiguredSourceId { persisted: s, configured }`: the record is another publisher's, as today's refusal says |
 | `PerShard(map)` | any | For each configured shard in `map` with a different ID: `ShardServedUnderAnotherSourceId { shard, persisted, configured }`. A configured shard missing from `map` is added and the base rewritten. A mapped shard not configured is kept. Stays layout 5 even with one configured ID. |
+
+**Entries under a `Source ID` no shard states.** A shard can be left out of one start and named again in a later one. Its map entry is kept (above), and so are its instruments: `Registry::open` builds a `RecallSpace` for every configured `Source ID` and for every other one the record holds, and `write_base` writes every space back. A space no shard maps to recalls no offer. Under derived allocation its IDs stay in `in_use`, so no other engine is issued one while the shard is away. When the shard returns, its instruments recall the IDs they were published under.
 
 ```rust
 /// A shard the record served under one `Source ID`, configured now under
@@ -352,11 +356,13 @@ The callers: `ChannelEgress::new` (`rust/publisher/dz-publisher-egress/src/egres
 1. `DuplicateChannelId`: two blocks of one specification on one `Channel ID` **and one `Source ID`**.
 2. `ChannelIdOnTwoShards`: two shards on one `Channel ID` **and one `Source ID`**.
 3. `ChannelInstancePortShared`: two blocks on one `Channel ID` sharing any destination port, **whatever their shard or `Source ID`**. Today it can only fire within one shard, because rule 2 refuses two shards on one ID first; now it is the rule that separates two engines on one ID.
+4. `SourceIdsShareAPort` (new): two blocks on one group with different `Source ID`s sharing any destination port, **whatever their `Channel ID`**. Rules 1 to 3 compare blocks on one `Channel ID` only (`config.rs:1542-1548`), so without this two engines on `Channel ID`s 0 and 1 could share a group and its ports. Everything that reads a feed takes one group and one port per role: a recorder feed (`dz-recorder-core/src/config.rs:46-60`), and the parser in front of each in-repo subscriber (`go/marketbyprice-parser/main.go:48-51`, `go/marketbyorder-parser/main.go:48-51`, `go/topofbook-parser/main.go:15-17`). Rule 4 keeps each of them to one engine. It refuses no document valid today, since today a process has one `Source ID`. One engine may still put two shards on one port set under different `Channel ID`s, as before.
 
 Why this is safe on the wire, key by key:
 - **Channel instance.** One process sends from one source IP address in practice: `[egress] pin` is process-wide and route discovery resolves the tunnel's address for every group (`rust/publisher/dz-publisher-egress/src/policy.rs:248-281`). With the address shared, the destination port is all that separates two engines' instances on one `Channel ID`, and rule 3 refuses a shared port. Two groups do not help, because the group is not in the key, which is why rule 3 ignores the group.
 - **Instrument.** One registry mints one ID space for the process (`publisher.rs:812-819`), so no two instruments on one `Channel ID` share an `Instrument ID`, whatever their engine. A subscriber that joins both engines' groups keys `(channel_id, instrument_id)` as the spec requires and never folds two instruments. This is the invariant decision 1 keeps by not splitting the record.
 - **Snapshot.** A snapshot group is per `Channel ID` on a snapshot port, and rule 3 gives each engine its own snapshot port.
+- **Subscribers that key on `Channel ID` alone.** The in-repo Go book-builders key `Reset Count` and the open snapshot group on `channel_id` alone (`go/marketbyprice-bot/coordinator.go:89-91`, `:134`; `go/marketbyorder-bot/coordinator.go:24`, `:90`). Two engines in front of one of them would read as one channel whose `Reset Count` alternates, and the reset barrier would fire on every alternation. That cannot happen here: a bot dials one parser (`go/marketbyprice-bot/bot.go:53-54`), a parser reads one group and one port per role, rule 3 gives two engines on one `Channel ID` disjoint ports, and rule 4 keeps two engines off one port of a group. So the bots are not re-keyed. A subscriber that merges several port sets into one state keyed on `Channel ID` alone would conflate two engines, and the wire-spec issue (above) states that case.
 - **Metrics.** The series that collided are disambiguated by `source_id`, per series in a several-ID process (decision 2). Within one `Source ID`, rules 1 and 2 still hold, because there `source_id` cannot tell two series apart.
 
 Rejected: keeping both rules per process. A venue that publishes each engine on `Channel ID` 0 would have to renumber every engine but one, a change every subscriber sees, to avoid a collision that rule 3 and the one ID space already prevent.
@@ -367,14 +373,42 @@ Rejected: keeping both rules per process. A venue that publishes each engine on 
 2. same `Source ID` and a different shard: `ChannelIdOnTwoShards`;
 3. any destination port in common: `ChannelInstancePortShared`.
 
+Then, for each earlier block on the same group with a different `Source ID`, whatever its `Channel ID`: any destination port in common is `SourceIdsShareAPort` (rule 4). A shared port on one `Channel ID` has already been refused as rule 3.
+
+```rust
+/// Two blocks with different `Source ID`s on one group sharing a destination
+/// port.
+///
+/// Everything that reads a feed takes one group and one port per role: a
+/// recorder feed, and the parser in front of each in-repo subscriber. A shared
+/// port would put two engines in one archive and in one subscriber's state,
+/// and both key on `Channel ID` and expect one engine behind a port.
+#[error(
+    "the `[[feed]]` blocks for `{first_spec}` on shard `{first_shard}` (Source ID {one}) and \
+     `{second_spec}` on shard `{second_shard}` (Source ID {another}) both send to port {port} \
+     on group {group}. Two engines may share a group but not a port on it: give one of them \
+     its own ports."
+)]
+SourceIdsShareAPort {
+    group: Ipv4Addr,
+    port: u16,
+    first_spec: String,
+    first_shard: String,
+    one: u16,
+    second_spec: String,
+    second_shard: String,
+    another: u16,
+},
+```
+
 `DuplicateChannelId` and `ChannelIdOnTwoShards` gain a `source_id: u16` field, and their messages name it, since sharing the `Source ID` is now part of the conflict. `ChannelInstancePortShared` gains `first_shard` and `second_shard`, because its two blocks may now be one specification on two shards, and naming the specification alone would print one word twice. Its message says the key has no group and no `Source ID` in it.
 
 **The recorder does not merge two such shards, and needs no change.**
 - Capture keys a channel instance on `(source IP address, Channel ID, destination port)` (`rust/recorder/dz-recorder-core/src/datagram.rs:182-194`). Rule 3 keeps two engines' instances on distinct ports.
-- A recorder feed is one group with one port per role (`dz-recorder-core/src/config.rs:46-60`, `config.rs:108-120`, `config.rs:154`), and derivation runs per feed object with its own state (`rust/recorder/dz-recorder-events/src/derive.rs:289-345`). Two shards are two recorder feeds, so their instrument tables, keyed `(source IP address, Channel ID)` with an era per key (`dz-recorder-events/src/instruments.rs:45-52`, `instruments.rs:90-102`, `instruments.rs:292-301`), never share a key. Two shards on one group with distinct ports are two recorder feeds on that group, which `GroupPortClaimedTwice` allows.
+- A recorder feed is one group with one port per role (`dz-recorder-core/src/config.rs:46-60`, `config.rs:108-120`, `config.rs:154`), and derivation runs per feed object with its own state (`rust/recorder/dz-recorder-events/src/derive.rs:289-345`). By rule 4 a recorder feed carries one `Source ID`, though it may carry several shards of that engine on distinct `Channel ID`s. Two engines on one `Channel ID` are on disjoint ports (rule 3), so on two recorder feeds, and their instrument tables, keyed `(source IP address, Channel ID)` with an era per key (`dz-recorder-events/src/instruments.rs:45-52`, `instruments.rs:90-102`, `instruments.rs:292-301`), never share a key. Two engines on one group with distinct ports are two recorder feeds on that group, which `GroupPortClaimedTwice` allows.
 - `book_top`, `state_key` and the race views key on `channel_id` and `instrument_id`, with `feed` added to the views by `013` (the channel-ID design, "The recorder's market data"). With one ID space, two engines on one `Channel ID` never share an `Instrument ID`, so their rows do not fold.
-- The re-lowering takes one `Source ID` per archive and refuses two (`dz-recorder-relower/src/wire.rs:574-596`). An archive is one recorder feed, so one shard and one `Source ID`. Because `Lowering::new` loses its argument, `ArchivedInstrument::as_instrument` (`dz-recorder-relower/src/refdata.rs:87-94`) takes the archive's checked `SourceId` and stamps it on the `Instrument`.
-- **The re-lowering's admission becomes shard-aware.** `Admissions::list_on` (`dz-recorder-relower/src/relower.rs:431-468`) drops the shard and caches handles by symbol. When two engines list one symbol, the other engine's events would be lowered as this archive's instrument. So `relower` and `compare_archives` gain a final `shard: &str`: the archive's shard, as the publisher document names it (`default` for a document with no shards). `list_on` declines an offer on any other shard. That decline is not a missing definition, because the instrument belongs to another archive.
+- The re-lowering takes one `Source ID` per archive and refuses two (`dz-recorder-relower/src/wire.rs:574-596`). An archive is one recorder feed, so by rule 4 one `Source ID`. Without rule 4, two engines sharing a group and its ports under different `Channel ID`s would make that archive `AmbiguousSourceId` (`wire.rs:588-593`), and it could not be re-lowered. Because `Lowering::new` loses its argument, `ArchivedInstrument::as_instrument` (`dz-recorder-relower/src/refdata.rs:87-94`) takes the archive's checked `SourceId` and stamps it on the `Instrument`.
+- **The re-lowering's admission becomes shard-aware.** `Admissions::list_on` (`dz-recorder-relower/src/relower.rs:431-468`) drops the shard and caches handles by symbol. When two engines list one symbol, the other engine's events would be lowered as this archive's instrument. So `relower` and `compare_archives` gain a final `shards: &[&str]`: the shards the archived feed carries, as the publisher document names them (`&["default"]` for a document with no shards). A list, because one engine may put two shards on one port set under distinct `Channel ID`s, and one archive then holds both. `list_on` declines an offer on any shard not listed. That decline is not a missing definition, because the instrument belongs to another archive.
 
 ### Decision 4: feeds per shard
 
@@ -388,7 +422,7 @@ Rejected: dropping the rule now and counting the messages a shard's missing feed
 
 - `BRINGING-UP-A-FEED.md`:
   - The configuration example (`BRINGING-UP-A-FEED.md:388-430`): a commented second shard with its own `source_id`, in the private range (32768 and up), on `channel_id = 0` with its own ports.
-  - The `source_id` and `channel_id` bullet (`:450-458`): `source_id` is the shard's; every block of a shard states it; two shards may share a `channel_id` when their `Source ID`s differ and no destination port is shared, because the group is not part of a channel instance's key. Name the four refusals.
+  - The `source_id` and `channel_id` bullet (`:450-458`): `source_id` is the shard's; every block of a shard states it; two shards may share a `channel_id` when their `Source ID`s differ and no destination port is shared, because the group is not part of a channel instance's key; two engines never share a port on one group, whatever their `channel_id`. Name the five refusals.
   - The `shard` bullet (`:459-479`): a shard is one engine's partition and carries its `Source ID`; the feeds-per-shard rule and the second-process option.
   - A paragraph on the state record: what a shard's changed `source_id` is refused with, the layout 5 rewrite and that a rollback then refuses the record, that the first several-ID start cannot check shards a layout 1 to 4 record never named, and that merging several one-engine publishers keeps one engine's IDs through `seed` and mints the others again.
   - The checklist line (`:1093`).
@@ -403,15 +437,15 @@ All ship in 0.11.0. The workspace is 0.10.0 (`rust/Cargo.toml:40`) and pre-1.0, 
 
 | Who | Break |
 |---|---|
-| Document authors | None that refuses a valid document. A document stating two `source_id`s on two shards, refused today, starts. Two blocks of one shard stating two values are refused as `ShardSourceIdsDisagree` instead of `SeveralSourceIds`. Two shards on one `Channel ID` with different `Source ID`s, refused today as `ChannelIdOnTwoShards`, start unless they share a destination port, which is then `ChannelInstancePortShared`. |
+| Document authors | None that refuses a valid document. A document stating two `source_id`s on two shards, refused today, starts. Two blocks of one shard stating two values are refused as `ShardSourceIdsDisagree` instead of `SeveralSourceIds`. Two shards on one `Channel ID` with different `Source ID`s, refused today as `ChannelIdOnTwoShards`, start unless they share a destination port, which is then `ChannelInstancePortShared`. Two engines sharing a port on one group are refused as `SourceIdsShareAPort`; no document valid today has two engines. |
 | Operators | A process first started with several `Source ID`s rewrites `instruments.state` in layout 5, and a 0.10 build then refuses it at startup (`UnsupportedVersion`). A one-ID process writes what it writes today. In a several-ID process, the process-wide metric families carry no `source_id`. |
 | `Adapter`, `ThreadedAdapter`, `EventSink`, `ListingSink`, `Input`, `AdapterContext` | None. |
-| `dz-publisher-runtime` | `StartupError::SeveralSourceIds` removed; `ShardSourceIdsDisagree` added; `DuplicateChannelId` and `ChannelIdOnTwoShards` gain `source_id`; `ChannelInstancePortShared` gains `first_shard` and `second_shard`. `Publisher::new` loses `source_id`. `Config::channels()` returns `Vec<ChannelLabels<'static>>`. `Config::source_ids()` and `shard_configs()` added. |
+| `dz-publisher-runtime` | `StartupError::SeveralSourceIds` removed; `ShardSourceIdsDisagree` and `SourceIdsShareAPort` added; `DuplicateChannelId` and `ChannelIdOnTwoShards` gain `source_id`; `ChannelInstancePortShared` gains `first_shard` and `second_shard`. `Publisher::new` loses `source_id`. `Config::channels()` returns `Vec<ChannelLabels<'static>>`. `Config::source_ids()` and `shard_configs()` added. |
 | `dz-publisher-lowering` | `Instrument` gains `source_id: SourceId`, so a struct literal stops compiling. `Lowering::new()` and `DepthLowering::new()` take no argument. |
 | `dz-publisher-refdata` | `RegistryConfig::source_id` removed; `ShardConfig` gains `source_id`; `ShardConfig::default_shard` takes a `SourceId`. `StateRecord::source_id` becomes `source_ids: RecordSourceIds`; `Entry` gains `source_id`; `encode_line` and `encode_keyed_line` take `Option<u16>` first. `RefdataError` gains `ShardServedUnderAnotherSourceId` and `StateBelongsToNoConfiguredSourceId`; `SeedError` gains `SourceIdNotInRecord`. |
 | `dz-publisher-metrics` | `PublisherMetricsConfig::source_id` becomes `source_ids: &[u16]`; `channels` becomes `&[ChannelLabels]`; the six per-channel setters take `source_id` first. |
 | `dz-publisher-egress` | `ChannelEgress::new` gains `source_id: u16`. |
-| `dz-recorder-relower` | `ArchivedInstrument::as_instrument` takes a `SourceId`. `relower` and `compare_archives` take the archive's shard name as a final argument. |
+| `dz-recorder-relower` | `ArchivedInstrument::as_instrument` takes a `SourceId`. `relower` and `compare_archives` take the shards the archive carries, `&[&str]`, as a final argument. |
 
 ## Part 2. The file-tail transport
 
@@ -454,7 +488,7 @@ Read against `main` at `7b99f45`. Every `file:line` below is at that commit, rel
 | inotify on Linux, a 1 s rescan behind it; a 10 ms poll elsewhere | A wake within microseconds of the writer's `write`, where a timer cannot go below the tokio timer's 1 ms. The rescan catches what inotify misses (an overflowed queue, a filesystem that does not report) | Polling on Linux too, which adds up to a timer period of latency to every line on a quiet market. The `notify` crate, which starts a thread |
 | File order comes from the fields of the pattern, compared as numbers in a fixed significance | Unpadded hours make name order wrong (`10` sorts before `9`). Modification times move with every write and say nothing about order | Name order, which `ReplayInput` uses and documents as a trap (`replay.rs:89-92`). Modification time |
 | Any break in the lines one connection delivers ends the connection | `on_disconnected` is the only way to tell an adapter its per-connection state is no longer valid (`driver.rs:284-295`). A jump, an oversize line, a truncation or a replaced file each leave a gap that an adapter applying deltas must not read across | Skipping silently inside one connection and counting it, which leaves a book wrong with only a counter to say so |
-| The cursor survives a reconnect, and a stall longer than `jump_after` moves it to the live edge at the next connect | A short fault (a permission blip, a truncation) resumes with nothing lost. A long one does not replay stale data the adapter will drop anyway | Applying `start` at every connect, which re-reads or skips at every blip; resuming always, which replays an hour after an hour's outage |
+| The cursor survives a reconnect. A connection that stays behind the live edge for `jump_after` ends, and the next connect moves to the live edge | A fault of any length (a permission blip, a truncation, a backoff grown to its maximum) resumes with nothing lost, because time disconnected is not time behind. A reader that cannot catch up while connected does not go on replaying stale data the adapter will drop anyway | Applying `start` at every connect, which re-reads or skips at every blip. Counting time disconnected as a stall: the backoff grows to 30 s by default (`dz-ingress-core/src/config.rs:231-233`, `driver.rs:532-536`) against a 10 s `jump_after`, so a missing root would jump, and a quiet writer under `idle_timeout` would skip the first lines it writes after a reconnect |
 | The receive stamp is the wall clock read after the `pread` that brought the line's `\n` in | It is when the line reached this process, which is what a receive stamp means (`payload.rs:16-19`). `StampSource::Read` | The file's modification time, which is per file and moves on every write |
 | Counters go to `dz_ingress_filetail_*` collectors through `Venue::collectors`, read from atomics the transport writes | The path exists today and costs no break. The closed `dz_publisher_ingress_*` set stays the cross-venue contract | Widening the closed set and adding a required `Input` method, which breaks every `Input` implementor for counts only one transport has |
 | `send` is `Fatal` | Nothing leaves a file-tail connection, so an adapter writing to one is a composition error, as the multicast design rules for its own receive-only transport (`2026-10-19-multicast-ingest-transport-design.md:794`) | Accepting and dropping, which hides an adapter bug |
@@ -565,20 +599,19 @@ A file's **key** is the tuple `(yyyy, mm, dd, hour, seq)` with absent fields as 
 2. The root is opened. `ENOENT` is `Connect { Unresolved }`, `EACCES` or `EPERM` is `Connect { Unauthorized }`, any other error `Connect { Refused }`, each with the path and the errno in the detail.
 3. The walk runs. No matching file is `Connect { Unresolved, "no file under <root> matches <pattern> yet" }`. The driver retries under the backoff, so a writer that starts later is picked up at the next attempt (at most `reconnect_backoff_max` after the first file appears).
 4. The position is chosen, in this order:
-   - **A flagged restart** from the previous connection's ending: after a truncation or a replaced file, byte 0 of that file; after an oversize line, the cursor, then forward to the next line start.
-   - **A stall**: on any connect after the first, if `jump_after` is set and the time since the reader last stood at the live edge is at least `jump_after`, it **jumps**: the newest file, at its end, aligned as `start = "end"` aligns. `jumps` is incremented, and `skipped_bytes` gains the rest of the old file, every file between, and the newest file up to the attach point. One line on stderr names the connection, the two files and the bytes skipped.
-   - **The first connect** applies `start`. `"end"`: the newest file at its size `S`; if `S > 0` and byte `S - 1` is not `\n`, the writer is mid-line, so the position moves past the next `\n`. `"beginning"`: byte 0 of the newest file. `"offset"`: `start_file` at `start_byte`, moved forward to the next line start if it is mid-line; a missing file or a byte past its end is `Connect { Unresolved }`, retried.
+   - **A flagged restart** from the previous connection's ending: after a truncation or a replaced file, byte 0 of that file; after an oversize line, the cursor, in the discard state (below); after a stall, a **jump**: the newest file, at its end, aligned as `start = "end"` aligns. `jumps` is incremented, and `skipped_bytes` gains the rest of the old file, every file between, and the newest file up to the attach point. One line on stderr names the connection, the two files and the bytes skipped. Connect compares no times: whether to jump was decided while connected (receive, step 2).
+   - **The first connect** applies `start`. `"end"`: the newest file at its size `S`; if `S > 0` and byte `S - 1` is not `\n`, the writer is mid-line, so the position is `S` in the discard state. `"beginning"`: byte 0 of the newest file. `"offset"`: `start_file` at `start_byte`, in the discard state if the byte before it is not `\n`; a missing file or a byte past its end is `Connect { Unresolved }`, retried.
    - **Otherwise** the cursor, in the file it belongs to. If that file has gone and a newer one exists, byte 0 of the next one (one stderr line). If its `(device, inode)` changed or its size is below the cursor, byte 0 of what is there now.
 5. On Linux the inotify instance is created here, not in the constructor: the constructor runs before the runtime exists (`run.rs:455`, `run.rs:657`), and `AsyncFd` needs one. `EMFILE` or `ENOSPC` is `Connect { Refused }` naming `fs.inotify.max_user_instances` and `max_user_watches`.
 
-What survives a reconnect, by decision: the cursor and its file's identity, the time last at the live edge, and the restart flag. These are the series' position, not the connection's. The line buffers, open files, the files in grace and the watches are per connection and go in `shutdown`. The buffers keep their allocation and drop their contents.
+What survives a reconnect, by decision: the cursor and its file's identity, and the restart flag. These are the series' position, not the connection's. The time last at the live edge does not survive: each connect restarts the stall clock. The line buffers, open files, the files in grace and the watches are per connection and go in `shutdown`. The buffers keep their allocation and drop their contents.
 
 #### Receive
 
 One call returns at most one line. Each pass, in order:
 
 1. **Yield.** If 1 MiB was read from files (`YIELD_AFTER_BYTES`, counting every `read_at`, so the bytes of a line still being assembled count) or 1,024 lines were found, empty ones included (`YIELD_AFTER_LINES`), since the last yield, the counters reset and the future returns `Pending` once after waking its own waker. A partial line stays in its buffer. The check runs before each read as well as after each line, so assembling one 64 MiB line yields every 1 MiB. The driver then calls `drained()` (`driver.rs:585`), which sends what is packed. That is wanted: a packed datagram should not wait behind the other drivers and the tick. The yield reaches the task once #255 makes the driver hand a first `Pending` back to it (Part 3, Decision 2).
-2. **Stall.** If `jump_after` is set and the reader has not stood at the live edge for `jump_after`, the call returns `Ended { RemoteClose, "fell <n> s behind the writer; the next connect jumps to the newest file" }`. The jump happens at the next connect (above), so `on_disconnected` and `on_connected` bracket the gap.
+2. **Stall.** If `jump_after` is set and the reader has been away from the live edge for `jump_after`, measured on `steady_ns` from the later of this connection's connect and the last moment it stood at the live edge, the call sets the restart flag to jump and returns `Ended { RemoteClose, "fell <n> s behind the writer; the next connect jumps to the newest file" }`. The jump happens at the next connect (above), so `on_disconnected` and `on_connected` bracket the gap. Time disconnected never counts, so a backoff of any length resumes at the cursor, and a reader that then cannot catch up within `jump_after` jumps.
 3. **The files in grace** (below), oldest first: the next whole line of the first that has one. Counted in `late_lines`.
 4. **The current file**: its next whole line, if any.
 5. **Rotation**, when the current file is at its end: if a rescan is due (a directory event, `RESCAN_INTERVAL` of 1 s elapsed, or every wake on the fallback) and the walk finds a newer file, the next file in key order becomes current at byte 0, the old one joins the files in grace, and `rotations` is incremented. A file whose last write (`fstat` mtime) is older than `rotation_grace` before the clock's wall time is closed at once instead, as a grace expiry would close it: no writer is using it, so reading through a backlog of finished files puts nothing in grace. At most `MAX_FILES_IN_GRACE` (4) files are in grace at once. A rotation that would make a fifth ends the connection with `Ended { RemoteClose, "<n> files rotated within rotation_grace" }`, so `on_disconnected` marks the gap: lines a writer adds late to the oldest are not read. The next connect resumes at the cursor. Back to step 3.
@@ -607,8 +640,10 @@ The next file is found by the walk, never predicted from the clock, so the trans
 - A line is found by scanning for `\n` from the end of the last line. It is handed out as `&buf[start..newline]`. A `\r` before the `\n` stays: the payload is the writer's bytes less the delimiter.
 - An empty line is skipped. Its byte counts in `bytes_read`, and nothing else.
 - With no whole line left, the partial tail moves to the front of the buffer and the next `pread` appends at most `READ_CHUNK` (256 KiB) at the cursor plus the held length. A read that ends mid-line therefore keeps the line, and the line arrives whole once its `\n` does, across as many reads as it takes.
-- When the partial line fills the buffer, the buffer doubles, up to `max_line_bytes` plus `READ_CHUNK`. A read happens only while at most `max_line_bytes` bytes are held, so that is enough. Growth is the only allocation after connect, and it happens a bounded number of times per connection.
-- **Past `max_line_bytes`**. The limit is on the bytes before the `\n`; a `\r` there counts, since it is payload. A partial line of exactly `max_line_bytes` waits for its delimiter. A line is oversize when a partial line holds `max_line_bytes + 1` bytes with no `\n`, or when a whole line found in the buffer is longer than `max_line_bytes`. Then the bytes held are dropped, `oversize_lines` is incremented, the restart flag records "skip to the next line from the cursor" (for a whole line, the byte after its `\n`), and the call returns `Ended { RemoteClose, "a line in <file> at byte <n> is longer than max_line_bytes (<m>)" }`. The adapter gets `on_disconnected`, and the next connect resumes after that line. Never a truncated line: a payload is a whole line or nothing.
+- When the partial line fills the buffer, the buffer doubles, up to `max_line_bytes` plus `READ_CHUNK`. A read happens only while at most `max_line_bytes` bytes are held, so that is enough. A buffer grown past `INITIAL_BUFFER` shrinks back to it when its file closes and when its line is dropped as oversize, so one long line does not pin memory for the life of the process. Growth and that shrink are the only allocations after connect, and they happen only around a line longer than `INITIAL_BUFFER`.
+- **The memory bound** per connection is `INITIAL_BUFFER` for each open file, at most `MAX_FILES_IN_GRACE + 1` of them (5 MiB), plus up to `max_line_bytes + READ_CHUNK` for each file assembling a line longer than that: about 320 MiB in the worst case at the 64 MiB default, about 5 GiB at the 1 GiB maximum. `max_line_bytes` is the knob, and its default suits a writer whose longest line is a few MiB.
+- **The discard state.** A connect that must start at a line boundary it cannot see sets it: after an oversize line, and for `start = "end"` or `"offset"` landing mid-line (one byte read before the attach point decides). `recv` then reads as usual but keeps nothing until the next `\n`: the bytes up to and including it are passed over without buffering, so the cap does not apply however long the rest of the line is, and a `\n` that arrives only after the reconnect still ends it. They count in `bytes_read` and against the yield. Connect itself reads at most that one byte.
+- **Past `max_line_bytes`**. The limit is on the bytes before the `\n`; a `\r` there counts, since it is payload. A partial line of exactly `max_line_bytes` waits for its delimiter. A line is oversize when a partial line holds `max_line_bytes + 1` bytes with no `\n`, or when a whole line found in the buffer is longer than `max_line_bytes`. Then the bytes held are dropped, `oversize_lines` is incremented, the restart flag records "the cursor, in the discard state" (for a whole line, the byte after its `\n`, with no discard), and the call returns `Ended { RemoteClose, "a line in <file> at byte <n> is longer than max_line_bytes (<m>)" }`. The adapter gets `on_disconnected`, and the next connect resumes after that line. Never a truncated line: a payload is a whole line or nothing.
 
 `on_payload` must not allocate, and this transport makes that easy: the payload borrows the buffer, and nothing per line allocates on either side of the boundary.
 
@@ -619,6 +654,12 @@ Reads run on the task that polls the driver: the publisher loop in the inline mo
 Each read takes two `Clock::steady_ns` readings. A read longer than 1 ms is counted in `slow_reads`, which is how an operator sees the one assumption this decision makes, that the newest data is in the page cache, fail.
 
 Backpressure needs nothing new. Under the threaded model a full queue holds the next `recv` (`threaded.rs:175-224`), the reader stops, the writer runs ahead, and past `jump_after` the series jumps. Under the inline model the loop simply reads slower than the writer, with the same outcome.
+
+#### Limits
+
+- **A cold read blocks the loop.** A read of data not in the page cache waits on the disk, on the loop's task. `slow_reads` counts it. `preadv2` with `RWF_NOWAIT` would let the transport see a cold read and defer it, but it is Linux-only and not in the standard library. It is a follow-up if `slow_reads` moves on a supported placement.
+- **A truncation is seen at the end of the file.** The size is checked when the reader reaches the end and finds no more bytes. A writer that truncates a file and rewrites it past the cursor before the reader gets there is not seen: the reader goes on from the old cursor in the new bytes. A writer that rotates by creating files, which is what this transport is for, never does that.
+- **The early close reads two clocks.** It compares the kernel's mtime with `Clock::wall_ns`. In production both are the host's real-time clock. A step of that clock misjudges it. After a backward step, finished files look recent, so a backlog fills the grace and ends the connection, which resumes at the cursor with nothing lost. After a forward step, a recently written file closes early, and a line its writer adds late counts in `abandoned_bytes`. Tests set mtimes on the test clock's timeline.
 
 #### Connection and reconnect, summarized
 
@@ -736,7 +777,7 @@ The archive and replay path is Part 4's. What it can rely on from this transport
 
 - One payload is one line, without its `\n`, so an archive records `Payload::bytes` verbatim and needs no framing of its own.
 - Each payload carries `recv_ts_ns` from `Clock::wall_ns`, and its `ConnectionId` is the block name.
-- **Many payloads share one stamp**: every line of one read. An interleaving by stamp therefore needs a tie-break that keeps each connection's own order (the archive's position, or a per-connection sequence), or two lines of one file can swap.
+- **Many payloads share one stamp**: every line of one read. An order by stamp would need a tie-break to keep two lines of one file from swapping. Part 4 replays in record order and needs none.
 - `stamp_source()` is `Read`, for the archive header.
 - `at_end = "stop"` with `start = "beginning"` or `"offset"` and `jump_after = "off"` re-reads one series deterministically, payload for payload. It is a test vehicle. It is not a replay of several connections: each block reads on its own schedule and stamps with the wall clock, so the interleaving across blocks is not reproducible. Replaying a join needs recorded stamps.
 
@@ -805,7 +846,7 @@ pub const TICK_INTERVAL: Duration = Duration::from_millis(10);
 
 #### When it is called
 
-- **Every tick body, in both input models.** `Ticker::tick` calls it once per body. There is no cadence the adapter declares and no deadline it requests: #254 puts adapter-registered timers out of scope, and one virtual call and one uncontended lock 100 times a second cost nothing measurable. An adapter compares `now_ns` against its own deadlines.
+- **Every tick body, in both input models.** `Ticker::tick` calls it once per body, with the `Tick`'s `now_ns`, and not at all when that is `None` (an offline run's wall ticks, Part 4). There is no cadence the adapter declares and no deadline it requests: #254 puts adapter-registered timers out of scope, and one virtual call and one uncontended lock 100 times a second cost nothing measurable. An adapter compares `now_ns` against its own deadlines.
 - **Where in the body.** After `poll_listings` and before the recovery snapshots (`run.rs:1449-1507`). After the listings poll, so an instrument admitted this tick can be released into. Before the recovery snapshots, so a `desynchronised` raised from the hook gets its snapshot in the same tick, captured after its reset as `run.rs:1484-1490` requires. `publisher.tick()` runs later in the same body and starts with `flush_live` (`publisher.rs:1048-1049`), so what the hook packed leaves in this tick.
 - **Not during shutdown.** The threaded drain at a signal (`threaded.rs:895-907`) applies queued events and does not tick. A unit still held when the process exits is not published. That matches the inline model, which publishes nothing after an exit.
 - **Precision.** A unit whose deadline is `d` is released by the first tick at or after `d`: at most `TICK_INTERVAL` plus the tick's lateness (Decision 3) after `d`. For the motivating venue's 500 ms grace and 250 ms backstop, that is under 12 ms of error.
@@ -818,7 +859,7 @@ Rejected: the monotonic reading. A deadline an adapter computes is `recv_ts_ns +
 
 What the wall clock costs, stated rather than hidden:
 
-- A forward step of the host clock releases every held unit early, as if its grace had ended. A backward step holds them until the clock passes the last value passed. Neither invents or drops an event.
+- A forward step of the host clock releases every held unit early, as if its grace had ended. A backward step does too, for a while. The hook's `now_ns` is pinned at the last value passed, but receive stamps are not clamped (`driver.rs:597`, and the file tail's stamp is `wall_ns` too). After a backward step of `S`, a unit opened from a payload has `recv_ts_ns + grace` below the pinned `now_ns`, and the next tick releases it. For the length of `S`, every unit closes about one tick after its first row. A forward step corrected later has the same effect for the length of the step. Neither invents or drops an event, but both change how rows are grouped into units. So `on_tick`'s docs tell an adapter to compute a deadline as `max(recv_ts_ns, the last now_ns it was handed) + grace`, which keeps the grace whole across a step. The runtime does not clamp the stamps itself: a stamp is the evidence of when a payload arrived, and the recorder and the latency families read it as that.
 - `now_ns` is not a promise that every payload received before it has been handed over. Inline, a payload may still sit in a transport buffer with an earlier kernel stamp. Threaded, decoded events may still be on the queue (`dz_publisher_ingress_queue_wait_seconds` measures how long). A unit closed by grace while the loop is more than the grace behind its transport can be closed short. That needs the loop to be hundreds of milliseconds behind, which `dz_publisher_tick_lateness_seconds` and the queue wait show.
 
 #### What it may do
@@ -878,7 +919,7 @@ The rules, which a replay owner (Part 4) implements by calling this type:
 
 1. The schedule starts at the first stamp `t0`. Ticks fall at `t0 + k * TICK_INTERVAL` for `k >= 1`. The first call to `up_to` yields nothing.
 2. Before handing over a payload stamped `r`, the run calls `on_tick` for every tick at or before `r`, in order. A tick at exactly `r` comes before the payload.
-3. Ticks never go backwards. A payload whose stamp is below the last tick (several connections merged, each in its own receive order) gets no ticks before it.
+3. Ticks never go backwards. A payload whose stamp is below the last tick (stamps of different kinds across connections, or a stepped clock) gets no ticks before it.
 4. After the last payload the run calls `on_tick` for every tick through the latest stamp plus `RECORDED_TICK_TAIL`, so a unit held at the end of the recording is released. One second is twice the 500 ms grace of the venue that motivated the hook. A caller whose adapter holds longer passes a longer tail.
 5. A gap in the recording is ticked through in full: an hour is 360,000 calls, a few milliseconds of work. No tick is skipped, because nothing above the adapter can know which ticks change its state.
 
@@ -905,7 +946,7 @@ pub const TURN_BUDGET: Duration = Duration::from_millis(1);
 pub const TURN_PAYLOADS: usize = 256;
 ```
 
-`pump` keeps `turn_started_ns` and `turn_payloads`. **A first-poll `Pending` is handed to the task.** Today the driver calls `drained()` and then `recv.await`, which polls the same future again inside the same task poll (`driver.rs:658-671`). A transport that yields by waking itself and returning `Pending` once, as the file tail does (Part 2), is polled again at once and returns `Ready`, so the task never yields and the tick is never checked. So after `drained()` the driver returns `Pending` to its task once, without polling `recv` again (the first poll registered the waker), and then awaits `recv`. Both counters reset after that real yield. At the bottom of the loop, after the `UPSTREAM_POLL` block (`driver.rs:635-685`), when the borrow of the received payload has ended, if `steady_ns - turn_started_ns >= TURN_BUDGET` or `turn_payloads >= TURN_PAYLOADS`, the driver awaits a private `YieldOnce` future and resets both. `YieldOnce` wakes its own waker and returns `Pending` once, then `Ready`. It names no runtime, which this crate must not (`dz-ingress-core/src/clock.rs:217-219`). The time check reads `steady_ns`, which the driver already reads after every payload (`driver.rs:620`, `:639`), so it adds no clock read. The yield does not call `drained`: the input is not empty.
+`pump` keeps `turn_started_ns` and `turn_payloads`. **A first-poll `Pending` is handed to the task.** Today the driver calls `drained()` and then `recv.await`, which polls the same future again inside the same task poll (`driver.rs:578-588`). A transport that yields by waking itself and returning `Pending` once, as the file tail does (Part 2), is polled again at once and returns `Ready`, so the task never yields and the tick is never checked. So after `drained()` the driver returns `Pending` to its task once, without polling `recv` again (the first poll registered the waker), and then awaits `recv`. Both counters reset after that real yield. At the bottom of the loop, after the `UPSTREAM_POLL` block (`driver.rs:635-685`), when the borrow of the received payload has ended, if `steady_ns - turn_started_ns >= TURN_BUDGET` or `turn_payloads >= TURN_PAYLOADS`, the driver awaits a private `YieldOnce` future and resets both. `YieldOnce` wakes its own waker and returns `Pending` once, then `Ready`. It names no runtime, which this crate must not (`dz-ingress-core/src/clock.rs:217-219`). The time check reads `steady_ns`, which the driver already reads after every payload (`driver.rs:620`, `:639`), so it adds no clock read. The yield does not call `drained`: the input is not empty.
 
 Why these numbers:
 
@@ -916,7 +957,7 @@ Rejected:
 
 - **A payload count alone.** The cost of one payload is the adapter's. A file-tail line can carry a block of thousands of rows, so a count bounds nothing in time.
 - **`tokio::task::yield_now`.** `dz-ingress-core` names no runtime in its default build (`clock.rs:217-219`). A hand-rolled yield behaves the same under any executor.
-- **Biased select order alone.** `biased;` decides which branch is polled first when the task is polled. It does nothing while one branch never returns, which is the failure. The threaded loop's bias works because `recv_many` returns after one batch.
+- **Biased select order alone.** `biased;` decides which branch is polled first when the task is polled. It does nothing while one branch never returns, which is the failure. Nor is it enough in the threaded loop, though `recv_many` returns after one batch: its tick branch is a tokio `Sleep` (`threaded.rs:786`, `clock.rs:97-99`), which reads as ready only after the runtime's time driver has run, and the driver runs only when the task yields to the runtime. While `recv_many` keeps returning batches, that waits on tokio's cooperative budget of 128 operations, so a backlog holds the tick for about 128 batches, some 4,096 `on_decoded` calls. So the threaded loop reads the clock too (below).
 - **Relying on tokio's cooperative budget.** It applies only to tokio's own resources. A file read with `std::fs`, or any transport that is not a tokio type, never spends it.
 
 **The inline loop.** `tick_loop` and the unbiased `select!` branch for the drivers go. A new public module `dz-publisher-runtime/src/inline.rs`, mirroring `threaded.rs`, holds:
@@ -941,6 +982,8 @@ It builds the drivers and `SharedSink`s as `run.rs:694-756` does today and polls
 
 Why read the clock and not the timer: the due check is then a value a test states with an injected clock, the rule this crate keeps for every duration (`clock.rs:23-30`). A tokio `Sleep` fires only when the runtime's time driver runs, and nothing in this repository states when that is relative to a self-woken task.
 
+**The threaded loop** takes the same rule. Before each `Drain::apply`, `publish` reads `steady_ns` and runs the tick body first if `steady_ns >= due_ns`. The `Sleep` stays, only to wake a loop with nothing on the queue. A `Stepped` test clock compares time on every poll and would hide the timer's delay, so a test drives this loop on a real tokio clock.
+
 Why check before every run, not once per pass: with N always-ready inputs, a once-per-pass check waits N turns. Checking before each turn bounds the wait at one turn whatever N is.
 
 Why `due = end of body + TICK`: it is the threaded loop's rule (`threaded.rs:795-799`), which exists so a tick body as long as `TICK` cannot leave the next tick due at once and starve the inputs. Both models now schedule the tick the same way. Scheduling the manifest from its own due time is #185 and unchanged here.
@@ -948,12 +991,12 @@ Why `due = end of body + TICK`: it is the threaded loop's rule (`threaded.rs:795
 **The bound** (stated in `rust/publisher/README.md`, `inline.rs`'s module note and `TURN_BUDGET`'s doc):
 
 - **Inline.** The tick body starts within `TURN_BUDGET` (1 ms) plus one `on_payload` call of the moment it is due, however many inputs are ready. Between two turns of its own, an always-ready input waits for at most one turn of each other input and one tick body. So one input's backlog delays another input's next payload by at most one turn.
-- **Threaded.** The tick body starts within one `Drain::apply` of `BATCH` (32) `on_decoded` calls of the moment it is due, as today. Connection tasks yield per turn too, so connections sharing a worker thread take turns. The queue is shared and first in, first out: one connection's backlog can put up to `QUEUE_DEPTH` events ahead of another connection's. That is unchanged and out of scope. A venue that starts a file tail far behind under the threaded model will see the queue wait grow for every connection while it drains.
+- **Threaded.** The tick body starts within one `Drain::apply` of `BATCH` (32) `on_decoded` calls of the moment it is due, because the loop reads the clock before each batch. Before #255 it waited on its timer alone, and under a backlog the bound was about 128 batches. Connection tasks yield per turn too, so connections sharing a worker thread take turns. The queue is shared and first in, first out: one connection's backlog can put up to `QUEUE_DEPTH` events ahead of another connection's. That is unchanged and out of scope. A venue that starts a file tail far behind under the threaded model will see the queue wait grow for every connection while it drains.
 - **Heartbeats under a backlog.** Two heartbeats on a channel with nothing else to send are at most `heartbeat_interval + TICK + one tick body + TURN_BUDGET + one on_payload` apart.
 
 #### The metric
 
-`dz_publisher_tick_lateness_seconds{venue, source_id}`, a histogram, a **proposed** family like `dz_publisher_ingress_queue_wait_seconds` (`dz-publisher-metrics/src/lib.rs:27-56`). One observation per tick body in both models: seconds from the moment the tick was due to the moment its body started. Recorded through `ProcessMetrics::observe_tick_lateness(seconds: f64)`, called from `Ticker::tick`, which now takes the lateness as an argument. The threaded `publish` computes it the same way, from the due time it starts the sleep for.
+`dz_publisher_tick_lateness_seconds{venue, source_id}`, a histogram, a **proposed** family like `dz_publisher_ingress_queue_wait_seconds` (`dz-publisher-metrics/src/lib.rs:27-56`). One observation per tick body in both models: seconds from the moment the tick was due to the moment its body started. Recorded through `ProcessMetrics::observe_tick_lateness(seconds: f64)`, called from `Ticker::tick` with the `Tick`'s `late`. The threaded `publish` computes it the same way, from the due time it starts the sleep for.
 
 Buckets, `TICK_LATENESS_BUCKETS`: `0.0001, 0.00025, 0.0005, 0.001, 0.002, 0.005, 0.010, 0.025, 0.050, 0.100, 0.250, 1.0, 5.0`. `le="0.002"` is the first bound above the inline bound for an adapter whose payloads are cheap, so the fraction of observations above it is the starvation signal. Above `0.010` a whole tick was lost. The suggested rule in the metrics README: `histogram_quantile(0.99, rate(dz_publisher_tick_lateness_seconds_bucket[5m])) > 0.005`.
 
@@ -993,7 +1036,7 @@ poll_interval = "5m"
 Rules:
 
 - **Absent inherits.** A block that states none of the five runs `[ingress]`'s policy, exactly as today.
-- **The merged policy is validated, per block,** by the checks `IngressConfig::policy` runs (`config.rs:190-213`): a zero duration, a rate too fine, a backoff pair the wrong way round. A pair made wrong by one side's override (a block's `reconnect_backoff_initial = "40s"` under `[ingress]`'s default `30s` maximum) is refused. The error is `StartupError::SourcePolicy { name, #[source] cause: ConfigError }`, and its message names the block, then the key and value as `ConfigError` already does.
+- **The merged policy is validated, per block,** by the checks `IngressConfig::policy` runs (`config.rs:190-213`): a zero duration, a rate too fine, a backoff pair the wrong way round. A pair made wrong by one side's override (a block's `reconnect_backoff_initial = "40s"` under `[ingress]`'s default `30s` maximum) is refused. The error is `StartupError::ConnectionPolicy { name, #[source] cause: ConfigError }`, and its message names the block, then the key and value as `ConfigError` already does.
 - **A block cannot turn off a guard `[ingress]` sets.** TOML has no null, and a new `"off"` token would be a second spelling of absent. A block that needs none states a long value, or the document moves `idle_timeout` from `[ingress]` into the blocks that want it.
 - **The lockstep line is printed per block** whose own pair is equal (`run.rs:629-640`, `BackoffPolicy::lockstep_line`), prefixed with the block's name.
 - **A replay run** uses the primary block's policy for its one input.
@@ -1001,7 +1044,7 @@ Rules:
 Types:
 
 - `dz-ingress-core`: `pub struct PolicyOverrides { pub connect_timeout: Option<Duration>, pub reconnect_backoff_initial: Option<Duration>, pub reconnect_backoff_max: Option<Duration>, pub rate_limit_per_second: Option<u32>, pub idle_timeout: Option<Duration> }`, `Default`, no serde. `IngressConfig::policy_with(&self, overrides: &PolicyOverrides) -> Result<Policy, ConfigError>` merges and validates. `policy()` becomes `policy_with(&PolicyOverrides::default())`.
-- `dz-publisher-runtime`: `SourceSection` gains the five keys as `Option`s, deserialized with the crate's own `duration::de_optional_duration` (`duration.rs:74`). serde's `flatten` cannot be used because `SourceSection` is `deny_unknown_fields` (`config.rs:218-219`). `Config` gains `pub source_policies: Vec<(ConnectionId, Policy)>`, one per enabled block in block order, and `Config::policy_for(&self, connection: ConnectionId) -> Policy`, which falls back to `Config::ingress` for an implicit single input. `run.rs` and `threaded::run` pass `policy_for(input.connection())` to each driver.
+- `dz-publisher-runtime`: `SourceSection` gains the five keys as `Option`s, deserialized with the crate's own `duration::de_optional_duration` (`duration.rs:74`). serde's `flatten` cannot be used because `SourceSection` is `deny_unknown_fields` (`config.rs:218-219`). `Config` gains `pub connection_policies: Vec<(ConnectionId, Policy)>`, one per enabled block in block order, and `Config::policy_for(&self, connection: ConnectionId) -> Policy`, which falls back to `Config::ingress` for an implicit single input. `run.rs` and `threaded::run` pass `policy_for(input.connection())` to each driver.
 
 ### Docs to update
 
@@ -1028,7 +1071,7 @@ For implementors:
 - **`dz_ingress_core::IngressConfig`: additive.** `policy_with` and `PolicyOverrides` are new. `policy` keeps its signature.
 - **`dz_publisher_runtime::threaded::spawn`: signature.** `inputs: Vec<(Box<dyn Input>, bool)>` and `policy: Policy` become `inputs: Vec<(Box<dyn Input>, bool, Policy)>`. Callers: `threaded::run` and `tests/threaded.rs`.
 - **`dz_publisher_runtime::Config` and `SourceSection`: new public fields.** Code that builds either with a struct literal stops compiling. Neither is built that way outside `config.rs`.
-- **`dz_publisher_runtime::run::Ticker`: becomes `pub`**, as `threaded::Drain` is, so tests drive one tick body against a harness publisher. `Ticker::tick` gains a `late: Duration` argument.
+- **`dz_publisher_runtime::run::Ticker`: becomes `pub`**, as `threaded::Drain` is, so tests drive one tick body against a harness publisher. `Ticker::tick` takes one `Tick`, a public struct of public fields: `now_ns: Option<u64>`, `late: Duration` and `listings: Listings`.
 - **`TICK`: none.** Same value, now defined from `dz_adapter_core::TICK_INTERVAL`.
 
 For document authors:
@@ -1072,15 +1115,15 @@ The consequences, each stated in `BRINGING-UP-A-FEED.md:332-357`: every payload 
 
 **D1. The input with several connections is one upstream object, the format the recorder already writes.** `[adapter.replay] path` keeps its key and gains a second meaning. A directory is today's replay, unchanged. A regular file is an upstream object. No new key.
 
-The object already carries everything a payload needs: a connection name per record (through the header table), a receive stamp per record, and the bytes. It is what `dz-recorder-venue` derives from and what a recorder writes, so the evidence an operator holds is the input a replay reads. Rejected: per-connection directories with the stamp in each file name. That is a third encoding of `Payload`'s fields beside the object and `ArchivedPayload`, and `UPSTREAM-OBJECT-FORMAT.md:25-28` names exactly that duplication as the thing to avoid. Rejected: a list of objects, one per connection. A recorder writes all of one publisher's connections into one segment, and a window spanning two segments is cut into one object with the writer; the order rule in D3 is defined over one object's record positions, which keeps the tie-break total.
+The object already carries everything a payload needs: a connection name per record (through the header table), a receive stamp per record, and the bytes. It is what `dz-recorder-venue` derives from and what a recorder writes, so the evidence an operator holds is the input a replay reads. Rejected: per-connection directories with the stamp in each file name. That is a third encoding of `Payload`'s fields beside the object and `ArchivedPayload`, and `UPSTREAM-OBJECT-FORMAT.md:25-28` names exactly that duplication as the thing to avoid. Rejected: a list of objects, one per connection. A recorder writes all of one publisher's connections into one segment, and a window spanning two segments is cut into one object with the writer; the order rule in D3 is one object's record order.
 
 **D2. The format gains connection records, as version 2.** A replay must reproduce a connection that closes and reopens mid-window, and version 1 cannot state one. Version 2 adds a one-byte record kind. Writers write version 2; readers read 1 and 2. A version 1 object replays as "every connection up for the whole window". Rejected: inferring a disconnect from a silent gap. A quiet connection and a closed one are different adapter calls, and a guess here is a guess in the evidence. Rejected: a sidecar file of connection events. Two files that must agree about one window will someday disagree.
 
-**D3. Order: a merge of per-connection sequences by receive stamp, ties broken by record position.** Each connection's records keep their recorded order. At each step, the head with the smallest stamp goes next; between equal stamps, the record that comes first in the object goes next. A stable global sort by stamp is rejected: if a connection's stamps go backwards (a wall-clock step, or kernel stamps on a socket read late), a sort reorders payloads within that connection, which the transport never did and which corrupts any book built from them. Plain record order is rejected as the rule: a tool that writes an object from several captures may write connection by connection, and the issue asks for a stated interleaving by stamp. For an object written in yield order with stamps that never decrease, the merge equals record order, and a test holds that.
+**D3. Order: record order.** Steps follow the object's records in the order they were written. The format fixes that order at the writer: records are "in the order the transport yielded them", and an object "replayed out of order re-derives a different book" (`UPSTREAM-OBJECT-FORMAT.md:141-155`). `dz-recorder-venue` derives in record order (`derive.rs:194-197`), so one object reaches an adapter in one order whichever tool reads it. Rejected: a merge of per-connection sequences by receive stamp. Stamps of different kinds disagree. A connection with kernel stamps read late beside one stamped by the application yields `a1`@105, `b1`@110, `a2`@100; a merge gives `a1`, `a2`, `b1`, an order neither the live run nor the derivation saw. Rejected too: a stable global sort by stamp, which also reorders records within one connection whose stamps go backwards. A tool that writes one object from several captures merges at write time, and the order it writes is then the object's.
 
 **D4. A replay drives connections, listings and ticks from one cursor, in one task.** The object replay builds one input per recorded connection. All of them, and the tick loop, take their turn from one shared cursor over the steps D3 and D5 produce. A step is released only to its owner, so the adapter sees the same sequence of calls on every run. This is what makes the order a property of the recording rather than of the scheduler.
 
-**D5. Ticks run on recorded time, and so do listings.** Between payloads, the cursor emits a tick at every `TICK` boundary of recorded time. The runtime's tick body runs at each one: snapshots, `Publisher::tick`, and `Adapter::on_tick` with the step's time. Listings follow the live cadence on recorded time: a recorded tick polls them when at least `LISTING_POLL` (1 s, `publisher.rs:97`) of recorded time has passed since the last poll, counted from the startup poll, which stands at the object's smallest stamp (the recorded clock's reading before the first step). The publisher's own gate cannot decide this. It reads the publisher's monotonic clock (`publisher.rs:975-982`), and a replay runs as fast as the host lets it, so the number of polls, and which payloads find their instrument admitted, would depend on the host. So the tick says how to poll (`Listings`, in the overview). This fixes #152 the way a live run would behave, not better: a catalogue payload is admitted at the first listings poll after it, and market data in between is dropped as it would be live. Rejected: polling listings after every payload, as the relower does. A live publisher does not do that, so a replay that did would admit instruments sooner than the run it is proving. Rejected: giving the whole publisher the recorded clock. It would move every cadence the publisher reads from that clock, not only the one this needs.
+**D5. Ticks run on recorded time, and so do listings.** Between payloads, the cursor emits a tick at every `TICK` boundary of recorded time. The runtime's tick body runs at each one: snapshots, `Publisher::tick`, and `Adapter::on_tick` with the step's time. Listings follow the live cadence on recorded time: a recorded tick polls them when at least `LISTING_POLL` (1 s, `publisher.rs:97`) of recorded time has passed since the last poll, counted from the startup poll, which stands at `t0`, the first record's stamp (the recorded clock's reading before the first step). The publisher's own gate cannot decide this. It reads the publisher's monotonic clock (`publisher.rs:975-982`), and a replay runs as fast as the host lets it, so the number of polls, and which payloads find their instrument admitted, would depend on the host. So the tick says how to poll (`Listings`, in the overview). This fixes #152 the way a live run would behave, not better: a catalogue payload is admitted at the first listings poll after it, and market data in between is dropped as it would be live. Rejected: polling listings after every payload, as the relower does. A live publisher does not do that, so a replay that did would admit instruments sooner than the run it is proving. Rejected: giving the whole publisher the recorded clock. It would move every cadence the publisher reads from that clock, not only the one this needs.
 
 **D6. An object replay always uses the inline model.** A threaded venue is driven through `Venue::adapter`, the inline form. Rejected: replaying on worker threads. The order across threads is the order they reach a queue, which no recording can fix. Rejected: refusing a threaded venue. The venue that motivates this design is the likely threaded one, and the boundary promises the inline path is the same code.
 
@@ -1172,11 +1215,11 @@ pub enum Step {
 }
 ```
 
-Let `t_first` be the smallest stamp in the object and `t_last` the largest.
+Let `t0` be the first record's stamp and `t_last` the largest stamp in the object. `t0` is defined once, here: it is where `RecordedTicks` starts, where the opening connects and the startup listings poll stand, and what `RecordedClock` reads before the first step.
 
-1. **Opening connects.** For every connection that starts the window up, a `Connected` at `t_first`, in the document's `[[source]]` order (for a document with none, the one connection). These come before every recorded step.
-2. **Recorded steps, merged (D3).** One sequence per connection, in record order. Repeatedly take the head with the smallest stamp; between equal stamps, the head with the smaller record position.
-3. **Ticks (D5).** The `Tick` steps come from one `dz_adapter_core::RecordedTicks` (Part 3, "Replay"), fed the merged steps' stamps in order: before each recorded step stamped `s`, every tick `up_to(s)` yields. So ticks fall at `t_first + k * TICK`, a tick at exactly `s` comes before the step stamped `s`, and a stamp that goes backwards emits no tick. After the last recorded step, the ticks of `tail(RECORDED_TICK_TAIL)` follow, so a unit held at the end of the recording is released. Ticks are produced lazily, not stored: an hour of silence is 360,000 ticks.
+1. **Opening connects.** For every connection that starts the window up, a `Connected` at `t0`, in the document's `[[source]]` order (for a document with none, the one connection). These come before every recorded step.
+2. **Recorded steps (D3).** Every record, in object order.
+3. **Ticks (D5).** The `Tick` steps come from one `dz_adapter_core::RecordedTicks` (Part 3, "Replay"), fed the recorded steps' stamps in order: before each recorded step stamped `s`, every tick `up_to(s)` yields. So ticks fall at `t0 + k * TICK`, a tick at exactly `s` comes before the step stamped `s`, and a stamp that goes backwards emits no tick. After the last recorded step, the ticks of `tail(RECORDED_TICK_TAIL)` follow, so a unit held at the end of the recording is released. Ticks are produced lazily, not stored: an hour of silence is 360,000 ticks. Nothing skips ticks, so the window is bounded instead: an object whose largest stamp less its smallest exceeds `MAX_REPLAY_WINDOW` (24 hours, 8.64 million ticks) is refused at open as `ReplayError::WindowTooLong`. No recorder writes such a window, and one outlier stamp (a clock read before the host synced, near 1970) would otherwise mean about 1.8e11 tick bodies.
 4. **Closing ends.** For every connection still up after its last record, a `Disconnected { reason: RemoteClose }` at `t_last`, in document order, after the tail ticks.
 
 `TICK` is `run.rs:89`'s constant, the live cadence. After #254 it is `dz_adapter_core::TICK_INTERVAL`.
@@ -1217,7 +1260,7 @@ A step is **taken** when its owner's call returns it. Taking a step advances the
 
 **A connection the driver drops while the recording holds it up.** The only way an object replay's driver tears a connection down on its own is `on_connected` returning an error (`driver.rs:469-479`); `send` never fails. The driver then calls `connect` again while the cursor's next step for that connection is a payload. The connection is then marked as passed over: its steps up to its next recorded `Connected` are taken silently, counted, and named in one stderr line, and that `Connected` is what the second `connect` returns. If there is no further `Connected`, the connect waits until every step is taken and is refused, as above. A live connection that is down delivers nothing, and this is the same, decided by the adapter's own deterministic answer.
 
-**`RecordedClock`** implements `dz_ingress_core::Clock` for the replay's drivers. `wall_ns` and `steady_ns` both return the largest stamp taken so far (or `t_first` before the first), so `steady_ns` never decreases as the trait requires (`ingress/dz-ingress-core/src/clock.rs:54-73`). `sleep` yields once and returns. So a backoff after a recorded disconnect costs no wall time, the backoff seed (`driver.rs:370`) is the same on every run, and `poll_upstream` is asked every `UPSTREAM_POLL` of recorded time, which makes its calls deterministic too.
+**`RecordedClock`** implements `dz_ingress_core::Clock` for the replay's drivers. `wall_ns` and `steady_ns` both return the largest stamp taken so far (or `t0` before the first), so `steady_ns` never decreases as the trait requires (`ingress/dz-ingress-core/src/clock.rs:54-73`). `sleep` yields once and returns. So a backoff after a recorded disconnect costs no wall time, the backoff seed (`driver.rs:370`) is the same on every run, and `poll_upstream` is asked every `UPSTREAM_POLL` of recorded time, which makes its calls deterministic too.
 
 **`RecordedTickSource`** is what the tick loop waits on in an object replay (see Time):
 
@@ -1246,7 +1289,7 @@ pub(crate) trait TickSource {
 
 The live implementation, `WallTicks`, sleeps `TICK` on the runtime clock and returns `adapter_time_ns: Some(clock.wall_ns())`. That is today's `tick_loop` exactly. `tick_loop` becomes `tick_loop(publisher, adapter, ticks: &mut dyn TickSource)`.
 
-**If Part 3 adds a defaulted tick method on `Adapter`**, the runtime calls it from the tick body with `tick.adapter_time_ns` when that is `Some`, and not at all when it is `None`. The method must take its time from that argument, and decide whether it is due from that argument, never from a clock read of its own. A replay then calls the hook at `t_first + k * TICK`, interleaved with payloads as step 3 states, and two replays of one object call it at the same times between the same payloads.
+**If Part 3 adds a defaulted tick method on `Adapter`**, the runtime calls it from the tick body with `tick.adapter_time_ns` when that is `Some`, and not at all when it is `None`. The method must take its time from that argument, and decide whether it is due from that argument, never from a clock read of its own. A replay then calls the hook at `t0 + k * TICK`, interleaved with payloads as step 3 states, and two replays of one object call it at the same times between the same payloads.
 
 **If Part 3 instead injects time payloads through a transport**, those payloads arrive on a connection like any other. A recording holds them as messages on that connection, with their stamps, and a replay hands them back as recorded. Nothing is derived: `Tick` steps still drive the runtime's tick body (listings, snapshots, `Publisher::tick`), and `adapter_time_ns` is ignored because there is no hook. The only change to this design is that the transport producing them is substituted in a replay like every other, so its connection must be a declared `[[source]]` name and appear in the object's header.
 
@@ -1257,7 +1300,7 @@ The live implementation, `WallTicks`, sleeps `TICK` on the runtime clock and ret
 `compose_and_run` changes in four places.
 
 1. **The substitution** (`run.rs:463-495`) moves into `fn replay_plan(config: &Config, venue: &Venue) -> Result<Option<ReplayPlan>, StartupError>`, where `ReplayPlan` is either `Directory(ReplayInput)` (today's branch, unchanged) or `Recording(Recording)`. `None` when replay is off.
-2. **The inputs.** For a recording, `into_parts` gives one `RecordingInput` per declared connection. The `connection` list built at `run.rs:519-522` then holds every declared name, so `connection_state` and `messages_total` are pre-created for each, as a live run pre-creates them. The venue's own transports are held unused, as today, and a line names the object, the connections, the payload count per connection and the window `t_first..t_last`.
+2. **The inputs.** For a recording, `into_parts` gives one `RecordingInput` per declared connection. The `connection` list built at `run.rs:519-522` then holds every declared name, so `connection_state` and `messages_total` are pre-created for each, as a live run pre-creates them. The venue's own transports are held unused, as today, and a line names the object, the connections, the payload count per connection and the window from the smallest stamp to `t_last`.
 3. **The model.** For a recording, the inline branch runs whatever `venue.threaded` holds, and `send_live_per_batch` (`run.rs:609-614`) is not called. A threaded venue with `[ingress] decode_threads` set gets one line saying the recording is replayed on the inline model and the key is not used. `DecodeThreadsInline` (`run.rs:458-462`) still applies to inline venues as today.
 4. **The loop.** A recording runs `inline::publish` (#255), which is already generic over the event sink, the driver clock and the `TickSource`, so a unit test can drive it with a call-logging adapter and no publisher. A live run passes `SystemClock` and `WallTicks`. A recording passes `RecordedClock` and `RecordedTickSource`. No second loop is extracted. The startup poll (`run.rs:663-678`) stays where it is, before either branch.
 
@@ -1267,9 +1310,9 @@ The live implementation, `WallTicks`, sleeps `TICK` on the runtime clock and ret
 |---|---|
 | Startup listings poll, before any driver (`run.rs:663-678`) | The same call, unchanged |
 | Ticks on a 10 ms wall grid, polling listings (`run.rs:1387-1451`) | Wall ticks until the settle deadline, then a tick per 10 ms of recorded time, interleaved by stamp (step 3) |
-| `on_connected(c)` when `c`'s network answers | `on_connected(c)` for each connection up at the window start, in document order, at `t_first` |
+| `on_connected(c)` when `c`'s network answers | `on_connected(c)` for each connection up at the window start, in document order, at `t0` |
 | `c`'s first payload after `on_connected(c)` | The same: a connection's payloads are only released while it is up |
-| Payloads across connections in wake order | Merged by stamp, ties by record position (step 2) |
+| Payloads across connections in wake order | Record order, the order the recording saw them (step 2) |
 | `on_disconnected(c, reason)` and a reconnect | At the recorded `disconnected` and `connected` steps |
 | `poll_upstream` every 5 s of wall time after a payload | Every 5 s of recorded time after a payload |
 | Runs until a guard or a signal | Closing disconnects in document order, then every reconnect is refused and the first primary or upstream-partition connection to give up ends the process through the consistency guard, as today's replay does |
@@ -1290,7 +1333,7 @@ The latency families compare recorded stamps against the wall clock at send, so 
 - Reading a pcapng capture of a multicast upstream as payloads (#234).
 - Replaying at a chosen speed.
 - Replaying a subset of an object's connections.
-- Aligning the relower and the venue derivation with this order. They keep record order and their per-payload listings polls, and they ignore connection records. `next_message` skipping them is what keeps both working on version 2 objects.
+- Aligning the relower and the venue derivation with this replay's listings cadence. They already share its record order. They keep their per-payload listings polls, and they ignore connection records. `next_message` skipping them is what keeps both working on version 2 objects.
 
 ### Errors
 
@@ -1303,6 +1346,7 @@ The latency families compare recorded stamps against the wall clock at send, so 
   - `ConnectedTwice { connection: String, record: u64 }`
   - `RecordWhileDisconnected { connection: String, record: u64 }`
   - `NoPayload`
+  - `WindowTooLong { smallest_ns: u64, largest_ns: u64 }`: names both stamps and the 24-hour bound
 - `StartupError::Replay` and `ReplayWithoutPath` keep their meaning for a directory.
 
 ### Docs to update
@@ -1347,7 +1391,15 @@ Zero is refused on every path:
 - a seeded 0 is `SeedError::IdNotBelowNext` (`seed.rs:244-249`);
 - a record line holding 0 fails the load as `RecordError::ZeroId` (`state.rs:522-527`, `state.rs:903-905`).
 
-Nothing below the refdata crate treats 0 as "none". A search of the publisher, codec and recorder crates for a comparison of an `instrument_id` with 0 finds only the five refdata sites above. The lowering's `InstrumentTable` indexes by handle, not by ID.
+Nothing in the Rust crates below the refdata crate treats 0 as "none". A search of the publisher, codec and recorder crates for a comparison of an `instrument_id` with 0 finds only the five refdata sites above. The lowering's `InstrumentTable` indexes by handle, not by ID.
+
+The in-repo Go consumers do treat 0 as "none", in three places, and #257 fixes all three before `"stated"` accepts 0:
+
+- `go/marketbyorder-bot/shard.go:599` marks an instrument dirty only when its ID is not 0, so instrument 0's book snapshots are never written. The check becomes whether the event is instrument-scoped.
+- Every parser and bot record tags `instrument_id` with `omitempty` (for example `marketbyorder-parser/parser.go:21`, `marketbyprice-parser/parser.go:28`, `topofbook-parser/tob/parser.go:21`), so 0 disappears from their output. The tag is dropped.
+- Channel-scoped `events` rows carry `instrument_id` 0 (`marketbyorder-bot/events_writer.go:63-68`), so instrument 0's rows cannot be told from them. Channel-scoped rows gain a `scope` column (`channel` or `instrument`), and queries filter on it rather than on the ID.
+
+Rejected: keeping 0 refused under `"stated"`. The venue that motivates the mode numbers its first instrument 0.
 
 A venue that already publishes stable IDs, including 0 for its first instrument, cannot move onto this runtime and keep them. `seed` carries today's values across (`seed.rs:175-187`), but not the venue's rule, so the next listing gets a runtime number.
 
