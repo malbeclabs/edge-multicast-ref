@@ -698,6 +698,8 @@ fn the_loopback_document_publishes_every_canonical_intent() {
             order_snapshot_port: harness::DEPTH_SNAPSHOT_PORT,
             intent_mktdata_port: harness::INTENT_MKTDATA_PORT,
             intent_refdata_port: harness::INTENT_REFDATA_PORT,
+            perp_stats_mktdata_port: harness::PERP_STATS_MKTDATA_PORT,
+            perp_stats_refdata_port: harness::PERP_STATS_REFDATA_PORT,
         },
     );
     assert_eq!(feeds.len(), 1, "order-intent alone");

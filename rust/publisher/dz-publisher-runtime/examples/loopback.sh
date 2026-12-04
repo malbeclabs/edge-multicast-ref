@@ -11,6 +11,8 @@
 # `loopback_publisher --order-intent` is not read here: its bytes are held to
 # the golden vectors by `tests/order_intent.rs`, over the same document and
 # adapter with recording sinks in place of sockets.
+# `loopback_publisher --perp-stats` is not read here either, for the same
+# reason: `tests/perp_stats.rs` holds its pass over the same document.
 set -euo pipefail
 
 GROUP="${GROUP:-233.252.0.9}"

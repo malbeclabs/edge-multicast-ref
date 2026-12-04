@@ -29,19 +29,28 @@
 //! is the golden vectors' bytes. No Go reader exists for this feed yet, so
 //! `loopback.sh` does not read it; `tests/order_intent.rs` runs the same
 //! document over recording sinks.
+//!
+//! With `--perp-stats`, the document is one perp-stats block, alone on its
+//! shard, and the adapter states one poll's full pass of a dozen perpetuals,
+//! some values absent, on `--perp-stats-mktdata-port` and
+//! `--perp-stats-refdata-port`. No Go reader exists for this feed either;
+//! `tests/perp_stats.rs` runs the same document over recording sinks. The
+//! example hands the adapter its payload directly: a real upstream for this
+//! feed takes its request in a `POST` body, which the polled transport does
+//! not send yet.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 
-use dz_adapter_core::{Adapter, Payload};
+use dz_adapter_core::{Adapter, AssetClass, Payload};
 use dz_edge_core::PortRole;
 use dz_publisher_egress::{
     EgressPolicy, EraStore, FailureScope, KernelRoute, MulticastTransmitter, Tee, DEFAULT_TTL,
 };
 use dz_publisher_metrics::{PublisherMetrics, PublisherMetricsConfig};
 use dz_publisher_refdata::{
-    CycleSchedule, FileStore, Registry, RegistryConfig, SelectionPolicy, ShardConfig,
+    Admits, CycleSchedule, FileStore, Registry, RegistryConfig, SelectionPolicy, ShardConfig,
 };
 use dz_publisher_runtime::config::{Feed, ShardName};
 use dz_publisher_runtime::pipeline::{Port, Ports};
@@ -107,7 +116,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let group: Ipv4Addr = arg("--group")
         .unwrap_or_else(|| "233.252.0.9".to_string())
         .parse()?;
-    let form = if std::env::args().any(|a| a == "--order-intent") {
+    let form = if std::env::args().any(|a| a == "--perp-stats") {
+        Form::PerpStats
+    } else if std::env::args().any(|a| a == "--order-intent") {
         Form::OrderIntent
     } else if std::env::args().any(|a| a == "--market-by-order") {
         Form::WithOrders
@@ -123,6 +134,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         order_snapshot_port: port("--order-snapshot-port", 41007)?,
         intent_mktdata_port: port("--intent-mktdata-port", 41008)?,
         intent_refdata_port: port("--intent-refdata-port", 41009)?,
+        perp_stats_mktdata_port: port("--perp-stats-mktdata-port", 41010)?,
+        perp_stats_refdata_port: port("--perp-stats-refdata-port", 41011)?,
     };
     let state_dir = arg("--state-dir").unwrap_or_else(|| {
         std::env::temp_dir()
@@ -200,9 +213,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let registry = Registry::open(
         RegistryConfig {
             // The shard a document naming none resolves to, and the only one
-            // this example carries.
-            shards: vec![ShardConfig::default_shard(CHANNEL_ID, source_id)],
-            selection: SelectionPolicy::new(8, 16, 8)?,
+            // this example carries. Perpetuals only under perp-stats, as the
+            // runtime states it for that feed.
+            shards: vec![ShardConfig {
+                admits: if form == Form::PerpStats {
+                    Admits::Only(AssetClass::PerpetualFuture)
+                } else {
+                    Admits::Any
+                },
+                ..ShardConfig::default_shard(CHANNEL_ID, source_id)
+            }],
+            // Room for the perp-stats form's dozen at the first poll.
+            selection: SelectionPolicy::new(16, 32, 16)?,
             schedule: CycleSchedule::new(first.definition_cycle, 1232, 1),
             forget_delisted_after: None,
             id_allocation: dz_publisher_refdata::IdAllocation::Sequential,
@@ -234,9 +256,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::thread::sleep(Duration::from_millis(25));
     }
 
+    // A poll's receive stamp is its fetch time, which perp-stats publishes
+    // as `Source Timestamp`; the other forms ignore it.
+    let recv_ts_ns = if form == Form::PerpStats {
+        dz_publisher_refdata::Clock::unix_ns(&clock)
+    } else {
+        0
+    };
     let payload = Payload {
         bytes: b"go",
-        recv_ts_ns: 0,
+        recv_ts_ns,
         connection: dz_adapter_core::ConnectionId::new("fixture"),
     };
     // `Publisher` is itself the `EventSink`, so this is the whole ingress

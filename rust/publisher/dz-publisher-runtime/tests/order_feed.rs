@@ -282,6 +282,8 @@ fn the_loopback_example_publishes_both_feeds_from_one_adapter() {
             order_snapshot_port: harness::DEPTH_SNAPSHOT_PORT,
             intent_mktdata_port: harness::INTENT_MKTDATA_PORT,
             intent_refdata_port: harness::INTENT_REFDATA_PORT,
+            perp_stats_mktdata_port: harness::PERP_STATS_MKTDATA_PORT,
+            perp_stats_refdata_port: harness::PERP_STATS_REFDATA_PORT,
         },
     );
     let mut h = harness::harness_of(&feeds);

@@ -9,6 +9,9 @@
 
 mod harness;
 
+#[path = "../examples/loopback/document.rs"]
+mod loopback;
+
 use std::time::Duration;
 
 use dz_edge_perp_stats::MAGIC_PERP_STATS;
@@ -464,4 +467,86 @@ fn a_restart_begins_a_new_perp_stats_era() {
 
     assert_eq!(one_run(&eras), [(0, 1), (0, 1)], "the first era");
     assert_eq!(one_run(&eras), [(0, 2), (0, 2)], "the next era");
+}
+
+// ---------------------------------------------------------------------------
+// The loopback example
+// ---------------------------------------------------------------------------
+
+/// The loopback example's perp-stats form, over its own document with
+/// recording sinks in place of sockets: one perp-stats block, alone, and the
+/// example's adapter stating one poll's pass of a dozen perpetuals with some
+/// values absent. Mktdata holds every perpetual once, in two datagrams of
+/// nine and three, and refdata holds their definitions.
+///
+/// **The revert:** omit the perp-stats block from the example's document,
+/// stating its top-of-book block instead. No `0x30` is published.
+#[test]
+fn the_loopback_example_publishes_one_full_pass() {
+    let feeds = loopback::feeds(
+        loopback::Form::PerpStats,
+        loopback::Destinations {
+            group: harness::GROUP,
+            mktdata_port: harness::MKTDATA_PORT,
+            refdata_port: harness::REFDATA_PORT,
+            order_mktdata_port: harness::DEPTH_MKTDATA_PORT,
+            order_refdata_port: harness::DEPTH_REFDATA_PORT,
+            order_snapshot_port: harness::DEPTH_SNAPSHOT_PORT,
+            intent_mktdata_port: harness::INTENT_MKTDATA_PORT,
+            intent_refdata_port: harness::INTENT_REFDATA_PORT,
+            perp_stats_mktdata_port: harness::PERP_STATS_MKTDATA_PORT,
+            perp_stats_refdata_port: harness::PERP_STATS_REFDATA_PORT,
+        },
+    );
+    assert_eq!(feeds.len(), 1, "perp-stats alone");
+    let mut h = harness::harness_publishing(&feeds, 16);
+    let mut adapter = loopback::Fixture::new(loopback::Form::PerpStats);
+    h.publisher.poll_listings(&mut adapter);
+    assert_eq!(adapter.perpetuals().len(), loopback::PERP_SYMBOLS.len());
+    for _ in 0..12 {
+        h.clock.advance(Duration::from_millis(100));
+        let _ = h.publisher.tick();
+    }
+
+    let fetched = h.clock.unix_ns();
+    dz_adapter_core::Adapter::on_payload(
+        &mut adapter,
+        &dz_adapter_core::Payload {
+            bytes: b"go",
+            recv_ts_ns: fetched,
+            connection: dz_adapter_core::ConnectionId::new("fixture"),
+        },
+        &mut h.publisher,
+    )
+    .expect("the fixture parses anything");
+    dz_adapter_core::EventSink::drained(&mut h.publisher);
+
+    let recorders = h.perp_stats.clone().expect("a perp-stats feed");
+    let messages = passes(&recorders.mktdata);
+    let mut instruments: Vec<u32> = messages.iter().map(|m| m.instrument_id).collect();
+    instruments.sort_unstable();
+    assert_eq!(instruments, (1..=12).collect::<Vec<u32>>(), "each once");
+    assert!(messages.iter().all(|m| m.fetched_ts_ns == fetched));
+    let pass_counts: Vec<u8> = recorders
+        .mktdata
+        .datagrams()
+        .iter()
+        .map(|datagram| {
+            dz_edge_core::Datagram::decode(datagram, MAGIC_PERP_STATS).expect("composed")
+        })
+        .filter(|datagram| datagram.messages().any(|message| message.type_id == 0x30))
+        .map(|datagram| datagram.header().msg_count)
+        .collect();
+    assert_eq!(pass_counts, [9, 3], "two datagrams");
+    assert!(
+        messages.iter().any(|m| m.impact_bid_price_raw == 0)
+            && messages.iter().any(|m| m.premium_raw == 0),
+        "some values absent"
+    );
+    assert_eq!(
+        defined(&recorders.refdata),
+        (1..=12).collect(),
+        "refdata holds every definition"
+    );
+    assert!(h.tob.is_none() && h.intent.is_none());
 }
