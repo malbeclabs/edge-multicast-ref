@@ -26,6 +26,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod perp_stats;
+
+pub use perp_stats::PerpStats;
+
 /// Datagram delimiter for the perp-stats feed: "DP", little-endian on the
 /// wire.
 ///
@@ -89,4 +93,62 @@ impl dz_edge_core::Feed for PerpStatsFeed {
         (0x07, 24),  // ManifestSummary
         (0x30, 124), // PerpStats
     ];
+}
+
+/// The three checks `PerpStats::decode` makes before reading a field, in the
+/// order that keeps each one answerable.
+///
+/// Length first, because a buffer too short to hold the type id cannot be
+/// judged by it; then the type id, because a body decoded at the wrong layout
+/// is worse than a refusal; then the declared length, which is the publisher's
+/// own claim about the message and is checked against the size this build
+/// knows rather than trusted.
+fn check_header<M: dz_edge_core::AppMessage>(buf: &[u8]) -> Result<(), dz_edge_core::DecodeError> {
+    if buf.len() < M::SIZE {
+        return Err(dz_edge_core::DecodeError::ShortBuffer {
+            need: M::SIZE,
+            got: buf.len(),
+        });
+    }
+    if buf[0] != M::TYPE_ID {
+        return Err(dz_edge_core::DecodeError::BadTypeId(buf[0]));
+    }
+    if buf[1] as usize != M::SIZE {
+        return Err(dz_edge_core::DecodeError::LengthMismatch {
+            type_id: M::TYPE_ID,
+            declared: buf[1],
+            expected: M::SIZE as u8,
+        });
+    }
+    Ok(())
+}
+
+/// The little-endian reads the body needs. `at` is always a literal in the
+/// caller, so the ranges are the wire layout written down once per field.
+fn u16_at(buf: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([buf[at], buf[at + 1]])
+}
+
+fn u32_at(buf: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(
+        buf[at..at + 4]
+            .try_into()
+            .expect("range width matches the target array"),
+    )
+}
+
+fn u64_at(buf: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(
+        buf[at..at + 8]
+            .try_into()
+            .expect("range width matches the target array"),
+    )
+}
+
+fn i64_at(buf: &[u8], at: usize) -> i64 {
+    i64::from_le_bytes(
+        buf[at..at + 8]
+            .try_into()
+            .expect("range width matches the target array"),
+    )
 }
