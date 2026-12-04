@@ -9,19 +9,20 @@
 //! process in another language publishes what a Rust adapter would have, and a
 //! reference stream can be re-lowered and compared.
 
-use core::num::NonZeroU64;
+use core::num::{NonZeroU64, NonZeroU8};
 
 use dz_adapter_core::{
     ActionEntry, ActionTag, Adapter, Aggressor, AssetClass, CancelReason, CancelSchedule,
     ClearScope, ConnectionId, Event, EventSink, ExecFlags, Grouping, InstrumentRef, InstrumentSpec,
     Intent, IntentKind, LiquidatedSide, Liquidation, LiquidationMethod, ListingSink, MarketModel,
-    ModifyTarget, OrderFlags, OrderTerms, OrderType, Payload, Presence, PriceBound, Scalar,
-    SettleType, Side, SideUpdate, Signer, TimeInForce, TradeFlags, TriggerRole,
+    ModifyTarget, OrderFlags, OrderTerms, OrderType, Payload, PerpStats, Presence, PriceBound,
+    Scalar, SettleType, Side, SideUpdate, Signer, TimeInForce, TradeFlags, TriggerRole,
 };
 use dz_adapter_uds::{decode, Record, RecordError, RecordWriter, UdsAdapter, UdsListing, VERSION};
 use dz_edge_core::AppMessage;
 use dz_publisher_lowering::{
-    lower_intent, DepthLowering, Instrument, InstrumentTable, IntentMessage, Lowering, SourceId,
+    lower_intent, lower_perp_stats, DepthLowering, Instrument, InstrumentTable, IntentMessage,
+    Lowering, SourceId,
 };
 
 const SYMBOL: &str = "EXAMPLE-1";
@@ -210,6 +211,14 @@ impl EventSink for Lowered {
                     IntentMessage::Modify(m) => encode(&m),
                     IntentMessage::ScheduleCancel(m) => encode(&m),
                 }
+            }
+            Event::PerpStats { instrument, stats } => {
+                let lowered =
+                    lower_perp_stats(&self.instruments, instrument, stats).expect("lowers");
+                assert!(lowered.refused.is_empty(), "{:?}", lowered.refused);
+                let mut b = vec![0u8; dz_edge_perp_stats::PerpStats::SIZE];
+                lowered.message.encode_into(&mut b);
+                b
             }
             other => panic!("unhandled {other:?}"),
         };
@@ -1192,5 +1201,99 @@ fn the_uds_adapter_emits_each_intent_record() {
         sink.received,
         intents.len(),
         "every record reached the sink"
+    );
+}
+
+/// One perpetual with every value stated, each distinct, and each exact at
+/// this file's exponents, so two values crossed in the encoding show.
+fn perp_stats_every_value() -> PerpStats<'static> {
+    let mut stats = PerpStats::fetched_at(1_700_000_000_000_000_013);
+    stats.funding_interval_hours = NonZeroU8::new(8);
+    stats.mark_px = Some(Scalar::text("1000.025"));
+    stats.oracle_px = Some(Scalar::text("1000.01"));
+    stats.mid_px = Some(Scalar::fixed(10_000_000, PRICE_EXPONENT));
+    stats.prev_day_px = Some(Scalar::text("980.00"));
+    stats.impact_bid_px = Some(Scalar::text("999.90"));
+    stats.impact_ask_px = Some(Scalar::text("1000.10"));
+    stats.open_interest = Some(Scalar::text("12345.67"));
+    stats.day_base_volume = Some(Scalar::fixed(7_654_321, QTY_EXPONENT));
+    stats.day_notional_volume = Some(Scalar::text("987654321.01"));
+    stats.funding = Some(Scalar::text("0.0000125"));
+    stats.predicted_funding = Some(Scalar::text("-0.00000625"));
+    stats.premium = Some(Scalar::fixed(-31, -5));
+    stats.next_funding_ts_ns = NonZeroU64::new(1_700_003_600_000_000_000);
+    stats
+}
+
+/// Holds each perp-stats event it is handed against the struct written in
+/// its place.
+struct PerpStatsSeen {
+    expected: Vec<PerpStats<'static>>,
+    received: usize,
+}
+
+impl EventSink for PerpStatsSeen {
+    fn upstream_message(&mut self, _message_type: &'static str) {}
+
+    fn event(&mut self, event: Event<'_>) {
+        let Event::PerpStats { instrument, stats } = event else {
+            panic!("expected perp-stats, got {event:?}");
+        };
+        assert_eq!(instrument, handle(), "record {}", self.received);
+        assert_eq!(
+            Some(stats),
+            self.expected.get(self.received),
+            "record {}",
+            self.received
+        );
+        self.received += 1;
+    }
+}
+
+#[test]
+fn a_perp_stats_record_round_trips_with_every_value_present_and_with_none() {
+    let all = perp_stats_every_value();
+    let none = PerpStats::fetched_at(1_700_000_000_000_000_014);
+
+    let mut writer = RecordWriter::new();
+    let mut stream = Vec::new();
+    for stats in [&all, &none] {
+        writer
+            .write(
+                SYMBOL,
+                &Event::PerpStats {
+                    instrument: handle(),
+                    stats,
+                },
+                &mut stream,
+            )
+            .expect("the encoding covers perp-stats");
+    }
+    let mut sink = PerpStatsSeen {
+        expected: vec![all, none],
+        received: 0,
+    };
+    admitted_adapter()
+        .on_payload(
+            &Payload {
+                bytes: &stream,
+                recv_ts_ns: 1,
+                connection: ConnectionId::new("mktdata"),
+            },
+            &mut sink,
+        )
+        .expect("every record reads");
+    assert_eq!(sink.received, 2, "both records reached the sink");
+
+    // And with respect to the lowering: each lowers to the message the
+    // original does.
+    let events = [&all, &none].map(|stats| Event::PerpStats {
+        instrument: handle(),
+        stats,
+    });
+    assert_eq!(
+        lowered_directly(&events),
+        lowered_through_the_encoding(&events),
+        "the encoding changed what reaches the wire"
     );
 }

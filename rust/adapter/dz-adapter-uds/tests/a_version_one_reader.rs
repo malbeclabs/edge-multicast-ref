@@ -18,8 +18,8 @@ use core::num::NonZeroU64;
 
 use dz_adapter_core::{
     ActionEntry, ActionTag, Aggressor, CancelSchedule, ClearScope, Event, Grouping, InstrumentRef,
-    Intent, IntentKind, ModifyTarget, OrderTerms, OrderType, Presence, Scalar, Side, SideUpdate,
-    Signer, TimeInForce, TradeFlags, TriggerRole,
+    Intent, IntentKind, ModifyTarget, OrderTerms, OrderType, PerpStats, Presence, Scalar, Side,
+    SideUpdate, Signer, TimeInForce, TradeFlags, TriggerRole,
 };
 use dz_adapter_uds::{decode, Record, RecordError, RecordWriter};
 
@@ -488,5 +488,34 @@ fn an_old_reader_skips_every_intent_record() {
         version_one_payload(&payload),
         Ok(vec![quote()]),
         "the old reader skips the five intents and reads the quote"
+    );
+}
+
+#[test]
+fn an_old_reader_skips_a_perp_stats_record() {
+    // Kind 16 names its instrument by symbol where every kind does, so the
+    // old reader resolves it, reads the fetched time as a timestamp, fails on
+    // the kind, and skips the record by its length.
+    let mut stats = PerpStats::fetched_at(1_700_000_000_000_000_013);
+    stats.funding = Some(Scalar::text("0.0000125"));
+    let mut writer = RecordWriter::new();
+    let mut payload = Vec::new();
+    writer
+        .write(
+            SYMBOL,
+            &Event::PerpStats {
+                instrument: handle(),
+                stats: &stats,
+            },
+            &mut payload,
+        )
+        .expect("the encoding covers perp-stats");
+    writer
+        .write(SYMBOL, &quote(), &mut payload)
+        .expect("the encoding covers a quote");
+    assert_eq!(
+        version_one_payload(&payload),
+        Ok(vec![quote()]),
+        "the old reader skips the perp-stats record and reads the quote"
     );
 }

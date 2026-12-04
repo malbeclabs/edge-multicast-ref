@@ -85,14 +85,23 @@
 //! The codes are this encoding's own, as its aggressor and reason codes are,
 //! and a byte outside its table is malformed. Each kind's layout is on its
 //! constant.
+//!
+//! # The perp-stats kind
+//!
+//! Kind 16 is one perpetual's statistics from one poll, named by symbol like
+//! every kind with an instrument. [`decode`] returns it as
+//! [`Record::PerpStats`], holding the struct by value, and the caller lends it
+//! to `Event::PerpStats`, as for an intent. Its layout is on its constant.
 
 use core::num::NonZeroU64;
+
+use core::num::NonZeroU8;
 
 use dz_adapter_core::{
     ActionEntry, ActionTag, Aggressor, CancelReason, CancelSchedule, ClearScope, Event, ExecFlags,
     Grouping, InstrumentRef, Intent, IntentKind, LiquidatedSide, Liquidation, LiquidationMethod,
-    ModifyTarget, OrderFlags, OrderTerms, OrderType, Presence, Scalar, Side, SideUpdate, Signer,
-    TimeInForce, TradeFlags, TriggerRole,
+    ModifyTarget, OrderFlags, OrderTerms, OrderType, PerpStats, Presence, Scalar, Side, SideUpdate,
+    Signer, TimeInForce, TradeFlags, TriggerRole,
 };
 
 /// This encoding's version. Bumped when a body changes shape, never when a new
@@ -248,6 +257,31 @@ const KIND_INTENT_MODIFY: u8 = 14;
 /// reads the symbol before the kind. A non-empty symbol here is malformed.
 /// No entry: a schedule-cancel is a single entry by construction.
 const KIND_INTENT_SCHEDULE_CANCEL: u8 = 15;
+/// One perpetual's statistics from one poll: [`Event::PerpStats`].
+///
+/// ```text
+/// str     symbol
+/// u64     fetched time
+/// opt u8  funding interval hours     presence tag, then the hours; 0 is malformed
+/// opt     mark price                 presence tag, then a scalar
+/// opt     oracle price
+/// opt     mid price
+/// opt     prev day price
+/// opt     impact bid price
+/// opt     impact ask price
+/// opt     open interest
+/// opt     day base volume
+/// opt     day notional volume
+/// opt     funding
+/// opt     predicted funding
+/// opt     premium
+/// opt u64 next funding time          presence tag, then the time; 0 is malformed
+/// ```
+///
+/// A zero behind a presence tag is malformed, not absent: the boundary holds
+/// both integers as `NonZero`, so a writer that sent one meant something the
+/// event cannot say. Absent is the tag.
+const KIND_PERP_STATS: u8 = 16;
 
 /// The width of a liquidated account, a signer and a vault.
 const ACCOUNT_LEN: usize = 20;
@@ -335,7 +369,8 @@ pub enum RecordWriteError {
 /// Most records are an [`Event`]. A batch boundary is not one, because every
 /// event names an instrument and a boundary names none. An intent is held by
 /// value, because [`Event::Intent`] borrows its struct and a decoded record
-/// cannot lend out a reference to a local: the caller lends it.
+/// cannot lend out a reference to a local: the caller lends it. Perp-stats is
+/// held by value for the same reason.
 ///
 /// `#[non_exhaustive]`, so a record shape added later is not a break for a
 /// caller that matches on this one.
@@ -355,6 +390,12 @@ pub enum Record<'a> {
     /// for an account-wide one. The caller emits
     /// `Event::Intent(&intent)`.
     Intent(Intent<'a>),
+    /// One perpetual's statistics, its symbol resolved to the reader's
+    /// handle. The caller emits `Event::PerpStats { instrument, stats: &stats }`.
+    PerpStats {
+        instrument: InstrumentRef,
+        stats: PerpStats<'a>,
+    },
 }
 
 /// A reader over one record's bytes.
@@ -439,6 +480,46 @@ impl<'a> Reader<'a> {
                 detail: "a presence tag is outside its range",
             }),
         }
+    }
+
+    fn optional_u8(&mut self) -> Result<Option<u8>, RecordError> {
+        match self.u8()? {
+            ABSENT => Ok(None),
+            PRESENT => Ok(Some(self.u8()?)),
+            _ => Err(RecordError::Malformed {
+                detail: "a presence tag is outside its range",
+            }),
+        }
+    }
+
+    /// Kind 16's body, after its symbol, in field order.
+    fn perp_stats(&mut self) -> Result<PerpStats<'a>, RecordError> {
+        let mut stats = PerpStats::fetched_at(self.u64()?);
+        stats.funding_interval_hours = match self.optional_u8()? {
+            None => None,
+            Some(hours) => Some(NonZeroU8::new(hours).ok_or(RecordError::Malformed {
+                detail: "a present funding interval is zero",
+            })?),
+        };
+        stats.mark_px = self.optional_scalar()?;
+        stats.oracle_px = self.optional_scalar()?;
+        stats.mid_px = self.optional_scalar()?;
+        stats.prev_day_px = self.optional_scalar()?;
+        stats.impact_bid_px = self.optional_scalar()?;
+        stats.impact_ask_px = self.optional_scalar()?;
+        stats.open_interest = self.optional_scalar()?;
+        stats.day_base_volume = self.optional_scalar()?;
+        stats.day_notional_volume = self.optional_scalar()?;
+        stats.funding = self.optional_scalar()?;
+        stats.predicted_funding = self.optional_scalar()?;
+        stats.premium = self.optional_scalar()?;
+        stats.next_funding_ts_ns = match self.optional_u64()? {
+            None => None,
+            Some(time) => Some(NonZeroU64::new(time).ok_or(RecordError::Malformed {
+                detail: "a present next funding time is zero",
+            })?),
+        };
+        Ok(stats)
     }
 
     fn side_update(&mut self) -> Result<SideUpdate<'a>, RecordError> {
@@ -854,6 +935,16 @@ pub fn decode<'a>(
             };
             Record::Intent(intent(&mut r, kind, instrument)?)
         }
+        KIND_PERP_STATS => {
+            let symbol = r.str()?;
+            let Some(instrument) = resolve(symbol) else {
+                return Ok(None);
+            };
+            Record::PerpStats {
+                instrument,
+                stats: r.perp_stats()?,
+            }
+        }
         KIND_QUOTE
         | KIND_QUOTE_UPDATE_ID
         | KIND_TRADE
@@ -1258,6 +1349,7 @@ impl RecordWriter {
                 self.body.push(byte);
             }
             Event::Intent(intent) => self.intent(symbol, intent),
+            Event::PerpStats { stats, .. } => self.perp_stats(symbol, stats),
             // `Event` is `#[non_exhaustive]`, so a variant added upstream lands
             // here rather than being written as something else. No variant
             // this release defines reaches it. Refused rather
@@ -1379,6 +1471,39 @@ impl RecordWriter {
                 self.body.extend_from_slice(&fires_at_ms.to_le_bytes());
             }
         }
+    }
+
+    /// Kind 16, after the version: the kind, the symbol, and the body in
+    /// field order.
+    fn perp_stats(&mut self, symbol: &str, stats: &PerpStats<'_>) {
+        self.body.push(KIND_PERP_STATS);
+        self.str(symbol);
+        self.body
+            .extend_from_slice(&stats.fetched_ts_ns.to_le_bytes());
+        match stats.funding_interval_hours {
+            None => self.body.push(ABSENT),
+            Some(hours) => {
+                self.body.push(PRESENT);
+                self.body.push(hours.get());
+            }
+        }
+        for value in [
+            stats.mark_px,
+            stats.oracle_px,
+            stats.mid_px,
+            stats.prev_day_px,
+            stats.impact_bid_px,
+            stats.impact_ask_px,
+            stats.open_interest,
+            stats.day_base_volume,
+            stats.day_notional_volume,
+            stats.funding,
+            stats.predicted_funding,
+            stats.premium,
+        ] {
+            self.optional_scalar(value.as_ref());
+        }
+        self.optional_u64(stats.next_funding_ts_ns.map(NonZeroU64::get));
     }
 
     fn entry(&mut self, entry: ActionEntry) {
@@ -1851,5 +1976,63 @@ mod tests {
             schedule: CancelSchedule::Clear,
         });
         assert_eq!(decode(&bytes, admitted), Ok(Some(Record::Intent(cleared))));
+    }
+
+    /// A perp-stats record for `SYMBOL` with its funding interval and next
+    /// funding time present, and the offset of each value behind its tag.
+    fn perp_stats_written() -> (Vec<u8>, usize, usize) {
+        let mut stats = PerpStats::fetched_at(7);
+        stats.funding_interval_hours = NonZeroU8::new(8);
+        stats.next_funding_ts_ns = NonZeroU64::new(9);
+        let mut bytes = Vec::new();
+        RecordWriter::new()
+            .write(
+                SYMBOL,
+                &Event::PerpStats {
+                    instrument: handle(),
+                    stats: &stats,
+                },
+                &mut bytes,
+            )
+            .expect("the encoding covers perp-stats");
+        // Length, version, kind, the symbol's length and bytes, the fetched
+        // time, then the interval's tag. The twelve absent scalars after the
+        // hours are one tag each, then the next funding time's tag.
+        let hours_at = 4 + 1 + 1 + 2 + SYMBOL.len() + 8 + 1;
+        let next_funding_at = hours_at + 1 + 12 + 1;
+        assert_eq!(bytes[hours_at - 1], PRESENT);
+        assert_eq!(bytes[hours_at], 8);
+        assert_eq!(bytes[next_funding_at - 1], PRESENT);
+        assert_eq!(
+            bytes[next_funding_at..next_funding_at + 8],
+            9u64.to_le_bytes()
+        );
+        (bytes, hours_at, next_funding_at)
+    }
+
+    #[test]
+    fn a_zero_funding_interval_behind_its_presence_tag_is_malformed() {
+        // The boundary holds the interval as NonZeroU8, so a present zero is
+        // a writer saying something the event cannot. Absent is the tag.
+        let (mut bytes, hours_at, _) = perp_stats_written();
+        bytes[hours_at] = 0;
+        assert_eq!(
+            decode(&bytes, admitted),
+            Err(RecordError::Malformed {
+                detail: "a present funding interval is zero"
+            })
+        );
+    }
+
+    #[test]
+    fn a_zero_next_funding_time_behind_its_presence_tag_is_malformed() {
+        let (mut bytes, _, next_funding_at) = perp_stats_written();
+        bytes[next_funding_at..next_funding_at + 8].fill(0);
+        assert_eq!(
+            decode(&bytes, admitted),
+            Err(RecordError::Malformed {
+                detail: "a present next funding time is zero"
+            })
+        );
     }
 }

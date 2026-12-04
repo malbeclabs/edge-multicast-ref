@@ -283,6 +283,7 @@ dependencies = [
  "dz-adapter-core",
  "dz-edge-core",
  "dz-edge-mbp",
+ "dz-edge-perp-stats",
  "dz-edge-tob",
  "dz-publisher-lowering",
  "dz-recorder-core",
