@@ -123,8 +123,13 @@ later one appears or when a grace period ends with nothing more written. The
 first case is a payload. The second is `on_tick(now_ns, out)`, which the runtime
 calls on every tick, every `dz_adapter_core::TICK_INTERVAL` (10 ms), whether a
 payload arrived or not. `now_ns` is the wall clock, the same timeline as
-`Payload::recv_ts_ns`, so hold a deadline of `recv_ts_ns + grace` and release
-the unit once `now_ns` reaches it. The hook may emit events, say
+`Payload::recv_ts_ns`, so hold a deadline and release the unit once `now_ns`
+reaches it. Compute the deadline as `max(recv_ts_ns, last now_ns) + grace`,
+where the last `now_ns` is the one the hook was last handed. The runtime never
+lets `now_ns` go back, but it does not clamp receive stamps: after a backward
+step of the host clock a fresh stamp sits below the hook's time, and
+`recv_ts_ns + grace` alone would close the unit on the next tick. The hook may
+emit events, say
 `desynchronised`, and scope a released event to the payload that opened it with
 `payload_scope`. It may not list, block, sleep or do I/O, and an
 `upstream_message` it names is dropped, because a tick is not an upstream

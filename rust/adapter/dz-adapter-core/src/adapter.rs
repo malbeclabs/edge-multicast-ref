@@ -288,16 +288,28 @@ pub trait Adapter: Send {
     ///
     /// `now_ns` is the wall clock in nanoseconds since the Unix epoch: the
     /// timeline [`Payload::recv_ts_ns`](crate::Payload::recv_ts_ns) is on, so a
-    /// deadline computed as `recv_ts_ns + grace` compares with it directly. A
+    /// deadline computed from a receive stamp compares with it directly. A
     /// monotonic reading could not be compared with a receive stamp, and an
     /// offline run has only receive stamps to derive time from.
     ///
     /// **It never goes backwards.** The runtime passes the larger of this
-    /// reading and the last one it passed. What the wall clock still costs:
+    /// reading and the last one it passed. Receive stamps are not clamped that
+    /// way: a stamp is the evidence of when a payload arrived. So after a
+    /// backward step of the host clock, a fresh payload's `recv_ts_ns` sits
+    /// below the `now_ns` this was last handed, and a deadline of
+    /// `recv_ts_ns + grace` can already be behind the hook's time.
+    ///
+    /// **Compute a deadline as `max(recv_ts_ns, the last now_ns this was
+    /// handed) + grace`.** That keeps the grace whole across a step: a unit
+    /// opened after a backward step waits its full grace by the hook's time,
+    /// instead of closing on the next tick for as long as the step lasts. Keep
+    /// the last `now_ns` in the adapter's state; it is 0 before the first tick.
+    ///
+    /// What the wall clock still costs:
     ///
     /// - A forward step of the host clock releases every held unit early, as if
-    ///   its grace had ended. A backward step holds them until the clock passes
-    ///   the last value passed. Neither invents nor drops an event.
+    ///   its grace had ended. It invents and drops no event, but it changes
+    ///   how rows are grouped into units.
     /// - `now_ns` does not promise that every payload received before it has
     ///   been handed over. One may still sit in a transport buffer with an
     ///   earlier stamp, or, under the threaded model, on the queue. A unit
@@ -375,6 +387,9 @@ pub trait Adapter: Send {
     ///     /// The held bid, the receive stamp of the payload that opened the
     ///     /// block, and the block's deadline.
     ///     held: Option<(i64, u64, u64)>,
+    ///     /// The last `now_ns` the hook was handed, so a deadline survives a
+    ///     /// backward step of the host clock.
+    ///     last_now_ns: u64,
     /// }
     ///
     /// impl Blocks {
@@ -424,12 +439,14 @@ pub trait Adapter: Send {
     ///             .map_err(|_| ParseError::malformed("not text"))?;
     ///         let bid = text.parse().map_err(|_| ParseError::malformed("not a price"))?;
     ///         out.upstream_message("block");
-    ///         let deadline_ns = payload.recv_ts_ns.saturating_add(GRACE_NS);
+    ///         let opened_ns = payload.recv_ts_ns.max(self.last_now_ns);
+    ///         let deadline_ns = opened_ns.saturating_add(GRACE_NS);
     ///         self.held = Some((bid, payload.recv_ts_ns, deadline_ns));
     ///         Ok(())
     ///     }
     ///
     ///     fn on_tick(&mut self, now_ns: u64, out: &mut dyn EventSink) {
+    ///         self.last_now_ns = now_ns;
     ///         if let Some((bid, recv_ts_ns)) = self.due(now_ns) {
     ///             // Measured from the payload that opened the block, not from
     ///             // this tick. The runtime closes the scope afterwards.
@@ -446,7 +463,11 @@ pub trait Adapter: Send {
     /// #         self.0 += 1;
     /// #     }
     /// # }
-    /// let mut adapter = Blocks { instrument: InstrumentRef::from_admission(0), held: None };
+    /// let mut adapter = Blocks {
+    ///     instrument: InstrumentRef::from_admission(0),
+    ///     held: None,
+    ///     last_now_ns: 0,
+    /// };
     /// let mut quotes = Quotes(0);
     /// let payload = Payload {
     ///     bytes: b"10025",
