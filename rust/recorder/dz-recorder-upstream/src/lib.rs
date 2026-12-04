@@ -1062,9 +1062,9 @@ fn read_exact<R: Read>(
     what: &'static str,
     messages_read: u64,
 ) -> Result<(), UpstreamFormatError> {
-    let got = read_some(reader, buf).map_err(|source| UpstreamFormatError::Io {
+    let got = read_some(reader, buf).map_err(|cause| UpstreamFormatError::Io {
         object_key: object_key.to_owned(),
-        source,
+        source: cause,
     })?;
     if got < buf.len() {
         return Err(UpstreamFormatError::Truncated {
