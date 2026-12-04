@@ -472,6 +472,17 @@ fn a_torn_layout_5_append_is_dropped() {
             assert!(loaded.torn, "`{cut}` (keyed: {keyed:?})");
             assert_eq!(loaded.record, record, "`{cut}` (keyed: {keyed:?})");
         }
+        // An empty `Source ID` before a `Symbol` is two spaces in a row, which
+        // no append writes: damage, refused rather than dropped.
+        let mut damaged = record.encode();
+        damaged.extend_from_slice(b"17  ab12");
+        assert!(
+            matches!(
+                StateRecord::load(&damaged),
+                Err(RecordError::Malformed { .. })
+            ),
+            "keyed: {keyed:?}"
+        );
     }
 }
 

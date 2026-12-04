@@ -1306,6 +1306,11 @@ fn starts_an_appended_line(tail: &str, keyed: bool, per_shard: bool) -> bool {
         if rest.is_empty() {
             return true;
         }
+        // A `Symbol` after an empty `Source ID` is two spaces in a row, which
+        // no line this build appends holds.
+        if source_id.is_empty() {
+            return false;
+        }
         // The rest is a line of an older layout from the `Symbol` on, which
         // the check below reads with a stand-in `Instrument ID`.
         return starts_an_appended_line(&format!("0 {rest}"), keyed, false);
