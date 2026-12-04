@@ -16,6 +16,25 @@ pub trait AppMessage {
     /// at the push rather than on a capture after a deploy.
     const PORT_ROLES: &'static [PortRole];
 
+    /// The magic of the one feed whose table defines this payload, for a payload
+    /// that a feed in the family defines alone, under a Type ID another feed
+    /// in the family uses for a different payload. `None`, the default: every
+    /// feed that carries this Type ID carries this payload.
+    ///
+    /// The case [`Feed::SIZES`](crate::Feed::SIZES) cannot see. `0x30` is
+    /// `OrderNew` in order-intent and `PerpStats` in perp-stats, both 124 bytes
+    /// on mktdata, so the Type ID and the size both pass and only the magic on
+    /// the wire tells the two apart. Without this constant one feed's payload
+    /// pushes into the other's datagram unrefused, and every subscriber reads
+    /// it at the wrong layout. The builder checks it after the size and before
+    /// [`Self::validate`], and refuses a mismatch with
+    /// [`EncodeError::AnotherFeedsPayload`](crate::EncodeError::AnotherFeedsPayload).
+    ///
+    /// A message shared across the family (`Heartbeat`, `EndOfSession`,
+    /// `InstrumentDefinition`, `ManifestSummary`) keeps `None`, so it still
+    /// pushes into every feed that carries it.
+    const FEED_MAGIC: Option<u16> = None;
+
     /// Whether this message's fields may be sent together.
     ///
     /// Defaulted to `Ok`, because most message types constrain no combination

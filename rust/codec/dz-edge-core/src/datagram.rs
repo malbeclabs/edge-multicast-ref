@@ -269,6 +269,19 @@ impl<F: Feed> DatagramBuilder<F> {
                 });
             }
         }
+        // Third: a payload another feed defines alone, under a Type ID and a
+        // size this feed also uses for its own. Neither check above can tell
+        // the two apart; only the magic can, and the builder is where the
+        // magic is known.
+        if let Some(owner) = M::FEED_MAGIC {
+            if owner != F::MAGIC {
+                return Err(EncodeError::AnotherFeedsPayload {
+                    feed: F::NAME,
+                    type_id: M::TYPE_ID,
+                    owner,
+                });
+            }
+        }
         // Before the port role and before the capacity check: a message that
         // may not be sent at all is not made sendable by a bigger datagram.
         msg.validate()?;

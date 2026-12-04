@@ -667,3 +667,91 @@ fn a_feed_that_states_no_sizes_checks_type_ids_only() {
     assert_eq!(out[20], 2, "offset 20: Message Count");
     assert_eq!(out.len(), DATAGRAM_HEADER_SIZE + 8 + 12);
 }
+
+// ---------------------------------------------------------------------------
+// AppMessage::FEED_MAGIC: a payload another feed defines alone
+// ---------------------------------------------------------------------------
+//
+// `0x30` is `OrderNew` in order-intent and `PerpStats` in perp-stats, both 124
+// bytes, so the Type ID and the size both pass and only the magic separates
+// them. `0x7E` at 8 bytes stands in for that number here.
+
+/// A feed that carries `0x7E` at 8 bytes, as both order-intent and perp-stats
+/// carry `0x30` at 124.
+struct SharedNumberFeed;
+impl Feed for SharedNumberFeed {
+    const MAGIC: u16 = 0xAAAA;
+    const NAME: &'static str = "shared-number";
+    /// A test feed's table: the one Type ID this section pushes.
+    const CARRIES: &'static [u8] = &[0x7E];
+    const SIZES: &'static [(u8, usize)] = &[(0x7E, 8)];
+}
+
+/// `0x7E` at 8 bytes, defined by the feed with magic `0xBBBB` alone.
+struct AnotherFeeds7E;
+impl AppMessage for AnotherFeeds7E {
+    const TYPE_ID: u8 = 0x7E;
+    const SIZE: usize = 8;
+    const PORT_ROLES: &'static [PortRole] = &[PortRole::Mktdata];
+    const FEED_MAGIC: Option<u16> = Some(0xBBBB);
+    fn encode_into(&self, dst: &mut [u8]) {
+        dst.fill(0);
+    }
+
+    // AnotherFeeds7E carries no redundant Channel ID.
+    fn stamp_channel_id(_dst: &mut [u8], _channel_id: u8) {}
+}
+
+/// `0x7E` at 8 bytes, defined by `SharedNumberFeed` alone.
+struct ThisFeeds7E;
+impl AppMessage for ThisFeeds7E {
+    const TYPE_ID: u8 = 0x7E;
+    const SIZE: usize = 8;
+    const PORT_ROLES: &'static [PortRole] = &[PortRole::Mktdata];
+    const FEED_MAGIC: Option<u16> = Some(0xAAAA);
+    fn encode_into(&self, dst: &mut [u8]) {
+        dst.fill(0);
+    }
+
+    // ThisFeeds7E carries no redundant Channel ID.
+    fn stamp_channel_id(_dst: &mut [u8], _channel_id: u8) {}
+}
+
+/// `0x7E` at 8 bytes, naming no feed: a payload every feed that carries the
+/// number shares.
+struct Shared7E;
+impl AppMessage for Shared7E {
+    const TYPE_ID: u8 = 0x7E;
+    const SIZE: usize = 8;
+    const PORT_ROLES: &'static [PortRole] = &[PortRole::Mktdata];
+    fn encode_into(&self, dst: &mut [u8]) {
+        dst.fill(0);
+    }
+
+    // Shared7E carries no redundant Channel ID.
+    fn stamp_channel_id(_dst: &mut [u8], _channel_id: u8) {}
+}
+
+#[test]
+fn another_feeds_payload_under_a_shared_type_id_is_refused() {
+    let channel = ChannelSequence::new(0, ResetCount(0));
+    let mut b = DatagramBuilder::<SharedNumberFeed>::new(channel, PortRole::Mktdata, 1232);
+
+    assert_eq!(
+        b.push(&AnotherFeeds7E),
+        Err(EncodeError::AnotherFeedsPayload {
+            feed: "shared-number",
+            type_id: 0x7E,
+            owner: 0xBBBB,
+        })
+    );
+    assert!(b.is_empty(), "the refused message wrote nothing");
+
+    b.push(&ThisFeeds7E)
+        .expect("a payload that names this feed's magic");
+    b.push(&Shared7E)
+        .expect("a payload that names no feed, as every shared message does");
+    let out = b.finish(0).expect("datagram has messages");
+    assert_eq!(out[20], 2, "offset 20: Message Count");
+    assert_eq!(out.len(), DATAGRAM_HEADER_SIZE + 8 + 8);
+}
