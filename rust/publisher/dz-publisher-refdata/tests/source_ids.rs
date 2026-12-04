@@ -742,3 +742,31 @@ fn one_call_seeds_each_engine_once_under_one_declaration() {
     seed_engines(store.clone(), &[]).expect("no seed writes nothing");
     assert_eq!(store.record(), before);
 }
+
+#[test]
+fn a_shard_name_a_record_cannot_carry_is_refused_before_the_claim() {
+    // The record reads back only lowercase letters, digits and hyphens. A
+    // registry that wrote `Book_A` would write a record the next open
+    // refuses, and `,` and `=` would break the header's own grammar.
+    let store = MemoryStore::new();
+    for name in ["Book_A", "a,b", "a=b", ""] {
+        let refused = open(&store, vec![shard(name, 0, 32_768), shard(BETA, 1, 32_769)]);
+        assert!(
+            matches!(
+                &refused,
+                Err(RefdataError::ShardNameNotRecordable { shard }) if shard == name
+            ),
+            "`{name}`: {:?}",
+            refused.err()
+        );
+        // Under one `Source ID` too: a second rewrites the record in layout 5.
+        let refused = open(&store, vec![shard(name, 0, 32_768)]);
+        assert!(
+            matches!(&refused, Err(RefdataError::ShardNameNotRecordable { .. })),
+            "`{name}`: {:?}",
+            refused.err()
+        );
+    }
+    assert_eq!(store.record(), None, "nothing was written");
+    opened(&store, two_engines(32_769));
+}

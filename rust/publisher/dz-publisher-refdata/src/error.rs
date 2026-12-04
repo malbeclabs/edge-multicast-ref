@@ -98,6 +98,22 @@ pub enum RefdataError {
     #[error("the shard `{shard}` was configured twice, and a name resolves to one published set")]
     ShardConfiguredTwice { shard: String },
 
+    /// A shard name a state record cannot carry.
+    ///
+    /// A record serving several `Source ID`s maps each shard by name in its
+    /// header, and reads back only lowercase ASCII letters, digits and
+    /// hyphens. A registry that wrote any other name would write a record the
+    /// next open refuses as damaged, and the only way back is an empty
+    /// `state_dir`, which loses the ID history it exists to keep. The document
+    /// check refuses such a name first; this is the line for a caller that
+    /// composes the configuration itself. It is refused under one `Source ID`
+    /// too, because adding a second rewrites the record in that layout.
+    #[error(
+        "the shard name `{shard}` is not lowercase letters, digits and hyphens, so the state \
+         record could not carry it"
+    )]
+    ShardNameNotRecordable { shard: String },
+
     /// The record was minted under a different `Source ID`.
     ///
     /// What this catches is two feeds configured to share one `state_dir` — the

@@ -264,7 +264,7 @@ pub(crate) fn symbol_is_whole(symbol: &[u8; SYMBOL_LEN]) -> bool {
 /// Whether `name` can be a shard in a version-5 header: lowercase letters,
 /// digits and hyphens, as the document's own shard names are, so neither `=`
 /// nor `,` nor a space can occur in one.
-fn is_shard_name(name: &str) -> bool {
+pub(crate) fn is_shard_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .bytes()

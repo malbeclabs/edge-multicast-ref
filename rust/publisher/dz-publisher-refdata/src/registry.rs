@@ -17,8 +17,8 @@ use crate::policy::{Phase, SelectionPolicy};
 use crate::refusal::Refusal;
 use crate::state::{
     derive_instrument_id, derive_instrument_id_from_key, encode_keyed_line, encode_line,
-    is_venue_key, symbol_is_whole, venue_key_field, Entry, IdAllocation, Identity, RecordSourceIds,
-    StateRecord, VenueKeys,
+    is_shard_name, is_venue_key, symbol_is_whole, venue_key_field, Entry, IdAllocation, Identity,
+    RecordSourceIds, StateRecord, VenueKeys,
 };
 use crate::store::{StateError, StateStore};
 use crate::strike;
@@ -559,12 +559,14 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
     ///
     /// # The shard set, read first
     ///
-    /// A configuration with no shard, or with one name twice, is refused before
-    /// the claim is taken. Neither is reachable from a document — the load
-    /// checks refuse both — so what this catches is a caller composing the
-    /// configuration itself, and both failures are otherwise silent: every
-    /// offer refused as an unknown shard, or a `Channel ID` whose manifest
-    /// stays empty for the life of the process.
+    /// A configuration with no shard, with one name twice, or with a name a
+    /// record cannot carry is refused before the claim is taken. None is
+    /// reachable from a document — the load checks refuse all three — so what
+    /// this catches is a caller composing the configuration itself, and each
+    /// failure is otherwise silent until it costs something: every offer
+    /// refused as an unknown shard, a `Channel ID` whose manifest stays empty
+    /// for the life of the process, or a record the next open refuses as
+    /// damaged.
     ///
     /// # The three ways the persisted state can fail
     ///
@@ -612,6 +614,11 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
             return Err(RefdataError::NoShardConfigured);
         }
         for (index, shard) in config.shards.iter().enumerate() {
+            if !is_shard_name(&shard.name) {
+                return Err(RefdataError::ShardNameNotRecordable {
+                    shard: shard.name.clone(),
+                });
+            }
             if config.shards[..index]
                 .iter()
                 .any(|earlier| earlier.name == shard.name)
