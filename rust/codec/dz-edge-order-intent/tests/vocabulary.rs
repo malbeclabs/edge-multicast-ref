@@ -160,3 +160,51 @@ fn only_the_two_trigger_types_are_triggers() {
     assert!(OrderType::TRIGGER_MARKET.is_trigger());
     assert!(OrderType::TRIGGER_LIMIT.is_trigger());
 }
+
+#[test]
+fn an_unrecognized_byte_reads_as_the_fields_unknown_member() {
+    // A value built from a byte the table does not assign can only come from a
+    // decoder, so each is built here the way a subscriber meets it.
+    let mut bytes = [0u8; 124];
+    bytes[0] = 0x30;
+    bytes[1] = 124;
+    bytes[10] = 7;
+    bytes[11] = 9;
+    bytes[12] = 9;
+    bytes[18] = 9;
+    let order =
+        dz_edge_order_intent::OrderNew::decode(&bytes).expect("framing is all decode refuses");
+    assert_eq!(
+        (
+            order.side.get(),
+            order.order_type.get(),
+            order.tif.get(),
+            order.grouping.get()
+        ),
+        (7, 9, 9, 9),
+        "the decoder keeps each byte"
+    );
+    assert!(!order.side.is_assigned());
+
+    // Side's unknown is 2, not 0: 0 is a real side.
+    assert_eq!(order.side.or_unknown(), Side::UNKNOWN);
+    assert_eq!(order.side.or_unknown().get(), 2);
+    assert_eq!(order.order_type.or_unknown(), OrderType::UNKNOWN);
+    assert_eq!(order.order_type.or_unknown().get(), 0);
+    assert_eq!(order.tif.or_unknown(), TimeInForce::UNKNOWN);
+    assert_eq!(order.grouping.or_unknown(), Grouping::NA);
+
+    // And an assigned one reads as itself, every one of them.
+    for side in Side::ALL {
+        assert_eq!(side.or_unknown(), side);
+    }
+    for order_type in OrderType::ALL {
+        assert_eq!(order_type.or_unknown(), order_type);
+    }
+    for tif in TimeInForce::ALL {
+        assert_eq!(tif.or_unknown(), tif);
+    }
+    for grouping in Grouping::ALL {
+        assert_eq!(grouping.or_unknown(), grouping);
+    }
+}
