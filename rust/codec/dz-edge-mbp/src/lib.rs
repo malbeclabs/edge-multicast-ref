@@ -154,4 +154,28 @@ impl dz_edge_core::Feed for MarketByPrice {
         0x41, // BookClear
         0x42, // SnapshotLevel
     ];
+
+    /// The Size column of the same table, for every Type ID in `CARRIES`.
+    ///
+    /// Stated because `0x20` is shared with market-by-order at another size:
+    /// that feed's `SnapshotBegin` is 36 bytes and this one's is 40, with
+    /// `Depth Bound` appended. A Type ID check alone would let the shorter
+    /// layout into this feed's datagram, and a subscriber reading `Depth Bound`
+    /// would read past the message.
+    const SIZES: &'static [(u8, usize)] = &[
+        (0x01, 16),  // Heartbeat
+        (0x02, 130), // InstrumentDefinition
+        (0x04, 52),  // Trade
+        (0x06, 12),  // EndOfSession
+        (0x07, 24),  // ManifestSummary
+        (0x08, 48),  // Liquidation
+        (0x09, 40),  // StrikeInterval
+        (0x13, 16),  // BatchBoundary
+        (0x14, 28),  // InstrumentReset
+        (0x20, 40),  // SnapshotBegin
+        (0x22, 20),  // SnapshotEnd
+        (0x40, 48),  // LevelUpdate
+        (0x41, 36),  // BookClear
+        (0x42, 32),  // SnapshotLevel
+    ];
 }
