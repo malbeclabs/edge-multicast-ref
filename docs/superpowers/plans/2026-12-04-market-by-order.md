@@ -23,7 +23,7 @@ Eight pull requests on top of the design's own, each based on the one before it:
 ## Global constraints
 
 - **"How the parts fit together" in the design overrides any part.** In particular: one liquidation path (lowered from the lowered `Trade`, packed with `push_pair`, sent with `Trade ID` 0 when the trade has none); one batch boundary (channel-wide, on every shard's depth feed, `Some` truncated by the lowering, `None` numbered per channel by the depth `FeedPipeline`); `book_lost` for a channel-wide loss; Part 2's names for the boundary.
-- **Vocabulary:** `.github/skills/code-review/GLOSSARY.md` governs identifiers, comments, test names, error messages and commit messages. "Source" is never bare. "Datagram", never "frame", except when quoting the spec. A `match` or `select!` branch is a "branch".
+- **Vocabulary:** `.github/skills/code-review/GLOSSARY.md` governs identifiers, comments, test names, error messages and commit messages. "Source" is never bare. "Datagram", never "frame": paraphrase a quoted requirement in the glossary's words and keep its citation. A `match` or `select!` branch is a "branch".
 - **Every new test fails under a mutation of the code it covers.** Each task names its central test and that test's mutation. The mutation for each further test is found and run during the task, and listed in the pull request.
 - **A document and an adapter valid on `main` keep their meaning.** Every existing test stays green without changing what it asserts, except where a task names the change. #259 is the exception the design names: every builder of `Event::Trade` adds `liquidation: None`.
 - **No wire change to an existing message.** The goldens in `rust/codec/*/tests/golden.rs` and `rust/publisher/dz-publisher-lowering/tests/golden.rs` do not change.
@@ -66,8 +66,8 @@ Further tests:
 
 - [ ] `rust/codec/dz-edge-core/src/instrument_reset.rs` and `snapshot_end.rs`, moved from `rust/codec/dz-edge-mbp/src/instrument_reset.rs` and `snapshot.rs:139-183`, their docs no longer linking `LevelUpdate`. `batch_boundary.rs`, new: `BatchBoundary { batch_id: u32, batch_time_ns: u64 }`, `0x13`, 16, mktdata, at the offsets of `market-by-order/spec.md:468-472`.
 - [ ] `src/lib.rs` exports the three and the `RESET_*` constants. `src/constants.rs:35-37` and `src/port_role.rs:7-13` say what core now holds.
-- [ ] `rust/codec/dz-edge-mbp/src/lib.rs`: drop `pub mod instrument_reset`; re-export as in Part 1, Decision 1; `snapshot.rs` keeps `SnapshotBegin` and `SnapshotLevel`.
-- [ ] Tests that name `dz_edge_mbp::instrument_reset::` by module path move to the crate root path.
+- [ ] `rust/codec/dz-edge-mbp/src/lib.rs`: re-export as in Part 1, Decision 1, at the crate root, and keep `pub mod instrument_reset` re-exporting `InstrumentReset` and the `RESET_*` constants from core, and `snapshot::SnapshotEnd` likewise, so every path `main` exposes still resolves. `snapshot.rs` keeps `SnapshotBegin` and `SnapshotLevel`.
+- [ ] A compile test names `dz_edge_mbp::instrument_reset::InstrumentReset` and `dz_edge_mbp::snapshot::SnapshotEnd`. Mutation: drop a module re-export, and it fails to compile.
 
 **Test** (`rust/codec/dz-edge-core/tests/depth_messages.rs`, `a_batch_boundary_puts_every_field_where_the_spec_says`): `BatchBoundary { batch_id: 0x0102_0304, batch_time_ns: 0x1112_1314_1516_1718 }` encoded into a `0xFF` buffer: 0 Type `0x13`, 1 Length 16, 4 to 7 `Batch ID`, 8 to 15 `Batch Time`.
 
@@ -145,7 +145,7 @@ Further tests:
 |---|---|
 | `order-add-v3.bin` | `instrument_id` 1, `source_id` 2, `side` 1 (ask), `order_flags` 9 (post-only, stop), `per_instrument_seq` 4244, `order_id` 5000000001, `enter_timestamp_ns` 1700000000000000006, `price_raw` 10000500, `qty_raw` 7250 |
 | `order-cancel-v3.bin` | 1, 2, `reason` 3 (self-trade), `per_instrument_seq` 4245, `order_id` 5000000002, `timestamp_ns` 1700000000000000007 |
-| `order-execute-v3.bin` | 1, 2, `aggressor` 2 (sell), `exec_flags` 3 (full-fill, self-match), `per_instrument_seq` 4246, `order_id` 5000000001, `trade_id` 987654321, `timestamp_ns` 1700000000000000008, `exec_price_raw` 10000000, `exec_qty_raw` 500 |
+| `order-execute-v3.bin` | 1, 2, `aggressor` 1 (buy, as `trade-v3.bin`'s aggressor and the ask it fills require), `exec_flags` 3 (full-fill, self-match), `per_instrument_seq` 4246, `order_id` 5000000001, `trade_id` 987654321, `timestamp_ns` 1700000000000000008, `exec_price_raw` 10000000, `exec_qty_raw` 500 |
 | `batch-boundary-v3.bin` | `batch_id` 123456, `batch_time_ns` 1700000000000000009 |
 | `instrument-reset-v3.bin` | `instrument_id` 1, `reason` 3 (upstream gap), `new_anchor_seq` 918273700, `timestamp_ns` 1700000000000000010 |
 | `snapshot-begin-market-by-order-v3.bin` | `instrument_id` 1, `anchor_seq` 918273645, `total_orders` 2, `snapshot_id` 78, `last_instrument_seq` 4243, `timestamp_ns` 1700000000000000011 |
@@ -484,6 +484,10 @@ This is #260's "Done when", and the doc example of `snapshot_orders`.
 - [ ] As Part 2's "Docs to update" lists, for `event.rs`, `sink.rs`, `adapter.rs`, `threaded.rs`, `lib.rs`, `record.rs`, `run.rs` and `rust/adapter/README.md`.
 - [ ] `BRINGING-UP-A-FEED.md`, "1. Implement the adapter": the order events and what a venue may leave unstated; `batch_boundary`, and that a batching venue must state it for market-by-price; `book_lost`; `snapshot_orders`, the as-emitted rule, and emitting a whole batch in one call.
 
+### Review fixes
+
+- [ ] `KIND_BATCH_BOUNDARY` carries an empty symbol in the symbol position, so a version-1 reader already deployed skips it. Test (`an_old_reader_skips_a_batch_boundary`): the version-1 reader's decode logic skips the record, and a quote after it in the same payload still decodes. Mutation: write kind 10 with no symbol, and the old reader returns `Truncated`.
+
 ## Pull request 4: the order lowering and the order snapshot (#261)
 
 **Base:** #260. **Design:** Part 3, 3.1 to 3.3; "The recorder counts what it does not decode".
@@ -579,6 +583,10 @@ Further tests:
 
 **Mutation:** replace the counting wildcard at `wire.rs:480` with `unreachable!()`.
 
+### Review fixes
+
+- [ ] `OrderLowering` refuses a delta that would need a number past `u32::MAX` as `LoweringError::SequenceExhausted`, stamping nothing. Test: an instrument at `u32::MAX - 1` takes one delta, numbered `u32::MAX`, and refuses the next. Mutation: saturate.
+
 ## Pull request 5: the egress labels for market-by-order (#264)
 
 **Base:** #261. **Design:** Part 3, 3.9, and the datagram counts of 3.3.
@@ -596,7 +604,7 @@ Further tests:
 
 - [ ] `labels.rs`: `OrderAdd`, `OrderCancel`, `OrderExecute`, `BatchBoundary`, `SnapshotOrder`, with tokens and port roles. `ALL` at 19.
 - [ ] `port_roles_match_the_codec` (`labels.rs:650-689`): one check per new value, and `dz_edge_mbo::SnapshotBegin` and `SnapshotEnd` against the shared values. The count at 19.
-- [ ] `Cargo.toml`: `dz-edge-mbo` as a dev-dependency.
+- [ ] `Cargo.toml`: `dz-edge-mbo` as a normal dependency, because `buckets.rs` derives library constants from its sizes, as it does from `dz-edge-tob`'s.
 
 **Test** (`port_roles_match_the_codec`, extended).
 
@@ -797,6 +805,12 @@ Further: `a_lost_book_from_a_tick_ends_the_process`, through `TickSink`. Mutatio
 
 - [ ] The files in Part 3's "Docs to update" that this pull request touches: `publisher.rs:20-42`, `pipeline.rs:32-46`, `sink.rs:204-208`, `rust/publisher/README.md`, `rust/publisher/dz-publisher-metrics/README.md` (the recovery family), `BRINGING-UP-A-FEED.md`.
 
+### Review fixes
+
+- [ ] `SequenceExhausted` ends the process through the consistency guard, with its own `Inconsistency` variant. Test and mutation.
+- [ ] A refused order delta is one `InstrumentReset` and the recovery hold, as `desynchronised` is; further refusals while held cause no second reset. Test (`a_refused_execution_resets_and_holds_the_instrument`): a refused execution gives one reset, the hold, the recovery, and then deltas resume. Mutation: count the refusal and carry on.
+- [ ] A recovery the fan-out did not deliver keeps the hold, if the fan-out can report delivery; see the PR for what it reports.
+
 ## Pull request 7: pacing a snapshot across ticks (#263)
 
 **Base:** #262. **Design:** Part 3, 3.7.
@@ -865,6 +879,13 @@ Further tests:
 
 **Mutation:** accrue the pacer on the publisher's clock under `At`.
 
+### Review fixes
+
+- [ ] The live pacer reads the clock after capture; `Snapshots::At` keeps its stated time. Test: a capture that advances the injected clock sends no more than the burst. Mutation: read before capture.
+- [ ] A late lap counts only the delay a busy snapshot slot caused. Test: one-datagram snapshots under a 100 µs body count no late lap, and a rate too low to carry the book does. Mutations for both.
+- [ ] A replay drains when its cursor is spent: the snapshot in flight finishes and owed recoveries are served, with no new periodic capture. Test and mutation.
+- [ ] A reset on a channel with a paced snapshot in flight finishes that snapshot whole first. Test the datagram order, with a mutation.
+
 ## Pull request 8: conformance for market-by-order (#265)
 
 **Base:** #263. **Design:** Part 3, 3.10.
@@ -922,3 +943,7 @@ Further tests: one per remaining scenario. The cycle scenario's mutation is `anc
 **Test** (`dz-recorder-relower/tests`, `order_events_are_counted_not_lowerable_and_order_messages_unknown`): re-lowering a recording with order events counts each in `events_not_lowerable`; reading its market-by-order capture counts each order message as `unknown_type` (`wire.rs:480`) and each `SnapshotBegin` as `undecodable`; `dz-recorder-events` derives no row from them. Nothing panics.
 
 **Mutation:** replace the counting wildcard in `relower.rs:651-656` with `unreachable!()`.
+
+### Review fixes
+
+- [ ] A scenario with an `InstrumentReset` during a paced snapshot is judged clean, because the runtime finishes the snapshot before the reset (Part 3, Decision 10's table).
