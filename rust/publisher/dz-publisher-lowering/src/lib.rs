@@ -62,7 +62,12 @@
 //! and its own three snapshot messages) are here, with `0x13 BatchBoundary`
 //! for both depth feeds. So is order-intent (`0x30` to `0x34`), whose
 //! messages carry no sequence and need no state, so its lowering is one free
-//! function that returns its refusal for the caller to count.
+//! function that returns its refusal for the caller to count. So is
+//! perp-stats (`0x30` on its own feed, told apart from `OrderNew` by the
+//! magic), with two differences. Its rates and notional scale at exponents
+//! the specification fixes, not the instrument's. And a value that does not
+//! convert is published as the wire's unavailable and named beside the
+//! message, rather than refusing it. See [`lower_perp_stats`].
 
 #![forbid(unsafe_code)]
 
@@ -76,6 +81,7 @@ pub mod intent;
 pub mod liquidation;
 pub mod order;
 pub mod order_snapshot;
+pub mod perp_stats;
 mod reset;
 pub mod scale;
 pub mod seq;
@@ -92,6 +98,7 @@ pub use instrument::{Instrument, InstrumentTable};
 pub use intent::{lower_intent, IntentMessage};
 pub use order::OrderLowering;
 pub use order_snapshot::{OrderSnapshot, OrderSnapshotFramer};
+pub use perp_stats::{lower_perp_stats, FieldRefusals, LoweredPerpStats};
 pub use scale::{price_at, price_for, qty_at, qty_for};
 pub use seq::PerInstrumentSeq;
 pub use snapshot::{Snapshot, SnapshotFramer};

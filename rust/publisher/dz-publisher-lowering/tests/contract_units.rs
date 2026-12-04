@@ -14,10 +14,10 @@
 //! is the point: the conversion moved above the boundary and the wire did not
 //! change.
 
-use dz_adapter_core::{InstrumentRef, Scalar, SideUpdate};
+use dz_adapter_core::{InstrumentRef, PerpStats, Scalar, SideUpdate};
 use dz_publisher_lowering::{
-    price_for, qty_for, ContractSize, Instrument, InstrumentTable, Lowering, LoweringError,
-    SourceId,
+    lower_perp_stats, price_for, qty_for, ContractSize, Instrument, InstrumentTable, Lowering,
+    LoweringError, SourceId,
 };
 
 /// A contract worth `0.000100` of the underlying, stated as the venue states
@@ -188,4 +188,28 @@ fn a_negative_quantity_is_still_malformed_with_a_contract_in_play() {
     let inst = per_contract(contract());
     let error = qty_for(&inst, Scalar::fixed(-100, -2), "qty").expect_err("never negative");
     assert_eq!(error.reason(), "malformed");
+}
+
+#[test]
+fn rates_and_notional_ignore_the_contract_factor_and_quantities_take_it() {
+    // A rate is dimensionless and a notional is a quote-currency value, so
+    // neither is per contract or in contracts, and each scales at the
+    // exponent the spec fixes. Open interest is in contracts here, so it is
+    // multiplied by the factor, as every quantity is; the mark price is per
+    // contract, so it is divided.
+    let mut instruments = InstrumentTable::new();
+    instruments.admit(per_contract(contract()));
+    let mut stats = PerpStats::fetched_at(1);
+    stats.mark_px = Some(Scalar::fixed(631_910_000, -8));
+    stats.open_interest = Some(Scalar::fixed(100, -2));
+    stats.day_notional_volume = Some(Scalar::text("1.00"));
+    stats.funding = Some(Scalar::text("0.0000125"));
+
+    let lowered =
+        lower_perp_stats(&instruments, InstrumentRef::from_admission(0), &stats).expect("held");
+    assert!(lowered.refused.is_empty(), "{:?}", lowered.refused);
+    assert_eq!(lowered.message.mark_price_raw, 6_319_100_000_000);
+    assert_eq!(lowered.message.open_interest_raw, 10_000);
+    assert_eq!(lowered.message.day_notional_volume_raw, 100);
+    assert_eq!(lowered.message.funding_raw, 12_500_000);
 }

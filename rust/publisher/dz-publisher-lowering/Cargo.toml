@@ -16,6 +16,7 @@ dz-edge-core = { path = "../../codec/dz-edge-core" }
 dz-edge-mbo = { path = "../../codec/dz-edge-mbo" }
 dz-edge-mbp = { path = "../../codec/dz-edge-mbp" }
 dz-edge-order-intent = { path = "../../codec/dz-edge-order-intent" }
+dz-edge-perp-stats = { path = "../../codec/dz-edge-perp-stats" }
 # For the feed-membership test only: every type this workspace encodes has to
 # be in its feed's table, and two of them live here.
 dz-edge-refdata = { path = "../../codec/dz-edge-refdata" }
