@@ -44,6 +44,12 @@
 //!   something else, and a snapshot in particular is *one book state* — a
 //!   subscriber applies all of it or none of it, so splitting it one level per
 //!   datagram would cost a sequence number per level for nothing.
+//! - **A trade and its liquidation go as a pair**, on either kind of path:
+//!   both into the open datagram, or it is sent and both start the next one.
+//!   On a path that sends at once, the pair is its own datagram. Subscribers
+//!   join the two on `Trade ID`, and the specification puts them in one
+//!   datagram, which two pushes cannot hold. See
+//!   [`FeedPipeline::send_trade`].
 
 use std::marker::PhantomData;
 use std::sync::Arc;

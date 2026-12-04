@@ -23,6 +23,7 @@
 //! |---|---|---|
 //! | `Quote` | `0x03` on mktdata | — |
 //! | `Trade` | `0x04` on mktdata | `0x04` on mktdata |
+//! | `Trade` with a liquidation | `0x04` and `0x08`, in one mktdata datagram | the same |
 //! | `Level` | — | `0x40` on mktdata |
 //! | `Clear` | — | `0x41` on mktdata |
 //! | a pulled snapshot | — | `0x20`/`0x42`/`0x22` on snapshot |
@@ -36,6 +37,12 @@
 //! trade is lowered once and the same `Trade` is handed to both send paths, so
 //! the two are not two things that agree — they are one thing, and there is no
 //! second call site to drift.
+//!
+//! A liquidation follows the same rule. It is lowered once, from the lowered
+//! trade, so its `Trade ID` is the trade's by construction, and the pair goes
+//! to both send paths, which push it into one datagram. A liquidation the
+//! lowering refuses is counted and the trade goes alone; a refused trade takes
+//! its liquidation with it and counts once.
 //!
 //! An event no enabled feed carries — a `Quote` on a publisher that emits only
 //! depth, or a variant a later boundary release adds — is counted and dropped
