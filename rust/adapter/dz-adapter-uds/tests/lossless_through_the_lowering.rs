@@ -10,11 +10,12 @@
 //! reference stream can be re-lowered and compared.
 
 use dz_adapter_core::{
-    Adapter, Aggressor, AssetClass, ClearScope, ConnectionId, Event, EventSink, InstrumentRef,
-    InstrumentSpec, LiquidatedSide, Liquidation, LiquidationMethod, ListingSink, MarketModel,
-    Payload, Presence, PriceBound, Scalar, SettleType, Side, SideUpdate, TradeFlags,
+    Adapter, Aggressor, AssetClass, CancelReason, ClearScope, ConnectionId, Event, EventSink,
+    ExecFlags, InstrumentRef, InstrumentSpec, LiquidatedSide, Liquidation, LiquidationMethod,
+    ListingSink, MarketModel, OrderFlags, Payload, Presence, PriceBound, Scalar, SettleType, Side,
+    SideUpdate, TradeFlags,
 };
-use dz_adapter_uds::{decode, RecordError, RecordWriter, UdsAdapter, UdsListing, VERSION};
+use dz_adapter_uds::{decode, Record, RecordError, RecordWriter, UdsAdapter, UdsListing, VERSION};
 use dz_edge_core::AppMessage;
 use dz_publisher_lowering::{DepthLowering, Instrument, InstrumentTable, Lowering, SourceId};
 
@@ -536,9 +537,9 @@ fn a_quote_without_a_counter_is_written_as_it_always_was() {
     );
 
     for (record, want) in [(&without, None), (&with, Some(0x0102_0304_0506_0708))] {
-        let Some(Event::Quote {
+        let Some(Record::Event(Event::Quote {
             venue_update_id, ..
-        }) = decode(record, |_| Some(handle())).expect("readable")
+        })) = decode(record, |_| Some(handle())).expect("readable")
         else {
             panic!("expected a quote");
         };
@@ -740,7 +741,7 @@ fn written(event: &Event<'_>) -> Vec<u8> {
     out
 }
 
-fn read_back(bytes: &[u8]) -> Result<Option<Event<'_>>, RecordError> {
+fn read_back(bytes: &[u8]) -> Result<Option<Record<'_>>, RecordError> {
     decode(bytes, |symbol| (symbol == SYMBOL).then(handle))
 }
 
@@ -756,7 +757,7 @@ fn a_trade_with_a_liquidation_round_trips_and_a_plain_trade_keeps_its_bytes() {
         user: Some([0x5A; 20]),
     }));
     let bytes = written(&forced);
-    assert_eq!(read_back(&bytes), Ok(Some(forced)));
+    assert_eq!(read_back(&bytes), Ok(Some(Record::Event(forced))));
 
     // And each absent case, which is a different path through the encoding.
     let bare = trade_with(Some(Liquidation {
@@ -766,7 +767,7 @@ fn a_trade_with_a_liquidation_round_trips_and_a_plain_trade_keeps_its_bytes() {
         mark_px: None,
         user: None,
     }));
-    assert_eq!(read_back(&written(&bare)), Ok(Some(bare)));
+    assert_eq!(read_back(&written(&bare)), Ok(Some(Record::Event(bare))));
 
     // A trade with no liquidation is the record it was before kind 6 existed,
     // pinned byte for byte as the writer produced it then.
@@ -785,7 +786,10 @@ fn a_trade_with_a_liquidation_round_trips_and_a_plain_trade_keeps_its_bytes() {
         5,                                              // flags: block, cross
     ];
     assert_eq!(written(&trade_with(None)), pinned);
-    assert_eq!(read_back(&pinned), Ok(Some(trade_with(None))));
+    assert_eq!(
+        read_back(&pinned),
+        Ok(Some(Record::Event(trade_with(None))))
+    );
 }
 
 #[test]
@@ -807,4 +811,217 @@ fn a_liquidated_side_of_two_is_malformed() {
         read_back(&bytes),
         Err(RecordError::Malformed { .. })
     ));
+}
+
+/// One of each order event, every field set to a value that is not its zero,
+/// in both scalar shapes.
+fn order_events() -> [Event<'static>; 5] {
+    [
+        Event::OrderAdd {
+            instrument: handle(),
+            source_ts_ns: 11,
+            order_id: 0x0102_0304_0506_0708,
+            side: Side::Ask,
+            px: Scalar::fixed(4_300, PRICE_EXPONENT),
+            qty: Scalar::text("7.00"),
+            flags: OrderFlags {
+                post_only: true,
+                reduce_only: false,
+                hidden: true,
+                stop: false,
+                twap_child: true,
+            },
+        },
+        Event::OrderAdd {
+            instrument: handle(),
+            source_ts_ns: 0,
+            order_id: 1,
+            side: Side::Bid,
+            px: Scalar::text("0.4100"),
+            qty: Scalar::fixed(500, QTY_EXPONENT),
+            flags: OrderFlags {
+                post_only: false,
+                reduce_only: true,
+                hidden: false,
+                stop: true,
+                twap_child: false,
+            },
+        },
+        Event::OrderCancel {
+            instrument: handle(),
+            source_ts_ns: 12,
+            order_id: 1,
+            reason: CancelReason::Other,
+        },
+        Event::OrderExecute {
+            instrument: handle(),
+            source_ts_ns: 13,
+            order_id: 0x0102_0304_0506_0708,
+            px: Scalar::text("0.4299"),
+            qty: Scalar::fixed(200, QTY_EXPONENT),
+            aggressor: Aggressor::Buy,
+            trade_id: Some(0xFEED_FACE),
+            flags: ExecFlags {
+                full_fill: true,
+                self_match: true,
+            },
+        },
+        // The absent trade ID, which is a different path through the encoding.
+        Event::OrderExecute {
+            instrument: handle(),
+            source_ts_ns: 14,
+            order_id: 2,
+            px: Scalar::fixed(4_300, PRICE_EXPONENT),
+            qty: Scalar::text("1"),
+            aggressor: Aggressor::Unknown,
+            trade_id: None,
+            flags: ExecFlags::NONE,
+        },
+    ]
+}
+
+#[test]
+fn every_order_event_and_a_batch_boundary_round_trip() {
+    for event in order_events() {
+        assert_eq!(
+            read_back(&written(&event)),
+            Ok(Some(Record::Event(event))),
+            "{event:?}"
+        );
+    }
+    // Every cancel reason, since each is a code of this encoding's own.
+    for reason in [
+        CancelReason::Unknown,
+        CancelReason::UserCancel,
+        CancelReason::VenueExpire,
+        CancelReason::SelfTrade,
+        CancelReason::Margin,
+        CancelReason::RiskLimit,
+        CancelReason::SiblingFilled,
+        CancelReason::Other,
+    ] {
+        let cancel = Event::OrderCancel {
+            instrument: handle(),
+            source_ts_ns: 1,
+            order_id: 3,
+            reason,
+        };
+        assert_eq!(
+            read_back(&written(&cancel)),
+            Ok(Some(Record::Event(cancel)))
+        );
+    }
+
+    // A boundary names no instrument, so it reads back even where no symbol
+    // would resolve.
+    let mut writer = RecordWriter::new();
+    for (batch_id, batch_ts_ns) in [(Some(0x1_0000_0009), 5), (None, 0)] {
+        let mut bytes = Vec::new();
+        writer.write_batch_boundary(batch_id, batch_ts_ns, &mut bytes);
+        assert_eq!(
+            decode(&bytes, |_| None),
+            Ok(Some(Record::BatchBoundary {
+                batch_id,
+                batch_ts_ns
+            }))
+        );
+    }
+}
+
+/// Keeps the order of events and boundaries it is handed.
+#[derive(Default)]
+struct Boundaries {
+    calls: Vec<String>,
+}
+
+impl EventSink for Boundaries {
+    fn upstream_message(&mut self, _message_type: &'static str) {}
+
+    fn event(&mut self, event: Event<'_>) {
+        self.calls.push(
+            match event {
+                Event::OrderAdd { .. } => "order add",
+                Event::OrderCancel { .. } => "order cancel",
+                _ => "another event",
+            }
+            .to_owned(),
+        );
+    }
+
+    fn batch_boundary(&mut self, batch_id: Option<u64>, batch_ts_ns: u64) {
+        self.calls
+            .push(format!("batch boundary {batch_id:?} {batch_ts_ns}"));
+    }
+}
+
+#[test]
+fn a_boundary_record_reaches_the_sink_as_a_boundary() {
+    let [add, _, cancel, _, _] = order_events();
+    let mut writer = RecordWriter::new();
+    let mut stream = Vec::new();
+    for event in [add, cancel] {
+        writer
+            .write(SYMBOL, &event, &mut stream)
+            .expect("the encoding covers every order event");
+    }
+    writer.write_batch_boundary(Some(9), 5, &mut stream);
+
+    let mut adapter = admitted_adapter();
+    let mut sink = Boundaries::default();
+    adapter
+        .on_payload(
+            &Payload {
+                bytes: &stream,
+                recv_ts_ns: 1,
+                connection: ConnectionId::new("mktdata"),
+            },
+            &mut sink,
+        )
+        .expect("three records read");
+
+    assert_eq!(
+        sink.calls,
+        ["order add", "order cancel", "batch boundary Some(9) 5"]
+    );
+}
+
+#[test]
+fn an_order_flags_byte_with_an_undefined_bit_is_malformed() {
+    let [add, _, _, execute, _] = order_events();
+
+    // The order flags byte is the last of an add's body.
+    let mut bytes = written(&add);
+    let flags = bytes.len() - 1;
+    assert_eq!(bytes[flags], 0b1_0101, "the setup finds the order flags");
+    bytes[flags] |= 0x20;
+    assert_eq!(
+        read_back(&bytes),
+        Err(RecordError::Malformed {
+            detail: "an order flags byte sets a bit nobody defined"
+        })
+    );
+
+    // And the exec flags byte, the last of an execute's body.
+    let mut bytes = written(&execute);
+    let flags = bytes.len() - 1;
+    assert_eq!(bytes[flags], 0b11, "the setup finds the exec flags");
+    bytes[flags] |= 0x04;
+    assert_eq!(
+        read_back(&bytes),
+        Err(RecordError::Malformed {
+            detail: "an exec flags byte sets a bit nobody defined"
+        })
+    );
+
+    // And a reason beyond `Other`'s 7.
+    let mut bytes = written(&order_events()[2]);
+    let reason = bytes.len() - 1;
+    assert_eq!(bytes[reason], 7, "the setup finds the reason");
+    bytes[reason] = 8;
+    assert_eq!(
+        read_back(&bytes),
+        Err(RecordError::Malformed {
+            detail: "a cancel reason is outside its range"
+        })
+    );
 }
