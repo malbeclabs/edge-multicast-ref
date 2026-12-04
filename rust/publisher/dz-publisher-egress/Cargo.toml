@@ -11,3 +11,9 @@ description = "Multicast egress: the transmitter, the per-channel sequencer, and
 dz-edge-core = { path = "../../codec/dz-edge-core" }
 dz-publisher-metrics = { path = "../dz-publisher-metrics" }
 thiserror = { workspace = true }
+
+# Tests only. The library composes for any feed and names none; the order
+# snapshot's datagram counts are a property of the order feed's real message
+# sizes and its `SIZES` table, so that test pushes the codec's own types.
+[dev-dependencies]
+dz-edge-mbo = { path = "../../codec/dz-edge-mbo" }
