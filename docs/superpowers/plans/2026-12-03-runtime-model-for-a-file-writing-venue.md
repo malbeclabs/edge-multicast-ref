@@ -451,8 +451,8 @@ Further tests: a document stating the keys once in `[ingress]` and two blocks re
 
 ### 1. Pin the directory replay
 
-- [ ] `publisher/dz-publisher-runtime/tests/replay_directory.rs`: a fixture directory of five payloads with distinct bytes, under names whose string order differs from their numeric order (`1.json`, `10.json`, `2.json`, ...). Drive `ReplayInput::open(ConnectionId::new("primary"), dir)` through `dz_ingress_core::Driver` with an adapter that logs every call (`on_connected`, `on_payload` with connection and bytes, `on_disconnected` with reason) and leaves out `recv_ts_ns`, which is the wall clock here. Append what `ReplayInput::sent` holds and the error the driver returns. Paused tokio clock.
-- [ ] Commit the log as `tests/fixtures/replay-directory.events`, produced on `main` before any other task.
+- [x] `publisher/dz-publisher-runtime/tests/replay_directory.rs`: a fixture directory of five payloads with distinct bytes, under names whose string order differs from their numeric order (`1.json`, `10.json`, `2.json`, ...). Drive `ReplayInput::open(ConnectionId::new("primary"), dir)` through `dz_ingress_core::Driver` with an adapter that logs every call (`on_connected`, `on_payload` with connection and bytes, `on_disconnected` with reason) and leaves out `recv_ts_ns`, which is the wall clock here. Append what `ReplayInput::sent` holds and the error the driver returns. Paused tokio clock.
+- [x] Commit the log as `tests/fixtures/replay-directory.events`, produced on `main` before any other task.
 
 **Test:** `a_directory_replay_emits_what_it_emitted_before`: the log equals the committed file byte for byte.
 
@@ -462,12 +462,12 @@ Further tests: a document stating the keys once in `[ingress]` and two blocks re
 
 ### 2. The upstream object format, version 2, in its own crate
 
-- [ ] New crate `rust/recorder/dz-recorder-upstream`: move the layout half of `dz-recorder-archive/src/upstream.rs` (constants, `UpstreamConnection`, `RecvTsKindLabel` re-export, `UpstreamFormatError`, `UpstreamMessage`, `UpstreamSegmentWriter`, `UpstreamObjectReader`). Workspace member; `version.workspace`. Dependencies: `dz-recorder-core`, `dz-adapter-core`, `serde`, `thiserror`.
-- [ ] `dz-recorder-archive/src/upstream.rs` keeps `publish`, `UpstreamManifest`, `PublishedUpstreamObject`, `upstream_object_extension` and re-exports the moved items. `lib.rs:28` unchanged.
-- [ ] Version 2: `UpstreamRecord`, the kind byte, `write_connected`, `write_disconnected`, `next_record`, and `next_message` skipping connection records. Reader accepts versions 1 and 2. `UPSTREAM_FORMAT_VERSION = 2`, `OLDEST_UPSTREAM_FORMAT_VERSION = 1`. The two new error variants; `Truncated` inside a connection record.
-- [ ] Move `UPSTREAM-OBJECT-FORMAT.md` and the layout tests; document version 2 and the reason codes.
-- [ ] Commit a version 1 object written by the current writer as `tests/fixtures/version-1.dzus`, before the version changes.
-- [ ] The message bound: 1 GiB in version 2, 8 MiB for a version 1 record on read; the writer refuses longer. A test pins the file tail's most `max_line_bytes` at or below it.
+- [x] New crate `rust/recorder/dz-recorder-upstream`: move the layout half of `dz-recorder-archive/src/upstream.rs` (constants, `UpstreamConnection`, `RecvTsKindLabel` re-export, `UpstreamFormatError`, `UpstreamMessage`, `UpstreamSegmentWriter`, `UpstreamObjectReader`). Workspace member; `version.workspace`. Dependencies: `dz-recorder-core`, `dz-adapter-core`, `serde`, `thiserror`.
+- [x] `dz-recorder-archive/src/upstream.rs` keeps `publish`, `UpstreamManifest`, `PublishedUpstreamObject`, `upstream_object_extension` and re-exports the moved items. `lib.rs:28` unchanged.
+- [x] Version 2: `UpstreamRecord`, the kind byte, `write_connected`, `write_disconnected`, `next_record`, and `next_message` skipping connection records. Reader accepts versions 1 and 2. `UPSTREAM_FORMAT_VERSION = 2`, `OLDEST_UPSTREAM_FORMAT_VERSION = 1`. The two new error variants; `Truncated` inside a connection record.
+- [x] Move `UPSTREAM-OBJECT-FORMAT.md` and the layout tests; document version 2 and the reason codes.
+- [x] Commit a version 1 object written by the current writer as `tests/fixtures/version-1.dzus`, before the version changes.
+- [x] The message bound: 1 GiB in version 2, 8 MiB for a version 1 record on read; the writer refuses longer. A test pins the file tail's most `max_line_bytes` at or below it.
 
 **Test:** `connection_records_round_trip`: write connected, message, disconnected (`rate_limit`), connected, message; `next_record` returns the five in order with their stamps and reason; `next_message` returns the two messages. Beside it: `a_version_1_object_still_reads` against the fixture, and `reason_codes_are_the_position_in_disconnect_reason_all`, pinning `0..=3` to the four tokens.
 
@@ -479,9 +479,9 @@ Further tests: a document stating the keys once in `[ingress]` and two blocks re
 
 ### 3. `Recording` and the order
 
-- [ ] `publisher/dz-publisher-runtime/Cargo.toml`: depend on `dz-recorder-upstream`.
-- [ ] `replay.rs`: `ReplayError`, `Step`, `Recording::from_records`, `Recording::open`, `Recording::steps`. Name resolution against the declared set; set equality; the validation rules; zstd magic detection.
-- [ ] Record order (step 2), opening connects at `t0` (step 1), lazy ticks from `t0` (step 3), closing ends (step 4). `MAX_REPLAY_WINDOW` and `ReplayError::WindowTooLong`.
+- [x] `publisher/dz-publisher-runtime/Cargo.toml`: depend on `dz-recorder-upstream`.
+- [x] `replay.rs`: `ReplayError`, `Step`, `Recording::from_records`, `Recording::open`, `Recording::steps`. Name resolution against the declared set; set equality; the validation rules; zstd magic detection.
+- [x] Record order (step 2), opening connects at `t0` (step 1), lazy ticks from `t0` (step 3), closing ends (step 4). `MAX_REPLAY_WINDOW` and `ReplayError::WindowTooLong`.
 
 **Test:** `steps_follow_record_order_whatever_the_stamps`: records `a1`@105, `b1`@110, `a2`@100, in that order, give `a1`, `b1`, `a2`. A merge by stamp would give `a1`, `a2`, `b1`. Beside it:
 - `the_tick_grid_starts_at_the_first_payload`: records @200, @100, @235 give ticks at 210, 220 and 230, all before the record @235, and none before the record @100.
@@ -496,12 +496,12 @@ Further tests: a document stating the keys once in `[ingress]` and two blocks re
 
 ### 4. The cursor, the inputs, and the recorded tick source
 
-- [ ] `replay.rs`: the cursor; `RecordingInput` (`Input`); `RecordedClock` (`dz_ingress_core::Clock`); `RecordedTickSource`; `Recording::into_parts`. The pass-over rule for a connection the driver dropped.
-- [ ] `replay.rs`: `RecordedTickSource` implements #255's `TickSource` from the cursor, as the design's overview states. Its `Tick` steps come from `dz_adapter_core::RecordedTicks`, tail included.
-- [ ] The tick body calls `Adapter::on_tick` with the tick's adapter time when it has one, and skips the hook when it has none.
-- [ ] `Tick` gains `listings: Listings` (`Gate`, `Now`, `Skip`) and `Publisher` gains `poll_listings_now`. `WallTicks` says `Gate`. `RecordedTickSource` says `Now` on a recorded tick `LISTING_POLL` after the last poll, `Skip` on other recorded ticks, and `Skip` on every wall tick.
-- [ ] `Tick` gains `snapshots: Snapshots` (`Clock`, `At(ns)`, `Skip`): which clock the periodic snapshot rotation reads. `WallTicks` says `Clock`. `RecordedTickSource` says `At` with the step's time on a recorded tick, and `Skip` on every wall tick. Recovery snapshots go out on the next tick whatever it says.
-- [ ] Unit tests in `replay.rs`, paused tokio clock, an adapter that logs every call (`poll_listings`, `on_connected`, `on_payload` with connection and `recv_ts_ns`, `on_disconnected` with reason, `poll_upstream`), driven by `inline::publish` with the real tick body (`Ticker::tick` on a harness `Publisher`), so the listings gate is the one a run uses.
+- [x] `replay.rs`: the cursor; `RecordingInput` (`Input`); `RecordedClock` (`dz_ingress_core::Clock`); `RecordedTickSource`; `Recording::into_parts`. The pass-over rule for a connection the driver dropped.
+- [x] `replay.rs`: `RecordedTickSource` implements #255's `TickSource` from the cursor, as the design's overview states. Its `Tick` steps come from `dz_adapter_core::RecordedTicks`, tail included.
+- [x] The tick body calls `Adapter::on_tick` with the tick's adapter time when it has one, and skips the hook when it has none.
+- [x] `Tick` gains `listings: Listings` (`Gate`, `Now`, `Skip`) and `Publisher` gains `poll_listings_now`. `WallTicks` says `Gate`. `RecordedTickSource` says `Now` on a recorded tick `LISTING_POLL` after the last poll, `Skip` on other recorded ticks, and `Skip` on every wall tick.
+- [x] `Tick` gains `snapshots: Snapshots` (`Clock`, `At(ns)`, `Skip`): which clock the periodic snapshot rotation reads. `WallTicks` says `Clock`. `RecordedTickSource` says `At` with the step's time on a recorded tick, and `Skip` on every wall tick. Recovery snapshots go out on the next tick whatever it says.
+- [x] Unit tests in `replay.rs`, paused tokio clock, an adapter that logs every call (`poll_listings`, `on_connected`, `on_payload` with connection and `recv_ts_ns`, `on_disconnected` with reason, `poll_upstream`), driven by `inline::publish` with the real tick body (`Ticker::tick` on a harness `Publisher`), so the listings gate is the one a run uses.
 
 **Test:** `the_adapter_sees_the_recordings_order`: two connections, interleaved payloads, one stamp shared by both and one that goes backwards. The log, after the startup poll the test makes and the settle ticks (collapsed), is: `on_connected(a)`, `on_connected(b)`, then payloads in record order with their recorded stamps, then `poll_listings` exactly at the recorded ticks `LISTING_POLL` apart, then `on_disconnected(a)`, `on_disconnected(b)`. Beside it:
 - `no_adapter_call_but_the_startup_poll_comes_before_the_settle_deadline`: the settle ticks run and a definition reaches the reference-data port, and the adapter sees no call but the startup poll before the settle deadline. (The startup poll before every driver is `compose_and_run`'s, unchanged at `run.rs:663-678`.)
@@ -519,9 +519,9 @@ Further tests: a document stating the keys once in `[ingress]` and two blocks re
 
 ### 5. The composition
 
-- [ ] `run.rs`: `replay_plan`; the directory branch moved unchanged; the file branch opens a `Recording` with the declared set (the enabled `[[source]]` names, or the venue's one transport). `StartupError::ReplayRecording`.
-- [ ] Inputs from `into_parts`; the `connections` list from them; the inline branch for any venue under a recording; no `send_live_per_batch`; the `decode_threads` line; the startup line naming the object, the connections, counts and window.
-- [ ] `venue/dz-venue-composition/src/config.rs:271`: the doc comment.
+- [x] `run.rs`: `replay_plan`; the directory branch moved unchanged; the file branch opens a `Recording` with the declared set (the enabled `[[source]]` names, or the venue's one transport). `StartupError::ReplayRecording`.
+- [x] Inputs from `into_parts`; the `connections` list from them; the inline branch for any venue under a recording; no `send_live_per_batch`; the `decode_threads` line; the startup line naming the object, the connections, counts and window.
+- [x] `venue/dz-venue-composition/src/config.rs:271`: the doc comment.
 
 **Test:** `a_recording_is_replayed_under_the_documents_names` (unit test of `replay_plan`): a document declaring `book`, `trades`, `catalogue` in that order and an object whose header declares `catalogue`, `book`, `trades`; the plan's inputs carry those three `ConnectionId`s, in document order, and each input's first payload is that connection's first record. Beside it: a directory path yields `ReplayPlan::Directory` named after the primary; an undeclared header name is `ConnectionsDisagree`; a threaded venue under a recording takes the inline branch.
 
@@ -531,10 +531,10 @@ Further tests: a document stating the keys once in `[ingress]` and two blocks re
 
 ### 6. Replay equals the live run it recorded
 
-- [ ] A unit test in `replay.rs`, because the recorded tick source is crate-private: a two-connection adapter whose events depend on both connections (it emits a quote for an instrument only once both `a` and `b` have reported it, and copies `recv_ts_ns` into `source_ts_ns`). A static listing set admitted by the startup poll.
-- [ ] Live run: two scripted `Input`s under a paused clock. Each sleeps until its next stamp and yields it with `ts_ns: Some(stamp)`, and `b` ends once with `Ended { reason: Timeout }` and reconnects. Each also writes what it delivered, and its connects and ends, into one shared `UpstreamSegmentWriter`. Distinct stamps, so the live interleaving is the paused clock's and unambiguous.
-- [ ] Replay the object through `inline::publish` with `RecordingInput`s.
-- [ ] Docs: `BRINGING-UP-A-FEED.md` §4, `:729-738`, `:815-825`; the `replay.rs` module doc.
+- [x] A unit test in `replay.rs`, because the recorded tick source is crate-private: a two-connection adapter whose events depend on both connections (it emits a quote for an instrument only once both `a` and `b` have reported it, and copies `recv_ts_ns` into `source_ts_ns`). A static listing set admitted by the startup poll.
+- [x] Live run: two scripted `Input`s under a paused clock. Each sleeps until its next stamp and yields it with `ts_ns: Some(stamp)`, and `b` ends once with `Ended { reason: Timeout }` and reconnects. Each also writes what it delivered, and its connects and ends, into one shared `UpstreamSegmentWriter`. Distinct stamps, so the live interleaving is the paused clock's and unambiguous.
+- [x] Replay the object through `inline::publish` with `RecordingInput`s.
+- [x] Docs: `BRINGING-UP-A-FEED.md` §4, `:729-738`, `:815-825`; the `replay.rs` module doc.
 
 **Test:** `a_replay_emits_what_the_live_run_emitted`: the two event logs are equal. Beside it: `replaying_twice_emits_the_same_events`.
 
@@ -544,9 +544,9 @@ Further tests: a document stating the keys once in `[ingress]` and two blocks re
 
 ### 7. The offline exercise through `run()`
 
-- [ ] `adapter/dz-adapter-uds/examples/write_records.rs`: `--object <path>` and a repeatable `--connection <name>=<symbol,...>` write the records as one upstream object, interleaving the connections by stamp.
-- [ ] `publisher/dz-publisher-runtime/examples/replay.sh`: a second pass with a document declaring two `[[source]]` blocks (`primary` and `upstream-partition`) and `path` naming the object, each connection carrying its own symbols. The Go subscriber's output must hold quotes for both connections' symbols.
-- [ ] `README.md:98`, `RELEASING.md:64`, `rust/recorder/README.md:100`: the new crate.
+- [x] `adapter/dz-adapter-uds/examples/write_records.rs`: `--object <path>` and a repeatable `--connection <name>=<symbol,...>` write the records as one upstream object, interleaving the connections by stamp.
+- [x] `publisher/dz-publisher-runtime/examples/replay.sh`: a second pass with a document declaring two `[[source]]` blocks (`primary` and `upstream-partition`) and `path` naming the object, each connection carrying its own symbols. The Go subscriber's output must hold quotes for both connections' symbols.
+- [x] `README.md:98`, `RELEASING.md:64`, `rust/recorder/README.md:100`: the new crate.
 
 **Test:** the second pass of `replay.sh`: market data for every symbol of both connections is decoded.
 
