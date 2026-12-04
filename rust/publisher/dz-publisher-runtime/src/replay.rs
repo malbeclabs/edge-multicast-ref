@@ -1141,7 +1141,8 @@ impl Future for YieldOnce {
 ///   inside the recording, and so which payloads found their instrument
 ///   admitted, would depend on how fast the host ran it.
 ///   **The periodic snapshot rotation is paced on recorded time too**, so a
-///   snapshot falls between the same payloads on every host.
+///   snapshot falls between the same payloads on every host, and so is each
+///   channel's snapshot pacer, so each of its datagrams does too.
 /// - **After every step is taken:** a tick every `TICK` of wall time again,
 ///   with no hook, no listings poll and no periodic snapshot, until the
 ///   process exits. A recovery snapshot that the last steps obliged is
@@ -2235,6 +2236,9 @@ mod replay_tests {
     ///
     /// `host` is how slow the host is: each payload moves the publisher's own
     /// clock on by that much, as decoding it would take wall time live.
+    ///
+    /// `levels` is the book a snapshot writes, that many bids; none refuses
+    /// as a book not yet built.
     #[derive(Default)]
     struct Logs {
         log: Log,
@@ -2242,6 +2246,7 @@ mod replay_tests {
         handles: HashMap<String, InstrumentRef>,
         refuse: Option<ConnectionId>,
         host: Option<(ManualClock, Duration)>,
+        levels: u32,
     }
 
     impl Adapter for Logs {
@@ -2328,17 +2333,30 @@ mod replay_tests {
             line(&self.log, format!("on_tick {}", now_ns - T0));
         }
 
-        /// Logged and refused as a book not yet built, which the rotation
-        /// steps past: what a test reads is when the call came.
+        /// Logged, and refused as a book not yet built, which the rotation
+        /// steps past, unless the adapter was given `levels`: what a test
+        /// reads is when the call came.
         fn snapshot(
             &self,
             _instrument: InstrumentRef,
-            _out: &mut dyn SnapshotSink,
+            out: &mut dyn SnapshotSink,
         ) -> Result<DepthBound, AdapterError> {
             line(&self.log, "snapshot".to_owned());
-            Err(AdapterError::NotReady {
-                detail: "no book in this test adapter",
-            })
+            if self.levels == 0 {
+                return Err(AdapterError::NotReady {
+                    detail: "no book in this test adapter",
+                });
+            }
+            for level in 0..self.levels {
+                let px = format!("{}.{:02}", 90 + level / 100, level % 100);
+                out.level(
+                    dz_adapter_core::Side::Bid,
+                    Scalar::text(&px),
+                    Scalar::text("2.500"),
+                    None,
+                );
+            }
+            Ok(DepthBound::Complete)
         }
     }
 
@@ -2450,6 +2468,11 @@ mod replay_tests {
     ) -> Replayed {
         let host = h.clock.clone();
         let refdata = h.refdata().clone();
+        // The snapshot port role's recorder, on a harness with a depth feed:
+        // after each tick that sent on it, the log gains its datagram count,
+        // so a test reads where snapshot datagrams fell among the calls.
+        let snapshots = h.mbp.as_ref().and_then(|feed| feed.snapshot.clone());
+        let mut snapshot_datagrams = 0;
         let publisher = RefCell::new(h.publisher);
         adapter.host = Some((host.clone(), per_payload));
         let log = Arc::clone(&adapter.log);
@@ -2479,6 +2502,12 @@ mod replay_tests {
                 host.advance(now - synced);
                 synced = now;
                 let exit = ticker.tick(&publisher, &adapter, tick);
+                if let Some(sent) = snapshots.as_ref().map(crate::harness::Recorder::len) {
+                    if sent != snapshot_datagrams {
+                        snapshot_datagrams = sent;
+                        line(&log, format!("snapshot datagrams {sent}"));
+                    }
+                }
                 if defined_at.is_none() && refdata.type_ids().contains(&DEFINITION) {
                     defined_at = Some(log.lock().expect("the log").len());
                 }
@@ -2931,6 +2960,70 @@ mod replay_tests {
             .position(|l| l == "snapshot")
             .expect("a snapshot");
         assert_eq!(quick[first - 1], "on_tick 110000000");
+        assert_eq!(quick, slow);
+    }
+
+    /// **A replay's paced snapshot datagrams fall on recorded time too.** A
+    /// book of 1,000 levels is 28 datagrams, which leave over four recorded
+    /// ticks: 8, 8, 8, then 4. Two runs of one recording on hosts of
+    /// different speeds put every snapshot datagram between the same calls.
+    ///
+    /// **The revert:** accrue the pacer on the publisher's clock under
+    /// `Snapshots::At`. On the quick host that clock barely moves during the
+    /// recorded phase, so after its first eight datagrams a snapshot stalls,
+    /// and on the slow host each payload refills it.
+    #[tokio::test(start_paused = true)]
+    async fn paced_snapshot_datagrams_fall_on_recorded_time() {
+        const MS: u64 = 1_000_000;
+        let records = || {
+            vec![
+                message("book", 0, b"X-Y"),
+                message("book", 150 * MS, b"X-Y"),
+                message("book", 300 * MS, b"X-Y"),
+                message("book", 450 * MS, b"X-Y"),
+            ]
+        };
+        let declared = [ConnectionId::new("book")];
+        let on_a_host = |per_payload| {
+            replay_through(
+                harness(depth_feed_with_rotation(Duration::from_millis(100))),
+                recording(&declared, records()),
+                Logs {
+                    catalogue: vec!["X-Y".to_owned()],
+                    levels: 1_000,
+                    ..Logs::default()
+                },
+                per_payload,
+            )
+        };
+        let quick = on_a_host(Duration::ZERO).await.log;
+        let slow = on_a_host(Duration::from_millis(300)).await.log;
+
+        // Each count, with the recorded tick it followed.
+        let mut sent: Vec<(u64, usize)> = Vec::new();
+        let mut at = None;
+        for entry in &quick {
+            if let Some(ns) = entry.strip_prefix("on_tick ") {
+                at = Some(ns.parse::<u64>().expect("a time"));
+            } else if let Some(count) = entry.strip_prefix("snapshot datagrams ") {
+                let at = at.expect("snapshot datagrams leave on recorded ticks");
+                sent.push((at, count.parse().expect("a count")));
+            }
+        }
+        let captures = quick.iter().filter(|l| *l == "snapshot").count();
+        assert!(captures >= 10, "{quick:?}");
+        assert_eq!(sent.len(), captures * 4, "{sent:?}");
+        for (capture, group) in sent.chunks(4).enumerate() {
+            let base = capture * 28;
+            assert_eq!(
+                group.iter().map(|(_, n)| *n - base).collect::<Vec<_>>(),
+                [8, 16, 24, 28],
+                "{sent:?}"
+            );
+            for pair in group.windows(2) {
+                assert_eq!(pair[1].0 - pair[0].0, TICK, "{sent:?}");
+            }
+        }
         assert_eq!(quick, slow);
     }
 
