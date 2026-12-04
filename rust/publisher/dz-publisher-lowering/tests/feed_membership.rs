@@ -207,6 +207,7 @@ fn each_feeds_table_is_the_one_its_specification_states() {
     for type_id in [
         Quote::TYPE_ID,
         Trade::TYPE_ID,
+        dz_edge_tob::Liquidation::TYPE_ID,
         dz_edge_core::Heartbeat::TYPE_ID,
         dz_edge_core::EndOfSession::TYPE_ID,
         dz_edge_refdata::InstrumentDefinition::TYPE_ID,
@@ -225,6 +226,7 @@ fn each_feeds_table_is_the_one_its_specification_states() {
         SnapshotLevel::TYPE_ID,
         SnapshotEnd::TYPE_ID,
         Trade::TYPE_ID,
+        dz_edge_tob::Liquidation::TYPE_ID,
         dz_edge_core::Heartbeat::TYPE_ID,
         dz_edge_core::EndOfSession::TYPE_ID,
         dz_edge_refdata::InstrumentDefinition::TYPE_ID,

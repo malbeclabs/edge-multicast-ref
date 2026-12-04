@@ -1325,6 +1325,7 @@ pub fn trade(instrument: InstrumentRef, source_ts_ns: u64) -> dz_adapter_core::E
         trade_id: Some(987_654),
         cumulative_volume: None,
         flags: TradeFlags::NONE,
+        liquidation: None,
     }
 }
 

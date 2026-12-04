@@ -2,9 +2,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod liquidation;
 pub mod quote;
 pub mod trade;
 
+pub use liquidation::{
+    LiquidatedSide, Liquidation, LiquidationFlags, LiquidationMethod, LIQUIDATED_USER_LEN,
+};
 pub use quote::{Quote, QUOTE_ASK_GONE, QUOTE_ASK_UPDATED, QUOTE_BID_GONE, QUOTE_BID_UPDATED};
 pub use trade::{
     Trade, AGGRESSOR_BUY, AGGRESSOR_SELL, AGGRESSOR_UNKNOWN, TRADE_FLAG_BLOCK, TRADE_FLAG_CROSS,
@@ -26,12 +30,6 @@ impl dz_edge_core::Feed for TopOfBook {
     /// `0x05` is absent: the table steps from `0x04` to `0x06`. See this
     /// crate's README for what the reference Go parser does with it and why
     /// nothing here emits or rejects it.
-    ///
-    /// `0x08 Liquidation` is listed because the specification lists it. No type
-    /// in this crate encodes one yet, so nothing can push it — a table that
-    /// described what is implemented rather than what the feed carries would
-    /// have to change every time a message lands, which is the opposite of
-    /// what makes it a control.
     const CARRIES: &'static [u8] = &[
         0x01, // Heartbeat
         0x02, // InstrumentDefinition

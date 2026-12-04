@@ -77,6 +77,26 @@ pub enum Event<'a> {
         /// Session cumulative volume, where the venue publishes it.
         cumulative_volume: Option<Scalar<'a>>,
         flags: TradeFlags,
+        /// Set when this trade was a forced liquidation or an
+        /// auto-deleveraging. `None` for every other trade, which then
+        /// publishes exactly what it publishes today.
+        ///
+        /// **A field on the trade, not an event of its own.** The wire's
+        /// `Liquidation` annotates one `Trade` and must share its datagram,
+        /// and subscribers join the two on `Trade ID`. Stated here, the two
+        /// cannot be divided: the runtime lowers the trade, builds the
+        /// liquidation from what it lowered, and pushes the two as a pair.
+        /// Under the threaded model they are one event, deduped once.
+        ///
+        /// **The `Trade ID` is this trade's own `trade_id`**, so the join key
+        /// cannot disagree with the trade it annotates. A trade with no
+        /// `trade_id` still publishes its liquidation, with `Trade ID` 0, right
+        /// after it: the trade must reach the tape either way.
+        ///
+        /// A venue that learns of the liquidation after the trade holds the
+        /// trade until it knows, as it holds a block, and releases it from
+        /// `on_payload` or `on_tick`. The runtime holds nothing.
+        liquidation: Option<Liquidation<'a>>,
     },
 
     /// One price level's aggregate resting quantity, **after** the change.
@@ -202,6 +222,58 @@ impl TradeFlags {
     };
 }
 
+/// What the wire's `Liquidation` adds to its trade: who was closed out, how,
+/// and at what mark.
+///
+/// Fields rather than the wire's bytes, for the reason [`TradeFlags`] is
+/// three booleans: a venue that can write a byte can write a bit nobody
+/// defined. The lowering maps each field onto the codec's table in one place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Liquidation<'a> {
+    /// Which position was liquidated. Bit 0 of `Liquidation Flags`.
+    pub liquidated: LiquidatedSide,
+    /// An auto-deleveraging rather than a liquidation. Bit 1.
+    pub adl: bool,
+    /// How the venue closed the position. [`LiquidationMethod::Unknown`],
+    /// the default, where it does not say.
+    pub method: LiquidationMethod,
+    /// The mark price at liquidation, where the venue states one. Scaled by
+    /// the instrument's price exponent, as the trade's price is. `None` is
+    /// published as 0: the wire states no absent value for it.
+    pub mark_px: Option<Scalar<'a>>,
+    /// The liquidated account, where the venue states one. `None` is
+    /// published as twenty zero bytes: the wire states no absent value for it.
+    pub user: Option<[u8; 20]>,
+}
+
+/// Which position a liquidation closed.
+///
+/// No unknown, because the wire's bit has none: a venue that reports a
+/// liquidation and not its side cannot state this field honestly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LiquidatedSide {
+    /// A long position.
+    Long,
+    /// A short position.
+    Short,
+}
+
+/// How a venue closed a liquidated position: the wire's `Method`.
+///
+/// Not `#[non_exhaustive]`: a venue only constructs it, and the lowering
+/// matches it exhaustively, so a method the wire adds is a compile error where
+/// a decision is due.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum LiquidationMethod {
+    /// The venue does not say. The wire's own value for that, and the default.
+    #[default]
+    Unknown,
+    /// Closed against the market.
+    Market,
+    /// Taken over by a backstop.
+    Backstop,
+}
+
 /// What a venue knows about whether a level existed before this update.
 ///
 /// The wire's `Action` is derived from this and from the quantity, above this
@@ -284,6 +356,13 @@ mod tests {
     #[test]
     fn trade_flags_default_to_none() {
         assert_eq!(TradeFlags::default(), TradeFlags::NONE);
+    }
+
+    #[test]
+    fn liquidation_method_defaults_to_unknown() {
+        // A venue that does not state the method publishes the wire's
+        // unknown, not the first method of the table.
+        assert_eq!(LiquidationMethod::default(), LiquidationMethod::Unknown);
     }
 
     #[test]

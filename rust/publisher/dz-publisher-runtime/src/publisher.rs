@@ -23,6 +23,7 @@
 //! |---|---|---|
 //! | `Quote` | `0x03` on mktdata | — |
 //! | `Trade` | `0x04` on mktdata | `0x04` on mktdata |
+//! | `Trade` with a liquidation | `0x04` and `0x08`, in one mktdata datagram | the same |
 //! | `Level` | — | `0x40` on mktdata |
 //! | `Clear` | — | `0x41` on mktdata |
 //! | a pulled snapshot | — | `0x20`/`0x42`/`0x22` on snapshot |
@@ -36,6 +37,12 @@
 //! trade is lowered once and the same `Trade` is handed to both send paths, so
 //! the two are not two things that agree — they are one thing, and there is no
 //! second call site to drift.
+//!
+//! A liquidation follows the same rule. It is lowered once, from the lowered
+//! trade, so its `Trade ID` is the trade's by construction, and the pair goes
+//! to both send paths, which push it into one datagram. A liquidation the
+//! lowering refuses is counted and the trade goes alone; a refused trade takes
+//! its liquidation with it and counts once.
 //!
 //! An event no enabled feed carries — a `Quote` on a publisher that emits only
 //! depth, or a variant a later boundary release adds — is counted and dropped
@@ -2406,6 +2413,7 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
                 trade_id,
                 cumulative_volume,
                 flags,
+                liquidation,
             } => {
                 let shard = self.shard_of(instrument);
                 let lowered = lowering.lower_trade(
@@ -2429,7 +2437,30 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
                     // no more values. A trade also stamps no `Per-Instrument
                     // Seq` — the message has no such field, and it is not a
                     // book mutation.
+                    //
+                    // **A liquidation is lowered from the lowered trade**, so
+                    // its join key is the trade's by construction, and it
+                    // travels with the trade as a pair on every feed that
+                    // carries the trade. One that cannot be stated is counted
+                    // under its own refusal and the trade goes alone: the
+                    // tape stays whole. A refused trade drops both, and counts
+                    // once, below: a liquidation alone annotates nothing.
                     Ok(trade) => {
+                        let liquidation = liquidation.and_then(|stated| {
+                            match lowering.lower_liquidation(
+                                self.refdata.instruments(),
+                                instrument,
+                                &trade,
+                                &stated,
+                            ) {
+                                Ok(lowered) => Some(lowered),
+                                Err(error) => {
+                                    self.refusals.record(error, &self.metrics);
+                                    None
+                                }
+                            }
+                        });
+                        let liquidation = liquidation.as_ref();
                         // Top-of-book counts as published at its send, depth when
                         // its datagram leaves: a trade one feed refused must not
                         // refresh the other's channel.
@@ -2451,7 +2482,8 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
                             {
                                 let (source_id, feed) = (pipeline.source_id(), pipeline.feed());
                                 let channel_id = pipeline.channel_id();
-                                let sent = pipeline.send_trade(&trade, now_mono, now_unix);
+                                let sent =
+                                    pipeline.send_trade(&trade, liquidation, now_mono, now_unix);
                                 if pipeline.packs_live() {
                                     // Packed under the threaded model, and so
                                     // measured and counted as published when
@@ -2479,7 +2511,8 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
                             if let Some(pipeline) =
                                 shard.and_then(|shard| self.feeds.market_by_price_on_mut(shard))
                             {
-                                let sent = pipeline.send_trade(&trade, now_mono, now_unix);
+                                let sent =
+                                    pipeline.send_trade(&trade, liquidation, now_mono, now_unix);
                                 if let (Ok(()), Some(arrival)) = (sent, arrival) {
                                     if measure_on_depth {
                                         pipeline.packed_arrival(arrival);

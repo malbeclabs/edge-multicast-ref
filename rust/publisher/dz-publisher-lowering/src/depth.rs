@@ -244,6 +244,27 @@ impl DepthLowering {
         )
     }
 
+    /// `Event::Trade`'s `liquidation` to `0x08 Liquidation`, on a depth
+    /// feed, for the `trade` lowered from the same event.
+    ///
+    /// The same function the top-of-book feed calls, for the reason
+    /// [`lower_trade`](Self::lower_trade) is. Like a trade, it stamps no
+    /// `Per-Instrument Seq`: it mutates no book.
+    ///
+    /// # Errors
+    ///
+    /// [`LoweringError::UnknownInstrument`], and a mark price the instrument's
+    /// exponent cannot state, named `mark_price`.
+    pub fn lower_liquidation(
+        &self,
+        instruments: &InstrumentTable,
+        instrument: InstrumentRef,
+        trade: &dz_edge_tob::Trade,
+        liquidation: &dz_adapter_core::Liquidation<'_>,
+    ) -> Result<dz_edge_tob::Liquidation, LoweringError> {
+        crate::liquidation::lower(instruments, instrument, trade, liquidation)
+    }
+
     /// `EventSink::desynchronised` to `0x14 InstrumentReset`.
     ///
     /// **The reason is derived from what the adapter could say, plus what only

@@ -584,7 +584,13 @@ fn egress_message_types_are_precreated_only_on_the_port_roles_that_permit_them()
     });
     let rendered = metrics.render();
 
-    for message_type in ["heartbeat", "end_of_session", "quote", "trade"] {
+    for message_type in [
+        "heartbeat",
+        "end_of_session",
+        "quote",
+        "trade",
+        "liquidation",
+    ] {
         assert_zero(
             &rendered,
             "dz_publisher_egress_messages_total",
@@ -633,6 +639,7 @@ fn every_egress_message_type_precreates_an_encode_duration_series() {
         "end_of_session",
         "quote",
         "trade",
+        "liquidation",
         "instrument_definition",
         "manifest_summary",
         "strike_interval",

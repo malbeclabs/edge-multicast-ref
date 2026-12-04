@@ -65,6 +65,7 @@ fn trade(index: u32, id: u64) -> Event<'static> {
         trade_id: Some(id),
         cumulative_volume: None,
         flags: TradeFlags::NONE,
+        liquidation: None,
     }
 }
 

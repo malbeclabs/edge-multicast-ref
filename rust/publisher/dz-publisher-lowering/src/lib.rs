@@ -43,8 +43,9 @@
 //!
 //! # Scope
 //!
-//! Top-of-book (`0x03`, `0x04`) and market by price (`0x40`, `0x41`, and the
-//! three snapshot messages) are here. Market-by-order follows its codec crate.
+//! Top-of-book (`0x03`, `0x04`, `0x08`) and market by price (`0x40`, `0x41`,
+//! and the three snapshot messages) are here. Market-by-order follows its
+//! codec crate.
 
 #![forbid(unsafe_code)]
 
@@ -52,6 +53,7 @@ pub mod contract;
 pub mod depth;
 pub mod error;
 pub mod instrument;
+pub mod liquidation;
 pub mod scale;
 pub mod seq;
 pub mod snapshot;
