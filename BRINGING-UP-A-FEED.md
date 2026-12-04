@@ -853,7 +853,7 @@ role = "comparison"         # connected, driven, counted — for the race
   `idle_timeout = "30s"` gives one payload per window with `connection_state`
   flapping and `reconnects_total{reason="timeout"}` climbing, on a document that
   reads as correct. Nothing refuses it at load — the transport cannot see the
-  policy, and the policy does not know a source is polled — so this is the rule
+  policy, and the policy does not know an input is polled — so this is the rule
   that has to be read rather than enforced. An unchanged catalogue is liveness
   and **does not reset the guard**, which is deliberate, so the guard has to be
   long enough for a poll that answers. A polled block beside a websocket that

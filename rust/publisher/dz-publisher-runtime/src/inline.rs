@@ -88,11 +88,11 @@ pub(crate) struct Tick {
 ///    [`due`](Self::due). On `Some`, it runs the tick body once with that
 ///    [`Tick`], then calls [`ran`](Self::ran).
 /// 2. After the pass, it calls [`poll_wait`](Self::poll_wait). On `Pending`
-///    the task sleeps until something wakes it: this source, or an input.
+///    the task sleeps until something wakes it: this tick source, or an input.
 ///    On `Ready` the loop wakes its own task and returns, so it asks `due`
 ///    again on the next poll rather than spinning inside this one.
 ///
-/// So a source answers three questions: is a tick due now, and if so with
+/// So a tick source answers three questions: is a tick due now, and if so with
 /// what hook time (or none); when is the next one due, decided once the body
 /// has run; and what to wait on until then. It must not hand out a tick from
 /// `due` that it does not want run, and it should not answer `poll_wait` with
@@ -107,7 +107,7 @@ pub(crate) trait TickSource {
 
     /// The body for the tick [`due`](Self::due) last handed out has run.
     ///
-    /// Called after the body rather than before it, so a source that
+    /// Called after the body rather than before it, so a tick source that
     /// schedules from here can keep a body as long as a tick from leaving the
     /// next tick due at once and starving the inputs.
     fn ran(&mut self);

@@ -1943,9 +1943,9 @@ fn resolve_sources(
         // for an enabled block: a disabled one runs no driver.
         let policy = ingress
             .policy_with(&section.policy_overrides())
-            .map_err(|source| StartupError::SourcePolicy {
+            .map_err(|cause| StartupError::SourcePolicy {
                 name: section.name.clone(),
-                source,
+                cause,
             })?;
 
         // Leaked once, here, before the metric registry exists. See

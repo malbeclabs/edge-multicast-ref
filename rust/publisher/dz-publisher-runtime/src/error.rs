@@ -264,12 +264,12 @@ pub enum StartupError {
     /// message may have been written in either place.
     #[error(
         "`[[source]]` block `{name}`: its connection policy, its own keys over `[ingress]`'s, \
-         is refused: {source}"
+         is refused: {cause}"
     )]
     SourcePolicy {
         name: String,
         #[source]
-        source: dz_ingress_core::ConfigError,
+        cause: dz_ingress_core::ConfigError,
     },
 
     /// `[[source]] role` is a token the closed set does not carry.
