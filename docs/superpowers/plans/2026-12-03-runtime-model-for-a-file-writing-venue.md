@@ -479,12 +479,13 @@ Further tests: a document stating the keys once in `[ingress]` and two blocks re
 - [ ] Record order (step 2), opening connects at `t0` (step 1), lazy ticks from `t0` (step 3), closing ends (step 4). `MAX_REPLAY_WINDOW` and `ReplayError::WindowTooLong`.
 
 **Test:** `steps_follow_record_order_whatever_the_stamps`: records `a1`@105, `b1`@110, `a2`@100, in that order, give `a1`, `b1`, `a2`. A merge by stamp would give `a1`, `a2`, `b1`. Beside it:
-- `the_tick_grid_starts_at_the_first_record`: records @200, @100, @235 give ticks at 210, 220 and 230, all before the record @235, and none before the record @100.
+- `the_tick_grid_starts_at_the_first_payload`: records @200, @100, @235 give ticks at 210, 220 and 230, all before the record @235, and none before the record @100.
+- `connection_steps_before_the_first_payload_get_no_ticks`: `b` connects @100 before `a`'s first payload @30; `b`'s connect gets no tick before it, and the first tick, @40, follows the payload.
 - `a_window_longer_than_a_day_is_refused`: two records 24 hours and 1 ns apart are `WindowTooLong` naming both stamps; 24 hours apart opens.
 - `a_tick_at_a_payloads_stamp_comes_before_it`: payloads at `t`, `t + TICK`, `t + 3 * TICK` give payload, tick(`t + TICK`), payload, tick(`t + 2 * TICK`), tick(`t + 3 * TICK`), payload, then the tail ticks through `t + 3 * TICK + RECORDED_TICK_TAIL`, then the closing disconnects.
 - `a_disconnect_and_reconnect_are_steps`; `connected_twice_is_refused`; `a_message_on_a_closed_connection_is_refused`; `undeclared_and_missing_names_are_refused`; `an_empty_window_is_refused`; `a_compressed_object_is_refused_by_name`.
 
-**Mutation:** merge the connections by stamp, and `steps_follow_record_order_whatever_the_stamps` fails. Start the grid at the smallest stamp, and `the_tick_grid_starts_at_the_first_record` fails. Drop the window check, and the refusal test fails.
+**Mutation:** merge the connections by stamp, and `steps_follow_record_order_whatever_the_stamps` fails. Start the grid at the smallest stamp, and `the_tick_grid_starts_at_the_first_payload` fails. Start it at the first record, and `connection_steps_before_the_first_payload_get_no_ticks` fails. Drop the window check, and the refusal test fails.
 
 ---
 
