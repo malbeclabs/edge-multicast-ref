@@ -566,8 +566,8 @@ fn laps_over_two_deep_books(cycle: Duration, ticks: u64) -> (u64, usize) {
 /// a second. On a 500 ms cycle every lap is late and counted; on a 2 s cycle
 /// none is. The rate holds either way.
 ///
-/// **The revert:** compare the lap with the per-instrument tick instead of
-/// the cycle. The 2 s cycle's 1 s tick counts every lap late.
+/// **The revert:** never count a wait on a busy slot. Nothing is late on
+/// the 500 ms cycle.
 #[test]
 fn a_lap_the_rate_cannot_carry_is_counted_late() {
     // Laps begin at 260 ms, 1,200 ms and 2,140 ms: two have ended by 2.5 s.
@@ -579,4 +579,38 @@ fn a_lap_the_rate_cannot_carry_is_counted_late() {
     let (late, most) = laps_over_two_deep_books(Duration::from_secs(2), 520);
     assert_eq!(late, 0);
     assert!(most <= PER_TICK, "a tick sent {most} snapshot datagrams");
+}
+
+/// Snapshots of one datagram never hold their slot past the call that
+/// captured them, so on a loop whose bodies take 100 us, which a live loop
+/// schedules each from the last one's end, no lap is late, however long the
+/// laps run on the wall.
+///
+/// **The revert:** count a lap whose wall length passes its schedule. The
+/// 1 s cycle's laps run about 1.03 s, and every one is late.
+#[test]
+fn laps_stretched_by_the_loop_s_own_timing_are_not_late() {
+    let h = harness(order_feed_with_rotation(Duration::from_secs(1)));
+    let clock = h.clock.clone();
+    let snapshot = h.snapshot().clone();
+    let publisher = RefCell::new(h.publisher);
+    let adapter: Arc<Mutex<Box<dyn Adapter>>> =
+        Arc::new(Mutex::new(Box::new(book_of(&["A-B", "C-D", "E-F"], 1))));
+    let mut ticker = Ticker::new();
+    let body = Duration::from_micros(100);
+
+    for _ in 0..1_000 {
+        clock.advance(TICK + body);
+        let tick = Tick {
+            now_ns: Some(publisher.borrow().unix_ns()),
+            late: Duration::ZERO,
+            listings: Listings::Gate,
+            snapshots: Snapshots::Clock,
+        };
+        assert!(ticker.tick(&publisher, &adapter, tick).is_none());
+    }
+
+    // About ten seconds: nine laps of three one-datagram snapshots.
+    assert!(snapshot.len() >= 27, "{}", snapshot.len());
+    assert_eq!(publisher.borrow().snapshot_laps_late(), 0);
 }

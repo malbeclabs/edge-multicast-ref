@@ -1869,16 +1869,17 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         self.snapshot_schedule_overruns
     }
 
-    /// Snapshot laps, over every shard's rotation, that took longer than
-    /// their schedule allowed.
+    /// Snapshot laps, over every shard's rotation, that a busy snapshot slot
+    /// held back.
     ///
     /// Non-zero on a depth feed means `[[feed]] snapshot_rate` cannot carry
     /// the channel's books within its `[[feed]] snapshot_cycle`: a deep book's
     /// snapshot was still in flight when the next instrument fell due, and
     /// the rotation waited for it. Nothing else says so: the rate is held and
-    /// every snapshot is whole. Counted rather than refused, for the reason
-    /// the schedule overrun is: the books' sizes are not known at load. See
-    /// [`SnapshotRotation::laps_late`].
+    /// every snapshot is whole. A lap the loop's own timing stretches is not
+    /// counted, because no rate fixes it. Counted rather than refused, for
+    /// the reason the schedule overrun is: the books' sizes are not known at
+    /// load. See [`SnapshotRotation::laps_late`].
     #[must_use]
     pub fn snapshot_laps_late(&self) -> u64 {
         self.snapshots
@@ -1922,9 +1923,16 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
                 .feeds
                 .depth_on(shard)
                 .is_some_and(DepthPipeline::snapshot_in_flight);
-            let Some(rotation) = self.snapshots[shard].as_mut().filter(|_| !busy) else {
+            let Some(rotation) = self.snapshots[shard].as_mut() else {
                 continue;
             };
+            if busy {
+                // Told rather than asked, so a lap the slot holds back is
+                // counted late and a lap the loop's own timing stretches is
+                // not.
+                rotation.slot_busy(now_mono_ns);
+                continue;
+            }
             let held = &self.held;
             let due = rotation.due(
                 now_mono_ns,

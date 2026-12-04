@@ -1533,10 +1533,10 @@ const fn reached_a_new_decade(before: u64, now: u64) -> bool {
 /// The line for snapshot laps longer than their schedule allowed.
 fn laps_late_line(late: u64) -> String {
     format!(
-        "dz-publisher-runtime: {late} snapshot laps so far took longer than their \
-         `[[feed]] snapshot_cycle`, because a snapshot was still being sent when the next \
-         instrument fell due; `[[feed]] snapshot_rate` cannot carry those books in the cycle, \
-         so raise the rate or lengthen the cycle"
+        "dz-publisher-runtime: {late} snapshot laps so far were held back because a snapshot \
+         was still being sent when the next instrument fell due; `[[feed]] snapshot_rate` \
+         cannot carry those books in the `[[feed]] snapshot_cycle`, so raise the rate or \
+         lengthen the cycle"
     )
 }
 
