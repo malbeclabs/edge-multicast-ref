@@ -89,6 +89,11 @@ fn one_more_file_in_grace_than_the_cap_ends_the_connection() {
             format!("hour {hour}\n").as_bytes(),
         );
     }
+    // Written just now by the test clock's wall: a writer may still be
+    // using each of them.
+    for hour in 14..=19 {
+        common::set_mtime(&series.file(&format!("20261203/{hour}")), common::WALL_NS);
+    }
     let clock = TestClock::new();
     let mut harness = Harness::new();
     let mut input = series.input(&clock, &from_start_of(&series, "20261203/14", ""));
@@ -112,6 +117,43 @@ fn one_more_file_in_grace_than_the_cap_ends_the_connection() {
     shutdown(&mut harness, &mut input);
     connect(&mut harness, &mut input).expect("reconnects");
     assert_eq!(next_line(&mut harness, &mut input), "hour 19");
+}
+
+#[test]
+fn a_backlog_of_finished_files_is_read_through_without_filling_the_grace() {
+    // The reader gets through finished files far faster than the grace. Were
+    // each to enter grace, the cap would end the connection every five files
+    // and the adapter would mark a gap where nothing was lost. Files last
+    // written an hour before the clock's wall close at rotation.
+    let series = Series::new();
+    for hour in 14..=21 {
+        let below_root = format!("20261203/{hour}");
+        series.append(&below_root, format!("hour {hour}\n").as_bytes());
+        common::set_mtime(
+            &series.file(&below_root),
+            common::WALL_NS - 3_600_000_000_000,
+        );
+    }
+    let clock = TestClock::new();
+    let mut harness = Harness::new();
+    let mut input = series.input(&clock, &from_start_of(&series, "20261203/14", ""));
+    connect(&mut harness, &mut input).expect("connects");
+    for hour in 14..=21 {
+        assert_eq!(next_line(&mut harness, &mut input), format!("hour {hour}"));
+    }
+    assert_eq!(
+        common::recv(&mut harness, &mut input, None).ok(),
+        Some(Got::Liveness)
+    );
+
+    // Nothing is in grace: a line added to an old file is not read.
+    series.append("20261203/14", b"late\n");
+    series.append("20261203/21", b"next\n");
+    assert_eq!(next_line(&mut harness, &mut input), "next");
+    let counts = input.stats().read();
+    assert_eq!(counts.rotations, 7);
+    assert_eq!(counts.late_lines, 0);
+    assert_eq!(counts.abandoned_bytes, 0);
 }
 
 #[test]

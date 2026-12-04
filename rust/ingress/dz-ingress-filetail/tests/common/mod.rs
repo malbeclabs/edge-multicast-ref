@@ -29,6 +29,11 @@ pub const CONNECTION: ConnectionId = ConnectionId::new("book-a");
 
 /// The wall clock's first reading. Every reading after it is one more, so two
 /// reads never share a stamp and a test can tell which read a line came in.
+///
+/// It is in October 2025, before any file these suites write, so a file's
+/// real mtime always counts as a recent write at rotation and the old file
+/// enters grace. A test about finished files sets their mtimes with
+/// [`set_mtime`].
 pub const WALL_NS: u64 = 1_760_000_000_000_000_000;
 
 /// A clock that advances when it is asked to wait, and remembers by how much.
@@ -273,4 +278,14 @@ pub fn truncate(path: &Path, len: u64) {
         .expect("opens")
         .set_len(len)
         .expect("truncates");
+}
+
+/// Sets a file's mtime to `ns` after the Unix epoch.
+pub fn set_mtime(path: &Path, ns: u64) {
+    File::options()
+        .write(true)
+        .open(path)
+        .expect("opens")
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_nanos(ns))
+        .expect("sets the mtime");
 }

@@ -62,7 +62,9 @@ pub const YIELD_AFTER_LINES: u64 = 1024;
 /// the older file then would lose a line the writer finishes in it late. So
 /// each file rotated away from keeps its own grace and its own buffer. The
 /// cap bounds the open files and the buffers: a rotation that would put one
-/// more file in grace ends the connection, and the adapter is told.
+/// more file in grace ends the connection, and the adapter is told. Only a
+/// file written within `rotation_grace` enters grace, so reading through
+/// finished backlog files never fills it.
 pub const MAX_FILES_IN_GRACE: usize = 4;
 
 /// A read slower than this is counted in `slow_reads`.
@@ -640,12 +642,20 @@ impl FileTailInput {
     /// current at byte 0 and the old one joins the files in grace, with its
     /// buffer. Graced files quiet for their whole grace are closed first.
     ///
+    /// The old file enters grace only if a writer may still be using it: its
+    /// last write is within `rotation_grace` of the wall clock. A file
+    /// written longer ago than that closes at once, as an expired grace
+    /// would. Otherwise reading through a backlog of finished files would put
+    /// each in grace in turn, since the reader gets through them faster than
+    /// the grace, and the cap would end the connection every few files with
+    /// nothing lost.
+    ///
     /// # Errors
     ///
-    /// `Ended` when [`MAX_FILES_IN_GRACE`] files are still in grace: one more
-    /// would be past the cap, and closing the oldest early could lose a line
-    /// without the adapter being told. The next connect resumes at the
-    /// cursor, with no file in grace.
+    /// `Ended` when [`MAX_FILES_IN_GRACE`] files are still in grace and the
+    /// old file would join them: one more would be past the cap, and closing
+    /// the oldest early could lose a line without the adapter being told. The
+    /// next connect resumes at the cursor, with no file in grace.
     fn rotate(&mut self, now: u64) -> Result<bool, IngressError> {
         while let Some(next) = self.pending.pop_front() {
             // Gone since the walk listed it: the next rescan says what is
@@ -653,8 +663,13 @@ impl FileTailInput {
             let Ok((found, file)) = open_path(&next.path, next.key) else {
                 continue;
             };
+            let wall_ns = self.clock.wall_ns();
+            let enters_grace = self
+                .current
+                .as_ref()
+                .is_some_and(|old| written_within(&old.file, wall_ns, self.rotation_grace_ns));
             self.close_quiet(now);
-            if self.graced.len() >= MAX_FILES_IN_GRACE {
+            if enters_grace && self.graced.len() >= MAX_FILES_IN_GRACE {
                 let detail = format!(
                     "{} files were rotated away from within rotation_grace ({:?}), and at most \
                      {MAX_FILES_IN_GRACE} are read through their grace at once, so lines the \
@@ -679,12 +694,15 @@ impl FileTailInput {
                 at_end: false,
             });
             match old {
-                Some(file) => self.graced.push_back(Graced {
+                Some(file) if enters_grace => self.graced.push_back(Graced {
                     file,
                     buf,
                     deadline_ns: now.saturating_add(self.rotation_grace_ns),
                 }),
-                None => {
+                old => {
+                    if let Some(file) = old {
+                        self.stats.abandoned(file.unread(&buf));
+                    }
                     buf.clear();
                     self.spare.push(buf);
                 }
@@ -1067,6 +1085,17 @@ fn read_into(
     file.read_pos += n as u64;
     stats.bytes_read(n as u64);
     Ok(n)
+}
+
+/// Whether `file` was last written within `grace_ns` of `wall_ns`, by its
+/// mtime. A file whose mtime cannot be read is taken as written: keeping it
+/// in grace costs a descriptor, closing it could lose a line.
+fn written_within(file: &File, wall_ns: u64, grace_ns: u64) -> bool {
+    file.metadata().map_or(true, |metadata| {
+        let mtime_ns =
+            i128::from(metadata.mtime()) * 1_000_000_000 + i128::from(metadata.mtime_nsec());
+        mtime_ns + i128::from(grace_ns) >= i128::from(wall_ns)
+    })
 }
 
 /// Opens a file the walk found.
