@@ -10,6 +10,7 @@ The DoubleZero Edge wire format. One crate for what every feed shares, one per f
 | [`dz-edge-mbp`](dz-edge-mbp/) | Market-by-Price, the first depth feed: `LevelUpdate` (`0x40`), `BookClear` (`0x41`), `SnapshotBegin` (`0x20`, 40 bytes), `SnapshotLevel` (`0x42`); re-exports core's `BatchBoundary`, `InstrumentReset` and `SnapshotEnd` |
 | [`dz-edge-mbo`](dz-edge-mbo/) | Market-by-Order: `OrderAdd` (`0x10`), `OrderCancel` (`0x11`), `OrderExecute` (`0x12`), `SnapshotBegin` (`0x20`, 36 bytes), `SnapshotOrder` (`0x21`), and the typed value sets they carry; re-exports the same three from core |
 | [`dz-edge-order-intent`](dz-edge-order-intent/) | Order-intent: `OrderNew` (`0x30`), `OrderCancel` (`0x31`), `OrderCancelByClientId` (`0x32`), `OrderModify` (`0x33`), `ScheduleCancel` (`0x34`), and the typed value sets they carry. No snapshot port and no `EndOfSession` |
+| [`dz-edge-perp-stats`](dz-edge-perp-stats/) | Perp-stats: `PerpStats` (`0x30`), and `RATE_EXPONENT` and `NOTIONAL_EXPONENT`, the two scales the protocol fixes. No snapshot port |
 
 The format is specified in [edge-feed-spec](https://github.com/malbeclabs/edge-feed-spec); where these crates disagree with it, they have a bug.
 
@@ -30,7 +31,7 @@ pub trait AppMessage {
 
 `stamp_channel_id` is required rather than defaulted: the offset differs per message, so a new type cannot silently omit it.
 
-Type ID space is per feed. `0x05` is reserved on some feeds and decoded as `ChannelReset` on Top-of-Book, so core constrains no type ID.
+Type ID space is per feed. `0x05` is reserved on some feeds and decoded as `ChannelReset` on Top-of-Book, so core constrains no type ID. `0x30` is one Type ID with two meanings: `OrderNew` in order-intent and `PerpStats` in perp-stats, told apart only by the datagram's magic.
 
 Core holds a payload only when one layout serves several feeds: the control messages, and the three the depth feeds share. Which feed carries one is that feed's `Feed::CARRIES` table's answer, so top-of-book still refuses `BatchBoundary`.
 

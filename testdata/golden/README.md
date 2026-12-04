@@ -73,6 +73,15 @@ set and cleared. Every file takes the feed's name as a prefix, because
 (`signer`, `vault` and the client order IDs) are stated in the manifest as `0x`
 and lowercase hex, as `liquidated_user` is.
 
+**The perp-stats vectors were transcribed the same way**, by
+`dz-edge-perp-stats`'s `tests/generate_golden.rs`, from `perp-stats/spec.md` at
+`3.1.0`, with `Flags` 0. **They are read by Rust only**: no Go parser decodes
+perp-stats. `dz-edge-perp-stats`'s `tests/golden.rs` holds its encoder and
+decoder to both. `perp-stats-v3.bin` states every field, and
+`perp-stats-unavailable-v3.bin` states only the identity and the fetch time,
+with every other value 0, the feed's one marker for a value the venue did not
+state. The files take the feed's name as a prefix, as order-intent's do.
+
 **A codec vector is the message on the wire, not the encoder's output.** The
 three snapshot vectors carry `Flags` bit 0, which the builder stamps at push —
 after the body is encoded — because every message travelling the snapshot port
@@ -91,7 +100,7 @@ manifest states differently fails, and so does a field named on one side and
 not the other. In Go that is `TestGoldenManifestStatesWhatTheseCasesAssert` in
 each of the three parsers; in Rust it is `the_manifest_states_*` in
 `dz-edge-tob`, `dz-edge-refdata`, `dz-edge-mbp`, `dz-edge-mbo`,
-`dz-edge-order-intent` and `dz-publisher-lowering`.
+`dz-edge-order-intent`, `dz-edge-perp-stats` and `dz-publisher-lowering`.
 Each also checks the `size`, `type_id`, `flags_on_wire` and `schema_version` the
 manifest records. So the manifest cannot drift from the bytes, and an assertion
 cannot drift from the manifest, in either language and either direction.
@@ -110,13 +119,14 @@ about the fixture rather than a value the lowering read.
 Who reads what is worth stating exactly, because a vector no suite reads and no
 document mentions is invisible rather than merely unbound — which is how the
 five `-from-event-` vectors below stayed bound in one language only. Every
-vector in the two tables is read by `go/marketbyprice-parser` except fourteen:
+vector in the two tables is read by `go/marketbyprice-parser` except sixteen:
 `quote-v3.bin`, which that feed has no message type for and which
 `go/topofbook-parser` reads; the five only market-by-order carries, which
 `go/marketbyorder-parser` reads: `order-add-v3.bin`, `order-cancel-v3.bin`,
 `order-execute-v3.bin`, `snapshot-begin-market-by-order-v3.bin` and
-`snapshot-order-v3.bin`; and the eight `order-intent-` files, which no Go
-parser reads and `dz-edge-order-intent` does. That parser also reads the two depth payloads
+`snapshot-order-v3.bin`; the eight `order-intent-` files, which no Go
+parser reads and `dz-edge-order-intent` does; and the two `perp-stats-` files,
+which no Go parser reads and `dz-edge-perp-stats` does. That parser also reads the two depth payloads
 the feeds share, `batch-boundary-v3.bin` and `instrument-reset-v3.bin`, and
 `snapshot-end-v3.bin`. `liquidation-v3.bin` is read by
 `go/marketbyprice-parser` alone.
@@ -155,6 +165,8 @@ than sitting unnoticed.
 | `order-intent-order-modify-absent-v3.bin` | OrderModify | `0x33` | 148 | 3 |
 | `order-intent-schedule-cancel-v3.bin` | ScheduleCancel | `0x34` | 88 | 3 |
 | `order-intent-schedule-cancel-clear-v3.bin` | ScheduleCancel | `0x34` | 88 | 3 |
+| `perp-stats-v3.bin` | PerpStats | `0x30` | 124 | 3 |
+| `perp-stats-unavailable-v3.bin` | PerpStats | `0x30` | 124 | 3 |
 
 The five market-by-price vectors are the depth-grain messages — the ones the
 top-of-book feed does not have. Its `Heartbeat`, `Trade` and
@@ -173,10 +185,17 @@ feed's adds the feed's name. The canonical values join across files:
 `Source ID`, buy `Aggressor Side`, price and quantity, and fully fills the ask
 `order-add-v3.bin` adds at that same price and quantity.
 
-The eight order-intent vectors close the table. `0x30` is also perp-stats'
+The eight order-intent vectors follow. `0x30` is also perp-stats'
 `PerpStats` at the same size, which the magic on the wire separates; these
 files are the order-intent payload. The files share `source_id`, `action_tag`,
 `nonce` and `source_timestamp_ns`, and the byte arrays where they are present.
+
+The two perp-stats vectors close the table, the other payload under `0x30`.
+Their values join the corpus: `instrument_id` and `source_id` are
+`trade-v3.bin`'s, `mark_price_raw` is `liquidation-v3.bin`'s mark, and
+`mid_price_raw` is `quote-v3.bin`'s mid. The three rates are at the fixed
+exponent -12 and the day's notional volume at the fixed -2, whatever the
+instrument's exponents; two of the rates are negative.
 
 `instrument-definition-v1.bin` and `instrument-definition-v3.bin` carry the
 same logical field values apart from `source_id`, which schema 1 has no field
