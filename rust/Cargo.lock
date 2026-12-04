@@ -329,6 +329,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "dz-edge-perp-stats"
+version = "0.10.0"
+dependencies = [
+ "dz-edge-core",
+ "dz-edge-order-intent",
+ "dz-edge-refdata",
+ "dz-edge-tob",
+ "serde_json",
+]
+
+[[package]]
 name = "dz-edge-refdata"
 version = "0.10.0"
 dependencies = [
