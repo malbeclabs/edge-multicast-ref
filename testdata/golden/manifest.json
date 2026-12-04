@@ -270,11 +270,11 @@
       "schema_version": 3,
       "feed": "market-by-order",
       "spec_revision": "edge-feed-spec 79b2ed8f45b98394fc599fb79708edf40f9adf48 (2026-12-01); market-by-order 3.4.0",
-      "note": "Transcribed from the specification's field table. aggressor 2 is sell; exec_flags 3 is full-fill and self-match. trade_id, instrument_id and source_id are trade-v3.bin's, so the two describe one trade and one of its fills, against the order order-add-v3.bin adds.",
+      "note": "Transcribed from the specification's field table. aggressor 1 is buy, as in trade-v3.bin, so the fill hits the ask order-add-v3.bin adds; exec_flags 3 is full-fill and self-match. trade_id, instrument_id, source_id and aggressor are trade-v3.bin's, so the two describe one trade and one of its fills.",
       "fields": {
         "instrument_id": 1,
         "source_id": 2,
-        "aggressor": 2,
+        "aggressor": 1,
         "exec_flags": 3,
         "per_instrument_seq": 4246,
         "order_id": 5000000001,
