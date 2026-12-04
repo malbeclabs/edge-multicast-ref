@@ -40,6 +40,7 @@ use dz_edge_core::{Datagram, PortRole, ResetCount};
 use dz_edge_mbo::{MarketByOrder, MAGIC_MBO};
 use dz_edge_mbp::{MarketByPrice, MAGIC_MBP};
 use dz_edge_order_intent::{OrderIntent, MAGIC_ORDER_INTENT};
+use dz_edge_perp_stats::MAGIC_PERP_STATS;
 use dz_edge_tob::{TopOfBook, MAGIC_TOB};
 use dz_publisher_egress::{DatagramSink, EgressEndpoint, FailureScope, SinkError, Tee};
 use dz_publisher_lowering::SourceId;
@@ -89,6 +90,15 @@ pub const SOURCE_ID: u16 = 41;
 pub const INTENT_CHANNEL_ID: u8 = 0;
 pub const INTENT_MKTDATA_PORT: u16 = 30051;
 pub const INTENT_REFDATA_PORT: u16 = 30052;
+/// The perp-stats feed's era, distinct from the other four for the same
+/// reason.
+pub const PERP_STATS_ERA: u8 = 8;
+/// The perp-stats feed's `Channel ID` and ports. A perp-stats shard names no
+/// other feed, so these only have to differ from the blocks a test refuses it
+/// beside.
+pub const PERP_STATS_CHANNEL_ID: u8 = 7;
+pub const PERP_STATS_MKTDATA_PORT: u16 = 30071;
+pub const PERP_STATS_REFDATA_PORT: u16 = 30072;
 
 /// The two shards a two-shard harness carries, named as a venue would name a
 /// partition of its instrument set rather than after a `Channel ID`.
@@ -628,6 +638,20 @@ pub fn order_intent_feed() -> Feed {
     }
 }
 
+/// The perp-stats `[[feed]]`: its own `Channel ID` and two ports, no snapshot
+/// port role, on the default shard under the harness's `Source ID`. It
+/// composes alone: a perp-stats shard names no other feed.
+#[must_use]
+pub fn perp_stats_feed() -> Feed {
+    Feed {
+        spec: FeedSpec::PerpStats,
+        channel_id: PERP_STATS_CHANNEL_ID,
+        mktdata_port: PERP_STATS_MKTDATA_PORT,
+        refdata_port: PERP_STATS_REFDATA_PORT,
+        ..feed()
+    }
+}
+
 /// The market-by-order `[[feed]]` with a snapshot rotation configured.
 #[must_use]
 pub fn order_feed_with_rotation(cycle: Duration) -> Feed {
@@ -774,7 +798,10 @@ pub fn harness_two_shards_with_rotation(cycle: Duration) -> Harness {
                 snapshot_cycle: Some(cycle),
                 ..feed
             },
-            FeedSpec::TopOfBook | FeedSpec::MarketByOrder | FeedSpec::OrderIntent => feed,
+            FeedSpec::TopOfBook
+            | FeedSpec::MarketByOrder
+            | FeedSpec::OrderIntent
+            | FeedSpec::PerpStats => feed,
         })
         .collect();
     harness_inner(&configured, false, 0)
@@ -1023,6 +1050,7 @@ impl dz_publisher_runtime::PortOpener for RecordingOpener {
             FeedSpec::MarketByPrice => MAGIC_MBP,
             FeedSpec::MarketByOrder => MAGIC_MBO,
             FeedSpec::OrderIntent => MAGIC_ORDER_INTENT,
+            FeedSpec::PerpStats => MAGIC_PERP_STATS,
         };
         let (opened, recorders) = ports(feed, &self.metrics, magic);
         self.opened.borrow_mut().push((feed.clone(), recorders));
@@ -1150,6 +1178,7 @@ fn harness_built(
                         MAGIC_ORDER_INTENT,
                     ));
                 }
+                FeedSpec::PerpStats => panic!("a shard has no perp-stats slot yet"),
             }
         }
         let (top_of_book, tob) = split(top_of_book);
@@ -1962,6 +1991,22 @@ impl Doc {
              multicast_group = \"{GROUP}\"\n\
              mktdata_port = {INTENT_MKTDATA_PORT}\n\
              refdata_port = {INTENT_REFDATA_PORT}\n"
+        )
+    }
+
+    /// A perp-stats block: two ports, its own `Channel ID`, and no snapshot
+    /// key.
+    #[must_use]
+    pub fn perp_stats_block() -> String {
+        format!(
+            "[[feed]]\n\
+             spec = \"perp-stats\"\n\
+             enabled = true\n\
+             channel_id = {PERP_STATS_CHANNEL_ID}\n\
+             source_id = {SOURCE_ID}\n\
+             multicast_group = \"{GROUP}\"\n\
+             mktdata_port = {PERP_STATS_MKTDATA_PORT}\n\
+             refdata_port = {PERP_STATS_REFDATA_PORT}\n"
         )
     }
 

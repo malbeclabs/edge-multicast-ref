@@ -19,6 +19,8 @@ dz-edge-mbp = { path = "../../codec/dz-edge-mbp" }
 dz-edge-mbo = { path = "../../codec/dz-edge-mbo" }
 # And an order-intent send path, the same way.
 dz-edge-order-intent = { path = "../../codec/dz-edge-order-intent" }
+# And a perp-stats send path, the same way.
+dz-edge-perp-stats = { path = "../../codec/dz-edge-perp-stats" }
 # No message type in `dz-edge-core` or `dz-edge-tob` lists the `refdata` port
 # role, so without this the real encoder cannot produce a `refdata` datagram at
 # all and the round trip would cover one port role out of three.
