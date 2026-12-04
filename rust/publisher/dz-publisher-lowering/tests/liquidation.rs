@@ -83,7 +83,7 @@ fn a_liquidation_carries_its_trades_join_key() {
 
 #[test]
 fn both_lowerings_produce_one_liquidation() {
-    // `0x08` is byte-identical across the family, so the depth channel's
+    // `0x08` is byte-identical across the family, so the depth feed's
     // lowering is the same function as top-of-book's.
     let instruments = table();
     let trade = trade(&instruments, Some(42));

@@ -245,9 +245,9 @@ impl DepthLowering {
     }
 
     /// `Event::Trade`'s `liquidation` to `0x08 Liquidation`, on a depth
-    /// channel, for the `trade` lowered from the same event.
+    /// feed, for the `trade` lowered from the same event.
     ///
-    /// The same function the top-of-book channel calls, for the reason
+    /// The same function the top-of-book feed calls, for the reason
     /// [`lower_trade`](Self::lower_trade) is. Like a trade, it stamps no
     /// `Per-Instrument Seq`: it mutates no book.
     ///
