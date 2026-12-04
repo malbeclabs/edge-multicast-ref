@@ -43,20 +43,32 @@ struct Fixture {
 
 /// Where a test holds a decoder mid-payload: `w` counts itself in and waits
 /// until the test opens it.
+///
+/// The wait gives up after [`LATCH_BOUND`], so a decoder that ended up on the
+/// thread meant to open it fails its test rather than hanging it.
 #[derive(Default)]
 struct Latch {
     reached: AtomicUsize,
+    /// How many decoders are waiting now.
+    waiting: AtomicUsize,
     open: Mutex<bool>,
     opened: std::sync::Condvar,
 }
 
+/// How long a decoder waits at a latch nobody opens.
+const LATCH_BOUND: Duration = Duration::from_secs(5);
+
 impl Latch {
     fn wait(&self) {
         self.reached.fetch_add(1, Ordering::SeqCst);
-        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
-        while !*open {
-            open = self.opened.wait(open).unwrap_or_else(|e| e.into_inner());
-        }
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        drop(
+            self.opened
+                .wait_timeout_while(open, LATCH_BOUND, |open| !*open)
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
     }
 
     fn open(&self) {
@@ -1525,4 +1537,84 @@ fn the_inline_and_threaded_models_publish_the_same_intent_messages() {
     };
     assert_eq!(per_datagram(&inline), [9, 9, 9, 9, 9, 5]);
     assert_eq!(per_datagram(&threaded), [9, 9, 9, 5, 9, 9]);
+}
+
+#[test]
+fn a_slow_decode_does_not_hold_the_tick() {
+    // A decoder held inside `decode`, as a payload of hundreds of actions
+    // holds one for their recovery. Meanwhile the loop ticks on a manual
+    // clock and the idle intent channel heartbeats, because the decode is on
+    // its connection's worker thread and not the loop's. Opened, the
+    // payload's intents are published.
+    let latch = Arc::new(Latch::default());
+    let bench = Bench::over(Fixture {
+        inline: None,
+        latch: Some(Arc::clone(&latch)),
+    });
+    let _opens = OpensOnDrop(Arc::clone(&latch));
+    let mut h = intent_publisher();
+    h.publisher.send_live_per_batch();
+    let (script, _progress) = Script::new("a", &["w i:0:1 i:0:2 i:0:3"]);
+    let (mut connections, mut drain) = bench.spawn(vec![script], threaded::QUEUE_DEPTH);
+    let heartbeats = |h: &harness::Harness| {
+        h.intent
+            .as_ref()
+            .expect("an order-intent feed")
+            .mktdata
+            .type_ids()
+            .iter()
+            .filter(|type_id| **type_id == 0x01)
+            .count()
+    };
+    bench.publisher_loop.block_on(async {
+        until("the decoder is held", || {
+            latch.reached.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        // Counted only while the decoder is still held. A decoder on the
+        // loop's thread holds it until the latch gives up, so the loop
+        // never runs while it waits and nothing is counted.
+        let mut while_held = 0;
+        for _ in 0..3 {
+            h.clock.advance(Duration::from_millis(1_100));
+            let _ = h.publisher.tick();
+            tokio::task::yield_now().await;
+            if latch.waiting.load(Ordering::SeqCst) == 1 {
+                while_held = heartbeats(&h);
+            }
+        }
+        assert_eq!(
+            while_held, 3,
+            "the idle channel did not heartbeat while the decode was held"
+        );
+        latch.open();
+        let mut out = Tap {
+            publisher: &mut h.publisher,
+            sequence: Vec::new(),
+        };
+        while out.sequence.len() < 3 {
+            let taken = tokio::time::timeout(Duration::from_secs(10), drain.recv())
+                .await
+                .expect("the payload's intents arrive");
+            assert!(taken > 0);
+            drain.apply(&bench.adapter, &mut out);
+        }
+        assert_eq!(out.sequence, [('i', 1), ('i', 2), ('i', 3)]);
+        connections.stop().await;
+    });
+    let published: Vec<u64> = h
+        .intent
+        .as_ref()
+        .expect("an order-intent feed")
+        .mktdata
+        .messages()
+        .into_iter()
+        .filter(|(type_id, _)| *type_id == 0x30)
+        .map(|(_, bytes)| {
+            dz_edge_order_intent::OrderNew::decode(&bytes)
+                .expect("composed")
+                .action_tag
+        })
+        .collect();
+    assert_eq!(published, [1, 2, 3]);
 }
