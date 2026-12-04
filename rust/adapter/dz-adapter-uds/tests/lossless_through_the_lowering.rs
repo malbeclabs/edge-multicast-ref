@@ -125,9 +125,7 @@ impl EventSink for Lowered {
                 trade_id,
                 cumulative_volume,
                 flags,
-                // Not lowered yet: the liquidation's lowering follows in this
-                // pull request (#259), and joins this comparison then.
-                liquidation: _,
+                liquidation,
             } => {
                 let t = lowering
                     .lower_trade(
@@ -144,6 +142,16 @@ impl EventSink for Lowered {
                     .expect("lowers");
                 let mut b = vec![0u8; dz_edge_tob::Trade::SIZE];
                 t.encode_into(&mut b);
+                // The pair, as the publisher sends it: the trade, then its
+                // liquidation lowered from it.
+                if let Some(liquidation) = liquidation {
+                    let l = lowering
+                        .lower_liquidation(&self.instruments, instrument, &t, &liquidation)
+                        .expect("lowers");
+                    let mut tail = vec![0u8; dz_edge_tob::Liquidation::SIZE];
+                    l.encode_into(&mut tail);
+                    b.extend_from_slice(&tail);
+                }
                 b
             }
             Event::Level {
@@ -276,6 +284,25 @@ fn every_event_variant_survives_the_encoding_intact() {
                 cross: true,
             },
             liquidation: None,
+        },
+        // A trade that was a liquidation, which travels under its own record
+        // kind and lowers to the pair.
+        Event::Trade {
+            instrument: handle(),
+            source_ts_ns: 2,
+            px: Scalar::fixed(4_100, PRICE_EXPONENT),
+            qty: Scalar::fixed(500, QTY_EXPONENT),
+            aggressor: Aggressor::Buy,
+            trade_id: Some(0xFEED),
+            cumulative_volume: None,
+            flags: TradeFlags::NONE,
+            liquidation: Some(Liquidation {
+                liquidated: LiquidatedSide::Short,
+                adl: true,
+                method: LiquidationMethod::Backstop,
+                mark_px: Some(Scalar::fixed(4_105, PRICE_EXPONENT)),
+                user: Some([3; 20]),
+            }),
         },
         // Every sentinel of the same variant, because the absent cases are a
         // different path through the encoding.
