@@ -78,8 +78,13 @@ It serves a top-of-book feed and **refuses a depth one at startup**. The record 
 |---|---|---|
 | `Depth Bound` — complete book, or top N | the **adapter**, returned from `snapshot` | The wire's `0` is a positive claim of completeness, so there is no honest default for a layer that does not hold the book. Returned rather than passed in, so it cannot be omitted |
 | The cadence — `[[feed]] snapshot_cycle` | `-runtime` | One full pass over the published set, one instrument per derived tick. A recovery snapshot answers a reset; only a periodic one lets a subscriber join mid-session |
+| The rate: `[[feed]] snapshot_rate` | `-runtime` | Snapshot datagrams per second per channel, 800 when absent. A capture is held in its channel's slot and sent one tick's worth at a time, so a deep book is not one burst |
 
 `snapshot_cycle` is optional, and absent means recovery snapshots and nothing else. Both shipped publishers run a periodic snapshot at five seconds; a depth feed configured without one says so at startup, because the symptom otherwise is a subscriber that can never build a book and a publisher that looks healthy throughout.
+
+A snapshot is captured once and paced. The book, `Anchor Seq`, `Last Instrument Seq` and `Snapshot ID` are fixed at the capture; the datagrams then leave at `snapshot_rate`, at most `ceil(rate x 10 ms)` per tick (8 at the default), while deltas keep flowing on mktdata above the anchor. A snapshot of at most that many datagrams leaves in the tick that captured it, which is every level snapshot up to about 300 levels. A channel holds one snapshot in flight, and its rotation takes no other instrument until it ends. A recovery is never paced: it waits for a snapshot in flight on its channel, then goes out whole. Both keys are refused on a feed with no snapshot port, and a rate of 0 is refused.
+
+The rate cannot be checked against the cycle at load, because the divisor is the books' sizes. Each depth feed with a cycle states its capacity at startup (`snapshot_rate R carries at most R x cycle snapshot datagrams per snapshot_cycle, about N orders`), and a lap the rate could not carry is counted (`Publisher::snapshot_laps_late`), printed on the decade schedule and named in the exit report.
 
 ## Market-by-order
 
@@ -90,7 +95,7 @@ A shard carries top-of-book and at most one depth feed, market-by-price or marke
 | Order events | `OrderAdd`, `OrderCancel`, `OrderExecute` on the shard's order feed, packed. Routed before the lowering, so an event no order feed carries spends no `Per-Instrument Seq` |
 | A trade | one lowered value on top-of-book and the depth feed, whichever it is, with its liquidation in the same datagram on each |
 | A definition with a strike | alone: market-by-order carries no `StrikeInterval` |
-| A snapshot | `snapshot_orders` into a buffer the channel keeps, anchored at the last mktdata datagram sent; a heartbeat first when nothing has been sent in the era |
+| A snapshot | `snapshot_orders` into a buffer the channel keeps, anchored at the last mktdata datagram sent; a heartbeat first when nothing has been sent in the era. Sent from the buffer at `snapshot_rate`: 10,000 orders are 371 datagrams, 47 ticks at the default |
 | `desynchronised` | the reset, then the instrument is **held**: its order events are dropped and counted (`held_for_recovery`) until the recovery, captured at the reset's anchor and sent whole on the next tick. A refused capture is retried at the same anchor. Market-by-price is not held |
 
 **The batch boundary goes on every shard's depth feed**, market-by-price as well as market-by-order, because `EventSink::batch_boundary` names no shard. A stated ID is its low 32 bits; with none stated, each channel numbers its own from 1. The boundary sends its feed's open datagram. An adapter that states no boundary sends none, so market-by-price output is unchanged for it.
