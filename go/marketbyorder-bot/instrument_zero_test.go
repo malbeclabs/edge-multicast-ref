@@ -83,3 +83,55 @@ func TestInstrumentZeroIsAnInstrument(t *testing.T) {
 		t.Errorf("batch_boundary row: scope %#v, want channel", got)
 	}
 }
+
+// A trade resolves its own instrument's symbol and exponents, not instrument
+// 0's, and still marks no book dirty: it has no book effect.
+func TestATradeResolvesItsOwnInstrumentBesideInstrumentZero(t *testing.T) {
+	events := newTableStub()
+	metrics := stubMetrics()
+	s := NewShard(0, 1, NewEventsWriter(events), nil, metrics)
+	s.sw = NewSnapshotWriter(nil, 5, 0, metrics, 0, func(id uint32, fn func(*Instrument)) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		fn(s.instruments[instKey{0, id}])
+	})
+	s.sw.ch = &captureWriter{}
+
+	s.handle(sr("instrument_definition", "refdata", 1, 0, map[string]any{
+		"symbol": "FIRST", "price_exponent": float64(-2), "qty_exponent": float64(-8),
+	}))
+	s.handle(sr("instrument_definition", "refdata", 2, 5, map[string]any{
+		"symbol": "FIFTH", "price_exponent": float64(-4), "qty_exponent": float64(-1),
+	}))
+	s.sw.mu.Lock()
+	clear(s.sw.dirty)
+	s.sw.mu.Unlock()
+
+	s.handle(sr("trade", "mktdata", 100, 5, map[string]any{
+		"source_id": float64(1), "aggressor_side": "buy", "trade_id": float64(7),
+		"trade_price_raw": float64(123456), "trade_qty_raw": float64(30),
+		"cumulative_volume_raw": float64(90),
+	}))
+
+	var trade map[string]any
+	for _, row := range events.rows["events"] {
+		if row["kind"] == "trade" {
+			trade = row
+		}
+	}
+	if trade == nil {
+		t.Fatal("no events row for the trade")
+	}
+	if trade["instrument_id"] != uint32(5) || trade["symbol"] != "FIFTH" {
+		t.Errorf("trade row: instrument_id %#v symbol %#v, want 5 FIFTH", trade["instrument_id"], trade["symbol"])
+	}
+	if trade["price"] != scalePrice(123456, -4) || trade["qty"] != scaleQty(30, -1) {
+		t.Errorf("trade row: price %#v qty %#v, want instrument 5's exponents", trade["price"], trade["qty"])
+	}
+	s.sw.mu.Lock()
+	n := len(s.sw.dirty)
+	s.sw.mu.Unlock()
+	if n != 0 {
+		t.Errorf("a trade marked %d books dirty, want none", n)
+	}
+}
