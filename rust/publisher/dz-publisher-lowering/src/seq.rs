@@ -33,8 +33,18 @@ use dz_adapter_core::InstrumentRef;
 /// monotonic within the era is what makes "at or below what I applied" mean
 /// *duplicate* and "more than one above" mean *gap*, unambiguously.
 ///
-/// `LevelUpdate` and `BookClear` share one series, because both mutate the book
-/// and their relative order is significant.
+/// # Which messages share a series
+///
+/// On market by price, `LevelUpdate` and `BookClear` share one series,
+/// because both mutate the book and their relative order is significant. On
+/// market by order, `OrderAdd`, `OrderCancel` and `OrderExecute` share one, for
+/// the same reason. Nothing else takes a number: not `Trade`, `Liquidation`,
+/// `BatchBoundary`, `InstrumentReset` or a snapshot.
+///
+/// The two feeds' series are two values of this type, one in each lowering,
+/// and never one. The wire mints the field per channel instance and
+/// instrument, so a number one feed took would be a gap on the other, read by
+/// every subscriber as loss.
 #[derive(Debug, Clone, Default)]
 pub struct PerInstrumentSeq {
     /// The last value stamped for each instrument, indexed by handle. Zero
@@ -67,6 +77,32 @@ impl PerInstrumentSeq {
         // which is at least visible.
         *slot = slot.saturating_add(1);
         *slot
+    }
+
+    /// The next number for this instrument, or `None` once the series has
+    /// stated `u32::MAX` in this era.
+    ///
+    /// For a feed that must refuse a delta rather than repeat a number. A
+    /// repeated number is read by every subscriber as a duplicate, so each
+    /// delta after the last number would be discarded and the subscriber's
+    /// book would silently stop moving. `None` takes nothing and changes
+    /// nothing, so every later call returns `None` too until
+    /// [`end_era`](Self::end_era).
+    pub fn try_stamp(&mut self, instrument: InstrumentRef) -> Option<u32> {
+        let slot = self.slot(instrument);
+        *slot = slot.checked_add(1)?;
+        Some(*slot)
+    }
+
+    /// Set the last number stamped for this instrument, so the next is one
+    /// more.
+    ///
+    /// For a test that has to reach the end of a series, which no test can
+    /// do by stamping 2^32 times. Nothing in the publisher calls it: the
+    /// series starts at an era and only [`stamp`](Self::stamp),
+    /// [`try_stamp`](Self::try_stamp) and [`end_era`](Self::end_era) move it.
+    pub fn set_last(&mut self, instrument: InstrumentRef, last: u32) {
+        *self.slot(instrument) = last;
     }
 
     /// The last number stamped for this instrument, or `0` for none in this

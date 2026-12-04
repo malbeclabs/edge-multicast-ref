@@ -97,3 +97,33 @@ impl LoweringError {
         move |source| Self::Scale { field, source }
     }
 }
+
+/// Why an order add, cancel or execution was not lowered.
+///
+/// A type of its own rather than a sixth [`LoweringError`] variant, because
+/// the sixth is not a refusal of one event. [`LoweringError`] is per-event:
+/// the runtime counts it under its reason and takes the next event, and the
+/// book the event belonged to goes on. An exhausted sequence ends the book on
+/// this feed for the rest of the era. Counting it beside a value too precise
+/// for its exponent would tell an operator to fix reference data, when the
+/// only fix is a new era.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum OrderLoweringError {
+    /// A refusal every lowered message can meet, counted under its reason.
+    #[error(transparent)]
+    Refused(#[from] LoweringError),
+
+    /// The instrument's `Per-Instrument Seq` has stated `u32::MAX` in this
+    /// era, so the delta has no number left to take.
+    ///
+    /// Refused rather than stamped `u32::MAX` again. A subscriber reads a
+    /// repeated number as a duplicate and discards it, so a saturated series
+    /// would stop the subscriber's book with no gap to report. Nothing is
+    /// stamped, and every later order delta for the instrument meets this
+    /// error until the era ends.
+    #[error(
+        "instrument {instrument_id}: Per-Instrument Seq has reached u32::MAX in this era; \
+         restart the publisher to begin a new era"
+    )]
+    SequenceExhausted { instrument_id: u32 },
+}

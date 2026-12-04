@@ -502,8 +502,8 @@ This is #260's "Done when", and the doc example of `snapshot_orders`.
 
 ### 1. Shared mappings, moved
 
-- [ ] `src/reset.rs`: `pub(crate) const fn reset_reason(reason: Desync) -> u8`, moved from `depth.rs:348-354`.
-- [ ] `aggressor_byte` (`trade.rs:80-86`) becomes `pub(crate)` in `src/flags.rs`, beside the new order mappings.
+- [x] `src/reset.rs`: `pub(crate) const fn reset_reason(reason: Desync) -> u8`, moved from `depth.rs:348-354`.
+- [x] `aggressor_byte` (`trade.rs:80-86`) becomes `pub(crate)` in `src/flags.rs`, beside the new order mappings.
 
 **Test:** the existing `tests/instrument_reset.rs` and `tests/trade.rs` stay green unchanged.
 
@@ -513,10 +513,10 @@ This is #260's "Done when", and the doc example of `snapshot_orders`.
 
 ### 2. `OrderLowering`: add, cancel, execute
 
-- [ ] `src/order.rs`: `OrderLowering`, `new`, `sequence_mut`, `lower_add`, `lower_cancel`, `lower_execute`, as Part 3, Decision 1 lists. Each resolves the instrument, scales (`price`, `qty`, `exec_price`, `exec_qty`), builds the message, and stamps last.
-- [ ] `src/flags.rs`: exhaustive `const fn`s from the boundary's `Side`, `OrderFlags`, `CancelReason` and `ExecFlags` to `dz-edge-mbo`'s constants.
-- [ ] `lib.rs`: export `OrderLowering`; the scope note (`:44-47`) and the `Per-Instrument Seq` bullet (`:25-27`).
-- [ ] `tests/golden.rs`: a `lowered_from` assertion for each of `OrderAdd`, `OrderCancel` and `OrderExecute` against #258's vectors, in both directions.
+- [x] `src/order.rs`: `OrderLowering`, `new`, `sequence_mut`, `lower_add`, `lower_cancel`, `lower_execute`, as Part 3, Decision 1 lists. Each resolves the instrument, scales (`price`, `qty`, `exec_price`, `exec_qty`), builds the message, and stamps last.
+- [x] `src/flags.rs`: exhaustive `const fn`s from the boundary's `Side`, `OrderFlags`, `CancelReason` and `ExecFlags` to `dz-edge-mbo`'s constants.
+- [x] `lib.rs`: export `OrderLowering`; the scope note (`:44-47`) and the `Per-Instrument Seq` bullet (`:25-27`).
+- [x] `tests/golden.rs`: a `lowered_from` assertion for each of `OrderAdd`, `OrderCancel` and `OrderExecute` against #258's vectors, in both directions.
 
 **Test** (`tests/order.rs`, `a_refused_order_event_spends_no_number`): one instrument at price exponent -2. `lower_add` at `"100.25"` returns seq 1. `lower_add` at `"100.255"` is `Scale { field: "price", .. }`, reason `too_precise`. `lower_cancel` returns seq 2. `lower_execute` with qty `"-1"` is `Scale { field: "exec_qty", .. }`, reason `malformed`. The next `lower_execute` returns seq 3.
 
@@ -532,9 +532,9 @@ Further tests:
 
 ### 3. Trade, liquidation, reset and batch boundary
 
-- [ ] `OrderLowering::lower_trade` calls `trade::lower`; `lower_liquidation` calls `liquidation::lower` (#259); `lower_instrument_reset` calls `reset::reset_reason` and `InstrumentReset::anchored_at`.
-- [ ] `src/batch.rs`: `pub const fn lower_batch_boundary(batch_id: u64, batch_ts_ns: u64) -> BatchBoundary`, exported from the crate root, `Batch ID` the low 32 bits.
-- [ ] `tests/trade_is_one_implementation.rs`: the order lowering joins the comparison, for trades and liquidations.
+- [x] `OrderLowering::lower_trade` calls `trade::lower`; `lower_liquidation` calls `liquidation::lower` (#259); `lower_instrument_reset` calls `reset::reset_reason` and `InstrumentReset::anchored_at`.
+- [x] `src/batch.rs`: `pub const fn lower_batch_boundary(batch_id: u64, batch_ts_ns: u64) -> BatchBoundary`, exported from the crate root, `Batch ID` the low 32 bits.
+- [x] `tests/trade_is_one_implementation.rs`: the order lowering joins the comparison, for trades and liquidations.
 
 **Test** (`tests/order.rs`, `only_order_messages_advance_the_sequence`): on one instrument: add (1), a trade with a liquidation, a batch boundary, a reset, cancel. The cancel carries 2. The reset's bytes equal `DepthLowering`'s for the same inputs.
 
@@ -548,7 +548,7 @@ Further tests:
 
 ### 4. The two depth sequences are separate
 
-- [ ] Doc comments on `OrderLowering` and `seq.rs:36-37` say which messages share each series and why the series are not shared.
+- [x] Doc comments on `OrderLowering` and `seq.rs:36-37` say which messages share each series and why the series are not shared.
 
 **Test** (`tests/order.rs`, `the_order_sequence_is_not_the_depth_sequence`): one table, one instrument. Interleave `DepthLowering::lower_level`, `OrderLowering::lower_add`, `lower_level`, `lower_cancel`. The levels carry 1 and 2, and the order messages carry 1 and 2.
 
@@ -560,8 +560,8 @@ Further: `the_order_sequence_survives_a_snapshot_and_a_reset`: add (1), add (2),
 
 ### 5. The order snapshot framer
 
-- [ ] `src/order_snapshot.rs`: `OrderSnapshot`, `OrderSnapshotFramer<'b>`, `impl OrderSnapshotSink` (`order(&mut self, order: RestingOrder<'_>)`), `finish`. `OrderLowering::open_snapshot` clears the borrowed buffer, reads `Last Instrument Seq`, takes the `Snapshot ID`.
-- [ ] Refusal fields `snapshot_price`, `snapshot_qty`, `total_orders`.
+- [x] `src/order_snapshot.rs`: `OrderSnapshot`, `OrderSnapshotFramer<'b>`, `impl OrderSnapshotSink` (`order(&mut self, order: RestingOrder<'_>)`), `finish`. `OrderLowering::open_snapshot` clears the borrowed buffer, reads `Last Instrument Seq`, takes the `Snapshot ID`.
+- [x] Refusal fields `snapshot_price`, `snapshot_qty`, `total_orders`.
 
 **Test** (`tests/order_snapshot.rs`, `a_refused_order_refuses_the_whole_snapshot`): three orders, the second at a price too precise. `finish` returns `Scale { field: "snapshot_price", .. }`, and nothing for the other two.
 
@@ -577,7 +577,7 @@ Further tests:
 
 ### 6. The recorder counts what it does not decode
 
-- [ ] `dz-recorder-relower/tests/market_by_order_is_counted.rs` and a test in `dz-recorder-events`, with `dz-edge-mbo` as a dev-dependency of each.
+- [x] `dz-recorder-relower/tests/market_by_order_is_counted.rs` and a test in `dz-recorder-events`, with `dz-edge-mbo` as a dev-dependency of each.
 
 **Test** (`market_by_order_messages_are_counted_not_decoded`): a market-by-order mktdata datagram built with `DatagramBuilder<MarketByOrder>` holding an `OrderAdd`, an `OrderCancel`, an `OrderExecute`, a `Trade` with its `Liquidation`, and a `BatchBoundary`, and a snapshot datagram holding a 36-byte `SnapshotBegin`, a `SnapshotOrder` and a `SnapshotEnd`. The wire walk decodes the `Trade` and counts each message it has no decoder for as `unknown_type` and the `SnapshotBegin` as `undecodable`. `dz-recorder-events` derives rows from what was decoded and none from the rest. Nothing panics.
 
@@ -585,7 +585,7 @@ Further tests:
 
 ### Review fixes
 
-- [ ] `OrderLowering` refuses a delta that would need a number past `u32::MAX` as `LoweringError::SequenceExhausted`, stamping nothing. Test: an instrument at `u32::MAX - 1` takes one delta, numbered `u32::MAX`, and refuses the next. Mutation: saturate.
+- [x] `OrderLowering` refuses a delta that would need a number past `u32::MAX` as `LoweringError::SequenceExhausted`, stamping nothing. Test: an instrument at `u32::MAX - 1` takes one delta, numbered `u32::MAX`, and refuses the next. Mutation: saturate.
 
 ## Pull request 5: the egress labels for market-by-order (#264)
 

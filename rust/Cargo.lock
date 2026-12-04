@@ -420,6 +420,7 @@ version = "0.10.0"
 dependencies = [
  "dz-adapter-core",
  "dz-edge-core",
+ "dz-edge-mbo",
  "dz-edge-mbp",
  "dz-edge-refdata",
  "dz-edge-tob",
@@ -604,6 +605,7 @@ name = "dz-recorder-events"
 version = "0.10.0"
 dependencies = [
  "dz-edge-core",
+ "dz-edge-mbo",
  "dz-edge-mbp",
  "dz-edge-refdata",
  "dz-edge-tob",
@@ -688,6 +690,7 @@ version = "0.10.0"
 dependencies = [
  "dz-adapter-core",
  "dz-edge-core",
+ "dz-edge-mbo",
  "dz-edge-mbp",
  "dz-edge-refdata",
  "dz-edge-tob",
