@@ -90,22 +90,20 @@
 //! stretches its lap, and how far cannot be checked at load either: the
 //! divisor is the books' sizes as well as the published count.
 //!
-//! So each rotation records when its lap starts, and a lap longer than its
-//! own schedule allows is counted:
+//! So each rotation counts the laps a busy slot held back:
 //! [`Publisher::snapshot_laps_late`](crate::publisher::Publisher::snapshot_laps_late).
-//! The schedule a lap is held to is each of its instruments at the derived
-//! tick rounded up to the runtime's [`TICK`](crate::run::TICK), and never
-//! less than the cycle: the loop finds an instrument due on the first tick at
-//! or after its time, which is the loop's granularity and not a shortfall,
-//! and a set that asks for more than one instrument per tick is already the
-//! schedule overrun above. What is left is time the rotation waited on a
-//! snapshot still in flight, or a tick the process was late for.
+//! A lap is late when the rotation had an instrument due and could not take
+//! it because its channel's slot still held a paced snapshot, and only then.
+//! The lap's wall length is not the measure. The loop finds an instrument due
+//! on the first tick at or after its time, and a live loop schedules each
+//! tick from the end of the last body, so every lap runs a little long on a
+//! healthy feed: a 100 us body makes a 1 s cycle's laps 1.01 s. That is
+//! scheduler delay, which no `[[feed]] snapshot_rate` can fix, and counting
+//! it would tell an operator to raise a rate that is not the cause.
 
 use std::time::Duration;
 
 use dz_adapter_core::InstrumentRef;
-
-use crate::run::TICK as PROCESS_TICK;
 use dz_publisher_lowering::InstrumentTable;
 
 /// The floor under a derived tick.
@@ -130,16 +128,18 @@ pub struct SnapshotRotation {
     /// first call rather than at construction so that a publisher does not owe a
     /// snapshot for the instant it started.
     next_due_ns: Option<u64>,
-    /// Monotonic. When the lap in progress took its first instrument.
-    lap_started_ns: Option<u64>,
-    /// The longest the lap in progress may take: each instrument it took, at
-    /// its derived tick rounded up to the runtime's, and at least the cycle.
-    lap_allowed_ns: u64,
+    /// A lap is in progress: an instrument has been taken.
+    lap_started: bool,
+    /// Monotonic. When the caller first found an instrument due and the
+    /// channel's slot busy, until the rotation is next asked with the slot
+    /// free. See [`slot_busy`](Self::slot_busy).
+    waiting_since_ns: Option<u64>,
+    /// How long the lap in progress waited on a busy slot.
+    lap_waited_ns: u64,
     /// The cursor has passed the last slot since the lap in progress began,
     /// so the next instrument taken begins the next lap.
     wrapped: bool,
-    /// Laps that took longer than their schedule allowed. See
-    /// [`laps_late`](Self::laps_late).
+    /// Laps a busy slot held back. See [`laps_late`](Self::laps_late).
     laps_late: u64,
 }
 
@@ -201,49 +201,52 @@ impl SnapshotRotation {
             cycle_ns: cycle.as_nanos() as u64,
             cursor: 0,
             next_due_ns: None,
-            lap_started_ns: None,
-            lap_allowed_ns: 0,
+            lap_started: false,
+            waiting_since_ns: None,
+            lap_waited_ns: 0,
             wrapped: false,
             laps_late: 0,
         }
     }
 
-    /// Laps that took longer than their schedule allowed.
+    /// Laps a busy slot held back: the rotation had an instrument due, and
+    /// its channel's slot still held a paced snapshot.
     ///
     /// A lap runs from the instrument it took first to the first instrument
-    /// of the next. It is held to the cycle, or to each of its instruments at
-    /// the derived tick rounded up to the runtime's tick where that is
-    /// longer: the loop finds an instrument due on the first tick at or after
-    /// its time, and that granularity is the loop's. A lap past both waited
-    /// on something, and on a depth feed that is a snapshot still in flight
-    /// on its channel: `[[feed]] snapshot_rate` cannot carry the books in
-    /// the cycle. See this module's note.
+    /// of the next, and the wait before that one is the lap's it closes. On a
+    /// depth feed a wait means `[[feed]] snapshot_rate` cannot carry the books
+    /// in the cycle. How long a lap took on the wall is not counted: the
+    /// loop's granularity and its scheduler's delay lengthen every lap a
+    /// little, and no rate fixes either. See this module's note.
     #[must_use]
     pub const fn laps_late(&self) -> u64 {
         self.laps_late
     }
 
-    /// The instrument just taken at `now_ns` begins a lap if the cursor has
-    /// wrapped since the last began, and closes that one. It counts against
-    /// the lap it belongs to either way.
-    fn took(&mut self, now_ns: u64, tick: Duration) {
-        match self.lap_started_ns {
-            Some(started) if self.wrapped => {
-                if now_ns.saturating_sub(started) > self.lap_allowed_ns.max(self.cycle_ns) {
-                    self.laps_late = self.laps_late.saturating_add(1);
-                }
-                self.lap_started_ns = Some(now_ns);
-                self.lap_allowed_ns = 0;
-                self.wrapped = false;
-            }
-            Some(_) => {}
-            None => self.lap_started_ns = Some(now_ns),
+    /// The caller could not ask for an instrument at `now_ns`, because its
+    /// channel's slot still holds a paced snapshot.
+    ///
+    /// If an instrument is due, the rotation is waiting from here, and the
+    /// wait counts against the lap when the rotation is next asked. If none is
+    /// due yet, the slot held nothing back.
+    pub fn slot_busy(&mut self, now_ns: u64) {
+        if self.next_due_ns.is_some_and(|due| now_ns >= due) {
+            self.waiting_since_ns.get_or_insert(now_ns);
         }
-        let process_tick = PROCESS_TICK.as_nanos().max(1);
-        let rounded = tick.as_nanos().div_ceil(process_tick) * process_tick;
-        self.lap_allowed_ns = self
-            .lap_allowed_ns
-            .saturating_add(u64::try_from(rounded).unwrap_or(u64::MAX));
+    }
+
+    /// The instrument just taken begins a lap if the cursor has wrapped
+    /// since the last began, and closes that one, which is late if it waited
+    /// on a busy slot.
+    fn took(&mut self) {
+        if self.lap_started && self.wrapped {
+            if self.lap_waited_ns > 0 {
+                self.laps_late = self.laps_late.saturating_add(1);
+            }
+            self.lap_waited_ns = 0;
+            self.wrapped = false;
+        }
+        self.lap_started = true;
     }
 
     /// The cycle this rotation was configured with.
@@ -299,6 +302,13 @@ impl SnapshotRotation {
         // was too busy to serve leaves the next one due immediately rather than
         // pushing the whole lap out by a tick.
         self.next_due_ns = Some(now_ns.saturating_add(tick.as_nanos() as u64));
+        // The slot is free again. What it held back counts against the lap
+        // in progress, which the instrument taken below may close.
+        if let Some(since) = self.waiting_since_ns.take() {
+            self.lap_waited_ns = self
+                .lap_waited_ns
+                .saturating_add(now_ns.saturating_sub(since));
+        }
 
         // At most one pass over the slots. A table of nothing but holes cannot
         // be walked into progress, and an unbounded search for a held slot
@@ -308,7 +318,7 @@ impl SnapshotRotation {
             self.cursor = (self.cursor + 1) % slots;
             let taken = instruments.holds(candidate) && on_shard(candidate);
             if taken {
-                self.took(now_ns, tick);
+                self.took();
             }
             // After the lap check: passing the last slot ends the lap the
             // candidate belonged to, and the next instrument taken begins one.
@@ -586,7 +596,9 @@ mod tests {
         for n in 0..ticks {
             let at = n * tick;
             let in_flight = taken.last().is_some_and(|last| at < last + busy);
-            if !in_flight && due(rotation, at, table).is_some() {
+            if in_flight {
+                rotation.slot_busy(at);
+            } else if due(rotation, at, table).is_some() {
                 taken.push(at);
             }
         }
@@ -597,9 +609,11 @@ mod tests {
     fn a_lap_on_its_own_schedule_is_not_late() {
         // Five seconds over three instruments is 1.667 s each, which the
         // loop finds due on the next 10 ms tick: a lap of 5.01 s. That is
-        // the loop's granularity, not a shortfall, so no lap is late.
+        // the loop's granularity, not a shortfall, and no slot was busy, so
+        // no lap is late.
         //
-        // The revert: hold a lap to the cycle alone. Every lap is late.
+        // The revert: count a lap whose wall length passes the cycle. Every
+        // lap is late.
         let table = table(3);
         let mut rotation = SnapshotRotation::new(Duration::from_secs(5));
         let taken = taken_at(&mut rotation, &table, 1_600, 0);
