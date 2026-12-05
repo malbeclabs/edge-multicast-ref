@@ -165,12 +165,14 @@ pub trait EventSink {
     ///
     /// # `Some` always or `None` always
     ///
-    /// An adapter states a number on every boundary or on none. A stated
-    /// number does not move the runtime's own count, so a mix of the two
-    /// publishes two series of numbers on one channel. The runtime does not
-    /// check that a stated number rises: the adapter keeps the wire's rule, and
-    /// refusing a boundary would drop the batch's one atomicity mark to protect
-    /// its number.
+    /// An adapter states a number on every boundary or on none. The wire
+    /// requires `Batch ID` to rise within an era, so the runtime keeps each
+    /// channel's series rising whatever the adapter does: a boundary without
+    /// a number gets the channel's last ID plus one, and a stated number whose
+    /// low 32 bits do not rise is replaced by the last plus one and counted.
+    /// It never drops a boundary, the batch's one atomicity mark. A mix of the
+    /// two forms therefore still rises, but its stated numbers stop meaning
+    /// the venue's batch, so an adapter keeps to one.
     ///
     /// # A batching venue must state it for market-by-price
     ///
