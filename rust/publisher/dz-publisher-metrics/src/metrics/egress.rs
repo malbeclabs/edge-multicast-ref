@@ -189,21 +189,19 @@ impl EgressMetrics {
                 "dz_publisher_egress_messages_per_datagram",
                 &format!(
                     "Messages in each datagram that left the host, by port role. A lost \
-                     datagram is not observed. A full mktdata datagram holds \
-                     {QUOTES_PER_DATAGRAM} quotes or {TRADES_PER_DATAGRAM} trades: \
-                     le={QUOTES_PER_DATAGRAM} less le={q_less} is a full one of quotes, \
-                     le={TRADES_PER_DATAGRAM} less le={t_less} a full one of trades. On \
-                     market-by-order, a full mktdata datagram holds {ORDER_CANCELS_PER_DATAGRAM} \
-                     order cancels or {ORDER_EXECUTES_PER_DATAGRAM} order executes, each with a \
-                     bound of its own and one below it, and order adds as many as trades; a full \
-                     snapshot datagram holds {SNAPSHOT_ORDERS_PER_DATAGRAM} snapshot orders, \
-                     le={SNAPSHOT_ORDERS_PER_DATAGRAM} less le={s_less}. A proposed addition to the normative set, not yet in the governing \
+                     datagram is not observed. The bounds mark single-type capacity: a \
+                     mktdata datagram of one message type is full at {QUOTES_PER_DATAGRAM} \
+                     quotes, {TRADES_PER_DATAGRAM} trades or order adds, \
+                     {ORDER_EXECUTES_PER_DATAGRAM} order executes or \
+                     {ORDER_CANCELS_PER_DATAGRAM} order cancels, and a snapshot datagram at \
+                     {SNAPSHOT_ORDERS_PER_DATAGRAM} snapshot orders. Each capacity N and N-1 \
+                     are bounds, so le=N less le=N-1 counts the datagrams of exactly N \
+                     messages. The series mixes every message type and every feed on the \
+                     port role, so a datagram counted there need not be a full one of that \
+                     type. A proposed addition to the normative set, not yet in the governing \
                      playbook: messages over datagrams gives only the mean, and only a \
                      distribution separates a feed that fills its datagrams from one that sends \
                      most of them nearly empty.",
-                    q_less = QUOTES_PER_DATAGRAM - 1,
-                    t_less = TRADES_PER_DATAGRAM - 1,
-                    s_less = SNAPSHOT_ORDERS_PER_DATAGRAM - 1,
                 ),
                 labels,
                 &messages_per_datagram_buckets(),

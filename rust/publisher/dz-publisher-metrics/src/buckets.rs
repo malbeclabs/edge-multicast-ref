@@ -82,6 +82,10 @@ pub const ORDER_EXECUTES_PER_DATAGRAM: usize = (dz_edge_core::MAX_DATAGRAM_SIZE
 /// full one. The order feed adds its snapshot orders, its cancels and its
 /// executes. Sorted and deduplicated, because two capacities may land next to
 /// each other, or on one another, as an `OrderAdd`'s does on a `Trade`'s.
+///
+/// The bounds mark single-type capacity. The series mixes every message type
+/// and every feed on a port role, so a datagram counted at a capacity is a
+/// full one of that type only if every message in it is that type.
 #[must_use]
 pub fn messages_per_datagram_buckets() -> Vec<f64> {
     let mut buckets = vec![1.0, 2.0, 4.0, 8.0, 12.0, 16.0];
