@@ -10,9 +10,10 @@ use dz_edge_core::BatchBoundary;
 /// stamps no `Per-Instrument Seq`.
 ///
 /// `Batch ID` is the low 32 bits of `batch_id`. The wire names that
-/// truncation for a venue that batches by block number. It does not check
-/// that the ID rises: the adapter keeps it, and refusing a boundary would drop
-/// the batch's one atomicity mark to protect its number.
+/// truncation for a venue that batches by block number. This function does
+/// not check that the ID rises, because it holds no state: the runtime keeps
+/// each channel's last `Batch ID` and replaces a stated one that does not
+/// rise before it gets here, rather than drop the batch's one atomicity mark.
 ///
 /// An adapter that states `None` has its boundaries numbered by the runtime,
 /// which owns that counter. This function is for the `Some` case.
