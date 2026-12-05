@@ -403,8 +403,8 @@ fn a_refused_order_delta_resets_with_the_publisher_inconsistency_reason() {
 /// An adapter's reset that gives no reason still carries the unspecified
 /// reason: the publisher's own reason is not the adapter's to claim.
 ///
-/// **The revert:** compose every reset on market-by-order with
-/// `RESET_PUBLISHER_INCONSISTENCY`. The reason reads 1.
+/// **The revert:** compose every reset with `RESET_PUBLISHER_INCONSISTENCY`,
+/// whatever its cause. The reason reads 1.
 #[test]
 fn an_adapter_reset_with_no_reason_carries_the_unspecified_reason() {
     let (mut h, instrument) = two_adds();
