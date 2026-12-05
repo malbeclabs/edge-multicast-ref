@@ -1541,8 +1541,9 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// anchor, `Last Instrument Seq` and `Snapshot ID` are fixed here
     /// however long the send takes. A capture that finds its channel's slot
     /// busy sends the snapshot in flight whole first, so groups never
-    /// interleave; the tick body never asks for one, because the rotation
-    /// waits for the slot.
+    /// interleave, and charges it to the pacer, so this capture waits for the
+    /// debt; the tick body never asks for one, because the rotation waits for
+    /// the slot.
     ///
     /// **The shard's depth feed decides the shape.** Market-by-price pulls
     /// [`Adapter::snapshot`] and anchors at the next mktdata number, as it
@@ -1669,7 +1670,8 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         // One snapshot in flight per channel. Whoever captured while the slot
         // is busy gets the one in flight finished first, whole, so its group
         // ends before this one begins and an order capture does not clear
-        // the buffer it is sent from.
+        // the buffer it is sent from. The finish is charged to the pacer, so
+        // this capture's own send waits for the debt.
         if let Some(depth) = depth.as_mut() {
             depth.finish_snapshot(now_unix)?;
         }
@@ -1721,11 +1723,19 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         let depth = shard
             .and_then(|shard| self.feeds.depth_on_mut(shard))
             .expect("a snapshot was captured, so its shard has a depth feed");
+        // A recovery is sent whole and charged to nothing: its exemption is
+        // its own, not a finish's debt.
         match send {
-            SendRule::Whole => depth.finish_snapshot(now_unix)?,
-            SendRule::PacedOnClock => depth.pace_snapshot(now_mono, now_unix)?,
-            SendRule::PacedAt(now_ns) => depth.pace_snapshot(now_ns, now_unix)?,
-        };
+            SendRule::Whole => {
+                depth.send_recovery(now_unix)?;
+            }
+            SendRule::PacedOnClock => {
+                depth.pace_snapshot(now_mono, now_unix)?;
+            }
+            SendRule::PacedAt(now_ns) => {
+                depth.pace_snapshot(now_ns, now_unix)?;
+            }
+        }
         Ok(captured)
     }
 
@@ -1741,8 +1751,9 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         self.pace_snapshots_at(now_mono)
     }
 
-    /// Send every channel's snapshot in flight to its end, whole, drawing
-    /// nothing from the pacers. Returns the refusals, each already counted.
+    /// Send every channel's snapshot in flight to its end, whole, charging
+    /// each to its channel's pacer as every finish does. Returns the
+    /// refusals, each already counted.
     ///
     /// For the last tick of a replay, after which the run ends: see
     /// [`Snapshots::Drain`](crate::run::Snapshots::Drain). A recovery owed on
@@ -2574,7 +2585,8 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         // whichever instrument. The wire allows a reset inside another
         // instrument's group, but a checker that drops the channel's open
         // group on any reset then grades the rest of that group a
-        // violation, so the two are never interleaved.
+        // violation, so the two are never interleaved. The finish charges
+        // what it sent to the pacer, which later ticks repay.
         let refused = shard
             .and_then(|shard| self.feeds.depth_on_mut(shard))
             .and_then(|depth| depth.finish_snapshot(now_unix).err());
@@ -3256,7 +3268,11 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
     ///
     /// **A paced snapshot in flight on the channel ends first**, whole,
     /// whichever instrument it is for, so a reset never falls inside another
-    /// instrument's group on the snapshot port.
+    /// instrument's group on the snapshot port. That burst is the pacing
+    /// bound's one exemption (see [`crate::pacing`]). What it sent is charged
+    /// to the channel's pacer as a debt, so the next capture on the channel
+    /// waits until the rate has repaid it. With nothing in flight, nothing is
+    /// charged.
     fn desynchronised(&mut self, instrument: InstrumentRef, reason: Desync) {
         self.reset_instrument(instrument, ResetCause::Adapter(reason));
     }

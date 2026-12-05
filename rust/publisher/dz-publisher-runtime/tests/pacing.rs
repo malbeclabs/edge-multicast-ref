@@ -5,7 +5,9 @@
 //! path drops part of. So a capture is held in its channel's slot and each
 //! tick sends what `[[feed]] snapshot_rate` allows: at the default 800 a
 //! second, 8 datagrams per 10 ms tick. A recovery is sent whole, because its
-//! instrument is held until its end leaves (design, Part 3, Decision 12).
+//! instrument is held until its end leaves (design, Part 3, Decision 12). A
+//! paced snapshot that has to end now, as on a reset, is sent whole and
+//! charged to the pacer as a debt the next ticks repay.
 
 mod harness;
 
@@ -408,6 +410,10 @@ fn a_teardown_ends_a_snapshot_in_flight() {
 /// and the order capture does not clear the buffer the first is sent from.
 /// The tick body never does this: its rotation waits for the slot.
 ///
+/// The finish is charged to the pacer: 363 datagrams past the 8 the first
+/// capture spent. At 8 a tick the second group's first datagrams leave on
+/// the 46th tick, 5 of them, the first allowance above the debt.
+///
 /// **The revert:** capture without freeing the slot. The first group never
 /// ends.
 #[test]
@@ -419,14 +425,172 @@ fn a_capture_on_a_busy_channel_ends_the_snapshot_in_flight_first() {
     h.publisher.snapshot(&adapter, a).expect("a book");
     h.publisher.snapshot(&adapter, b).expect("a book");
 
-    // The first group whole; the second waits for the pacer, which the
-    // first capture spent at this same reading.
+    // The first group whole; the second waits for the debt.
     assert_eq!(groups(h.snapshot()), deep_layout());
+    for _ in 0..45 {
+        h.clock.advance(TICK);
+        assert!(h.publisher.pace_snapshots().is_empty());
+    }
+    assert_eq!(h.snapshot().len(), DEEP_DATAGRAMS, "the debt is not repaid");
     h.clock.advance(TICK);
     assert!(h.publisher.pace_snapshots().is_empty());
     let datagrams = groups(h.snapshot());
-    assert_eq!(datagrams.len(), DEEP_DATAGRAMS + PER_TICK);
+    assert_eq!(datagrams.len(), DEEP_DATAGRAMS + 5);
     assert_eq!(datagrams[DEEP_DATAGRAMS][0], TYPE_SNAPSHOT_BEGIN);
+}
+
+/// What [`reset_mid_snapshot`] saw: snapshot datagrams per reading from the
+/// first capture on, the recovery's left out, and what the second capture
+/// sent in its own call.
+struct AfterReset {
+    /// Reading `i` is `i` ticks after the first capture.
+    per_tick: Vec<usize>,
+    /// The tick of the reset, the recovery and the second capture.
+    reset_tick: usize,
+    /// What the second capture sent in its call.
+    capture_sent: usize,
+}
+
+/// The tick body's order around a reset: a deep snapshot of one instrument
+/// is captured and paced for four ticks. On the fifth, before that tick's
+/// paced send, a reset for the other instrument finishes it whole, the
+/// recovery goes out, and the first instrument is captured again, as the
+/// rotation would on a cycle that comes round soon. Then ticks run until the
+/// second group ends.
+fn reset_mid_snapshot() -> AfterReset {
+    let mut h = harness(order_feed());
+    let mut deep = book_of(&["A-B", "C-D"], DEEP);
+    h.publisher.poll_listings(&mut deep);
+    let (a, b) = (deep.handles()[0], deep.handles()[1]);
+    let small = FakeAdapter::new(&["A-B", "C-D"]).with_orders(&[(7, Side::Ask, "100.75", "1.250")]);
+    h.publisher.arrive(order_add(b, 1, 1));
+
+    let mut per_tick = Vec::new();
+    h.publisher.snapshot(&deep, a).expect("a book");
+    per_tick.push(h.snapshot().len());
+    for _ in 0..4 {
+        let before = h.snapshot().len();
+        h.clock.advance(TICK);
+        assert!(h.publisher.pace_snapshots().is_empty());
+        per_tick.push(h.snapshot().len() - before);
+    }
+
+    h.clock.advance(TICK);
+    let reset_tick = per_tick.len();
+    let before = h.snapshot().len();
+    h.publisher.desynchronised(b, Desync::UpstreamGap);
+    let finished = h.snapshot().len() - before;
+    assert!(h.publisher.recover_owed(&small).is_empty());
+    assert_eq!(
+        h.snapshot().len() - before - finished,
+        1,
+        "the recovery of one order"
+    );
+    let before_capture = h.snapshot().len();
+    h.publisher.snapshot(&deep, a).expect("a book");
+    let capture_sent = h.snapshot().len() - before_capture;
+    assert!(h.publisher.pace_snapshots().is_empty());
+    per_tick.push(finished + h.snapshot().len() - before_capture);
+
+    // Three ends: the first group's, the recovery's and the second's.
+    let ends = |h: &harness::Harness| {
+        h.snapshot()
+            .messages()
+            .iter()
+            .filter(|(t, _)| *t == TYPE_SNAPSHOT_END)
+            .count()
+    };
+    while ends(&h) < 3 {
+        assert!(per_tick.len() < 1_000, "the second capture never ended");
+        let before = h.snapshot().len();
+        h.clock.advance(TICK);
+        assert!(h.publisher.pace_snapshots().is_empty());
+        per_tick.push(h.snapshot().len() - before);
+    }
+    assert_eq!(
+        per_tick.iter().sum::<usize>(),
+        2 * DEEP_DATAGRAMS,
+        "two deep groups, the recovery left out"
+    );
+    AfterReset {
+        per_tick,
+        reset_tick,
+        capture_sent,
+    }
+}
+
+/// A reset finishes a deep snapshot whole: 331 datagrams in one tick, the
+/// bound's exemption. The capture that follows sends nothing in its call,
+/// and from the first capture to the second's end the channel sends at most
+/// `8 + 8 x ticks`, the burst included: the next capture paid for it.
+///
+/// **The revert:** let the finish charge nothing. The second capture sends
+/// 8 at once, both groups are out 46 ticks after the reset, and 742
+/// datagrams in 51 ticks pass the 416 the bound allows.
+#[test]
+fn a_capture_after_a_reset_s_burst_stays_within_the_bound() {
+    let run = reset_mid_snapshot();
+    assert_eq!(run.capture_sent, 0, "the capture did not wait for the debt");
+    assert_eq!(run.per_tick[run.reset_tick], 331, "the finish's burst");
+    let ticks = run.per_tick.len() - 1;
+    let sent: usize = run.per_tick.iter().sum();
+    assert!(
+        sent <= PER_TICK + PER_TICK * ticks,
+        "{sent} snapshot datagrams over {ticks} ticks"
+    );
+    assert!(
+        run.per_tick[run.reset_tick + 1..]
+            .iter()
+            .all(|n| *n <= PER_TICK),
+        "{:?}",
+        run.per_tick
+    );
+}
+
+/// The 331 a reset finished whole are repaid at 8 a tick, from where the
+/// pacer stood. The tick of the reset credits 8, leaving 323 owed, so the
+/// second group sends nothing for 40 more ticks, 5 on the 41st, then 8 a
+/// tick to its end on the 87th.
+///
+/// **The revert:** forgive the debt when the next snapshot is held in the
+/// slot. The second group sends 8 in its capture tick. Repaying at twice the
+/// rate starts it on the 21st tick instead.
+#[test]
+fn a_reset_s_debt_is_repaid_at_the_rate_not_forgiven_at_the_next_capture() {
+    let run = reset_mid_snapshot();
+    let after = &run.per_tick[run.reset_tick + 1..];
+    assert_eq!(run.per_tick[run.reset_tick], 331);
+    assert_eq!(after[..40], [0; 40], "{after:?}");
+    assert_eq!(after[40], 5);
+    assert_eq!(after[41..86], [PER_TICK; 45]);
+    assert_eq!(after[86..], [6]);
+}
+
+/// A reset with no snapshot in flight finishes nothing and charges nothing.
+/// Its recovery of a deep book goes out whole, exempt as every recovery is,
+/// and charges nothing either. So a capture right after still sends a full
+/// tick's worth in its call.
+///
+/// **The revert:** send the recovery through the finish, which charges. The
+/// capture sends nothing, waiting on a debt of 371.
+#[test]
+fn a_reset_with_no_snapshot_in_flight_charges_nothing() {
+    let mut h = harness(order_feed());
+    let mut deep = book_of(&["A-B", "C-D"], DEEP);
+    h.publisher.poll_listings(&mut deep);
+    let (a, b) = (deep.handles()[0], deep.handles()[1]);
+    h.publisher.arrive(order_add(b, 1, 1));
+
+    h.publisher.desynchronised(b, Desync::UpstreamGap);
+    assert_eq!(h.snapshot().len(), 0, "nothing was in flight to finish");
+    assert!(h.publisher.recover_owed(&deep).is_empty());
+    assert_eq!(h.snapshot().len(), DEEP_DATAGRAMS, "the recovery, whole");
+
+    h.publisher.snapshot(&deep, a).expect("a book");
+    assert_eq!(h.snapshot().len() - DEEP_DATAGRAMS, PER_TICK);
+    h.clock.advance(TICK);
+    assert!(h.publisher.pace_snapshots().is_empty());
+    assert_eq!(h.snapshot().len() - DEEP_DATAGRAMS, 2 * PER_TICK);
 }
 
 /// One datagram's sequence number and its messages, as `(type_id, bytes)`.

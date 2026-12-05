@@ -164,6 +164,15 @@ impl DepthPipeline {
         dispatch!(self, pipeline => pipeline.finish_snapshot(send_ts_ns))
     }
 
+    /// See [`FeedPipeline::send_recovery`].
+    ///
+    /// # Errors
+    ///
+    /// As [`FeedPipeline::send_recovery`].
+    pub fn send_recovery(&mut self, send_ts_ns: u64) -> Result<Progress, EgressError> {
+        dispatch!(self, pipeline => pipeline.send_recovery(send_ts_ns))
+    }
+
     /// See [`FeedPipeline::send_trade`]. One lowered value on whichever depth
     /// feed the shard carries.
     ///

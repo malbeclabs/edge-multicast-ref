@@ -25,6 +25,19 @@
 //! tick that captured it, byte for byte as it did before pacing existed. At
 //! the default that is every level snapshot up to about 300 levels.
 //!
+//! # One exemption: a snapshot that has to end now
+//!
+//! A paced snapshot is sent to its end at once, whole, when its channel
+//! cannot wait for the pacer: a reset for any instrument on the channel, a
+//! capture that finds the slot busy, an exhausted channel, a teardown or a
+//! replay's last tick. That send is not bounded by `B`. A deep book can put
+//! some 360 datagrams on the wire in one tick. What it sent is
+//! [charged](SnapshotPacer::charge) to the pacer as a debt, which later
+//! readings repay at the rate before the channel may send anything more. So
+//! over any window that ends with the debt repaid, the channel still sends
+//! at most `B + rate x W`, the finished datagrams included, and the next
+//! capture waits rather than adding a full burst on top.
+//!
 //! # Per channel, and never for a recovery
 //!
 //! Each channel's snapshot role is its own port and socket, and the wire
@@ -65,8 +78,10 @@ pub struct SnapshotPacer {
     rate_per_s: u64,
     /// One tick's worth, and the most the pacer ever holds.
     burst: usize,
-    /// What may be sent now, in thousandths of a datagram.
-    allowance_milli: u64,
+    /// What may be sent now, in thousandths of a datagram. Below zero it is
+    /// a debt: datagrams [charged](Self::charge) after they left whole, which
+    /// later readings repay before anything more is allowed.
+    allowance_milli: i64,
     /// The reading up to which time has been credited. `None` before the
     /// first reading, which credits nothing: the pacer starts full.
     last_ns: Option<u64>,
@@ -84,7 +99,7 @@ impl SnapshotPacer {
         Self {
             rate_per_s,
             burst,
-            allowance_milli: burst as u64 * MILLI,
+            allowance_milli: milli(burst),
             last_ns: None,
         }
     }
@@ -111,8 +126,11 @@ impl SnapshotPacer {
     /// Only the time a whole thousandth of a datagram was credited for is
     /// consumed, so a rate below one datagram per tick accrues across calls
     /// rather than losing its fraction on each.
+    ///
+    /// A debt is repaid first, at the same rate: nothing is allowed until
+    /// what was [charged](Self::charge) has accrued.
     pub fn allowance(&mut self, now_ns: u64) -> usize {
-        let cap = self.burst as u64 * MILLI;
+        let cap = milli(self.burst);
         let Some(last) = self.last_ns else {
             self.last_ns = Some(now_ns);
             return self.whole();
@@ -120,13 +138,14 @@ impl SnapshotPacer {
         let elapsed = now_ns.saturating_sub(last);
         let accrued = u128::from(elapsed) * u128::from(self.rate_per_s)
             / u128::from(NANOS_PER_SECOND / MILLI);
-        let held = u128::from(self.allowance_milli) + accrued;
-        if held >= u128::from(cap) {
+        let held = i128::from(self.allowance_milli) + i128::try_from(accrued).unwrap_or(i128::MAX);
+        if held >= i128::from(cap) {
             // Full: time beyond the cap is not owed to anyone.
             self.allowance_milli = cap;
             self.last_ns = Some(last.max(now_ns));
         } else {
-            self.allowance_milli = u64::try_from(held).unwrap_or(cap);
+            // Between what was held and the cap, so it fits.
+            self.allowance_milli = i64::try_from(held).unwrap_or(cap);
             // Rounded up, so what is left uncredited is never more than the
             // fraction that was not counted, and the pacer never pays more
             // than `rate x elapsed`.
@@ -139,15 +158,37 @@ impl SnapshotPacer {
     }
 
     /// Record `datagrams` sent against what [`allowance`](Self::allowance)
-    /// allowed.
+    /// allowed. It never takes the pacer below zero, or deeper into a debt it
+    /// holds: only a [charge](Self::charge) does that.
     pub fn spend(&mut self, datagrams: usize) {
-        let spent = (datagrams as u64).saturating_mul(MILLI);
-        self.allowance_milli = self.allowance_milli.saturating_sub(spent);
+        let floor = self.allowance_milli.min(0);
+        self.allowance_milli = self
+            .allowance_milli
+            .saturating_sub(milli(datagrams))
+            .max(floor);
+    }
+
+    /// Record `datagrams` sent whole, without asking
+    /// [`allowance`](Self::allowance): the rest of a paced snapshot that had
+    /// to end now. What runs past zero is a debt that later readings repay
+    /// at the rate, so the burst is paid for by the sends after it. See the
+    /// module's exemption.
+    pub fn charge(&mut self, datagrams: usize) {
+        self.allowance_milli = self.allowance_milli.saturating_sub(milli(datagrams));
     }
 
     fn whole(&self) -> usize {
-        usize::try_from(self.allowance_milli / MILLI).unwrap_or(usize::MAX)
+        u64::try_from(self.allowance_milli).map_or(0, |held| {
+            usize::try_from(held / MILLI).unwrap_or(usize::MAX)
+        })
     }
+}
+
+/// `datagrams` in thousandths of a datagram, saturating.
+fn milli(datagrams: usize) -> i64 {
+    i64::try_from(datagrams)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(MILLI as i64)
 }
 
 /// The startup line stating what a depth feed's rate carries in its cycle,
@@ -243,6 +284,67 @@ mod tests {
                 "a window ending at {t} ns sent more than 8 + 800 x W"
             );
         }
+    }
+
+    /// The same walk, with a snapshot finished whole now and then: up to 400
+    /// datagrams charged after a reading. The burst itself passes the bound,
+    /// which is the exemption. But every window that ends with the debt
+    /// repaid sends at most `8 + 800 x W`, the charged datagrams included,
+    /// and while a debt is held nothing is allowed.
+    ///
+    /// **The revert:** let a charge stop at zero, as a spend does. The debt
+    /// is forgiven, the next readings allow a full tick's worth at once, and
+    /// a window over a charge and the sends after it passes the bound.
+    #[test]
+    fn a_charged_burst_is_repaid_before_the_channel_sends_again() {
+        let mut pacer = pacer(800);
+        let mut steps = XorShift(0x2545_F491_4F6C_DD1D);
+        let mut now_ns = 0u64;
+        // Each reading: its time, what it sent, and whether the pacer ended
+        // it out of debt.
+        let mut sent = Vec::with_capacity(10_000);
+        let mut charges = 0;
+        for _ in 0..10_000 {
+            now_ns += steps.next() % (50 * MS + 1);
+            let allowed = pacer.allowance(now_ns);
+            if pacer.allowance_milli < 0 {
+                assert_eq!(allowed, 0, "a pacer in debt allowed {allowed}");
+            }
+            pacer.spend(allowed);
+            let mut n = allowed as u128;
+            if steps.next().is_multiple_of(50) {
+                let burst = (steps.next() % 400) as usize + 1;
+                pacer.charge(burst);
+                n += burst as u128;
+                charges += 1;
+            }
+            sent.push((now_ns, n, pacer.allowance_milli >= 0));
+        }
+        assert!(charges > 100, "the fixture must charge often");
+
+        let scale = u128::from(NANOS_PER_SECOND);
+        let mut before = 0u128;
+        let mut best_start = i128::MIN;
+        let mut checked = 0;
+        for (t, n, repaid) in &sent {
+            let start = 800 * *t as i128 - (before * scale) as i128;
+            best_start = best_start.max(start);
+            before += n;
+            if !*repaid {
+                continue;
+            }
+            checked += 1;
+            let window = (before * scale) as i128 - 800 * *t as i128 + best_start;
+            assert!(
+                window <= (8 * scale) as i128,
+                "a window ending at {t} ns, out of debt, sent more than 8 + 800 x W"
+            );
+        }
+        assert!(checked > 1_000, "too few windows ended out of debt");
+        assert!(
+            sent.iter().any(|(_, n, repaid)| *n > 8 && !*repaid),
+            "the fixture must hold a debt"
+        );
     }
 
     fn feed(spec: FeedSpec, cycle: Option<std::time::Duration>, rate: Option<u32>) -> Feed {

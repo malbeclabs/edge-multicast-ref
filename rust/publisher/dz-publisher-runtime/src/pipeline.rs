@@ -774,8 +774,9 @@ impl<F: EmittedFeed> FeedPipeline<F> {
     ///
     /// A pacer does not decide anything here: the allowance is the caller's.
     /// [`pace_snapshot`](Self::pace_snapshot) takes it from this channel's
-    /// pacer, and [`finish_snapshot`](Self::finish_snapshot) sends the rest
-    /// whole.
+    /// pacer, [`finish_snapshot`](Self::finish_snapshot) sends the rest whole
+    /// and charges it to the pacer, and [`send_recovery`](Self::send_recovery)
+    /// sends a recovery whole and charges nothing.
     ///
     /// # Errors
     ///
@@ -787,9 +788,24 @@ impl<F: EmittedFeed> FeedPipeline<F> {
         allowance: usize,
         send_ts_ns: u64,
     ) -> Result<Progress, EgressError> {
+        let (datagrams, outcome) = self.send_in_flight(allowance, send_ts_ns);
+        outcome.map(|complete| Progress {
+            datagrams,
+            complete,
+        })
+    }
+
+    /// [`send_snapshot_paced`](Self::send_snapshot_paced), returning the
+    /// datagrams that left even when the send refused, so a finish can
+    /// charge what reached the wire before the refusal.
+    fn send_in_flight(
+        &mut self,
+        allowance: usize,
+        send_ts_ns: u64,
+    ) -> (usize, Result<bool, EgressError>) {
         let (Some(egress), Some(in_flight)) = (self.snapshot.as_mut(), self.in_flight.as_mut())
         else {
-            return Ok(Progress::IDLE);
+            return (Progress::IDLE.datagrams, Ok(Progress::IDLE.complete));
         };
         let channel_id = self.channel_id;
         let instance = egress.endpoint().instance(channel_id);
@@ -825,21 +841,11 @@ impl<F: EmittedFeed> FeedPipeline<F> {
         // rather than waiting in the egress for the next snapshot.
         let flushed = egress.flush(channel_id, send_ts_ns);
         let datagrams = usize::try_from(sequence(egress).saturating_sub(before)).unwrap_or(0);
-        match pushed.and_then(|complete| flushed.map(|()| complete)) {
-            Ok(complete) => {
-                if complete {
-                    self.in_flight = None;
-                }
-                Ok(Progress {
-                    datagrams,
-                    complete,
-                })
-            }
-            Err(error) => {
-                self.in_flight = None;
-                Err(error)
-            }
+        let outcome = pushed.and_then(|complete| flushed.map(|()| complete));
+        if outcome.as_ref().map_or(true, |complete| *complete) {
+            self.in_flight = None;
         }
+        (datagrams, outcome)
     }
 
     /// Send what this channel's pacer allows of the snapshot in flight, read
@@ -870,21 +876,46 @@ impl<F: EmittedFeed> FeedPipeline<F> {
         sent.map(Some)
     }
 
-    /// Send the rest of the snapshot in flight whole, drawing nothing from
-    /// the pacer. `None` when nothing is in flight.
+    /// Send the rest of the paced snapshot in flight whole, now, and charge
+    /// what it sent to this channel's pacer as a debt. `None`, and nothing
+    /// charged, when nothing is in flight.
     ///
-    /// For a recovery, which is never paced: its instrument is held until
-    /// the end leaves. And for a capture that finds this channel's slot
-    /// busy, or a teardown, so a group that began always ends.
+    /// For when the channel cannot wait for the pacer: a reset on it, a
+    /// capture that finds its slot busy, an exhausted channel or a teardown,
+    /// so a group that began always ends. The burst passes the pacing bound,
+    /// which is the exemption [`crate::pacing`] states. The debt is repaid at
+    /// the rate before the pacer allows anything more, so the next capture
+    /// waits instead of adding a full burst on top.
     ///
     /// # Errors
     ///
-    /// As [`send_snapshot_paced`](Self::send_snapshot_paced).
+    /// As [`send_snapshot_paced`](Self::send_snapshot_paced). What left
+    /// before the refusal is charged.
     pub fn finish_snapshot(&mut self, send_ts_ns: u64) -> Result<Option<Progress>, EgressError> {
         if self.in_flight.is_none() {
             return Ok(None);
         }
-        self.send_snapshot_paced(usize::MAX, send_ts_ns).map(Some)
+        let (datagrams, outcome) = self.send_in_flight(usize::MAX, send_ts_ns);
+        self.pacer.charge(datagrams);
+        outcome.map(|complete| {
+            Some(Progress {
+                datagrams,
+                complete,
+            })
+        })
+    }
+
+    /// Send a recovery held in the slot whole, drawing nothing from the
+    /// pacer and charging nothing to it.
+    ///
+    /// A recovery is never paced: its instrument is held until the end
+    /// leaves (see [`crate::pacing`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`send_snapshot_paced`](Self::send_snapshot_paced).
+    pub fn send_recovery(&mut self, send_ts_ns: u64) -> Result<Progress, EgressError> {
+        self.send_snapshot_paced(usize::MAX, send_ts_ns)
     }
 
     /// One `0x01 Heartbeat`, sent.
