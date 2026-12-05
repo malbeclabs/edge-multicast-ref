@@ -459,11 +459,17 @@ pub enum StartupError {
     /// both snapshot calls from one book. A shard carries top-of-book and one
     /// depth feed (design, Part 3, Decision 4).
     ///
+    /// The remedy is a second process, not a second shard. Every shard
+    /// carries the same specifications ([`Self::ShardSpecsDisagree`]), so a
+    /// document with market-by-price on one shard and market-by-order on
+    /// another is refused too.
+    ///
     /// `first` and `second` are the two specifications in the order the
     /// document states them.
     #[error(
         "shard `{shard}` names both `{first}` and `{second}`. A shard carries at most one depth \
-         feed, beside top-of-book: put the second on a shard of its own, or remove it."
+         feed, beside top-of-book, and every shard carries the same specifications: run the second \
+         depth feed in a separate process with its own `[refdata] state_dir`, or remove it."
     )]
     TwoDepthFeedsOnOneShard {
         shard: String,

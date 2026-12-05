@@ -689,8 +689,10 @@ kind = "a-venue-tob"
   `market-by-order`, beside `top-of-book`. A shard naming both is refused at
   load as `TwoDepthFeedsOnOneShard`, naming the shard and both. The runtime
   keeps one snapshot rotation, one list of owed recoveries and one book shape
-  per shard. A venue that publishes both depth feeds runs them on separate
-  shards, or in separate processes.
+  per shard. Every shard carries the same specifications, so market-by-price
+  on one shard and market-by-order on another is refused too, as
+  `ShardSpecsDisagree`. A venue that publishes both depth feeds runs them in
+  **separate processes**, each with its own `[refdata] state_dir`.
 
   A shard is one matching engine's partition of the instrument set, and it
   carries that engine's `source_id`: every definition, quote, trade, level and
