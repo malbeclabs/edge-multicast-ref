@@ -97,10 +97,15 @@ impl PerInstrumentSeq {
     /// Set the last number stamped for this instrument, so the next is one
     /// more.
     ///
-    /// For a test that has to reach the end of a series, which no test can
-    /// do by stamping 2^32 times. Nothing in the publisher calls it: the
-    /// series starts at an era and only [`stamp`](Self::stamp),
-    /// [`try_stamp`](Self::try_stamp) and [`end_era`](Self::end_era) move it.
+    /// For tests only. Production code must never call it, because it can
+    /// rewind or jump a series, which is what this type exists to prevent.
+    /// It is for a test that has to reach the end of a series, which no test
+    /// can do by stamping 2^32 times. It is public and hidden, not
+    /// `#[cfg(test)]`, because integration tests in other crates need it.
+    /// Nothing in the publisher calls it: the series starts at an era and
+    /// only [`stamp`](Self::stamp), [`try_stamp`](Self::try_stamp) and
+    /// [`end_era`](Self::end_era) move it.
+    #[doc(hidden)]
     pub fn set_last(&mut self, instrument: InstrumentRef, last: u32) {
         *self.slot(instrument) = last;
     }
