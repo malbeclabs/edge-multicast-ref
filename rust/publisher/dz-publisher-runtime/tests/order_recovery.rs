@@ -10,7 +10,7 @@
 mod harness;
 
 use dz_adapter_core::{AdapterError, Aggressor, Desync, Event, EventSink, ExecFlags, Scalar, Side};
-use dz_edge_core::InstrumentReset;
+use dz_edge_core::{InstrumentReset, RESET_PUBLISHER_INCONSISTENCY, RESET_UNSPECIFIED};
 use dz_edge_mbo::{OrderAdd, SnapshotBegin, SnapshotOrder};
 use dz_publisher_runtime::SnapshotError;
 use harness::{
@@ -45,6 +45,16 @@ fn reset_anchors(recorder: &harness::Recorder) -> Vec<u64> {
                 .expect("composed")
                 .new_anchor_seq
         })
+        .collect()
+}
+
+/// The `Reset Reason` of every reset on a recorder, in order.
+fn reset_reasons(recorder: &harness::Recorder) -> Vec<u8> {
+    recorder
+        .messages()
+        .into_iter()
+        .filter(|(type_id, _)| *type_id == TYPE_INSTRUMENT_RESET)
+        .map(|(_, bytes)| InstrumentReset::decode(&bytes).expect("composed").reason)
         .collect()
 }
 
@@ -372,6 +382,37 @@ fn a_refused_execution_resets_its_instrument_and_holds_it_until_recovery() {
     let messages = h.mktdata().messages();
     let resumed = OrderAdd::decode(&messages[3].1).expect("composed");
     assert_eq!((resumed.order_id, resumed.per_instrument_seq), (104, 3));
+}
+
+/// The reset a refused order delta causes says the publisher's own book
+/// diverged, `RESET_PUBLISHER_INCONSISTENCY`, so an operator can tell it
+/// from a venue reset that gave no reason.
+///
+/// **The revert:** reset through `desynchronised(.., Desync::Unspecified)`.
+/// The reason reads 0.
+#[test]
+fn a_refused_order_delta_resets_with_the_publisher_inconsistency_reason() {
+    let (mut h, instrument) = two_adds();
+
+    h.publisher.event(too_precise_execute(instrument, 101, 3));
+    h.publisher.drained();
+
+    assert_eq!(reset_reasons(h.mktdata()), [RESET_PUBLISHER_INCONSISTENCY]);
+}
+
+/// An adapter's reset that gives no reason still carries the unspecified
+/// reason: the publisher's own reason is not the adapter's to claim.
+///
+/// **The revert:** compose every reset on market-by-order with
+/// `RESET_PUBLISHER_INCONSISTENCY`. The reason reads 1.
+#[test]
+fn an_adapter_reset_with_no_reason_carries_the_unspecified_reason() {
+    let (mut h, instrument) = two_adds();
+
+    h.publisher.desynchronised(instrument, Desync::Unspecified);
+    h.publisher.drained();
+
+    assert_eq!(reset_reasons(h.mktdata()), [RESET_UNSPECIFIED]);
 }
 
 /// A recovery the snapshot transmitter could not send, its send buffer full,

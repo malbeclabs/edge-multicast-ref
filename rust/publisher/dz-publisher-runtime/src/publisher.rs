@@ -94,6 +94,7 @@ use dz_adapter_core::{
     Adapter, AdapterError, DepthBound, Desync, Event, EventSink, InstrumentRef, VenueTimestampKind,
 };
 use dz_edge_core::fixed_point::ScaleError;
+use dz_edge_core::{InstrumentReset, RESET_PUBLISHER_INCONSISTENCY};
 use dz_edge_mbo::MarketByOrder;
 use dz_edge_mbp::MarketByPrice;
 use dz_edge_refdata::ManifestSummary;
@@ -115,6 +116,23 @@ use crate::depth::{dispatch, DepthPipeline};
 use crate::guard::{ConsistencyGuard, Exit, IdleGuard, Inconsistency};
 use crate::pipeline::{Arrival, DroppedSink, FeedPipeline, RouteSink};
 use crate::rotation::{schedule_share, SnapshotRotation, WHOLE_SNAPSHOT_CAPACITY};
+
+/// Why the runtime resets one instrument, which is what the reset's reason
+/// byte states.
+///
+/// Private, so [`Desync`] stays the adapter's vocabulary: an adapter cannot
+/// claim the publisher's own book diverged, and nothing outside this crate
+/// needs to.
+#[derive(Clone, Copy, Debug)]
+enum ResetCause {
+    /// The adapter said so, through
+    /// [`desynchronised`](EventSink::desynchronised), in its own words.
+    Adapter(Desync),
+    /// The order lowering refused a delta the adapter had applied, so the
+    /// published book is no longer the adapter's. The wire's
+    /// `RESET_PUBLISHER_INCONSISTENCY`.
+    PublisherInconsistency,
+}
 
 /// How often the runtime drains the adapter's listings.
 ///
@@ -2215,6 +2233,11 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// `InstrumentReset`, the hold, and the recovery snapshot, which reads
     /// the adapter's book with the refused event in it.
     ///
+    /// The reset carries `RESET_PUBLISHER_INCONSISTENCY`, not the
+    /// unspecified reason an adapter's [`Desync::Unspecified`] maps to. The
+    /// publisher found its own published book diverged, and an operator
+    /// reading the reason can tell this from a venue that gave none.
+    ///
     /// One reset for any number of refusals: while the instrument is held
     /// its events are dropped before the lowering, so nothing is refused
     /// again until the recovery has left. A recovery that refuses is retried
@@ -2236,7 +2259,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             Err(OrderLoweringError::Refused(error)) => {
                 self.refusals.record(error, &self.metrics);
                 if shard.is_some() {
-                    EventSink::desynchronised(self, instrument, Desync::Unspecified);
+                    self.reset_instrument(instrument, ResetCause::PublisherInconsistency);
                 }
                 return;
             }
@@ -2295,6 +2318,113 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             channel_id,
             instrument_id,
         });
+    }
+
+    /// Reset one instrument: announce the discard on the wire, record the
+    /// recovery it owes and, on market-by-order, hold it. What
+    /// [`desynchronised`](EventSink::desynchronised) documents, for either
+    /// cause; the cause decides only the reason byte.
+    fn reset_instrument(&mut self, instrument: InstrumentRef, cause: ResetCause) {
+        let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
+        let now_unix = self.clock.unix_ns();
+
+        let shard = self.shard_of(instrument);
+        if !self.depth_carries(shard) {
+            // No depth feed on this instrument's shard carries `0x14`, so there
+            // is nothing to announce and nothing to recover. Counted as
+            // unroutable, which is what every other event no enabled feed
+            // carries is counted as.
+            self.unroutable += 1;
+            return;
+        }
+        // The anchor is where **this instrument's own channel** is now: the
+        // reset takes effect immediately, so it is the number the datagram
+        // carrying it will take, read off that shard's send path because
+        // nothing else knows it. Read off another shard's it is a number from
+        // another channel instance's series, which the subscriber will compare
+        // against its own — a wrong answer, not a late one.
+        let anchor = shard
+            .and_then(|shard| self.feeds.depth_on_mut(shard))
+            .and_then(|depth| depth.anchor_sequence(now_mono, now_unix))
+            .unwrap_or(0);
+        self.settle_live(shard);
+
+        // The same message from either lowering, and neither touches its
+        // series; the reset is lowered by the feed's own.
+        let orders = shard.is_some_and(|shard| self.feeds.market_by_order_on(shard).is_some());
+        let lowered = match cause {
+            ResetCause::Adapter(reason) if orders => self.orders.lower_instrument_reset(
+                self.refdata.instruments(),
+                instrument,
+                now_unix,
+                reason,
+                anchor,
+            ),
+            ResetCause::Adapter(reason) => self.depth.lower_instrument_reset(
+                self.refdata.instruments(),
+                instrument,
+                now_unix,
+                reason,
+                anchor,
+            ),
+            // The lowerings map the adapter's vocabulary and nothing else, so
+            // the publisher's own statement is composed here, from the same
+            // table and with the same anchor.
+            ResetCause::PublisherInconsistency => {
+                self.refdata.instruments().get(instrument).map(|inst| {
+                    InstrumentReset::anchored_at(
+                        inst.instrument_id,
+                        RESET_PUBLISHER_INCONSISTENCY,
+                        anchor,
+                        now_unix,
+                    )
+                })
+            }
+        };
+        match lowered {
+            Ok(reset) => {
+                // **Resolved before the send, not unwrapped inside
+                // it.** The guard above answers `true` for an
+                // instrument on no shard, deliberately, so that the
+                // lowering refuses it as an unknown instrument — a
+                // better diagnostic than *unroutable*. What that leaves
+                // is a send path reached with an index the send paths
+                // may not hold, and it panicked. It survives today only
+                // because the lowering opens with `instruments.get(..)?`
+                // and the registry clears that table and the slot
+                // together — an invariant in another crate that nothing
+                // here states. Counted instead.
+                let Some(pipeline) = shard.and_then(|shard| self.feeds.depth_on_mut(shard)) else {
+                    self.unroutable += 1;
+                    return;
+                };
+                let (source_id, feed) = (pipeline.source_id(), pipeline.feed());
+                let channel_id = pipeline.channel_id();
+                let sent = timed(&self.metrics, EgressMessageType::InstrumentReset, || {
+                    pipeline.send_instrument_reset(&reset, now_mono, now_unix)
+                });
+                let reached_wire = !pipeline.mktdata_route_down();
+                if sent.is_ok() {
+                    // Recorded only once the announcement reached the wire. A
+                    // snapshot owed for a reset no subscriber saw would arrive
+                    // with an anchor nobody is waiting for, and a hold for one
+                    // would pause an instrument no subscriber was told about.
+                    self.owed.push((instrument, reset.new_anchor_seq));
+                    if orders {
+                        self.hold(instrument);
+                    }
+                    self.published(
+                        source_id,
+                        feed,
+                        channel_id,
+                        reached_wire,
+                        now_mono,
+                        now_unix,
+                    );
+                }
+            }
+            Err(error) => self.refusals.record(error, &self.metrics),
+        }
     }
 
     /// Forward the reference-data owner's counts to the registry, as deltas.
@@ -2880,94 +3010,7 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
     /// is not held: its levels are absolute, and one between the reset and
     /// the recovery is harmless to a level book.
     fn desynchronised(&mut self, instrument: InstrumentRef, reason: Desync) {
-        let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
-        let now_unix = self.clock.unix_ns();
-
-        let shard = self.shard_of(instrument);
-        if !self.depth_carries(shard) {
-            // No depth feed on this instrument's shard carries `0x14`, so there
-            // is nothing to announce and nothing to recover. Counted as
-            // unroutable, which is what every other event no enabled feed
-            // carries is counted as.
-            self.unroutable += 1;
-            return;
-        }
-        // The anchor is where **this instrument's own channel** is now: the
-        // reset takes effect immediately, so it is the number the datagram
-        // carrying it will take, read off that shard's send path because
-        // nothing else knows it. Read off another shard's it is a number from
-        // another channel instance's series, which the subscriber will compare
-        // against its own — a wrong answer, not a late one.
-        let anchor = shard
-            .and_then(|shard| self.feeds.depth_on_mut(shard))
-            .and_then(|depth| depth.anchor_sequence(now_mono, now_unix))
-            .unwrap_or(0);
-        self.settle_live(shard);
-
-        // The same message from either lowering, and neither touches its
-        // series; the reset is lowered by the feed's own.
-        let orders = shard.is_some_and(|shard| self.feeds.market_by_order_on(shard).is_some());
-        let lowered = if orders {
-            self.orders.lower_instrument_reset(
-                self.refdata.instruments(),
-                instrument,
-                now_unix,
-                reason,
-                anchor,
-            )
-        } else {
-            self.depth.lower_instrument_reset(
-                self.refdata.instruments(),
-                instrument,
-                now_unix,
-                reason,
-                anchor,
-            )
-        };
-        match lowered {
-            Ok(reset) => {
-                // **Resolved before the send, not unwrapped inside
-                // it.** The guard above answers `true` for an
-                // instrument on no shard, deliberately, so that the
-                // lowering refuses it as an unknown instrument — a
-                // better diagnostic than *unroutable*. What that leaves
-                // is a send path reached with an index the send paths
-                // may not hold, and it panicked. It survives today only
-                // because the lowering opens with `instruments.get(..)?`
-                // and the registry clears that table and the slot
-                // together — an invariant in another crate that nothing
-                // here states. Counted instead.
-                let Some(pipeline) = shard.and_then(|shard| self.feeds.depth_on_mut(shard)) else {
-                    self.unroutable += 1;
-                    return;
-                };
-                let (source_id, feed) = (pipeline.source_id(), pipeline.feed());
-                let channel_id = pipeline.channel_id();
-                let sent = timed(&self.metrics, EgressMessageType::InstrumentReset, || {
-                    pipeline.send_instrument_reset(&reset, now_mono, now_unix)
-                });
-                let reached_wire = !pipeline.mktdata_route_down();
-                if sent.is_ok() {
-                    // Recorded only once the announcement reached the wire. A
-                    // snapshot owed for a reset no subscriber saw would arrive
-                    // with an anchor nobody is waiting for, and a hold for one
-                    // would pause an instrument no subscriber was told about.
-                    self.owed.push((instrument, reset.new_anchor_seq));
-                    if orders {
-                        self.hold(instrument);
-                    }
-                    self.published(
-                        source_id,
-                        feed,
-                        channel_id,
-                        reached_wire,
-                        now_mono,
-                        now_unix,
-                    );
-                }
-            }
-            Err(error) => self.refusals.record(error, &self.metrics),
-        }
+        self.reset_instrument(instrument, ResetCause::Adapter(reason));
     }
 
     /// The transport states which payload is being mapped, and withdraws it.
