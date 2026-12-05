@@ -22,7 +22,7 @@ Eight pull requests on top of the design's own, each based on the one before it:
 
 ## Global constraints
 
-- **"How the parts fit together" in the design overrides any part.** In particular: one liquidation path (lowered from the lowered `Trade`, packed with `push_pair`, sent with `Trade ID` 0 when the trade has none); one batch boundary (channel-wide, on every shard's depth feed, `Batch ID` kept rising per channel by the depth `FeedPipeline`, a stated ID used when it fits in `u32` and rises); `book_lost` for a channel-wide loss; Part 2's names for the boundary.
+- **"How the parts fit together" in the design overrides any part.** In particular: one liquidation path (lowered from the lowered `Trade`, packed with `push_pair`, sent with `Trade ID` 0 when the trade has none); one batch boundary (channel-wide, on every shard's depth feed, `Batch ID` kept rising per channel by the depth `FeedPipeline`, a stated ID sent as its low 32 bits while they rise); `book_lost` for a channel-wide loss; Part 2's names for the boundary.
 - **Vocabulary:** `.github/skills/code-review/GLOSSARY.md` governs identifiers, comments, test names, error messages and commit messages. "Source" is never bare. "Datagram", never "frame": paraphrase a quoted requirement in the glossary's words and keep its citation. A `match` or `select!` branch is a "branch".
 - **Every new test fails under a mutation of the code it covers.** Each task names its central test and that test's mutation. The mutation for each further test is found and run during the task, and listed in the pull request.
 - **A document and an adapter valid on `main` keep their meaning.** Every existing test stays green without changing what it asserts, except where a task names the change. #259 is the exception the design names: every builder of `Event::Trade` adds `liquidation: None`.
@@ -732,7 +732,7 @@ Further: `an_order_event_on_a_shard_with_no_order_feed_is_unroutable_and_spends_
 
 ### 6. The batch boundary on every depth feed
 
-- [ ] `pipeline.rs`: `send_batch_boundary` for both depth feeds, then a flush of the shard's packed live datagrams; `take_batch_id(stated)`, over the last `Batch ID` the depth feed's `FeedPipeline` sent, by the design's rule "One batch boundary": `None` gets the last plus one, 1 first; a stated ID that fits in `u32` and rises goes out as is; any other stated ID gets the last plus one, and the answer says it was replaced.
+- [ ] `pipeline.rs`: `send_batch_boundary` for both depth feeds, then a flush of the shard's packed live datagrams; `take_batch_id(stated)`, over the last `Batch ID` the depth feed's `FeedPipeline` sent, by the design's rule "One batch boundary": `None` gets the last plus one, 1 first; a stated ID is truncated to its low 32 bits and goes out when they rise; any other stated ID gets the last plus one, and the answer says it was replaced.
 - [ ] `publisher.rs`: `EventSink::batch_boundary` sends on every shard's depth feed: the channel's `take_batch_id(batch_id)`, lowered with `lower_batch_boundary`. A replaced ID is counted once per boundary in `Publisher::batch_ids_replaced`, with a line in the exit report. With no depth feed in the process, counted unroutable.
 
 **Test** (`tests/batch_boundary.rs`, `a_batch_boundary_goes_on_every_depth_feed_and_never_on_top_of_book`): two shards, one with top-of-book and market-by-price, one with top-of-book and market-by-order. The adapter states `batch_boundary(Some(5), 9)`. Each depth feed's mktdata holds one `0x13` with `Batch ID` 5 and `Batch Time` 9; neither top-of-book feed holds one.
@@ -743,7 +743,7 @@ Further tests:
 - `a_venue_that_numbers_no_batch_gets_a_rising_id_on_each_channel`: three `None` boundaries over the two shards give 1, 2, 3 on each channel. Mutation: one counter on the publisher shared by the channels; they read 1, 3, 5 and 2, 4, 6.
 - `the_counter_moves_above_a_stated_id`: `None`, `Some(100)`, `None` give 1, 100, 101, and nothing is replaced. Mutation: leave the counter where it was on a stated ID; the third reads 2.
 - `a_stated_id_that_does_not_rise_goes_out_as_the_last_plus_one`: `Some(100)`, `Some(50)`, `Some(101)` give 100, 101, 102, and two are replaced, once per boundary, not per channel. Mutation: accept a stated ID equal to the last.
-- `a_stated_id_past_32_bits_goes_out_as_the_last_plus_one`: `Some(2^32 + 5)`, `Some(7)`, `Some(2^32 + 100)` give 1, 7, 8, and two are replaced. Mutation: narrow the stated ID with `as u32`.
+- `a_block_number_past_32_bits_goes_out_as_its_low_bits_while_they_rise`: `Some(2^32 + 5)`, `Some(2^32 + 100)`, `Some(2^33 + 3)` give 5, 100, 101, and one is replaced, where the low bits wrap. Mutation: refuse a stated ID past 32 bits with `u32::try_from`.
 - `a_batch_boundary_flushes_its_shards_live_datagrams`: an add, then a boundary: one datagram leaves at the boundary, with no tick and no drain, the boundary its last message. Mutation: drop the flush.
 - `the_shared_sink_forwards_a_batch_boundary` (#260's deferred test): a boundary stated through `run()`'s `SharedSink` reaches the wire. Mutation: an empty `SharedSink::batch_boundary`.
 
@@ -820,7 +820,7 @@ Further: `a_lost_book_from_a_tick_ends_the_process`, through `TickSink`. Mutatio
 - [ ] A refused order delta is one `InstrumentReset` and the recovery hold, as `desynchronised` is; further refusals while held cause no second reset. Test (`a_refused_execution_resets_its_instrument_and_holds_it_until_recovery`): a refused execution gives one reset, the hold, the recovery, and then deltas resume. Mutation: count the refusal and carry on.
 - [ ] A recovery the fan-out did not deliver keeps the hold, if the fan-out can report delivery; see the PR for what it reports.
 - [ ] That reset carries `RESET_PUBLISHER_INCONSISTENCY` (1), through a private reset path that lowers with it; `Desync` gains nothing (design, Part 3, "What a refusal leaves on the wire"). Test (`a_refused_order_delta_resets_with_the_publisher_inconsistency_reason`) and mutation.
-- [ ] `Batch ID` rises within the era on each channel, as task 6 now states: the counter moves above a stated ID, and a stated ID that does not rise or is past `u32::MAX` gets the last plus one and is counted. No boundary is dropped. Tests and mutations as task 6 lists.
+- [ ] `Batch ID` rises within the era on each channel, as task 6 now states: the counter moves above a stated ID, and a stated ID whose low 32 bits do not rise gets the last plus one and is counted. No boundary is dropped. Tests and mutations as task 6 lists.
 - [ ] `TwoDepthFeedsOnOneShard`'s text and `BRINGING-UP-A-FEED.md` give the remedy as separate processes for market-by-order and market-by-price, each with its own `[refdata] state_dir`, because every shard carries the same specifications (`ShardSpecsDisagree`). The rule itself does not change.
 
 ## Pull request 7: pacing a snapshot across ticks (#263)
@@ -830,7 +830,7 @@ Further: `a_lost_book_from_a_tick_ends_the_process`, through `TickSink`. Mutatio
 ### Constraints for this pull request
 
 - **A snapshot of at most 8 datagrams, at the default rate, leaves in the tick that took it**, byte for byte as before. Every existing market-by-price snapshot test stays green.
-- **Recovery snapshots are never paced.** A paced snapshot finished whole before a reset is the bound's other exemption, and is charged to the pacer as debt (design, Part 3, 3.7).
+- **Recovery snapshots are never paced**, and go through `send_recovery`, which charges nothing. A paced snapshot finished whole when its channel cannot wait (a reset, a busy-slot capture, an exhausted channel, a teardown, a replay's last tick) is the bound's other exemption, and is charged to the pacer as debt (design, Part 3, 3.7).
 - **The anchor, `Last Instrument Seq` and `Snapshot ID` are fixed at capture.**
 - **Order.** Task 1, then 2, then 3. Task 4 any time after 2. Task 5 last.
 
@@ -897,7 +897,7 @@ Further tests:
 - [ ] A late lap counts only the delay a busy snapshot slot caused. Test: one-datagram snapshots under a 100 µs body count no late lap, and a rate too low to carry the book does. Mutations for both.
 - [ ] A replay drains when its cursor is spent: the snapshot in flight finishes and owed recoveries are served, with no new periodic capture. Test and mutation.
 - [ ] A reset on a channel with a paced snapshot in flight finishes that snapshot whole first. Test the datagram order, with a mutation.
-- [ ] That finish is the second exemption from the pacing bound, stated in `pacing.rs` next to the bound (design, Part 3, 3.7). `finish_snapshot` charges what it sent to the pacer as debt, which later ticks repay before the channel's next paced datagram, so the next periodic capture gets no full burst on top. A recovery is charged to nothing. Test: over every window that ends with the debt repaid, the channel sends at most `B + rate x W`, the finished datagrams included. Mutation: drop the charge.
+- [ ] That finish is the second exemption from the pacing bound, stated in `pacing.rs` next to the bound (design, Part 3, 3.7). It covers every finish: a reset, a busy-slot capture, an exhausted channel, a teardown, a replay's last tick. `finish_snapshot` charges what it sent to the pacer with `SnapshotPacer::charge`, as debt, which later ticks repay before the channel's next paced datagram, so the next periodic capture gets no full burst on top. A recovery goes through `send_recovery` and is charged nothing. Test: over every window that ends with the debt repaid, the channel sends at most `B + rate x W`, the finished datagrams included. Mutation: drop the charge.
 - [ ] Not built: holding the reset instrument's deltas until the in-flight group completes at its pace (design, Follow-up 10).
 
 ## Pull request 8: conformance for market-by-order (#265)
