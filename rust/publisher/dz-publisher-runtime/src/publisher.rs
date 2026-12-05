@@ -123,6 +123,11 @@ pub const LISTING_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 /// order of magnitude, not the digit.
 pub const MAX_LIVE_HOLD: std::time::Duration = std::time::Duration::from_millis(1);
 
+/// The most distinct instruments one process names for a refused liquidation.
+/// A venue stating a finer mark price than its instruments admit can reach
+/// every instrument it lists, and past this the count says the rest.
+const MAX_NAMED_REFUSED_LIQUIDATIONS: usize = 64;
+
 /// One shard's send paths: a channel instance per feed specification it carries.
 ///
 /// A shard is a partition of the instrument set and a channel instance is the
@@ -776,6 +781,16 @@ pub struct Publisher<S: StateStore, K: Clock + Clone> {
     /// Snapshots asked for and not sent. See [`SnapshotRefusals`].
     snapshot_refusals: SnapshotRefusals,
     unroutable: u64,
+    /// Liquidations the lowering refused whose trades were published alone.
+    /// Each is also in `refusals`, under its reason. See
+    /// [`Self::liquidations_refused`].
+    liquidations_refused: u64,
+    /// The instruments those refusals were on, each once, in the order first
+    /// seen, with the first refusal's error. See
+    /// [`Self::take_refused_liquidations`].
+    refused_liquidations: Vec<(InstrumentRef, LoweringError)>,
+    /// How many of `refused_liquidations` have been handed out.
+    refused_liquidations_taken: usize,
     /// Instruments announced as discarded, each with the anchor its
     /// `InstrumentReset` promised. See [`Self::owed_snapshots`].
     owed: Vec<(InstrumentRef, u64)>,
@@ -890,6 +905,9 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             refusals: Refusals::default(),
             snapshot_refusals: SnapshotRefusals::default(),
             unroutable: 0,
+            liquidations_refused: 0,
+            refused_liquidations: Vec::new(),
+            refused_liquidations_taken: 0,
             owed: Vec::new(),
             payload_recv_ts_ns: None,
             venue_timestamp_kind: None,
@@ -1585,6 +1603,34 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     #[must_use]
     pub const fn unroutable(&self) -> u64 {
         self.unroutable
+    }
+
+    /// Liquidations the lowering refused whose trades were published without
+    /// them.
+    ///
+    /// Each is also counted in [`refusals`](Self::refusals) under its reason,
+    /// beside trades the lowering refused outright. That series cannot say
+    /// which a refusal was, and the difference is whether the tape lost a
+    /// trade or only its annotation. This count is the difference.
+    #[must_use]
+    pub const fn liquidations_refused(&self) -> u64 {
+        self.liquidations_refused
+    }
+
+    /// The instruments a liquidation was refused on since the last call, each
+    /// with the error of its first refusal. Drained by [`run`](crate::run) for
+    /// the line that names them.
+    ///
+    /// Once per instrument, not once per refusal: a venue whose mark price is
+    /// finer than an instrument's exponent has every liquidation on it
+    /// refused, and a line per trade would bury the first. Nothing is handed
+    /// out twice, and past 64 instruments the
+    /// lines stop and [`liquidations_refused`](Self::liquidations_refused)
+    /// goes on.
+    pub fn take_refused_liquidations(&mut self) -> Vec<(InstrumentRef, LoweringError)> {
+        let taken = self.refused_liquidations[self.refused_liquidations_taken..].to_vec();
+        self.refused_liquidations_taken = self.refused_liquidations.len();
+        taken
     }
 
     /// Every fan-out member that is no longer being fed, on any feed and any
@@ -2443,7 +2489,9 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
                     // travels with the trade as a pair on every feed that
                     // carries the trade. One that cannot be stated is counted
                     // under its own refusal and the trade goes alone: the
-                    // tape stays whole. A refused trade drops both, and counts
+                    // tape stays whole. It is also counted apart and its
+                    // instrument named, because the refusal series alone
+                    // reads it as a lost trade. A refused trade drops both, and counts
                     // once, below: a liquidation alone annotates nothing.
                     Ok(trade) => {
                         let liquidation = liquidation.and_then(|stated| {
@@ -2456,6 +2504,19 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
                                 Ok(lowered) => Some(lowered),
                                 Err(error) => {
                                     self.refusals.record(error, &self.metrics);
+                                    // Counted apart as well, because the
+                                    // refusal series cannot tell a trade
+                                    // published alone from one refused.
+                                    self.liquidations_refused += 1;
+                                    if self.refused_liquidations.len()
+                                        < MAX_NAMED_REFUSED_LIQUIDATIONS
+                                        && !self
+                                            .refused_liquidations
+                                            .iter()
+                                            .any(|(seen, _)| *seen == instrument)
+                                    {
+                                        self.refused_liquidations.push((instrument, error));
+                                    }
                                     None
                                 }
                             }

@@ -263,6 +263,68 @@ fn a_liquidation_that_cannot_be_stated_leaves_its_trade_on_the_wire() {
 }
 
 #[test]
+fn a_refused_liquidation_is_counted_apart_and_names_its_instrument_once() {
+    // The refusal series counts a refused liquidation beside a refused trade,
+    // and only one of the two lost its trade. The count and the instrument
+    // are what the runtime's lines say that with.
+    let (mut h, instrument) = both();
+
+    // A trade refused outright takes its liquidation with it, and is not a
+    // liquidation refused while its trade went out.
+    h.publisher.arrive(with_price(
+        liquidation_trade(instrument, stated("100.251")),
+        "100.505",
+    ));
+    assert_eq!(h.publisher.liquidations_refused(), 0);
+    assert!(h.publisher.take_refused_liquidations().is_empty());
+
+    for _ in 0..2 {
+        h.publisher
+            .arrive(liquidation_trade(instrument, stated("100.251")));
+    }
+    assert_eq!(h.publisher.liquidations_refused(), 2);
+    assert_eq!(h.publisher.refusals().total(), 3, "all three in the series");
+
+    let named = h.publisher.take_refused_liquidations();
+    assert_eq!(named.len(), 1, "once for the instrument, not per trade");
+    assert_eq!(named[0].0, instrument);
+    assert_eq!(named[0].1.reason(), "too_precise");
+    assert_eq!(named[0].1.field(), Some("mark_price"));
+    assert!(
+        h.publisher.take_refused_liquidations().is_empty(),
+        "nothing is handed out twice"
+    );
+}
+
+/// `event`, a trade, at another price.
+fn with_price(event: Event<'static>, px: &'static str) -> Event<'static> {
+    match event {
+        Event::Trade {
+            instrument,
+            source_ts_ns,
+            qty,
+            aggressor,
+            trade_id,
+            cumulative_volume,
+            flags,
+            liquidation,
+            ..
+        } => Event::Trade {
+            instrument,
+            source_ts_ns,
+            px: Scalar::text(px),
+            qty,
+            aggressor,
+            trade_id,
+            cumulative_volume,
+            flags,
+            liquidation,
+        },
+        _ => unreachable!("a trade"),
+    }
+}
+
+#[test]
 fn the_pair_is_identical_on_both_feeds_of_a_shard() {
     let (mut h, instrument) = both();
     h.publisher

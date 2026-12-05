@@ -62,6 +62,7 @@ use dz_ingress_core::Input;
 use dz_publisher_egress::{
     EraStore, FailureScope, KernelRoute, MulticastTransmitter, ReferenceStream, RouteState, Tee,
 };
+use dz_publisher_lowering::LoweringError;
 use dz_publisher_metrics::{PublisherMetrics, PublisherMetricsConfig};
 use dz_publisher_refdata::{
     CycleSchedule, FileStore, Registry, RegistryConfig, ShardConfig, StateStore, UnavailableId,
@@ -1292,6 +1293,28 @@ fn unavailable_id_line(declined: &UnavailableId) -> String {
     )
 }
 
+/// The line a liquidation refused on an instrument earns, once per instrument.
+///
+/// **It says the trade was published.** The refusal is counted under its
+/// reason beside trades the lowering refused, and from that series a lost
+/// annotation reads as a lost trade. `symbol` is `None` for an instrument
+/// withdrawn before the line was written.
+fn refused_liquidation_line(
+    symbol: Option<&[u8; dz_edge_refdata::SYMBOL_LEN]>,
+    error: LoweringError,
+) -> String {
+    let instrument = symbol.map_or_else(
+        || "an instrument since withdrawn".to_owned(),
+        |symbol| named(symbol, None),
+    );
+    format!(
+        "dz-publisher-runtime: a liquidation on {instrument} was refused ({error}). Its trade was \
+         published without it, so subscribers have the trade and not the annotation. Counted \
+         under the refusal reason `{}`. Said once for this instrument.",
+        error.reason()
+    )
+}
+
 /// An instrument for a log line: its `Symbol`, and its venue key beside it
 /// where the registry recalls by one.
 fn named(symbol: &[u8; dz_edge_refdata::SYMBOL_LEN], venue_key: Option<&[u8]>) -> String {
@@ -1362,6 +1385,13 @@ fn report<S: StateStore, K: Clock + Clone>(
             "dz-publisher-runtime: {} lowering refusals ({})",
             refusals.total(),
             detail.join(" ")
+        );
+    }
+    if publisher.liquidations_refused() > 0 {
+        eprintln!(
+            "dz-publisher-runtime: {} of those refusals were liquidations, and their trades were \
+             published without them",
+            publisher.liquidations_refused()
         );
     }
     // Both counts, whenever either moved. A depth feed whose books never
@@ -1681,6 +1711,17 @@ impl Ticker {
                 // taken, zero, or below the floor. Once per symbol, as above.
                 for declined in publisher.take_unavailable_ids() {
                     eprintln!("{}", unavailable_id_line(&declined));
+                }
+                // A liquidation refused while its trade was published. The
+                // refusal series counts it beside trades refused outright, so
+                // only this line says the trade went out. Once per
+                // instrument, as above.
+                for (instrument, error) in publisher.take_refused_liquidations() {
+                    let symbol = publisher
+                        .refdata()
+                        .definition(instrument)
+                        .map(|definition| definition.symbol);
+                    eprintln!("{}", refused_liquidation_line(symbol.as_ref(), error));
                 }
                 // The adapter's time hook. After the poll, so an instrument
                 // admitted on this tick can be released into; before the
@@ -3649,6 +3690,30 @@ mod tests {
         assert_ne!(symbol_text(&one), symbol_text(&other));
         // The padding is still trimmed.
         assert_eq!(symbol_text(b"ABC\0\0\0"), "ABC");
+    }
+
+    #[test]
+    fn the_refused_liquidation_line_names_the_instrument_and_says_the_trade_went_out() {
+        let mut symbol = [0u8; dz_edge_refdata::SYMBOL_LEN];
+        symbol[..4].copy_from_slice(b"PERP");
+        let error = LoweringError::Scale {
+            field: "mark_price",
+            source: dz_edge_core::fixed_point::ScaleError::Malformed,
+        };
+        let line = refused_liquidation_line(Some(&symbol), error);
+        assert!(line.contains("`PERP`"), "the instrument is missing: {line}");
+        assert!(line.contains("mark_price"), "the field is missing: {line}");
+        assert!(
+            line.contains("trade was published"),
+            "the line must say the trade went out: {line}"
+        );
+        assert!(
+            line.contains("`malformed`"),
+            "the reason is missing: {line}"
+        );
+
+        let withdrawn = refused_liquidation_line(None, error);
+        assert!(withdrawn.contains("since withdrawn"), "{withdrawn}");
     }
 
     #[test]
