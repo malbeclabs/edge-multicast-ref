@@ -126,25 +126,25 @@ fn a_stated_id_that_does_not_rise_goes_out_as_the_last_plus_one() {
     );
 }
 
-/// A stated ID past `u32::MAX` goes out as the last plus one and is
-/// counted, rather than as its low 32 bits: after 7, `2^32 + 100` gives 8,
-/// where its low bits would read 100 and pass as rising. First on a
-/// channel, it gives 1.
+/// A block number past `u32::MAX` goes out as its low 32 bits while they
+/// rise, as the wire's `Batch ID` row asks: `2^32 + 5` gives 5 and
+/// `2^32 + 100` gives 100. When the low bits wrap, `2^33 + 3` reads 3, which
+/// would fall, so it goes out as the last plus one, 101, and is counted.
 ///
-/// **The revert:** narrow the stated ID with `as u32`. The second reads
-/// 100, and nothing is counted.
+/// **The revert:** refuse a stated ID past 32 bits with `u32::try_from`.
+/// The three read 1, 2 and 3, and all three are counted.
 #[test]
-fn a_stated_id_past_32_bits_goes_out_as_the_last_plus_one() {
+fn a_block_number_past_32_bits_goes_out_as_its_low_bits_while_they_rise() {
     let mut h = harness_mixed_depth();
 
     h.publisher.batch_boundary(Some((1 << 32) + 5), 1);
-    h.publisher.batch_boundary(Some(7), 2);
-    h.publisher.batch_boundary(Some((1 << 32) + 100), 3);
+    h.publisher.batch_boundary(Some((1 << 32) + 100), 2);
+    h.publisher.batch_boundary(Some((2 << 32) + 3), 3);
 
     for recorder in depth_mktdata(&h) {
-        assert_eq!(boundaries(recorder), [(1, 1), (7, 2), (8, 3)]);
+        assert_eq!(boundaries(recorder), [(5, 1), (100, 2), (101, 3)]);
     }
-    assert_eq!(h.publisher.batch_ids_replaced(), 2);
+    assert_eq!(h.publisher.batch_ids_replaced(), 1);
 }
 
 /// The boundary sends its shard's open datagram at once, with no tick and

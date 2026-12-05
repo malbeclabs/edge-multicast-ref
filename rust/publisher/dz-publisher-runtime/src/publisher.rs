@@ -1995,8 +1995,8 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     }
 
     /// Batch boundaries whose stated `Batch ID` was replaced by the channel's
-    /// last plus one: one that did not rise above the last ID sent in the
-    /// era, or one past `u32::MAX`.
+    /// last plus one: one whose low 32 bits did not rise above the last ID
+    /// sent in the era, including a block number whose low bits wrapped.
     ///
     /// An adapter breaking its contract, not a wire fault: the boundary went
     /// out, with a number that keeps the series rising. Counted once per
@@ -3073,9 +3073,9 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
     /// Top-of-book does not carry `0x13`.
     ///
     /// Each channel keeps its `Batch ID` rising within its era: `None` takes
-    /// the channel's last ID plus one, and `Some(id)` is sent as is when it
-    /// fits in 32 bits and rises, and replaced by the last plus one when it
-    /// does not. A replaced ID is counted once per boundary, however many
+    /// the channel's last ID plus one, and `Some(id)` is sent as its low 32
+    /// bits when they rise, and replaced by the last plus one when they do
+    /// not. A replaced ID is counted once per boundary, however many
     /// channels replaced it; see [`Self::batch_ids_replaced`] and
     /// [`FeedPipeline::take_batch_id`]. With no depth feed in the process the
     /// boundary has nowhere to go and is counted unroutable.

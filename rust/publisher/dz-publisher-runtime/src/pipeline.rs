@@ -494,14 +494,14 @@ impl<F: EmittedFeed> FeedPipeline<F> {
     ///
     /// The wire requires `Batch ID` to rise within an era, so the series
     /// moves above the last ID sent, whoever chose it. A boundary stated
-    /// without an ID gets the last plus one, 1 first. A stated ID is sent as
-    /// is when it fits in 32 bits and is greater than the last. Otherwise,
-    /// one that does not rise or one past `u32::MAX`, the boundary gets the
-    /// last plus one instead, and the answer says so for the caller to count.
-    /// No boundary is dropped: it is the batch's one atomicity mark, and its
-    /// number is the lesser loss. Truncating a large ID to its low 32 bits is
-    /// what this replaces, because a block number past 2^32 wraps to a small
-    /// one and the series falls.
+    /// without an ID gets the last plus one, 1 first. A stated ID is
+    /// truncated to its low 32 bits, as the wire asks of a venue that numbers
+    /// batches by block, and sent when that is greater than the last.
+    /// Otherwise the boundary gets the last plus one instead, and the answer
+    /// says so for the caller to count. That covers a stated ID that does not
+    /// rise and a block number whose low 32 bits wrapped past 2^32. No
+    /// boundary is dropped: it is the batch's one atomicity mark, and its
+    /// number is the lesser loss.
     ///
     /// Per channel and not per process, because the wire mints `Batch ID` per
     /// channel instance: one counter shared by two channels would give each
@@ -509,10 +509,17 @@ impl<F: EmittedFeed> FeedPipeline<F> {
     /// where no 32-bit series can rise further.
     pub fn take_batch_id(&mut self, stated: Option<u64>) -> (u32, bool) {
         let next = self.last_batch_id.map_or(1, |last| last.wrapping_add(1));
-        let (id, replaced) = match stated.map(u32::try_from) {
+        let (id, replaced) = match stated {
             None => (next, false),
-            Some(Ok(id)) if self.last_batch_id.is_none_or(|last| id > last) => (id, false),
-            Some(_) => (next, true),
+            Some(stated) => {
+                // The low 32 bits, as the wire's Batch ID row asks.
+                let low = stated as u32;
+                if self.last_batch_id.is_none_or(|last| low > last) {
+                    (low, false)
+                } else {
+                    (next, true)
+                }
+            }
         };
         self.last_batch_id = Some(id);
         (id, replaced)
