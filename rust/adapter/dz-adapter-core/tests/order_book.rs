@@ -1,19 +1,26 @@
 //! An order-book adapter, written against the public boundary and nothing else.
 //!
 //! The shape the market-by-order surface was built for: a venue whose upstream
-//! writes each block across several payloads, whose block is complete when its
-//! grace ends, and which holds every resting order. The adapter here holds a
-//! block's rows until the grace, then applies them to its book and emits them
-//! as order events, a trade beside the execution that made it, and the block's
-//! boundary. Its order snapshot writes the book it has emitted, never the one
-//! it holds.
+//! writes each block across several payloads, whose block is complete when a
+//! later block appears or when its grace ends, and which holds every resting
+//! order. The adapter here holds a block's rows until one of those, then
+//! applies them to its book and emits them as order events, a trade beside the
+//! execution that made it, and the block's boundary. Its order snapshot writes
+//! the book it has emitted, never the one it holds.
+//!
+//! A payload is taken whole or not at all: a row it cannot read drops every
+//! row it carried, and the payload is a parse error. An execute or a cancel
+//! for an order the book does not hold means the book has diverged from
+//! upstream, and the adapter says so with `desynchronised` rather than
+//! publishing on. That is also where a dropped payload shows next: a later
+//! row naming an order it added finds the book without it.
 //!
 //! It is also the worked example `Adapter::snapshot_orders` points to.
 
 use dz_adapter_core::{
-    Adapter, AdapterError, Aggressor, CancelReason, ConnectionId, Event, EventSink, ExecFlags,
-    InstrumentRef, ListingSink, OrderFlags, OrderSnapshotSink, ParseError, Payload, RestingOrder,
-    Scalar, Side, TradeFlags,
+    Adapter, AdapterError, Aggressor, CancelReason, ConnectionId, Desync, Event, EventSink,
+    ExecFlags, InstrumentRef, ListingSink, OrderFlags, OrderSnapshotSink, ParseError, Payload,
+    RestingOrder, Scalar, Side, TradeFlags,
 };
 
 /// How long a block stays open after its first payload.
@@ -71,6 +78,9 @@ struct OrderBook {
     /// applied here, and nothing it holds is.
     book: Vec<Resting>,
     held: Held,
+    /// One payload's rows, parsed here first and moved to the held block only
+    /// when every row read. Kept and cleared, as the held rows are.
+    scratch: Vec<Row>,
     last_now_ns: u64,
 }
 
@@ -80,6 +90,7 @@ impl OrderBook {
             instrument: InstrumentRef::from_admission(0),
             book: Vec::new(),
             held: Held::default(),
+            scratch: Vec::new(),
             last_now_ns: 0,
         }
     }
@@ -125,13 +136,20 @@ impl OrderBook {
 
     /// Release the held block if its grace has ended by `now_ns`.
     fn release_if_due(&mut self, now_ns: u64, out: &mut dyn EventSink) {
-        let Some((block, block_ts_ns, deadline_ns)) = self.held.block else {
+        if self
+            .held
+            .block
+            .is_some_and(|(_, _, deadline_ns)| now_ns >= deadline_ns)
+        {
+            self.release(out);
+        }
+    }
+
+    /// Apply the held block's rows, emit them, then state its boundary.
+    fn release(&mut self, out: &mut dyn EventSink) {
+        let Some((block, block_ts_ns, _)) = self.held.block.take() else {
             return;
         };
-        if now_ns < deadline_ns {
-            return;
-        }
-        self.held.block = None;
         let rows = std::mem::take(&mut self.held.rows);
         for row in &rows {
             self.apply(*row, block_ts_ns, out);
@@ -180,6 +198,11 @@ impl OrderBook {
                 // The venue keeps an order executed to zero until a cancel
                 // removes it, so `full_fill` is never stated here.
                 let Some(resting) = self.book.iter_mut().find(|o| o.order_id == order_id) else {
+                    // Upstream executed an order this book never held, so the
+                    // book has diverged. Nothing is emitted for the row: the
+                    // execute names an order no subscriber holds, and the
+                    // trade's aggressor is the resting side, which is unknown.
+                    out.desynchronised(instrument, Desync::UpstreamGap);
                     return;
                 };
                 resting.qty -= qty;
@@ -212,7 +235,13 @@ impl OrderBook {
                 });
             }
             Row::Cancel { order_id } => {
-                self.book.retain(|o| o.order_id != order_id);
+                let Some(at) = self.book.iter().position(|o| o.order_id == order_id) else {
+                    // Diverged, as for an execute. A cancel for an order no
+                    // subscriber holds is not emitted: none could match it.
+                    out.desynchronised(instrument, Desync::UpstreamGap);
+                    return;
+                };
+                self.book.remove(at);
                 out.event(Event::OrderCancel {
                     instrument,
                     source_ts_ns: ts_ns,
@@ -259,14 +288,25 @@ impl Adapter for OrderBook {
         let (block, block_ts_ns) = (number()?, number()?);
         out.upstream_message("block");
 
+        // Held whole or not at all, so a row that does not read cannot leave
+        // the rows before it to go out in an atomic batch. Parsed here, and
+        // moved to the held block only when every row read.
+        self.scratch.clear();
+        for row in rows {
+            self.scratch.push(Self::parse(row.trim())?);
+        }
+
+        // A later block closes the held one, whatever its grace has left. The
+        // format writes blocks in order, so any other number is a later block.
+        if self.held.block.is_some_and(|(held, _, _)| held != block) {
+            self.release(out);
+        }
         if self.held.block.is_none() {
             let opened_ns = payload.recv_ts_ns.max(self.last_now_ns);
             self.held.block = Some((block, block_ts_ns, opened_ns.saturating_add(GRACE_NS)));
         }
         // Held, and not applied: the book moves only when an event says so.
-        for row in rows {
-            self.held.rows.push(Self::parse(row.trim())?);
-        }
+        self.held.rows.append(&mut self.scratch);
         Ok(())
     }
 
@@ -320,6 +360,10 @@ impl EventSink for Emitted {
 
     fn batch_boundary(&mut self, batch_id: Option<u64>, batch_ts_ns: u64) {
         self.0.push(format!("boundary {batch_id:?} {batch_ts_ns}"));
+    }
+
+    fn desynchronised(&mut self, _instrument: InstrumentRef, reason: Desync) {
+        self.0.push(format!("desynchronised {reason:?}"));
     }
 }
 
@@ -407,4 +451,90 @@ fn a_block_held_to_its_grace(adapter: &mut OrderBook) {
 #[test]
 fn a_block_held_to_its_grace_is_emitted_with_its_boundary_and_snapshotted_as_emitted() {
     a_block_held_to_its_grace(&mut OrderBook::new());
+}
+
+#[test]
+fn a_later_block_closes_the_held_one_before_its_rows_are_held() {
+    const T0: u64 = 1_000_000_000;
+    let mut adapter = OrderBook::new();
+    let mut emitted = Emitted::default();
+
+    adapter
+        .on_payload(&payload("block 1 900;add 1 bid 100 5", T0), &mut emitted)
+        .expect("block 1 reads");
+    // Block 2 arrives well inside block 1's grace, and closes block 1.
+    adapter
+        .on_payload(
+            &payload("block 2 1900;add 2 ask 102 4", T0 + 10),
+            &mut emitted,
+        )
+        .expect("block 2 reads");
+    assert_eq!(emitted.0, ["add 1", "boundary Some(1) 900"]);
+
+    // Block 2 has its own grace, from its own first payload.
+    adapter.on_tick(T0 + GRACE_NS, &mut emitted);
+    assert_eq!(emitted.0, ["add 1", "boundary Some(1) 900"]);
+    adapter.on_tick(T0 + 10 + GRACE_NS, &mut emitted);
+    assert_eq!(
+        emitted.0,
+        [
+            "add 1",
+            "boundary Some(1) 900",
+            "add 2",
+            "boundary Some(2) 1900",
+        ]
+    );
+}
+
+#[test]
+fn a_payload_with_a_row_that_does_not_read_holds_none_of_its_rows() {
+    const T0: u64 = 1_000_000_000;
+    let mut adapter = OrderBook::new();
+    let mut emitted = Emitted::default();
+
+    adapter
+        .on_payload(
+            &payload("block 1 900;add 1 bid 100 5;garbage", T0),
+            &mut emitted,
+        )
+        .expect_err("a row that does not read is a parse error");
+    adapter.on_tick(T0 + GRACE_NS, &mut emitted);
+    assert!(emitted.0.is_empty(), "{:?}", emitted.0);
+    assert_eq!(snapshot(&adapter), []);
+
+    // The next payload holds only its own rows.
+    adapter
+        .on_payload(
+            &payload("block 2 1900;add 2 ask 102 4", T0 + GRACE_NS),
+            &mut emitted,
+        )
+        .expect("block 2 reads");
+    adapter.on_tick(T0 + 2 * GRACE_NS, &mut emitted);
+    assert_eq!(emitted.0, ["add 2", "boundary Some(2) 1900"]);
+}
+
+#[test]
+fn an_execute_or_a_cancel_for_an_order_the_book_does_not_hold_desynchronises_the_instrument() {
+    const T0: u64 = 1_000_000_000;
+    let mut adapter = OrderBook::new();
+    let mut emitted = Emitted::default();
+
+    adapter
+        .on_payload(
+            &payload("block 1 900;add 1 bid 100 5;exec 9 100 2 77;cancel 8", T0),
+            &mut emitted,
+        )
+        .expect("block 1 reads");
+    adapter.on_tick(T0 + GRACE_NS, &mut emitted);
+    // Neither unknown order is emitted, and each says the book diverged.
+    assert_eq!(
+        emitted.0,
+        [
+            "add 1",
+            "desynchronised UpstreamGap",
+            "desynchronised UpstreamGap",
+            "boundary Some(1) 900",
+        ]
+    );
+    assert_eq!(snapshot(&adapter), [(1, 5)]);
 }
