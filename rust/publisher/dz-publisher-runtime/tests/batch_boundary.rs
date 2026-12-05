@@ -3,8 +3,9 @@
 //! `EventSink::batch_boundary` names no shard and no instrument. It closes
 //! everything the adapter emitted since its last one, so it goes on every
 //! shard's depth feed, market-by-price or market-by-order, and never on
-//! top-of-book, which does not carry `0x13`. A stated ID is truncated to its
-//! low 32 bits; with none stated, each channel numbers its own.
+//! top-of-book, which does not carry `0x13`. Each channel keeps its `Batch ID`
+//! rising within its era: a stated ID goes out as is when it fits in 32 bits
+//! and rises, and every other boundary gets the channel's last ID plus one.
 
 mod harness;
 
@@ -38,8 +39,8 @@ fn depth_mktdata(h: &harness::Harness) -> [&Recorder; 2] {
 }
 
 /// One stated boundary reaches both depth feeds, market-by-price and
-/// market-by-order, with the ID's low 32 bits and the venue's time, and
-/// neither top-of-book feed.
+/// market-by-order, with the stated ID and the venue's time, and neither
+/// top-of-book feed.
 ///
 /// **The revert:** send only on `DepthPipeline::MarketByOrder`. The
 /// market-by-price feed holds none.
@@ -47,7 +48,7 @@ fn depth_mktdata(h: &harness::Harness) -> [&Recorder; 2] {
 fn a_batch_boundary_goes_on_every_depth_feed_and_never_on_top_of_book() {
     let mut h = harness_mixed_depth();
 
-    h.publisher.batch_boundary(Some((1 << 32) + 5), 9);
+    h.publisher.batch_boundary(Some(5), 9);
 
     for recorder in depth_mktdata(&h) {
         assert_eq!(boundaries(recorder), [(5, 9)]);
@@ -80,12 +81,14 @@ fn a_venue_that_numbers_no_batch_gets_a_rising_id_on_each_channel() {
     }
 }
 
-/// A stated ID goes out as stated and does not move the channel's own
-/// count: `None`, `Some(100)`, `None` give 1, 100, 2.
+/// The counter moves above a stated ID, so a mix of the two forms still
+/// rises: `None`, `Some(100)`, `None` give 1, 100, 101, and nothing is
+/// replaced.
 ///
-/// **The revert:** move the counter on a stated ID too. The third reads 3.
+/// **The revert:** leave the counter where it was on a stated ID. The third
+/// reads 2, below the 100 before it.
 #[test]
-fn a_stated_id_does_not_move_the_counter() {
+fn the_counter_moves_above_a_stated_id() {
     let mut h = harness_mixed_depth();
 
     h.publisher.batch_boundary(None, 1);
@@ -93,8 +96,55 @@ fn a_stated_id_does_not_move_the_counter() {
     h.publisher.batch_boundary(None, 3);
 
     for recorder in depth_mktdata(&h) {
-        assert_eq!(boundaries(recorder), [(1, 1), (100, 2), (2, 3)]);
+        assert_eq!(boundaries(recorder), [(1, 1), (100, 2), (101, 3)]);
     }
+    assert_eq!(h.publisher.batch_ids_replaced(), 0);
+}
+
+/// A stated ID that does not rise above the last one sent goes out as the
+/// last plus one, and is counted once per boundary however many channels
+/// replaced it: `Some(100)`, `Some(50)`, `Some(101)` give 100, 101, 102, the
+/// repeated 101 replaced too. A boundary is never dropped.
+///
+/// **The revert:** accept a stated ID equal to the last. The third reads
+/// 101 again, and one replacement is counted, not two.
+#[test]
+fn a_stated_id_that_does_not_rise_goes_out_as_the_last_plus_one() {
+    let mut h = harness_mixed_depth();
+
+    h.publisher.batch_boundary(Some(100), 1);
+    h.publisher.batch_boundary(Some(50), 2);
+    h.publisher.batch_boundary(Some(101), 3);
+
+    for recorder in depth_mktdata(&h) {
+        assert_eq!(boundaries(recorder), [(100, 1), (101, 2), (102, 3)]);
+    }
+    assert_eq!(
+        h.publisher.batch_ids_replaced(),
+        2,
+        "once per boundary, not once per channel"
+    );
+}
+
+/// A stated ID past `u32::MAX` goes out as the last plus one and is
+/// counted, rather than as its low 32 bits: after 7, `2^32 + 100` gives 8,
+/// where its low bits would read 100 and pass as rising. First on a
+/// channel, it gives 1.
+///
+/// **The revert:** narrow the stated ID with `as u32`. The second reads
+/// 100, and nothing is counted.
+#[test]
+fn a_stated_id_past_32_bits_goes_out_as_the_last_plus_one() {
+    let mut h = harness_mixed_depth();
+
+    h.publisher.batch_boundary(Some((1 << 32) + 5), 1);
+    h.publisher.batch_boundary(Some(7), 2);
+    h.publisher.batch_boundary(Some((1 << 32) + 100), 3);
+
+    for recorder in depth_mktdata(&h) {
+        assert_eq!(boundaries(recorder), [(1, 1), (7, 2), (8, 3)]);
+    }
+    assert_eq!(h.publisher.batch_ids_replaced(), 2);
 }
 
 /// The boundary sends its shard's open datagram at once, with no tick and

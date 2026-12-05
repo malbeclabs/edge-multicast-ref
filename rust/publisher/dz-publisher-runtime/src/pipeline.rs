@@ -242,12 +242,12 @@ pub struct FeedPipeline<F: EmittedFeed> {
     live_sent: Option<(u64, u64)>,
     /// Monotonic. When the manifest is next due.
     next_manifest_ns: Option<u64>,
-    /// The `Batch ID` this channel gives the next boundary an adapter states
-    /// without one. Beside the mktdata sequencer because it belongs to the
-    /// channel instance and its era as `Sequence Number` does: from 1 at
-    /// composition, one more per minted boundary, and never reset within the
-    /// process, because the era is the process. Read on depth feeds only.
-    next_batch_id: u32,
+    /// The last `Batch ID` this channel sent, or `None` before its first
+    /// boundary. Beside the mktdata sequencer because it belongs to the
+    /// channel instance and its era as `Sequence Number` does: never reset
+    /// within the process, because the era is the process. Read on depth
+    /// feeds only.
+    last_batch_id: Option<u32>,
     /// The buffer an order snapshot is captured into, for the life of the
     /// process. Cleared at each capture with its capacity kept, so a capture
     /// allocates only while this channel's deepest book grows. Empty, and
@@ -332,7 +332,7 @@ impl<F: EmittedFeed> FeedPipeline<F> {
             resolved_tokens: Vec::new(),
             live_sent: None,
             next_manifest_ns: None,
-            next_batch_id: 1,
+            last_batch_id: None,
             capture: Vec::new(),
             feed: PhantomData,
         }
@@ -489,18 +489,33 @@ impl<F: EmittedFeed> FeedPipeline<F> {
         pushed.and(flushed)
     }
 
-    /// This channel's own `Batch ID` for a boundary the adapter stated
-    /// without one, taken: 1 first, one more each call, wrapping at
-    /// `u32::MAX`.
+    /// This channel's `Batch ID` for the next boundary, taken, and whether
+    /// the adapter's stated ID was replaced to get it.
+    ///
+    /// The wire requires `Batch ID` to rise within an era, so the series
+    /// moves above the last ID sent, whoever chose it. A boundary stated
+    /// without an ID gets the last plus one, 1 first. A stated ID is sent as
+    /// is when it fits in 32 bits and is greater than the last. Otherwise,
+    /// one that does not rise or one past `u32::MAX`, the boundary gets the
+    /// last plus one instead, and the answer says so for the caller to count.
+    /// No boundary is dropped: it is the batch's one atomicity mark, and its
+    /// number is the lesser loss. Truncating a large ID to its low 32 bits is
+    /// what this replaces, because a block number past 2^32 wraps to a small
+    /// one and the series falls.
     ///
     /// Per channel and not per process, because the wire mints `Batch ID` per
     /// channel instance: one counter shared by two channels would give each
-    /// of them every other number. A boundary the adapter numbered does not
-    /// call this, so a stated ID never moves it.
-    pub fn next_batch_id(&mut self) -> u32 {
-        let id = self.next_batch_id;
-        self.next_batch_id = id.wrapping_add(1);
-        id
+    /// of them every other number. The last plus one wraps at `u32::MAX`,
+    /// where no 32-bit series can rise further.
+    pub fn take_batch_id(&mut self, stated: Option<u64>) -> (u32, bool) {
+        let next = self.last_batch_id.map_or(1, |last| last.wrapping_add(1));
+        let (id, replaced) = match stated.map(u32::try_from) {
+            None => (next, false),
+            Some(Ok(id)) if self.last_batch_id.is_none_or(|last| id > last) => (id, false),
+            Some(_) => (next, true),
+        };
+        self.last_batch_id = Some(id);
+        (id, replaced)
     }
 
     /// One `0x40 LevelUpdate`, packed.

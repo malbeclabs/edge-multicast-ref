@@ -161,9 +161,9 @@ impl DepthPipeline {
         dispatch!(self, pipeline => pipeline.send_batch_boundary(boundary, now_mono_ns, send_ts_ns))
     }
 
-    /// See [`FeedPipeline::next_batch_id`].
-    pub fn next_batch_id(&mut self) -> u32 {
-        dispatch!(self, pipeline => pipeline.next_batch_id())
+    /// See [`FeedPipeline::take_batch_id`].
+    pub fn take_batch_id(&mut self, stated: Option<u64>) -> (u32, bool) {
+        dispatch!(self, pipeline => pipeline.take_batch_id(stated))
     }
 
     /// See [`FeedPipeline::send_instrument_reset`].

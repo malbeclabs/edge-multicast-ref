@@ -1442,6 +1442,14 @@ fn report<S: StateStore, K: Clock + Clone>(
             publisher.unroutable()
         );
     }
+    if publisher.batch_ids_replaced() > 0 {
+        eprintln!(
+            "dz-publisher-runtime: {} batch boundaries stated a `Batch ID` that did not rise above \
+             the last one sent or did not fit in 32 bits, and went out numbered one above the \
+             last instead",
+            publisher.batch_ids_replaced()
+        );
+    }
     if publisher.held_for_recovery() > 0 {
         eprintln!(
             "dz-publisher-runtime: {} order events were dropped while their instrument waited for \

@@ -93,7 +93,7 @@ A shard carries top-of-book and at most one depth feed, market-by-price or marke
 | A snapshot | `snapshot_orders` into a buffer the channel keeps, anchored at the last mktdata datagram sent; a heartbeat first when nothing has been sent in the era |
 | `desynchronised` | the reset, then the instrument is **held**: its order events are dropped and counted (`held_for_recovery`) until the recovery, captured at the reset's anchor and sent whole on the next tick. A refused capture is retried at the same anchor. Market-by-price is not held |
 
-**The batch boundary goes on every shard's depth feed**, market-by-price as well as market-by-order, because `EventSink::batch_boundary` names no shard. A stated ID is its low 32 bits; with none stated, each channel numbers its own from 1. The boundary sends its feed's open datagram. An adapter that states no boundary sends none, so market-by-price output is unchanged for it.
+**The batch boundary goes on every shard's depth feed**, market-by-price as well as market-by-order, because `EventSink::batch_boundary` names no shard. Each channel keeps `Batch ID` rising within its era: a boundary with no stated ID gets the last ID plus one, from 1, and a stated ID goes out as is when it fits in 32 bits and rises. One that does not rise, or is past `u32::MAX`, goes out as the last plus one instead and is counted in `Publisher::batch_ids_replaced`. The boundary sends its feed's open datagram. An adapter that states no boundary sends none, so market-by-price output is unchanged for it.
 
 **A lost book ends the process.** `EventSink::book_lost` records an inconsistency, the next tick exits through the consistency guard, and the restart begins a new era. It ends every shard of the process.
 

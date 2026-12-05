@@ -1017,6 +1017,9 @@ pub struct Publisher<S: StateStore, K: Clock + Clone> {
     refused_liquidations: Vec<(InstrumentRef, LoweringError)>,
     /// How many of `refused_liquidations` have been handed out.
     refused_liquidations_taken: usize,
+    /// Stated `Batch ID`s replaced to keep the series rising. See
+    /// [`Self::batch_ids_replaced`].
+    batch_ids_replaced: u64,
     /// Order events dropped because their instrument was held for recovery.
     /// See [`Self::held_for_recovery`].
     held_for_recovery: u64,
@@ -1143,6 +1146,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             liquidations_refused: 0,
             refused_liquidations: Vec::new(),
             refused_liquidations_taken: 0,
+            batch_ids_replaced: 0,
             held_for_recovery: 0,
             owed: Vec::new(),
             held: Vec::new(),
@@ -1988,6 +1992,18 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         let taken = self.refused_liquidations[self.refused_liquidations_taken..].to_vec();
         self.refused_liquidations_taken = self.refused_liquidations.len();
         taken
+    }
+
+    /// Batch boundaries whose stated `Batch ID` was replaced by the channel's
+    /// last plus one: one that did not rise above the last ID sent in the
+    /// era, or one past `u32::MAX`.
+    ///
+    /// An adapter breaking its contract, not a wire fault: the boundary went
+    /// out, with a number that keeps the series rising. Counted once per
+    /// boundary, not per channel.
+    #[must_use]
+    pub const fn batch_ids_replaced(&self) -> u64 {
+        self.batch_ids_replaced
     }
 
     /// Order events dropped because their instrument was held between its
@@ -3056,10 +3072,13 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
     /// per-batch state to save one 16-byte message on a quiet channel.
     /// Top-of-book does not carry `0x13`.
     ///
-    /// `Some(id)` is the same low 32 bits on every channel. `None` takes each
-    /// channel's own next number, so each channel's series rises by one per
-    /// boundary however many channels there are. With no depth feed in the
-    /// process the boundary has nowhere to go and is counted unroutable.
+    /// Each channel keeps its `Batch ID` rising within its era: `None` takes
+    /// the channel's last ID plus one, and `Some(id)` is sent as is when it
+    /// fits in 32 bits and rises, and replaced by the last plus one when it
+    /// does not. A replaced ID is counted once per boundary, however many
+    /// channels replaced it; see [`Self::batch_ids_replaced`] and
+    /// [`FeedPipeline::take_batch_id`]. With no depth feed in the process the
+    /// boundary has nowhere to go and is counted unroutable.
     ///
     /// Market-by-price carries it too: the wire requires the boundary of a
     /// publisher whose upstream batches. An adapter that states none sends
@@ -3072,19 +3091,23 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
         }
         let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
         let now_unix = self.clock.unix_ns();
+        let mut replaced_on_any = false;
         for shard in 0..self.feeds.shard_count() {
             let Some(depth) = self.feeds.depth_on_mut(shard) else {
                 continue;
             };
-            let id = match batch_id {
-                Some(id) => id,
-                None => u64::from(depth.next_batch_id()),
-            };
-            let boundary = lower_batch_boundary(id, batch_ts_ns);
+            // Narrowed here, so the lowering's truncation to the low 32 bits
+            // never sees an ID past `u32::MAX`.
+            let (id, replaced) = depth.take_batch_id(batch_id);
+            replaced_on_any |= replaced;
+            let boundary = lower_batch_boundary(u64::from(id), batch_ts_ns);
             let _ = timed(&self.metrics, EgressMessageType::BatchBoundary, || {
                 depth.send_batch_boundary(&boundary, now_mono, now_unix)
             });
             self.settle_live(Some(shard));
+        }
+        if replaced_on_any {
+            self.batch_ids_replaced += 1;
         }
     }
 
