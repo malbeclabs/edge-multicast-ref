@@ -124,7 +124,10 @@ Three rules that are easy to get wrong and expensive to get wrong:
   one. A venue that learns of the liquidation after the trade holds the trade
   until it knows, as it holds a block, and releases it from `on_payload` or
   `on_tick`: the runtime holds nothing, and a trade already sent cannot be
-  annotated.
+  annotated. A source process behind `[adapter] kind = "uds"` writes such a
+  trade as record kind 6. Upgrade every publisher before that process writes
+  one: a publisher built before kind 6 skips the record, and the trade is lost
+  with it.
 
 **A unit of work that ends by time is closed in `on_tick`.** Some venues write
 a block of events across several files, and a block is complete either when a

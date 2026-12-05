@@ -85,6 +85,14 @@ const KIND_QUOTE_UPDATE_ID: u8 = 5;
 /// reader that predates this kind skips the record by its length. The method
 /// codes are this encoding's own, as its aggressor codes are, so a writer in
 /// another language names our variants rather than a wire byte.
+///
+/// **Upgrade every publisher before any writer emits this kind.** Skipping
+/// keeps the stream readable, but the record it skips is the whole trade, not
+/// only its liquidation. A publisher built before this kind drops every
+/// liquidation trade from the tape. The built-in adapter counts what it skips
+/// under the `skipped` message type, so the loss shows in
+/// `dz_publisher_ingress_messages_total`, but only on a publisher built after
+/// that count was added.
 const KIND_TRADE_LIQUIDATION: u8 = 6;
 
 /// The width of a liquidated account.

@@ -420,11 +420,13 @@ fn admitted_adapter() -> UdsAdapter {
 struct Counting {
     events: usize,
     messages: usize,
+    message_types: Vec<&'static str>,
 }
 
 impl EventSink for Counting {
-    fn upstream_message(&mut self, _message_type: &'static str) {
+    fn upstream_message(&mut self, message_type: &'static str) {
         self.messages += 1;
+        self.message_types.push(message_type);
     }
     fn event(&mut self, _event: Event<'_>) {
         self.events += 1;
@@ -620,6 +622,19 @@ fn an_unknown_version_or_kind_is_skipped_and_the_stream_continues() {
 
     assert_eq!(sink.messages, 4, "all four arrived");
     assert_eq!(sink.events, 2, "the two this build understands");
+    // A skipped record is an event lost, so it is counted apart from one this
+    // build read: a writer upgraded before its publisher shows here.
+    assert_eq!(
+        sink.message_types,
+        ["record", "skipped", "skipped", "record"],
+        "the two unreadable records are counted as skipped"
+    );
+    for message_type in &sink.message_types {
+        assert!(
+            adapter.message_types().contains(message_type),
+            "`{message_type}` is declared, so it is not counted under `other`"
+        );
+    }
 }
 
 #[test]
