@@ -1,6 +1,6 @@
 # Market-by-order across the codec, the boundary, the lowering and the runtime: design
 
-Status: proposed. Settles issue #250. Every citation of this repository is at `4a7befd`. Wire citations are `malbeclabs/edge-feed-spec` at `79b2ed8`: market-by-order `3.4.0`, top-of-book `3.3.0`, market-by-price `3.3.0`. Checker citations (`tools/conformance/...`) are edge-feed-spec at `2cc7b92`, the CI pin (`.github/workflows/rust-codec.yml:260-270`). Paths are relative to the repository root, except in Part 2, where a Rust path names the crate and drops the `rust/<group>/` prefix. In Part 3, a bare `spec.md:<line>` is `market-by-order/spec.md`.
+Status: proposed. Settles issue #250. Every citation of this repository is at `976922af`, the commit that merged #279 into `main`. Wire citations are `malbeclabs/edge-feed-spec` at `79b2ed8`: market-by-order `3.4.0`, top-of-book `3.3.0`, market-by-price `3.3.0`. Checker citations (`tools/conformance/...`) are edge-feed-spec at `2cc7b92`, the CI pin (`.github/workflows/rust-codec.yml:260-270`). Paths are relative to the repository root, except in Part 2, where a Rust path names the crate and drops the `rust/<group>/` prefix. In Part 3, a bare `spec.md:<line>` is `market-by-order/spec.md`.
 
 ## The gap
 
@@ -17,7 +17,7 @@ The subscriber half of market-by-order is built (the Go order parser and order b
 | `Event` has no order variants, "absent rather than guessed" | `dz-adapter-core/src/event.rs:17-22` | 2 | #260 |
 | Nothing states that a set of events is one batch | `dz-adapter-core/src/sink.rs:17-232` | 2 | #260 |
 | An adapter can lose one instrument's book, not the whole book | `sink.rs:229` names one instrument | 2 | #260 |
-| A snapshot is written as levels only | `sink.rs:379-389`, `dz-adapter-core/src/adapter.rs:519-572` | 2 | #260 |
+| A snapshot is written as levels only | `sink.rs:379-389`, `dz-adapter-core/src/adapter.rs:570-623` | 2 | #260 |
 | `carried()` says nothing of order events | `dz-adapter-core/src/threaded.rs:325-379` | 2 | #260 |
 | Nothing lowers order events or builds an order snapshot | `rust/publisher/dz-publisher-lowering/` | 3 | #261 |
 | The egress labels do not know the order messages | `rust/publisher/dz-publisher-metrics/src/labels.rs:512-545` | 3 | #264 |
@@ -55,7 +55,7 @@ These interact, so one design settles them before any is built. They are built a
 
 ## How the parts fit together
 
-The three parts were drafted separately against `4a7befd`. These rules join them, and they override any part that reads otherwise.
+The three parts were drafted separately. These rules join them, and they override any part that reads otherwise.
 
 ### One liquidation path
 
@@ -476,7 +476,7 @@ The runtime numbers datagrams this way today: a `Sequencer` keyed by `ChannelIns
 - `rust/codec/dz-edge-mbp/README.md:3-10` and `src/lib.rs:10-14`: wrong today (`ManifestSummary` is in `dz-edge-refdata`, and `BatchBoundary` existed nowhere). They now say the three shared payloads live in core and are re-exported here.
 - `rust/codec/dz-edge-tob/README.md`: the table gains `Liquidation`.
 - `rust/codec/dz-edge-core/src/constants.rs:35-37` and `src/port_role.rs:7-13`: what core defines, and that the snapshot role's messages now come from two crates.
-- `rust/publisher/README.md:103`: "Market-by-order support | `dz-edge-mbo`, which does not exist" becomes "the market-by-order boundary, lowering and runtime path | the codec exists; #259 to #265".
+- `rust/publisher/README.md:104`: "Market-by-order support | `dz-edge-mbo`, which does not exist" becomes "the market-by-order boundary, lowering and runtime path | the codec exists; #259 to #265".
 - `README.md:41-46` and `RELEASING.md:60`: the crate lists gain `dz-edge-mbo`.
 - `testdata/golden/README.md`: provenance (`:9-38`) says the new vectors are transcribed from the tables; "who reads what" (`:73-81`) names the new readers; the Vectors table (`:85-97`) gains eight rows; `:102-104` notes the two new shared files. `manifest.json`'s `spec_revision` names `79b2ed8` for them.
 - `go/marketbyorder-parser/golden_test.go:13-41` and `go/marketbyprice-parser/golden_test.go`'s header: the vector counts and what each reads.
@@ -506,7 +506,7 @@ In this part a Rust path names the crate and drops the `rust/<group>/` prefix (`
 | `Event` has no order variants | `dz-adapter-core/src/event.rs:17-22` | 1 |
 | A trade cannot say it was a liquidation | `event.rs:66-80` | 2 |
 | Nothing states that a set of events is one batch | `dz-adapter-core/src/sink.rs:17-232` | 3 |
-| A snapshot is written as levels only | `sink.rs:379-389`, `dz-adapter-core/src/adapter.rs:519-572` | 4 |
+| A snapshot is written as levels only | `sink.rs:379-389`, `dz-adapter-core/src/adapter.rs:570-623` | 4 |
 | `carried()` refuses deltas, and says nothing of order events | `dz-adapter-core/src/threaded.rs:325-379` | 5 |
 | The allocation rule says nothing of order books or order snapshots | `adapter.rs:25-35`; runtime-model design, Part 5, item 10 | 6 |
 | Every forwarder must pass the new surface on | `run.rs`, `threaded.rs`, `registry.rs`, `driver.rs`, the recorder crates | 7 |
@@ -619,7 +619,7 @@ What each field is, and how a venue that lacks it says so. The wire value is Par
 
 Why this shape:
 
-- **Flat fields, as `Level` has them** (`event.rs:88-98`). The lowering destructures every variant in one `match` (`dz-publisher-runtime/src/publisher.rs:2313-2623`, `dz-recorder-relower/src/relower.rs:566-662`), and a nested struct would be a second shape for the same reading.
+- **Flat fields, as `Level` has them** (`event.rs:88-98`). The lowering destructures every variant in one `match` (`dz-publisher-runtime/src/publisher.rs:2313-2623`, `dz-recorder-relower/src/relower.rs:568-664`), and a nested struct would be a second shape for the same reading.
 - **`source_ts_ns` on all three, and on `OrderAdd` it is the `Enter Timestamp`.** The publisher reads `source_ts_ns` off every event for the venue-to-receive latency (`publisher.rs:1870`). For an add, the order enters the book at the event, so the two times are one (`market-by-order/spec.md:333`).
 - **No field the wire cannot carry.** `OrderCancel` and `OrderExecute` carry no side and no resting price on the wire (`:375-384`, `:436-448`). A field stated here and dropped above is a field no test compares with anything, which is why `TradeFlags` is three booleans and not a byte (`event.rs:176-185`).
 - **`full_fill` is stated, not derived.** The wire defines the bit as the order leaving the book (`:456`), and only the venue knows when its book removes an order. A venue whose book keeps an order executed to zero until a later cancel exists. Derived from a remaining quantity of zero, the bit would have subscribers drop that order at the execute while the venue's own snapshots still carry it at zero. This is the opposite call from `Presence`, where the wire defines removal by the quantity (`event.rs:205-221`).
@@ -675,7 +675,7 @@ Rejected:
 
 - **A separate event that must follow its trade.** The publisher sends or packs a trade as it arrives (`publisher.rs:2400-2510`), and `event()` opens by flushing a datagram that has waited too long (`publisher.rs:2305`). A liquidation that arrives next can find its trade's datagram gone. Under the threaded model it is worse: the liquidation's key is the trade's `trade_id`, and the loop's identity window drops a second event with a key it holds (`threaded.rs:742-745`). A liquidation with no trade would also be representable, which the wire forbids.
 - **An `EventSink` method stated before the trade, as `upstream_identity` is.** It needs held state in every sink, an order nobody can check (`sink.rs:85-99` says so of `upstream_identity`), and a way across the threaded queue, which carries events only (`threaded.rs:256-261`).
-- **A new variant, `Event::LiquidationTrade`.** Additive, but every consumer that does not learn it sends it to its `_` branch: the publisher counts it unroutable (`publisher.rs:2620-2623`), the re-lowering not lowerable (`relower.rs:654-658`). A liquidation trade would vanish from the tape in any build that had not caught up. A compile error is the better failure.
+- **A new variant, `Event::LiquidationTrade`.** Additive, but every consumer that does not learn it sends it to its `_` branch: the publisher counts it unroutable (`publisher.rs:2620-2623`), the re-lowering not lowerable (`relower.rs:656-660`). A liquidation trade would vanish from the tape in any build that had not caught up. A compile error is the better failure.
 
 **The break.** Adding a field to a variant breaks every construction of `Event::Trade`, and every destructure without `..`, **outside this repository too**: every venue that emits trades adds `liquidation: None`. In the workspace, 14 files:
 
@@ -683,7 +683,7 @@ Rejected:
 - `dz-adapter-uds/src/record.rs`, `dz-adapter-uds/examples/write_records.rs`, `dz-adapter-uds/tests/lossless_through_the_lowering.rs`
 - `dz-ingress-core/tests/driver.rs`
 - `dz-publisher-runtime/src/publisher.rs` (`:2400`), `dz-publisher-runtime/examples/loopback_publisher.rs`, `dz-publisher-runtime/tests/harness/mod.rs`, `dz-publisher-runtime/tests/threaded.rs`, `dz-publisher-runtime/tests/threaded_packing.rs`
-- `dz-recorder-relower/src/relower.rs` (`:599`), `dz-recorder-relower/tests/common/mod.rs`
+- `dz-recorder-relower/src/relower.rs` (`:601`), `dz-recorder-relower/tests/common/mod.rs`
 - `dz-recorder-venue/tests/common/mod.rs`
 
 The precedent is `venue_update_id`, added to `Event::Quote` in `a3c5304` (#219). `RELEASING.md:92-100` says a minor release may break, and the tag message names it.
@@ -709,7 +709,7 @@ fn batch_boundary(&mut self, batch_id: Option<u64>, batch_ts_ns: u64) {
 | Case | What happens |
 |---|---|
 | From `on_payload`, after the last event of a batch the payload completed | Forwarded by the driver's `PayloadSink`, then sent (Part 3, Decision 9) |
-| From `on_tick`, after a block closed by its grace | Forwarded by `TickSink`. It leaves in the same tick, with the events, because `publisher.tick()` flushes later in that body (`run.rs:1641`, `:1706`) |
+| From `on_tick`, after a block closed by its grace | Forwarded by `TickSink`. It leaves in the same tick, with the events, because `publisher.tick()` flushes later in that body (`run.rs:1698`, `:1763`) |
 | From `on_decoded`, under the threaded model | Forwarded by `Applied`. A decoder cannot state one: `DecodedSink` has no such method |
 | A batch spread over several payloads | Legal. The boundary closes what was emitted since the last one |
 | Two boundaries with nothing between them | An empty batch, sent (Part 3, Decision 9; open question 13) |
@@ -787,7 +787,7 @@ A struct, because six arguments would read badly at every call, and because `Sna
 
 **The atomic capture rule, as the boundary states it:**
 
-1. **One call holds the whole book, each resting order once.** The adapter writes every resting order of the instrument within one `snapshot_orders` call. The call takes `&self`, and the runtime holds the adapter's lock across the tick body (`run.rs:1587`), so no event is applied between the first order written and the last (`market-by-order/spec.md:719`).
+1. **One call holds the whole book, each resting order once.** The adapter writes every resting order of the instrument within one `snapshot_orders` call. The call takes `&self`, and the runtime holds the adapter's lock across the tick body (`run.rs:1642`), so no event is applied between the first order written and the last (`market-by-order/spec.md:719`).
 2. **The book as emitted, not as held.** What is written is the instrument's state after the last order event the adapter emitted for it, and before the next. An adapter that holds a block's events until its grace ends writes the book without them. Written with them, a subscriber applies the snapshot and then the held deltas, and counts each change twice. This rule is true of `snapshot` today and written nowhere, so `snapshot`'s doc gains it too.
 3. **Prefer a whole batch per call.** An adapter that emits each batch inside one `on_payload` or `on_tick` call, then states its boundary, never has a snapshot fall inside a batch, because the runtime snapshots only between calls (open question 14).
 
@@ -795,7 +795,7 @@ A struct, because six arguments would read badly at every call, and because `Sna
 
 Rejected:
 
-- **A defaulted `order` method on `SnapshotSink`.** An adapter written before it writes levels only. Asked for an order snapshot, it would publish `Total Orders = 0`, a positive claim that the book is empty. That is the failure `snapshot`'s refusing default replaced (`adapter.rs:554-562`).
+- **A defaulted `order` method on `SnapshotSink`.** An adapter written before it writes levels only. Asked for an order snapshot, it would publish `Total Orders = 0`, a positive claim that the book is empty. That is the failure `snapshot`'s refusing default replaced (`adapter.rs:605-613`).
 - **One call that writes both grains.** Every snapshot of either feed would walk the book twice, and the two feeds are anchored on different series.
 - **The runtime folding order snapshots into level snapshots.** The book state machine is the venue's (`event.rs:9-15`). Whether an order executed to zero still counts in a level's order count is the venue's call.
 
@@ -814,7 +814,7 @@ Why, from the code:
 
 - **No dedupe rule applies a delta exactly once, in order.** `Order::Supersedes` drops any key not above the last applied (`threaded.rs:784-794`); a dropped add is a lost order. `Order::Identity` admits each key once, but a copy below its window is dropped as late (`threaded.rs:738-747`). `Order::None` applies every copy from every connection, so a redundant upstream adds each order twice. The module already refuses levels and clears for this reason (`threaded.rs:41-49`).
 - **The motivating venue is read inline.** Its transport is a file tail, one connection per stream and no thread (runtime-model design, decision 5).
-- **The loop half still may.** A threaded adapter's `on_decoded` and `on_tick` write to the publisher's sink on the loop, serially (`threaded.rs:213-215`; `Applied`, `dz-publisher-runtime/src/threaded.rs:674-702`). An order event emitted there is not refused, because nothing reorders it. Only the queue refuses.
+- **The loop half still may.** A threaded adapter's `on_decoded` and `on_tick` write to the publisher's sink on the loop, serially (`threaded.rs:213-215`; `Applied`, `dz-publisher-runtime/src/threaded.rs:675-703`). An order event emitted there is not refused, because nothing reorders it. Only the queue refuses.
 
 A dedupe rule for deltas would be a new `Order` variant. `Order` is `#[non_exhaustive]` (`threaded.rs:280-287`), so adding one breaks no decoder.
 
@@ -831,28 +831,28 @@ When follow-up A of the runtime-model plan builds `dz-adapter-check`, its `Step`
 
 ### Decision 7: every forwarder, written out
 
-The rule is `run.rs:1803-1809`: a wrapper that defaults a method "compiles, runs, and silently drops whatever it forgot". Every implementor in the workspace, found by searching for `impl .* EventSink for`, `SnapshotSink for`, `DecodedSink for` and `Adapter for` under `rust/`:
+The rule is `run.rs:1860-1866`: a wrapper that defaults a method "compiles, runs, and silently drops whatever it forgot". Every implementor in the workspace, found by searching for `impl .* EventSink for`, `SnapshotSink for`, `DecodedSink for` and `Adapter for` under `rust/`:
 
 | Implementor | Where | New methods | What it does |
 |---|---|---|---|
-| `PayloadSink` | `dz-ingress-core/src/driver.rs:286-350` | `batch_boundary`, `book_lost` | Forwards. Every inline payload's events pass through it, so a boundary stated in `on_payload` stops here if it does not. No issue names it |
-| `SharedSink` | `dz-publisher-runtime/src/run.rs:1794-1830` | `batch_boundary`, `book_lost` | Forwards to the publisher |
-| `TickSink` | `run.rs:1832-1889` | `batch_boundary`, `book_lost` | Forwards. A block closed by its grace states its boundary here |
-| `Applied` | `dz-publisher-runtime/src/threaded.rs:664-702` | `batch_boundary`, `book_lost` | Forwards |
-| `QueueSink` | `threaded.rs:367-393` | `batch_boundary`, `book_lost` | Written out, does nothing: unreachable, as its `event` and `desynchronised` are (`:392`) |
+| `PayloadSink` | `dz-ingress-core/src/driver.rs:288-352` | `batch_boundary`, `book_lost` | Forwards. Every inline payload's events pass through it, so a boundary stated in `on_payload` stops here if it does not. No issue names it |
+| `SharedSink` | `dz-publisher-runtime/src/run.rs:1851-1887` | `batch_boundary`, `book_lost` | Forwards to the publisher |
+| `TickSink` | `run.rs:1889-1946` | `batch_boundary`, `book_lost` | Forwards. A block closed by its grace states its boundary here |
+| `Applied` | `dz-publisher-runtime/src/threaded.rs:665-703` | `batch_boundary`, `book_lost` | Forwards |
+| `QueueSink` | `threaded.rs:368-394` | `batch_boundary`, `book_lost` | Written out, does nothing: unreachable, as its `event` and `desynchronised` are (`:393`) |
 | `Publisher` | `publisher.rs:2175-2625` | order branches, `batch_boundary`, `book_lost` | Part 3 (#262). Until then order events reach `_ => self.unroutable += 1` (`:2620-2623`) and the two methods take the default |
-| `TickCollector` | `dz-recorder-relower/src/relower.rs:378-393` | `batch_boundary`, `book_lost` | Forwards to `Collector`, which takes the defaults |
-| `Collector` | `relower.rs:566-662` | none | Order events are counted under `events_not_lowerable` (`:654-658`). Re-lowering them is a follow-up |
+| `TickCollector` | `dz-recorder-relower/src/relower.rs:380-395` | `batch_boundary`, `book_lost` | Forwards to `Collector`, which takes the defaults |
+| `Collector` | `relower.rs:568-664` | none | Order events are counted under `events_not_lowerable` (`:656-660`). Re-lowering them is a follow-up |
 | `Fold` | `dz-recorder-venue/src/derive.rs:698-895` | `book_lost` | Writes it out as a no-op, as its `desynchronised` (`:716`). Order events are counted as events (`:736`) and not folded: folding orders into the level map would apply one change twice for a venue that emits both. The `_` branch's comment says so |
-| `SharedAdapter` | `run.rs:1912-2005` | `snapshot_orders` | Forwards |
-| `ConnectionAdapter` | `threaded.rs:245-323` | `snapshot_orders` | Forwards. Never called: the runtime snapshots the shared box |
+| `SharedAdapter` | `run.rs:1969-2062` | `snapshot_orders` | Forwards |
+| `ConnectionAdapter` | `threaded.rs:246-324` | `snapshot_orders` | Forwards. Never called: the runtime snapshots the shared box |
 | `ThreadedAsInline` | `dz-venue-composition/src/registry.rs:288-355` | `snapshot_orders` | Forwards. This is the forward that matters for a threaded venue |
 | `UdsAdapter` | `dz-adapter-uds/src/lib.rs:156-231` | none | A boundary record becomes `out.batch_boundary(..)`. It holds no book and keeps refusing both snapshots |
-| `ConnectionSink`, `InPlace` | `threaded.rs:326-358`; `dz-adapter-core/src/threaded.rs:842-877` | none | `DecodedSink` gains nothing. `push` refuses order events through `carried()` |
+| `ConnectionSink`, `InPlace` | `threaded.rs:327-359`; `dz-adapter-core/src/threaded.rs:842-877` | none | `DecodedSink` gains nothing. `push` refuses order events through `carried()` |
 | `SnapshotFramer` | `dz-publisher-lowering/src/snapshot.rs:44-152` | none | Levels only. The order framer is Part 3's |
 | Test sinks (21 `EventSink`s in `tests/` and `#[cfg(test)]` modules) | | none | Inherit the defaults. Each that matches `Event` already has a `_` branch, because the type is `#[non_exhaustive]` outside its crate |
 
-`Adapter::on_tick`'s table of what the sink does (`adapter.rs:307-315`) gains two rows: `batch_boundary`, "Taken. A block closed by its grace states its boundary here", and `book_lost`, "Taken".
+`Adapter::on_tick`'s table of what the sink does (`adapter.rs:337-345`) gains two rows: `batch_boundary`, "Taken. A block closed by its grace states its boundary here", and `book_lost`, "Taken".
 
 **`dz-recorder-events` does not match on `dz_adapter_core::Event`.** It derives rows from recorded datagrams through the re-lowering's `MessageBody` (`dz-recorder-events/src/derive.rs:553-589`). Its totality over the new wire messages belongs to #261 and #265, not to the boundary.
 
@@ -922,7 +922,7 @@ The record encoding carries no snapshot. `UdsAdapter` holds no book (`dz-adapter
 - `rust/adapter/README.md`: "writes its book in `snapshot`" gains `snapshot_orders` for a market-by-order feed.
 - `dz-adapter-uds/src/record.rs` and `lib.rs`: the kinds, `Record`, and that a boundary record names no instrument.
 - `run.rs`: `TickSink`'s doc lists what it forwards.
-- `relower.rs:654-657` and `publisher.rs:2620-2622`: the comments that say order variants arrive "with their codec crate" now say the publisher's arrive with #262 and the re-lowering's are a follow-up.
+- `relower.rs:656-659` and `publisher.rs:2620-2622`: the comments that say order variants arrive "with their codec crate" now say the publisher's arrive with #262 and the re-lowering's are a follow-up.
 - `derive.rs:888-891`: why order events are not folded.
 - `BRINGING-UP-A-FEED.md`, "1. Implement the adapter": the order events, `batch_boundary` and when a batching venue must call it, `book_lost`, `snapshot_orders`, and the as-emitted rule.
 
@@ -962,13 +962,13 @@ The market-by-price path is the model, and most of it is reused as it stands.
 | Live packing | Market-by-price packs mktdata and flushes on drain, MTU, tick or `MAX_LIVE_HOLD` | `rust/publisher/dz-publisher-runtime/src/pipeline.rs:32-46`, `:300`, `:874-893` |
 | Pair packing | `ChannelEgress::push_pair` keeps two messages in one datagram | `rust/publisher/dz-publisher-egress/src/egress.rs:221-233`, `:324-346`; `rust/codec/dz-edge-core/src/datagram.rs:290-303` |
 | Snapshot flag | Set by the builder from the port role, never by a caller | `datagram.rs:262-267` |
-| Recovery | `desynchronised` sends `InstrumentReset` anchored at its own datagram and owes a snapshot at that anchor | `publisher.rs:2205-2280`, `:940-949`; `rust/publisher/dz-publisher-runtime/src/run.rs:1647-1670` |
+| Recovery | `desynchronised` sends `InstrumentReset` anchored at its own datagram and owes a snapshot at that anchor | `publisher.rs:2205-2280`, `:940-949`; `rust/publisher/dz-publisher-runtime/src/run.rs:1704-1727` |
 | Rotation | One rotation per shard; at most one snapshot per tick for the process | `rust/publisher/dz-publisher-runtime/src/rotation.rs:15-20`, `:205-246`; `publisher.rs:1399-1436` |
 | Whole snapshot per tick | `send_snapshot` pushes begin, every level and end, then flushes | `pipeline.rs:494-527` |
 
 Two gaps in that path matter for market-by-order:
 
-- **No pause after a reset.** The boundary says "the runtime pauses the instrument" (`rust/adapter/dz-adapter-core/src/sink.rs:204-208`). `desynchronised` does not (`publisher.rs:2205-2280`), and the recovery snapshot goes out on the next tick (`run.rs:1665-1670`). Levels sent between are absolute and harmless to a market-by-price book. Order messages are not (Decision 10).
+- **No pause after a reset.** The boundary says "the runtime pauses the instrument" (`rust/adapter/dz-adapter-core/src/sink.rs:204-208`). `desynchronised` does not (`publisher.rs:2205-2280`), and the recovery snapshot goes out on the next tick (`run.rs:1722-1727`). Levels sent between are absolute and harmless to a market-by-price book. Order messages are not (Decision 10).
 - **The periodic anchor is one ahead of the wire's definition.** `anchor_sequence` returns the number the *next* datagram will take (`pipeline.rs:843-858`, `rust/publisher/dz-publisher-egress/src/sequencer.rs:84-93`), and a test pins it (`dz-publisher-runtime/tests/snapshot.rs:162-185`). See Decision 6.
 
 ### 3.1 The order lowering (#261)
@@ -1097,11 +1097,11 @@ Lowering an order event allocates only when `PerInstrumentSeq::slot` grows to a 
 
 `OrderLowering` and `DepthLowering` each own one `PerInstrumentSeq`, and the two never meet. Both are indexed by `InstrumentRef`, unique across the process because one instrument table mints every handle (`instrument.rs:92-103`, `publisher.rs:834-848`). So one `OrderLowering` serves every shard, as one `DepthLowering` does. `Per-Instrument Seq` is minted per channel instance and instrument (`spec.md:134`), so a shard's two depth feeds, if allowed, would be two series.
 
-The era is the process for both. `EraStore::begin_era` runs once per feed at composition (`run.rs:1074`, `:1082`), the sequencer is told its era once (`sequencer.rs:12-18`), and the lowerings are built once in `Publisher::new` (`publisher.rs:875-876`). A new `Reset Count` comes only from a restart, which builds a new lowering. `sequence_mut` exists so an in-process era change could call `end_era`, as on `DepthLowering` (`depth.rs:60-66`). Nothing calls it, and Decision 11 keeps it that way. `Publisher::order_lowering_mut` mirrors `depth_lowering_mut` (`publisher.rs:1672-1679`) for tests.
+The era is the process for both. `EraStore::begin_era` runs once per feed at composition (`run.rs:1109`, `:1117`), the sequencer is told its era once (`sequencer.rs:12-18`), and the lowerings are built once in `Publisher::new` (`publisher.rs:875-876`). A new `Reset Count` comes only from a restart, which builds a new lowering. `sequence_mut` exists so an in-process era change could call `end_era`, as on `DepthLowering` (`depth.rs:60-66`). Nothing calls it, and Decision 11 keeps it that way. `Publisher::order_lowering_mut` mirrors `depth_lowering_mut` (`publisher.rs:1672-1679`) for tests.
 
 #### Decision 4: one depth feed per shard, refused at load
 
-A shard's blocks may name `top-of-book` and one of `market-by-price` or `market-by-order`. A shard naming both depth specs is refused with `StartupError::TwoDepthFeedsOnOneShard { shard, first, second }`, checked beside `ShardSpecsDisagree` (`rust/publisher/dz-publisher-runtime/src/config.rs:1740-1768`).
+A shard's blocks may name `top-of-book` and one of `market-by-price` or `market-by-order`. A shard naming both depth specs is refused with `StartupError::TwoDepthFeedsOnOneShard { shard, first, second }`, checked beside `ShardSpecsDisagree` (`rust/publisher/dz-publisher-runtime/src/config.rs:1794-1822`).
 
 Why: the runtime keeps one snapshot rotation per shard (`publisher.rs:788-799`, built at `:862-870`), one list of owed recovery snapshots keyed by instrument (`publisher.rs:772-774`), and pulls one book shape per snapshot. Two depth feeds on a shard need each of those per feed, and the adapter would answer both snapshot calls from one book. No venue asks for that. The lowering is ready for it, so lifting the refusal later is a runtime change only.
 
@@ -1163,7 +1163,7 @@ What differs:
 
 #### Capture is atomic
 
-The runtime captures by reading the anchor, opening the framer, and calling `snapshot_orders` once, in the tick body, under the adapter lock (`run.rs:1587`). No event can reach the publisher meanwhile: in the inline model the drivers and the tick share one task, and in the threaded model events are applied between batches under the same lock. So the book, the anchor and `Last Instrument Seq` describe one point (`spec.md:719`).
+The runtime captures by reading the anchor, opening the framer, and calling `snapshot_orders` once, in the tick body, under the adapter lock (`run.rs:1642`). No event can reach the publisher meanwhile: in the inline model the drivers and the tick share one task, and in the threaded model events are applied between batches under the same lock. So the book, the anchor and `Last Instrument Seq` describe one point (`spec.md:719`).
 
 A capture may land between two payloads of one batch. The snapshot is the exact state after the deltas sent so far, and the wire promises consistency only at boundaries (`spec.md:464`; open question 14).
 
@@ -1260,7 +1260,7 @@ Within a datagram, messages keep event order. Whether the `Trade` comes before o
 1. **Announce.** Read the anchor off the shard's market-by-order pipeline with `anchor_sequence` (flush, then the next number), lower the reset with that number, and send it alone, as today (`publisher.rs:2218-2261`; alone per `dz-publisher-runtime/tests/instrument_reset.rs:80`). `New Anchor Seq` is the reset's own datagram (`spec.md:734`).
 2. **Owe and hold.** Push `(instrument, anchor)` onto `owed` (`publisher.rs:2263-2267`) and mark the instrument held.
 3. **Drop while held.** An order add, cancel or execute for a held instrument is dropped before lowering and counted (`Publisher::held_for_recovery`, beside `unroutable`). It spends no number. `Trade` and its `Liquidation` still go out: they carry no `Per-Instrument Seq` and are not book deltas.
-4. **Capture on the next tick**, in the owed loop (`run.rs:1665-1670`), at the owed anchor (`snapshot_anchored_at`, `publisher.rs:1208-1223`).
+4. **Capture on the next tick**, in the owed loop (`run.rs:1722-1727`), at the owed anchor (`snapshot_anchored_at`, `publisher.rs:1208-1223`).
 5. **Send it whole, in the same tick body.** No pacing for a recovery (Decision 12).
 6. **Release the hold** once the `SnapshotEnd` has been pushed and flushed.
 
@@ -1272,7 +1272,7 @@ Market-by-price is unchanged: no hold, and its levels between reset and recovery
 
 | Case | What happens | Why |
 |---|---|---|
-| The capture refuses (`NotReady`, a lowering refusal) | The debt stays owed with the same anchor and the hold stays. Retried next tick, reported on the decade schedule (`run.rs:1420-1445`) | The anchor stays valid while nothing for `I` is sent. Market-by-price drops the debt (`run.rs:1654-1658`); for market-by-order that would hold `I` forever |
+| The capture refuses (`NotReady`, a lowering refusal) | The debt stays owed with the same anchor and the hold stays. Retried next tick, reported on the decade schedule (`run.rs:1455-1480`) | The anchor stays valid while nothing for `I` is sent. Market-by-price drops the debt (`run.rs:1711-1715`); for market-by-order that would hold `I` forever |
 | A second reset before the capture | A new reset, a new anchor. `owed_snapshots` keeps the later one (`publisher.rs:936-948`) | The second reset told subscribers to discard anything older |
 | Another instrument's paced snapshot is in flight on the channel | The recovery waits until it completes. `I` stays held | Let it complete first (`spec.md:736`); groups never interleave (`spec.md:523`) |
 | Any paced snapshot is in flight on the channel when a reset is to be sent | That snapshot is finished whole first, then the `InstrumentReset` goes out | The wire allows either order, but the pinned checker drops the channel's open snapshot on any reset (`2cc7b92`, `tools/conformance/engine/gate.go:460-462`) and would flag the group's rest. A follow-up raises that checker behavior upstream |
@@ -1306,7 +1306,7 @@ Three rules keep the pacing honest. On the live path the pacer reads the clock a
 
 
 - **One snapshot in flight per channel.** Each depth feed holds an in-flight slot: the captured begin and end, the buffer of orders (or the `Snapshot` of levels), and a cursor. A shard with a snapshot in flight does not capture another.
-- **A rate per channel.** `[[feed]] snapshot_rate`, in datagrams per second, on depth feeds only. Default 800. Refused at 0 and on a feed with no snapshot port (`StartupError::SnapshotRateWithoutPort`, beside `SnapshotCycleWithoutPort` at `config.rs:1581-1585`).
+- **A rate per channel.** `[[feed]] snapshot_rate`, in datagrams per second, on depth feeds only. Default 800. Refused at 0 and on a feed with no snapshot port (`StartupError::SnapshotRateWithoutPort`, beside `SnapshotCycleWithoutPort` at `config.rs:1595-1599`).
 - **A debt on the clock.** A new `SnapshotPacer` accrues `rate x elapsed` and caps the allowance at one tick's worth, `B = max(1, ceil(rate x TICK))`, which is 8 at the default. Each tick sends whole datagrams while the allowance holds one. Over any window `W`, a channel sends at most `B + rate x W` snapshot datagrams. It reads the clock rather than counting ticks, for the reason the rotation does (`rotation.rs:230-233`): a late tick does not shift the schedule, and the cap stops it doubling up.
 - **Per tick:** pack messages in order and stop before the one that would open datagram `allowance + 1`, then flush. Every datagram but a snapshot's last leaves full.
 - **Live messages keep flowing.** The paced sends are on the snapshot port only.
@@ -1324,7 +1324,7 @@ Why 800. It is 8 datagrams per tick, about 7.9 Mbit/s at full size. A market-by-
 - **At startup**, each depth feed with a cycle prints its capacity: "`<feed>` on shard `<shard>`: `snapshot_rate` `R` carries at most `R x cycle` snapshot datagrams per `snapshot_cycle`, about `N` orders", with `N = R x cycle x 27` for market-by-order and the level equivalent for market-by-price.
 - **At run time**, `SnapshotRotation` records when each lap starts. A lap longer than `cycle` is counted (`Publisher::snapshot_laps_late`), printed on the decade schedule, and named in the exit report, beside `snapshot_schedule_overruns` (`publisher.rs:1378-1389`).
 
-**Where it runs.** The tick body's snapshot step becomes three steps, in order: the owed recoveries, captured and sent whole; at most one periodic capture, if the shard's slot is free; then the paced sends of every in-flight slot. All three follow `Tick::snapshots` (`run.rs:1682-1686`). Under `Snapshots::At(ns)` the pacer accrues on recorded time, so a replay's snapshot datagrams fall on recorded time too. Under `Snapshots::Skip` nothing is captured or sent. The recovery step runs whatever `Snapshots` says. The level path gets the same slot and pacer, holding the `Snapshot` value `finish` returns (`snapshot.rs:134-150`).
+**Where it runs.** The tick body's snapshot step becomes three steps, in order: the owed recoveries, captured and sent whole; at most one periodic capture, if the shard's slot is free; then the paced sends of every in-flight slot. All three follow `Tick::snapshots` (`run.rs:1739-1743`). Under `Snapshots::At(ns)` the pacer accrues on recorded time, so a replay's snapshot datagrams fall on recorded time too. Under `Snapshots::Skip` nothing is captured or sent. The recovery step runs whatever `Snapshots` says. The level path gets the same slot and pacer, holding the `Snapshot` value `finish` returns (`snapshot.rs:134-150`).
 
 Memory: one order buffer per market-by-order channel, grown to the deepest book captured. At 100,000 orders that is about 4 MB.
 
@@ -1332,7 +1332,7 @@ Memory: one order buffer per market-by-order channel, grown to the deepest book 
 
 #### Decision 13: the specification and the shard
 
-**`FeedSpec::MarketByOrder`** in `rust/venue/dz-venue-composition/src/config.rs:297-305`. `ALL` gains it, `SUPPORTED` becomes `"top-of-book, market-by-price, market-by-order"`, `as_str` reads `<MarketByOrder as WireFeed>::NAME`, `port_roles` is the three roles, and `has_snapshot_port` is `true` (`config.rs:309-352`). `FeedSpec` is not `#[non_exhaustive]`, so every match breaks until it handles the new value (`config.rs:286-296`), `compose_feeds` first (`run.rs:1065-1086`).
+**`FeedSpec::MarketByOrder`** in `rust/venue/dz-venue-composition/src/config.rs:297-305`. `ALL` gains it, `SUPPORTED` becomes `"top-of-book, market-by-price, market-by-order"`, `as_str` reads `<MarketByOrder as WireFeed>::NAME`, `port_roles` is the three roles, and `has_snapshot_port` is `true` (`config.rs:309-352`). `FeedSpec` is not `#[non_exhaustive]`, so every match breaks until it handles the new value (`config.rs:286-296`), `compose_feeds` first (`run.rs:1100-1121`).
 
 **`impl EmittedFeed for MarketByOrder`** beside the other two (`rust/publisher/dz-publisher-runtime/src/config.rs:862-873`).
 
@@ -1352,7 +1352,7 @@ snapshot_cycle = "15s"
 # snapshot_rate = 800   # datagrams per second; #263
 ```
 
-`SnapshotPortRequired`, `SnapshotPortNotCarried`, `PortsCollide`, `SnapshotCycleWithoutPort`, `ZeroPort` and `ShardSpecsDisagree` apply as they are, because they read `has_snapshot_port` (`config.rs:1530-1585`). `TwoDepthFeedsOnOneShard` is new (Decision 4).
+`SnapshotPortRequired`, `SnapshotPortNotCarried`, `PortsCollide`, `SnapshotCycleWithoutPort`, `ZeroPort` and `ShardSpecsDisagree` apply as they are, because they read `has_snapshot_port` (`config.rs:1544-1599`). `TwoDepthFeedsOnOneShard` is new (Decision 4).
 
 **`ShardFeeds`** (`publisher.rs:149-161`) replaces `market_by_price: Option<FeedPipeline<MarketByPrice>>` with `depth: Option<DepthPipeline>`:
 
@@ -1367,7 +1367,7 @@ The shared methods (`shard`, `channel_id`, `source_id`, `feed`, `snapshot_cycle`
 
 Why an enum when the type's doc rejects one (`publisher.rs:143-148`). That rejection was of an enum over every combination of feeds, where the variant holding both pads every entry. Here both variants hold a `FeedPipeline<F>` whose only `F`-typed field is `PhantomData` (`pipeline.rs:232`), so they are one size, and the enum makes Decision 4 a type fact.
 
-**`compose_feeds`** gains the `MarketByOrder` branch, with `eras.begin_era::<MarketByOrder>(..)`, and builds `ShardFeeds::new(top_of_book, depth)`. A second depth block on one shard returns `TwoDepthFeedsOnOneShard`, unreachable from a resolved document, for the reason `ShardWithNoFeed` is returned rather than asserted (`run.rs:1040-1050`).
+**`compose_feeds`** gains the `MarketByOrder` branch, with `eras.begin_era::<MarketByOrder>(..)`, and builds `ShardFeeds::new(top_of_book, depth)`. A second depth block on one shard returns `TwoDepthFeedsOnOneShard`, unreachable from a resolved document, for the reason `ShardWithNoFeed` is returned rather than asserted (`run.rs:1075-1085`).
 
 **The three ports.** `Ports { mktdata, refdata, snapshot: Some(..) }`, each its own `ChannelEgress` and series (`pipeline.rs:166-171`, `:286-288`), numbered in the feed's one era (`pipeline.rs:243-246`).
 
@@ -1441,7 +1441,7 @@ One test plants a violation: the recorded mktdata datagram that holds one instru
 
 The harness gains an order-capable fake adapter, `market_by_order_feed()`, and a way to build the publisher in a stated era for the restart scenario, included by path from `dz-publisher-runtime/tests/harness/mod.rs` as the other suites include it.
 
-**The recorder crates stay total.** Every `match` over `Event` there ends in a counting wildcard: the re-lowering counts `events_not_lowerable` (`rust/recorder/dz-recorder-relower/src/relower.rs:651-656`) and the venue derivation counts the event and writes no row (`rust/recorder/dz-recorder-venue/src/derive.rs:886-892`). The wire walk counts unknown Type IDs as `unknown_type` (`rust/recorder/dz-recorder-relower/src/wire.rs:480`), and a 36-byte `SnapshotBegin` as `undecodable`, since it dispatches on the Type ID alone. `dz-recorder-events` derives no row from them. #261 pins those counts over codec-built datagrams, and this suite asserts them over a recording, so the gap is visible.
+**The recorder crates stay total.** Every `match` over `Event` there ends in a counting wildcard: the re-lowering counts `events_not_lowerable` (`rust/recorder/dz-recorder-relower/src/relower.rs:653-658`) and the venue derivation counts the event and writes no row (`rust/recorder/dz-recorder-venue/src/derive.rs:886-892`). The wire walk counts unknown Type IDs as `unknown_type` (`rust/recorder/dz-recorder-relower/src/wire.rs:480`), and a 36-byte `SnapshotBegin` as `undecodable`, since it dispatches on the Type ID alone. `dz-recorder-events` derives no row from them. #261 pins those counts over codec-built datagrams, and this suite asserts them over a recording, so the gap is visible.
 
 ### Docs to update
 
@@ -1451,9 +1451,9 @@ The harness gains an order-capable fake adapter, `market_by_order_feed()`, and a
 - `rust/publisher/dz-publisher-runtime/src/pipeline.rs:32-46`: market-by-order packs live; a boundary flushes; a snapshot is paced.
 - `rust/publisher/dz-publisher-runtime/src/rotation.rs:86-91`: the "what no arithmetic here survives" note, replaced by the pacing.
 - `rust/adapter/dz-adapter-core/src/sink.rs:204-208`: the pause is true for market-by-order and pending for market-by-price.
-- `rust/publisher/README.md:97-104`: remove the market-by-order row; rewrite the level-budget row as pacing within one snapshot, done. Add the one-depth-feed-per-shard rule, the batch boundary on both depth feeds, and the channel-wide exit.
+- `rust/publisher/README.md:98-105`: remove the market-by-order row; rewrite the level-budget row as pacing within one snapshot, done. Add the one-depth-feed-per-shard rule, the batch boundary on both depth feeds, and the channel-wide exit.
 - `rust/publisher/dz-publisher-metrics/README.md`: the new message types, `market-by-order` as a feed value, the `event_kind` mapping, the bucket bounds, the recovery family now written.
-- `BRINGING-UP-A-FEED.md`: in "5. Configuration" (`:484`), the market-by-order block and `snapshot_rate` beside `snapshot_cycle` (`:505`); in "Checklists" (`:1320`), the market-by-order row; that a channel-wide loss restarts every shard.
+- `BRINGING-UP-A-FEED.md`: in "5. Configuration" (`:503`), the market-by-order block and `snapshot_rate` beside `snapshot_cycle` (`:524`); in "Checklists" (`:1349`), the market-by-order row; that a channel-wide loss restarts every shard.
 
 ### Breaks
 

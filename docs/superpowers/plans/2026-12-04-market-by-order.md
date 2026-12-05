@@ -8,7 +8,7 @@ Eight pull requests on top of the design's own, each based on the one before it:
 
 | Order | Issue | Branch base | Part of the design | Needs from the pull requests below |
 |---|---|---|---|---|
-| 0 | #250 this design | #279, the top of the runtime-model stack; `main` once that stack merges | all | nothing |
+| 0 | #250 this design | `main`, which holds the runtime-model stack since #279 merged | all | nothing |
 | 1 | #258 the market-by-order codec | #250 | Part 1, Decisions 1 to 5 and 7 | nothing in code |
 | 2 | #259 `Liquidation`, end to end on top-of-book | #258 | Part 1, Decision 6 and the `liquidation-v3.bin` vector; Part 2, Decisions 2 and 5 and record kind 6; Part 3, Decision 7 and the `liquidation` label | `dz-edge-mbo`'s `CARRIES`, for the market-by-order datagram test |
 | 3 | #260 order events, the batch boundary, the lost book and the order snapshot | #259 | Part 2, Decisions 1 and 3 to 8, record kinds 7 to 10 | #258's constants for the vocabulary tests; #259's `Event::Trade` field and kind 6 |
@@ -171,7 +171,7 @@ Further tests:
 ### 7. Docs
 
 - [ ] `rust/codec/dz-edge-mbo/README.md`, new.
-- [ ] `rust/codec/README.md`, `rust/codec/dz-edge-mbp/README.md` and `src/lib.rs:10-14`, `rust/codec/dz-edge-core/src/constants.rs:35-37` and `src/port_role.rs:7-13`, `rust/publisher/README.md:103`, `README.md:41-46`, `RELEASING.md:60`, `testdata/golden/README.md`, and the two Go test headers, as Part 1's "Docs to update" lists, leaving `Liquidation` to #259.
+- [ ] `rust/codec/README.md`, `rust/codec/dz-edge-mbp/README.md` and `src/lib.rs:10-14`, `rust/codec/dz-edge-core/src/constants.rs:35-37` and `src/port_role.rs:7-13`, `rust/publisher/README.md:104`, `README.md:41-46`, `RELEASING.md:60`, `testdata/golden/README.md`, and the two Go test headers, as Part 1's "Docs to update" lists, leaving `Liquidation` to #259.
 
 ## Pull request 2: `Liquidation`, end to end on top-of-book (#259)
 
@@ -249,7 +249,7 @@ Further tests:
 
 - [ ] `dz-adapter-core/src/event.rs`: `Liquidation<'a>`, `LiquidatedSide`, `LiquidationMethod` (default `Unknown`), and `Event::Trade { .., liquidation: Option<Liquidation<'a>> }`, per Part 2, Decision 2. The field's doc states the trade-ID rule and that `None` publishes what a trade publishes today.
 - [ ] `src/lib.rs`: re-export the three types; a "What breaks an implementor" entry beside `list_on`'s (`lib.rs:89-98`).
-- [ ] State `liquidation: None` in each of the 14 files: `dz-adapter-core/tests/adapter_is_usable.rs`, `dz-adapter-core/tests/threaded.rs`, `dz-adapter-uds/src/record.rs`, `dz-adapter-uds/examples/write_records.rs`, `dz-adapter-uds/tests/lossless_through_the_lowering.rs`, `dz-ingress-core/tests/driver.rs`, `dz-publisher-runtime/src/publisher.rs`, `dz-publisher-runtime/examples/loopback_publisher.rs`, `dz-publisher-runtime/tests/harness/mod.rs`, `dz-publisher-runtime/tests/threaded.rs`, `dz-publisher-runtime/tests/threaded_packing.rs`, `dz-recorder-relower/src/relower.rs`, `dz-recorder-relower/tests/common/mod.rs`, `dz-recorder-venue/tests/common/mod.rs`. In `publisher.rs:2400-2410` and `relower.rs:599-608` the destructure binds `liquidation`.
+- [ ] State `liquidation: None` in each of the 14 files: `dz-adapter-core/tests/adapter_is_usable.rs`, `dz-adapter-core/tests/threaded.rs`, `dz-adapter-uds/src/record.rs`, `dz-adapter-uds/examples/write_records.rs`, `dz-adapter-uds/tests/lossless_through_the_lowering.rs`, `dz-ingress-core/tests/driver.rs`, `dz-publisher-runtime/src/publisher.rs`, `dz-publisher-runtime/examples/loopback_publisher.rs`, `dz-publisher-runtime/tests/harness/mod.rs`, `dz-publisher-runtime/tests/threaded.rs`, `dz-publisher-runtime/tests/threaded_packing.rs`, `dz-recorder-relower/src/relower.rs`, `dz-recorder-relower/tests/common/mod.rs`, `dz-recorder-venue/tests/common/mod.rs`. In `publisher.rs:2400-2410` and `relower.rs:601-610` the destructure binds `liquidation`.
 
 **Test** (`dz-adapter-core/tests/wire_vocabularies.rs`, `liquidation_method_and_flags_match_the_top_of_book_table`): `Market`, `Backstop` and `Unknown` against task 1's method constants (0, 1, 255); `LiquidatedSide::Short` against flag bit 0 and the ADL flag against bit 1, each one bit, not overlapping.
 
@@ -355,7 +355,7 @@ Further tests:
 
 - **New identifiers:** `OrderFlags`, `CancelReason`, `ExecFlags`, `OrderSnapshotSink`, `RestingOrder`, `snapshot_orders`, `batch_boundary`, `book_lost`, `Record`, `write_batch_boundary`, and the four `KIND_*` constants.
 - **No lowering.** Until #262 the publisher counts an order event as unroutable (`publisher.rs:2620-2623`) and takes the defaults for `batch_boundary` and `book_lost`; the re-lowering counts an order event as not lowerable. Nothing on the wire changes.
-- **A method added to `EventSink` or `Adapter` is added to every forwarder in the same commit** (`run.rs:1803-1809`), as Part 2, Decision 7 lists. `SharedSink` forwards `batch_boundary` and `book_lost` here, but their tests land in #262: before then the publisher behind it does nothing a test could observe.
+- **A method added to `EventSink` or `Adapter` is added to every forwarder in the same commit** (`run.rs:1860-1866`), as Part 2, Decision 7 lists. `SharedSink` forwards `batch_boundary` and `book_lost` here, but their tests land in #262: before then the publisher behind it does nothing a test could observe.
 - **An adapter valid on the base keeps compiling and keeps its meaning.** The exception is the `decode` callers in `tests/lossless_through_the_lowering.rs`, which match `Record::Event` (task 6). `decode`'s new return type is a break the pull request names.
 - **Allocation.** If the runtime-model plan's follow-up A (`dz-adapter-check`) has landed, task 5 adds the two snapshot steps of Part 2, Decision 6. If not, they go in that follow-up's issue text.
 
@@ -391,8 +391,8 @@ Further: `push_carries_quotes_and_trades_with_fixed_scalars_only` (`tests/thread
 ### 3. `EventSink::batch_boundary`, and every forwarder of it
 
 - [ ] `dz-adapter-core/src/sink.rs`: `batch_boundary(&mut self, batch_id: Option<u64>, batch_ts_ns: u64)`, defaulted, after `event`, with Part 2, Decision 3's doc: what a batch is, that it spans every instrument and shard, the three places it may be stated, `None` and 0, `Some` always or `None` always, and that a batching venue must state it for market-by-price.
-- [ ] `adapter.rs:307-315`: the `on_tick` sink table gains the `batch_boundary` row.
-- [ ] Forward it, written out: `PayloadSink` (`dz-ingress-core/src/driver.rs:325-350`), `SharedSink` (`run.rs:1810-1830`), `TickSink` (`run.rs:1868-1889`), `Applied` (`dz-publisher-runtime/src/threaded.rs:674-702`), `TickCollector` (`relower.rs:386-393`). `QueueSink` (`threaded.rs:377-393`): written out as a no-op, with the line its `event` has.
+- [ ] `adapter.rs:337-345`: the `on_tick` sink table gains the `batch_boundary` row.
+- [ ] Forward it, written out: `PayloadSink` (`dz-ingress-core/src/driver.rs:327-352`), `SharedSink` (`run.rs:1867-1887`), `TickSink` (`run.rs:1925-1946`), `Applied` (`dz-publisher-runtime/src/threaded.rs:675-703`), `TickCollector` (`relower.rs:388-395`). `QueueSink` (`threaded.rs:378-394`): written out as a no-op, with the line its `event` has.
 
 **Test** (`dz-ingress-core/tests/driver.rs`, `a_batch_boundary_stated_in_a_payload_reaches_the_runtime_after_its_events`): an adapter emits two quotes, then states `batch_boundary(Some(9), 5)`, for one payload. `RecordingEvents` records, in order: the scope, two events, the boundary with `(Some(9), 5)`, the closed scope.
 
@@ -408,7 +408,7 @@ Further:
 ### 4. `EventSink::book_lost`, and every forwarder of it
 
 - [ ] `dz-adapter-core/src/sink.rs`: `book_lost(&mut self, reason: Desync)`, defaulted, after `desynchronised`, with Part 2, Decision 8's doc: every instrument on every shard, and what the runtime does (ends the session; the restart is a new era).
-- [ ] `adapter.rs:307-315`: the `on_tick` sink table gains the `book_lost` row.
+- [ ] `adapter.rs:337-345`: the `on_tick` sink table gains the `book_lost` row.
 - [ ] Forward it, written out, on the same forwarders as task 3: `PayloadSink`, `SharedSink`, `TickSink`, `Applied`, `TickCollector`; `QueueSink` as a no-op. `Fold` (`dz-recorder-venue/src/derive.rs:716`) writes it out as a no-op beside its `desynchronised`.
 
 **Test** (`dz-ingress-core/tests/driver.rs`, `a_lost_book_stated_in_a_payload_reaches_the_runtime`): an adapter states `book_lost(Desync::UpstreamGap)` from `on_payload`. `RecordingEvents` records it with its reason, inside the payload's scope.
@@ -425,16 +425,16 @@ Further:
 ### 5. The order snapshot pull, and every forwarder of it
 
 - [ ] `dz-adapter-core/src/sink.rs`: `OrderSnapshotSink` and `RestingOrder`, per Part 2, Decision 4.
-- [ ] `src/adapter.rs`: `snapshot_orders`, defaulted to refuse with `AdapterError::Internal`. Its doc states the three capture rules, the framing table, and the answer for an adapter that publishes both depth feeds. `snapshot`'s doc (`:519-553`) gains the as-emitted rule.
+- [ ] `src/adapter.rs`: `snapshot_orders`, defaulted to refuse with `AdapterError::Internal`. Its doc states the three capture rules, the framing table, and the answer for an adapter that publishes both depth feeds. `snapshot`'s doc (`:570-604`) gains the as-emitted rule.
 - [ ] `src/lib.rs:134`: re-export `OrderSnapshotSink` and `RestingOrder`.
-- [ ] Forward it, written out: `SharedAdapter` (`run.rs:1933-2005`), `ConnectionAdapter` (`threaded.rs:259-323`), `ThreadedAsInline` (`registry.rs:301-355`). The first two say they are never called, as their `on_tick` does.
+- [ ] Forward it, written out: `SharedAdapter` (`run.rs:1990-2062`), `ConnectionAdapter` (`threaded.rs:260-324`), `ThreadedAsInline` (`registry.rs:301-355`). The first two say they are never called, as their `on_tick` does.
 
 **Test** (`dz-venue-composition/src/registry.rs` tests, `a_threaded_venues_inline_handle_forwards_the_order_snapshot`): `Venue::threaded` over an adapter whose `snapshot_orders` writes two orders. `venue.adapter.snapshot_orders(instrument, &mut sink)` returns `Ok(())` and the sink holds both, in order.
 
 **Mutation:** delete `ThreadedAsInline::snapshot_orders`. The test sees `Err(AdapterError::Internal { .. })`.
 
 Further:
-- `run.rs`, `the_delegate_forwards_the_order_snapshot`, in the shape of `the_delegate_forwards_the_tick` (`run.rs:2779`). Mutation: delete `SharedAdapter::snapshot_orders`.
+- `run.rs`, `the_delegate_forwards_the_order_snapshot`, in the shape of `the_delegate_forwards_the_tick` (`run.rs:2836`). Mutation: delete `SharedAdapter::snapshot_orders`.
 - `tests/adapter_is_usable.rs`, `an_adapter_with_no_order_book_refuses_an_order_snapshot`. Mutation: the default returns `Ok(())`.
 
 ---
@@ -459,7 +459,7 @@ Further:
 ### 7. The venue derivation folds no order event
 
 - [ ] `dz-recorder-venue/src/derive.rs:888-892`: the `_` branch's comment says order events are counted and not folded, and why (Part 2, Decision 7).
-- [ ] `relower.rs:654-657` and `publisher.rs:2620-2622`: the comments say the publisher's order branches arrive with #262 and the re-lowering's are a follow-up.
+- [ ] `relower.rs:656-659` and `publisher.rs:2620-2622`: the comments say the publisher's order branches arrive with #262 and the re-lowering's are a follow-up.
 
 **Test** (`dz-recorder-venue/tests/published_object.rs`, `an_order_event_moves_no_top_of_book_row`): an adapter emits a quote, then an `OrderAdd` at a better bid, in one message. The object holds one top-of-book row, from the quote, and counts two events.
 
@@ -677,7 +677,7 @@ Further: `a_snapshot_message_on_mktdata_is_refused_and_a_delta_on_snapshot_too`:
 
 ### 2. One depth feed per shard
 
-- [ ] `config.rs`: in the per-shard pass beside `ShardSpecsDisagree` (`config.rs:1740-1768`), `TwoDepthFeedsOnOneShard { shard, first, second }`. `error.rs`: the variant and its doc (Part 3, Decision 4).
+- [ ] `config.rs`: in the per-shard pass beside `ShardSpecsDisagree` (`config.rs:1794-1822`), `TwoDepthFeedsOnOneShard { shard, first, second }`. `error.rs`: the variant and its doc (Part 3, Decision 4).
 
 **Test** (`tests/config_document.rs`, `a_shard_naming_both_depth_feeds_is_refused_by_name`): one shard with market-by-price and market-by-order is refused, naming the shard and both. One shard with top-of-book and market-by-order resolves.
 
@@ -689,7 +689,7 @@ Further: `a_snapshot_message_on_mktdata_is_refused_and_a_delta_on_snapshot_too`:
 
 - [ ] `pipeline.rs` or a new `depth.rs`: `DepthPipeline` and the dispatching macro.
 - [ ] `publisher.rs`: `ShardFeeds { top_of_book, depth }`; `new(top_of_book, depth)`; `market_by_price()` matches the variant; `market_by_order()` added; `channel_ids`, `dark_transmitter`, `dropped_sinks`, `route_states`, `tick`, `source_id` read `depth`. `flush_live`, `flush_expired_live`, `settle_live`, `depth_shard`, the rotation's construction and the trade branch read the shard's depth feed.
-- [ ] `run.rs:1052-1099`: the third branch; a second depth block returns `TwoDepthFeedsOnOneShard`.
+- [ ] `run.rs:1087-1134`: the third branch; a second depth block returns `TwoDepthFeedsOnOneShard`.
 - [ ] `tests/harness/mod.rs`: the new constructor shape.
 
 **Test:** every existing test in `dz-publisher-runtime`, `dz-publisher-egress` and `dz-recorder-e2e` passes. New: `a_shard_holds_no_second_depth_feed` (`publisher.rs` unit test): `compose_feeds` with two depth blocks on one shard returns the error.
@@ -753,7 +753,7 @@ Further tests:
 ### 8. Recovery: reset, hold, capture, release
 
 - [ ] `publisher.rs`: in `desynchronised`, after a market-by-order reset is sent, mark the instrument held. The hold (`Vec<bool>` by handle), `held_for_recovery`, and its exit report line.
-- [ ] `run.rs:1665-1670`: a market-by-order debt is captured and sent whole. On success the hold is released and `book_recovery_total{success}` moves; on refusal the debt goes back with its anchor, `{failed}` moves, and the decade schedule reports it. Both depth feeds write the recovery family. A withdrawn instrument's debt and hold are dropped. The rotation skips held instruments.
+- [ ] `run.rs:1722-1727`: a market-by-order debt is captured and sent whole. On success the hold is released and `book_recovery_total{success}` moves; on refusal the debt goes back with its anchor, `{failed}` moves, and the decade schedule reports it. Both depth feeds write the recovery family. A withdrawn instrument's debt and hold are dropped. The rotation skips held instruments.
 
 **Test** (`tests/order_recovery.rs`, `a_held_instrument_sends_nothing_until_its_recovery_and_resumes_at_k_plus_one`): adds at seq 1 and 2, `desynchronised`, an add and a cancel before the tick, a tick, an add. Mktdata holds the two adds, the reset alone, and after the recovery's datagrams the last add at seq 3. The recovery's `Anchor Seq` equals the reset's `New Anchor Seq`, its `Last Instrument Seq` is 2, and it holds the adapter's book including the held add's order. `held_for_recovery() == 2`.
 
@@ -942,7 +942,7 @@ Further tests: one per remaining scenario. The cycle scenario's mutation is `anc
 
 **Test** (`dz-recorder-relower/tests`, `order_events_are_counted_not_lowerable_and_order_messages_unknown`): re-lowering a recording with order events counts each in `events_not_lowerable`; reading its market-by-order capture counts each order message as `unknown_type` (`wire.rs:480`) and each `SnapshotBegin` as `undecodable`; `dz-recorder-events` derives no row from them. Nothing panics.
 
-**Mutation:** replace the counting wildcard in `relower.rs:651-656` with `unreachable!()`.
+**Mutation:** replace the counting wildcard in `relower.rs:653-658` with `unreachable!()`.
 
 ### Review fixes
 
