@@ -9,11 +9,14 @@
 //! the book it has emitted, never the one it holds.
 //!
 //! A payload is taken whole or not at all: a row it cannot read drops every
-//! row it carried, and the payload is a parse error. An execute or a cancel
-//! for an order the book does not hold means the book has diverged from
-//! upstream, and the adapter says so with `desynchronised` rather than
-//! publishing on. That is also where a dropped payload shows next: a later
-//! row naming an order it added finds the book without it.
+//! row it carried, and the payload is a parse error. Dropping its rows means
+//! the book has diverged from upstream, so the adapter says `desynchronised`
+//! before it returns the error. It cannot wait for a later row to show the
+//! gap: a dropped add shows when a later row names its order, but a dropped
+//! cancel leaves an order resting for good, and a dropped execute leaves its
+//! quantity wrong, and no later row says so. An execute or a cancel for an
+//! order the book does not hold has diverged too, and says the same rather
+//! than publishing on.
 //!
 //! It is also the worked example `Adapter::snapshot_orders` points to.
 
@@ -251,24 +254,9 @@ impl OrderBook {
             }
         }
     }
-}
 
-impl Adapter for OrderBook {
-    fn message_types(&self) -> &[&'static str] {
-        &["block"]
-    }
-
-    fn poll_listings(&mut self, _out: &mut dyn ListingSink) {}
-
-    fn on_payload(
-        &mut self,
-        payload: &Payload<'_>,
-        out: &mut dyn EventSink,
-    ) -> Result<(), ParseError> {
-        // Close on the stamp first, so a busy market closes blocks the same way
-        // live and offline.
-        self.release_if_due(payload.recv_ts_ns, out);
-
+    /// Read one payload and hold its rows, or hold none of them.
+    fn hold(&mut self, payload: &Payload<'_>, out: &mut dyn EventSink) -> Result<(), ParseError> {
         let text =
             std::str::from_utf8(payload.bytes).map_err(|_| ParseError::malformed("utf-8"))?;
         let mut rows = text.split(';');
@@ -308,6 +296,33 @@ impl Adapter for OrderBook {
         // Held, and not applied: the book moves only when an event says so.
         self.held.rows.append(&mut self.scratch);
         Ok(())
+    }
+}
+
+impl Adapter for OrderBook {
+    fn message_types(&self) -> &[&'static str] {
+        &["block"]
+    }
+
+    fn poll_listings(&mut self, _out: &mut dyn ListingSink) {}
+
+    fn on_payload(
+        &mut self,
+        payload: &Payload<'_>,
+        out: &mut dyn EventSink,
+    ) -> Result<(), ParseError> {
+        // Close on the stamp first, so a busy market closes blocks the same way
+        // live and offline.
+        self.release_if_due(payload.recv_ts_ns, out);
+
+        let read = self.hold(payload, out);
+        if read.is_err() {
+            // Whatever rows the payload carried are dropped, and no later row
+            // is sure to show it: a dropped cancel or execute names an order
+            // the book still holds. So the gap is said here, where it is known.
+            out.desynchronised(self.instrument, Desync::UpstreamGap);
+        }
+        read
     }
 
     fn on_tick(&mut self, now_ns: u64, out: &mut dyn EventSink) {
@@ -499,7 +514,7 @@ fn a_payload_with_a_row_that_does_not_read_holds_none_of_its_rows() {
         )
         .expect_err("a row that does not read is a parse error");
     adapter.on_tick(T0 + GRACE_NS, &mut emitted);
-    assert!(emitted.0.is_empty(), "{:?}", emitted.0);
+    assert_eq!(emitted.0, ["desynchronised UpstreamGap"]);
     assert_eq!(snapshot(&adapter), []);
 
     // The next payload holds only its own rows.
@@ -510,7 +525,66 @@ fn a_payload_with_a_row_that_does_not_read_holds_none_of_its_rows() {
         )
         .expect("block 2 reads");
     adapter.on_tick(T0 + 2 * GRACE_NS, &mut emitted);
-    assert_eq!(emitted.0, ["add 2", "boundary Some(2) 1900"]);
+    assert_eq!(
+        emitted.0,
+        [
+            "desynchronised UpstreamGap",
+            "add 2",
+            "boundary Some(2) 1900"
+        ]
+    );
+}
+
+#[test]
+fn a_dropped_payload_desynchronises_the_instrument_when_no_later_row_would_show_it() {
+    const T0: u64 = 1_000_000_000;
+    let mut adapter = OrderBook::new();
+    let mut emitted = Emitted::default();
+
+    adapter
+        .on_payload(&payload("block 1 900;add 1 bid 100 5", T0), &mut emitted)
+        .expect("block 1 reads");
+    adapter.on_tick(T0 + GRACE_NS, &mut emitted);
+    // Block 2 cancels order 1, but a row after the cancel does not read, so
+    // the cancel is dropped with it. No later row names order 1, so only
+    // the adapter, at the drop, can say the book has diverged.
+    adapter
+        .on_payload(
+            &payload("block 2 1900;cancel 1;garbage", T0 + GRACE_NS),
+            &mut emitted,
+        )
+        .expect_err("a row that does not read is a parse error");
+    adapter
+        .on_payload(
+            &payload("block 3 2900;add 2 ask 102 4", T0 + 2 * GRACE_NS),
+            &mut emitted,
+        )
+        .expect("block 3 reads");
+    adapter.on_tick(T0 + 3 * GRACE_NS, &mut emitted);
+    assert_eq!(
+        emitted.0,
+        [
+            "add 1",
+            "boundary Some(1) 900",
+            "desynchronised UpstreamGap",
+            "add 2",
+            "boundary Some(3) 2900",
+        ]
+    );
+    // Order 1 still rests: the adapter cannot apply a cancel it never read,
+    // so its book stays wrong. The desynchronised call says so; it does not
+    // repair the book.
+    assert_eq!(snapshot(&adapter), [(1, 5), (2, 4)]);
+
+    // A payload whose header does not read drops its rows too.
+    let mut emitted = Emitted::default();
+    adapter
+        .on_payload(
+            &payload("block four;cancel 2", T0 + 3 * GRACE_NS),
+            &mut emitted,
+        )
+        .expect_err("a header that does not read is a parse error");
+    assert_eq!(emitted.0, ["desynchronised UpstreamGap"]);
 }
 
 #[test]
