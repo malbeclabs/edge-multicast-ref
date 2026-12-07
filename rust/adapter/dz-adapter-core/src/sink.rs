@@ -167,9 +167,11 @@ pub trait EventSink {
     ///
     /// An adapter states a number on every boundary or on none. The wire
     /// requires `Batch ID` to rise within an era, so the runtime keeps each
-    /// channel's series rising whatever the adapter does: a boundary without
-    /// a number gets the channel's last ID plus one, and a stated number whose
-    /// low 32 bits do not rise is replaced by the last plus one and counted.
+    /// channel's series rising until `u32::MAX` whatever the adapter does: a
+    /// boundary without a number gets the channel's last ID plus one, and a
+    /// stated number whose low 32 bits do not rise is replaced by the last
+    /// plus one and counted. Past `u32::MAX` the last plus one wraps to 0, as
+    /// truncating a block number would.
     /// It never drops a boundary, the batch's one atomicity mark. A mix of the
     /// two forms therefore still rises, but its stated numbers stop meaning
     /// the venue's batch, so an adapter keeps to one.
