@@ -192,10 +192,10 @@ Further tests:
 
 ### 1. The message
 
-- [ ] `rust/codec/dz-edge-tob/src/liquidation.rs`: the types of Part 1, Decision 6. `AppMessage` with `TYPE_ID = 0x08`, `SIZE = 48`, `PORT_ROLES = [Mktdata]`, empty `stamp_channel_id`; `encode_into` at the offsets of `top-of-book/spec.md:319-326`.
-- [ ] `decode` refuses framing only and keeps the flags and method bytes whole. `defect` names a `Method` outside its table; `validate` refuses what `defect` names.
-- [ ] `annotates(&Trade)`: equal `trade_id`, `instrument_id` and `source_id`.
-- [ ] `src/lib.rs`: `pub mod liquidation;` and the exports. Remove the note at `lib.rs:30-34`.
+- [x] `rust/codec/dz-edge-tob/src/liquidation.rs`: the types of Part 1, Decision 6. `AppMessage` with `TYPE_ID = 0x08`, `SIZE = 48`, `PORT_ROLES = [Mktdata]`, empty `stamp_channel_id`; `encode_into` at the offsets of `top-of-book/spec.md:319-326`.
+- [x] `decode` refuses framing only and keeps the flags and method bytes whole. `defect` names a `Method` outside its table; `validate` refuses what `defect` names.
+- [x] `annotates(&Trade)`: equal `trade_id`, `instrument_id` and `source_id`.
+- [x] `src/lib.rs`: `pub mod liquidation;` and the exports. Remove the note at `lib.rs:30-34`.
 
 **Test** (`rust/codec/dz-edge-tob/tests/wire_layout.rs`, `liquidation_fields_land_at_their_spec_offsets`): encode a sample with `flags = LiquidationFlags::new(LiquidatedSide::Short, true)`, `method = BACKSTOP`, distinct values elsewhere and `liquidated_user` bytes `1..=20`, into a `0xFF` buffer. Assert 0 Type `0x08`, 1 Length 48, 4 `Instrument ID`, 8 `Source ID`, 10 `Liquidation Flags` = `0b11`, 11 `Method` = 1, 12 `Trade ID`, 20 `Mark Price`, 28 `Liquidated User`.
 
@@ -215,9 +215,9 @@ Further tests:
 
 ### 2. The pair in one datagram, on each feed's table
 
-- [ ] `rust/codec/dz-edge-tob/tests/datagram.rs`, new.
-- [ ] `rust/codec/dz-edge-mbo/tests/datagram.rs`: the pair on market-by-order.
-- [ ] `rust/publisher/dz-publisher-lowering/tests/feed_membership.rs:203-237`: `dz_edge_tob::Liquidation::TYPE_ID` joins the "every type this workspace encodes" loops for top-of-book and market-by-price.
+- [x] `rust/codec/dz-edge-tob/tests/datagram.rs`, new.
+- [x] `rust/codec/dz-edge-mbo/tests/datagram.rs`: the pair on market-by-order.
+- [x] `rust/publisher/dz-publisher-lowering/tests/feed_membership.rs:203-237`: `dz_edge_tob::Liquidation::TYPE_ID` joins the "every type this workspace encodes" loops for top-of-book and market-by-price.
 
 **Test** (`rust/codec/dz-edge-tob/tests/datagram.rs`, `a_trade_and_its_liquidation_go_into_one_datagram_or_neither`): a `DatagramBuilder<TopOfBook>` on mktdata filled with `Quote`s until `remaining()` is at least 52 and below 100. `push_pair(&trade, &liquidation)` returns `DatagramFull`, and `remaining()` and the message count are unchanged. On a fresh builder the pair pushes; the datagram walks back to a `Trade` and then a `Liquidation`, and `liquidation.annotates(&trade)`.
 
@@ -231,11 +231,11 @@ Further tests:
 
 ### 3. The golden vector
 
-- [ ] `rust/codec/dz-edge-tob/tests/generate_golden.rs`, `#[ignore]`d, writes `testdata/golden/liquidation-v3.bin` field by field from `top-of-book/spec.md:319-326` with its own little-endian writer. It never calls `encode_into`.
-- [ ] Canonical values: `instrument_id` 1, `source_id` 2, flags `0b11` (short liquidated, ADL), `method` 1 (backstop), `trade_id` 987654321, `mark_price` 10000250, `liquidated_user` `0x0102030405060708090a0b0c0d0e0f1011121314`. `Trade ID`, `Instrument ID` and `Source ID` are `trade-v3.bin`'s.
-- [ ] `testdata/golden/manifest.json`: an entry with `flags_on_wire` 0, `liquidated_user` as that hex string, and `spec_revision` naming edge-feed-spec `79b2ed8`, top-of-book `3.3.0`.
-- [ ] `rust/codec/dz-edge-tob/tests/golden.rs`: `canonical_liquidation`; the encoder reproduces the file; the decoder reads it back; length 48; `manifest_states` with the hex string as a text row (`golden.rs:162-216`); `canonical_liquidation().annotates(&canonical_trade())`.
-- [ ] `go/marketbyprice-parser/golden_test.go`: a `goldenVectors` entry and `TestGoldenLiquidation`, decoding with `ParseLiquidation` (`marketbyprice_wire.go:472`) and comparing `liquidated_user` as `"0x" + hex.EncodeToString`.
+- [x] `rust/codec/dz-edge-tob/tests/generate_golden.rs`, `#[ignore]`d, writes `testdata/golden/liquidation-v3.bin` field by field from `top-of-book/spec.md:319-326` with its own little-endian writer. It never calls `encode_into`.
+- [x] Canonical values: `instrument_id` 1, `source_id` 2, flags `0b11` (short liquidated, ADL), `method` 1 (backstop), `trade_id` 987654321, `mark_price` 10000250, `liquidated_user` `0x0102030405060708090a0b0c0d0e0f1011121314`. `Trade ID`, `Instrument ID` and `Source ID` are `trade-v3.bin`'s.
+- [x] `testdata/golden/manifest.json`: an entry with `flags_on_wire` 0, `liquidated_user` as that hex string, and `spec_revision` naming edge-feed-spec `79b2ed8`, top-of-book `3.3.0`.
+- [x] `rust/codec/dz-edge-tob/tests/golden.rs`: `canonical_liquidation`; the encoder reproduces the file; the decoder reads it back; length 48; `manifest_states` with the hex string as a text row (`golden.rs:162-216`); `canonical_liquidation().annotates(&canonical_trade())`.
+- [x] `go/marketbyprice-parser/golden_test.go`: a `goldenVectors` entry and `TestGoldenLiquidation`, decoding with `ParseLiquidation` (`marketbyprice_wire.go:472`) and comparing `liquidated_user` as `"0x" + hex.EncodeToString`.
 
 **Test** (`go/marketbyprice-parser/golden_test.go`, `TestGoldenLiquidation`): the header is `0x08`, 48, flags 0, and every field equals the manifest's.
 
@@ -249,9 +249,9 @@ Further tests:
 
 ### 4. `Liquidation` and the field on `Event::Trade`
 
-- [ ] `dz-adapter-core/src/event.rs`: `Liquidation<'a>`, `LiquidatedSide`, `LiquidationMethod` (default `Unknown`), and `Event::Trade { .., liquidation: Option<Liquidation<'a>> }`, per Part 2, Decision 2. The field's doc states the trade-ID rule and that `None` publishes what a trade publishes today.
-- [ ] `src/lib.rs`: re-export the three types; a "What breaks an implementor" entry beside `list_on`'s (`lib.rs:89-98`).
-- [ ] State `liquidation: None` in each of the 14 files: `dz-adapter-core/tests/adapter_is_usable.rs`, `dz-adapter-core/tests/threaded.rs`, `dz-adapter-uds/src/record.rs`, `dz-adapter-uds/examples/write_records.rs`, `dz-adapter-uds/tests/lossless_through_the_lowering.rs`, `dz-ingress-core/tests/driver.rs`, `dz-publisher-runtime/src/publisher.rs`, `dz-publisher-runtime/examples/loopback_publisher.rs`, `dz-publisher-runtime/tests/harness/mod.rs`, `dz-publisher-runtime/tests/threaded.rs`, `dz-publisher-runtime/tests/threaded_packing.rs`, `dz-recorder-relower/src/relower.rs`, `dz-recorder-relower/tests/common/mod.rs`, `dz-recorder-venue/tests/common/mod.rs`. In `publisher.rs:2400-2410` and `relower.rs:601-610` the destructure binds `liquidation`.
+- [x] `dz-adapter-core/src/event.rs`: `Liquidation<'a>`, `LiquidatedSide`, `LiquidationMethod` (default `Unknown`), and `Event::Trade { .., liquidation: Option<Liquidation<'a>> }`, per Part 2, Decision 2. The field's doc states the trade-ID rule and that `None` publishes what a trade publishes today.
+- [x] `src/lib.rs`: re-export the three types; a "What breaks an implementor" entry beside `list_on`'s (`lib.rs:89-98`).
+- [x] State `liquidation: None` in each of the 14 files: `dz-adapter-core/tests/adapter_is_usable.rs`, `dz-adapter-core/tests/threaded.rs`, `dz-adapter-uds/src/record.rs`, `dz-adapter-uds/examples/write_records.rs`, `dz-adapter-uds/tests/lossless_through_the_lowering.rs`, `dz-ingress-core/tests/driver.rs`, `dz-publisher-runtime/src/publisher.rs`, `dz-publisher-runtime/examples/loopback_publisher.rs`, `dz-publisher-runtime/tests/harness/mod.rs`, `dz-publisher-runtime/tests/threaded.rs`, `dz-publisher-runtime/tests/threaded_packing.rs`, `dz-recorder-relower/src/relower.rs`, `dz-recorder-relower/tests/common/mod.rs`, `dz-recorder-venue/tests/common/mod.rs`. In `publisher.rs:2400-2410` and `relower.rs:601-610` the destructure binds `liquidation`.
 
 **Test** (`dz-adapter-core/tests/wire_vocabularies.rs`, `liquidation_method_and_flags_match_the_top_of_book_table`): `Market`, `Backstop` and `Unknown` against task 1's method constants (0, 1, 255); `LiquidatedSide::Short` against flag bit 0 and the ADL flag against bit 1, each one bit, not overlapping.
 
@@ -263,7 +263,7 @@ Further: `liquidation_method_defaults_to_unknown` in `event.rs`. Mutation: move 
 
 ### 5. `carried()` takes a liquidation with its trade
 
-- [ ] `dz-adapter-core/src/threaded.rs:362-374`: the text check covers `liquidation.mark_px`. The doc at `:325-336` says a liquidation crosses with its trade.
+- [x] `dz-adapter-core/src/threaded.rs:362-374`: the text check covers `liquidation.mark_px`. The doc at `:325-336` says a liquidation crosses with its trade.
 
 **Test** (`dz-adapter-core/tests/threaded.rs`, `push_carries_a_liquidation_with_its_trade_and_refuses_a_text_mark_price`): a trade with `liquidation: Some(..)` and a fixed mark price is carried, `Ok(instrument)`. With `mark_px: Some(Scalar::text("1.0"))` it is `Err(ParseError::Schema { .. })`.
 
@@ -275,8 +275,8 @@ Further: through `Inline::on_payload`, a decoder that pushes one liquidation tra
 
 ### 6. The record kind for a liquidation trade
 
-- [ ] `dz-adapter-uds/src/record.rs`: `KIND_TRADE_LIQUIDATION = 6`, its reader and writer, per Part 2, "The UDS record kinds". A side, ADL byte or method outside its range is `Malformed`.
-- [ ] `RecordWriter::write` picks `KIND_TRADE` or kind 6 on `liquidation`, as it picks between the two quote kinds (`record.rs:438-441`).
+- [x] `dz-adapter-uds/src/record.rs`: `KIND_TRADE_LIQUIDATION = 6`, its reader and writer, per Part 2, "The UDS record kinds". A side, ADL byte or method outside its range is `Malformed`.
+- [x] `RecordWriter::write` picks `KIND_TRADE` or kind 6 on `liquidation`, as it picks between the two quote kinds (`record.rs:438-441`).
 
 **Test** (`dz-adapter-uds/tests/lossless_through_the_lowering.rs`, `a_trade_with_a_liquidation_round_trips_and_a_plain_trade_keeps_its_bytes`): a trade with a liquidation, every field set, decodes equal to what was written. A plain trade's record equals a byte vector pinned before this change.
 
@@ -288,9 +288,9 @@ Further: `a_liquidated_side_of_two_is_malformed`.
 
 ### 7. Lowering the liquidation
 
-- [ ] `dz-publisher-lowering/src/liquidation.rs`: `pub(crate) fn lower(instruments, instrument, trade: &Trade, liquidation)`, per Part 3, Decision 7. `Instrument ID`, `Source ID` and `Trade ID` from `trade`; `Mark Price` through `price_for` as `mark_price`, `None` as 0; `user: None` as twenty zero bytes; flags and method through exhaustive functions, `Unknown` as `0xFF`.
-- [ ] `Lowering::lower_liquidation` and `DepthLowering::lower_liquidation` call it.
-- [ ] `tests/golden.rs`: the `lowered_from` assertion for `liquidation-v3.bin`.
+- [x] `dz-publisher-lowering/src/liquidation.rs`: `pub(crate) fn lower(instruments, instrument, trade: &Trade, liquidation)`, per Part 3, Decision 7. `Instrument ID`, `Source ID` and `Trade ID` from `trade`; `Mark Price` through `price_for` as `mark_price`, `None` as 0; `user: None` as twenty zero bytes; flags and method through exhaustive functions, `Unknown` as `0xFF`.
+- [x] `Lowering::lower_liquidation` and `DepthLowering::lower_liquidation` call it.
+- [x] `tests/golden.rs`: the `lowered_from` assertion for `liquidation-v3.bin`.
 
 **Test** (`dz-publisher-lowering/tests/liquidation.rs`, `a_liquidation_carries_its_trades_join_key`): lower a trade with `trade_id: Some(42)`, then its liquidation. `Trade ID`, `Instrument ID` and `Source ID` equal the trade's. A trade with `trade_id: None` gives a liquidation with `Trade ID` 0, and it is not refused.
 
@@ -304,8 +304,8 @@ Further tests:
 
 ### 8. The pair on the send path
 
-- [ ] `dz-publisher-runtime/src/pipeline.rs`: `send_trade(&mut self, trade, liquidation: Option<&Liquidation>, ..)`; `pack_mktdata_pair`, as `pack_mktdata` (`pipeline.rs:931-952`) over `ChannelEgress::push_pair`. A path that does not pack pushes the pair and flushes.
-- [ ] Every caller of `send_trade` passes `None` until task 9.
+- [x] `dz-publisher-runtime/src/pipeline.rs`: `send_trade(&mut self, trade, liquidation: Option<&Liquidation>, ..)`; `pack_mktdata_pair`, as `pack_mktdata` (`pipeline.rs:931-952`) over `ChannelEgress::push_pair`. A path that does not pack pushes the pair and flushes.
+- [x] Every caller of `send_trade` passes `None` until task 9.
 
 **Test** (`dz-publisher-runtime/tests/liquidation.rs`, `a_trade_and_its_liquidation_never_divide_at_a_datagram_boundary`): a market-by-price harness. Pack levels until the open mktdata datagram has room for a `Trade` (52) and not for the pair (100). Send the pair. The first datagram ends with the last level; the second starts with the `Trade`, then the `Liquidation`.
 
@@ -317,8 +317,8 @@ Further: `on_inline_top_of_book_the_pair_is_its_own_datagram`. Mutation: flush b
 
 ### 9. The publisher's trade branch and the label
 
-- [ ] `publisher.rs:2400-2510`: lower the trade; if it is lowered and the event states a liquidation, lower it; send the pair, or the trade alone, on every feed of the shard that carries the trade. A refused trade drops both and records one refusal. A refused liquidation sends the trade alone and records its refusal.
-- [ ] `dz-publisher-metrics/src/labels.rs`: `EgressMessageType::Liquidation` (`liquidation`, mktdata), its line in `port_roles_match_the_codec` (`:650-689`), `ALL` at 14. `tests/normative_names.rs` and `tests/precreated_at_startup.rs` take the new pre-created zero series.
+- [x] `publisher.rs:2400-2510`: lower the trade; if it is lowered and the event states a liquidation, lower it; send the pair, or the trade alone, on every feed of the shard that carries the trade. A refused trade drops both and records one refusal. A refused liquidation sends the trade alone and records its refusal.
+- [x] `dz-publisher-metrics/src/labels.rs`: `EgressMessageType::Liquidation` (`liquidation`, mktdata), its line in `port_roles_match_the_codec` (`:650-689`), `ALL` at 14. `tests/normative_names.rs` and `tests/precreated_at_startup.rs` take the new pre-created zero series.
 
 **Test** (`dz-publisher-runtime/tests/liquidation.rs`, `a_liquidation_that_cannot_be_stated_leaves_its_trade_on_the_wire`): a harness with top-of-book and market-by-price on one shard. A trade whose liquidation's mark price is too precise. Each feed's mktdata holds the trade and no `0x08`, and `refusals().too_precise == 1`.
 
@@ -334,7 +334,7 @@ Further tests:
 
 ### 10. Loopback and conformance
 
-- [ ] `dz-recorder-e2e`: in the existing top-of-book loopback suite, a trade with a liquidation.
+- [x] `dz-recorder-e2e`: in the existing top-of-book loopback suite, a trade with a liquidation.
 
 **Test** (`a_trade_and_its_liquidation_arrive_in_one_datagram_joined_on_trade_id`): decoding the capture, the `Liquidation` and its `Trade` share one datagram and one `Trade ID`. Behind `conformance`, the archive passes `-feed tob`.
 
@@ -344,15 +344,15 @@ Further tests:
 
 ### 11. Docs
 
-- [ ] `rust/codec/dz-edge-tob/README.md`: the table gains `Liquidation`, `0x08`, 48 bytes, mktdata, and one paragraph on the pair rule and `push_pair`. `rust/codec/README.md:8`: the `dz-edge-tob` row gains it.
-- [ ] `testdata/golden/README.md`: the row; provenance and "who reads what" name `go/marketbyprice-parser` as its one Go reader.
-- [ ] `event.rs`, `threaded.rs`, `record.rs`, `pipeline.rs:32-46`, `publisher.rs:20-42`: as the design's "Docs to update" lists for the liquidation.
-- [ ] `BRINGING-UP-A-FEED.md`, "1. Implement the adapter": a venue that reports forced trades states `liquidation`, with its `trade_id`; one that learns of it after the trade holds the trade.
+- [x] `rust/codec/dz-edge-tob/README.md`: the table gains `Liquidation`, `0x08`, 48 bytes, mktdata, and one paragraph on the pair rule and `push_pair`. `rust/codec/README.md:8`: the `dz-edge-tob` row gains it.
+- [x] `testdata/golden/README.md`: the row; provenance and "who reads what" name `go/marketbyprice-parser` as its one Go reader.
+- [x] `event.rs`, `threaded.rs`, `record.rs`, `pipeline.rs:32-46`, `publisher.rs:20-42`: as the design's "Docs to update" lists for the liquidation.
+- [x] `BRINGING-UP-A-FEED.md`, "1. Implement the adapter": a venue that reports forced trades states `liquidation`, with its `trade_id`; one that learns of it after the trade holds the trade.
 
 ### Review fixes
 
-- [ ] The rollout order for kind 6, per Part 2, "The UDS record kinds": publishers upgrade before any writer emits it, because an old reader drops the whole trade. `record.rs` states it at the kind, and the pull request and the release's tag message say so.
-- [ ] `UdsAdapter::on_payload` counts a record it skips for an unknown kind or version, on `upstream_message` under a label of its own, if that needs no new sink method. Test and mutation. If it needs a public API change, it is not made, and the pull request says why.
+- [x] The rollout order for kind 6, per Part 2, "The UDS record kinds": publishers upgrade before any writer emits it, because an old reader drops the whole trade. `record.rs` states it at the kind, and the pull request and the release's tag message say so.
+- [x] `UdsAdapter::on_payload` counts a record it skips for an unknown kind or version, on `upstream_message` under a label of its own, if that needs no new sink method. Test and mutation. If it needs a public API change, it is not made, and the pull request says why.
 
 ## Pull request 3: order events, the batch boundary, the lost book and the order snapshot (#260)
 
