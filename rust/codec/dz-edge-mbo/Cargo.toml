@@ -1,0 +1,24 @@
+[package]
+name = "dz-edge-mbo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Market-by-Order feed wire format for DoubleZero Edge"
+
+[dependencies]
+dz-edge-core = { path = "../dz-edge-core" }
+
+# Tests only. Each names messages this feed carries or refuses that live in
+# another feed's crate: dz-edge-tob for the Trade in an order datagram and the
+# aggressor table, dz-edge-mbp for the 40-byte SnapshotBegin this feed refuses
+# and the side table, dz-edge-refdata for an InstrumentDefinition this feed
+# carries and a StrikeInterval it does not. serde_json reads
+# testdata/golden/manifest.json, so the file the corpus names as its source of
+# truth is one a drift fails against.
+[dev-dependencies]
+dz-edge-tob = { path = "../dz-edge-tob" }
+dz-edge-mbp = { path = "../dz-edge-mbp" }
+dz-edge-refdata = { path = "../dz-edge-refdata" }
+serde_json = { workspace = true }

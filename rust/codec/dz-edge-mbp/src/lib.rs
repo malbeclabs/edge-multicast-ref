@@ -7,10 +7,13 @@
 //! carries meaning, and the analysis tier reads them to say whether a book the
 //! publisher described could have been built from what it sent.
 //!
-//! Only the depth-grain messages live here. `Heartbeat`, `ManifestSummary` and
-//! the rest are the family's and live in `dz-edge-core`; `Trade` and
-//! `InstrumentDefinition` are byte-identical to the other feeds' and live in
-//! `dz-edge-tob` and `dz-edge-refdata`. This crate holds what only this feed
+//! Only the depth-grain messages live here. `Heartbeat` and `EndOfSession` are
+//! the family's and live in `dz-edge-core`. `BatchBoundary`, `InstrumentReset`
+//! and `SnapshotEnd` are byte-identical in market-by-order, so they live in
+//! `dz-edge-core` too and are re-exported from this crate's root and from the
+//! modules that held them before. `Trade`, `InstrumentDefinition` and
+//! `ManifestSummary` are byte-identical to the other feeds' and live in
+//! `dz-edge-tob` and `dz-edge-refdata`. This crate defines what only this feed
 //! has.
 //!
 //! Two rules govern the bodies below, and both are the spec's rather than this
@@ -34,11 +37,19 @@ pub mod snapshot;
 pub use book_clear::{
     BookClear, CLEAR_ASK, CLEAR_BID, CLEAR_BOTH, SCOPE_ENTIRE_SIDE, SCOPE_FROM_PRICE,
 };
+pub use level_update::{LevelUpdate, ACTION_CHANGE, ACTION_DELETE, ACTION_NEW, ACTION_UNKNOWN};
+
+/// The payloads both depth feeds carry byte for byte are defined once in
+/// `dz-edge-core` and re-exported here, at the crate root and in the modules
+/// that held them before they moved (`instrument_reset` and `snapshot`). So
+/// `dz_edge_mbp::InstrumentReset`, `dz_edge_mbp::instrument_reset::InstrumentReset`
+/// and `dz_edge_core::InstrumentReset` are one type, and every import written
+/// against this crate before the move keeps compiling.
+pub use dz_edge_core::BatchBoundary;
 pub use instrument_reset::{
     InstrumentReset, RESET_OTHER, RESET_PUBLISHER_INCONSISTENCY, RESET_UNSPECIFIED,
     RESET_UPSTREAM_GAP, RESET_VENUE_RESYNC,
 };
-pub use level_update::{LevelUpdate, ACTION_CHANGE, ACTION_DELETE, ACTION_NEW, ACTION_UNKNOWN};
 pub use snapshot::{SnapshotBegin, SnapshotEnd, SnapshotLevel};
 
 /// Datagram delimiter for the market-by-price feed: "BD", little-endian on the
@@ -153,5 +164,29 @@ impl dz_edge_core::Feed for MarketByPrice {
         0x40, // LevelUpdate
         0x41, // BookClear
         0x42, // SnapshotLevel
+    ];
+
+    /// The Size column of the same table, for every Type ID in `CARRIES`.
+    ///
+    /// Stated because `0x20` is shared with market-by-order at another size:
+    /// that feed's `SnapshotBegin` is 36 bytes and this one's is 40, with
+    /// `Depth Bound` appended. A Type ID check alone would let the shorter
+    /// layout into this feed's datagram, and a subscriber reading `Depth Bound`
+    /// would read past the message.
+    const SIZES: &'static [(u8, usize)] = &[
+        (0x01, 16),  // Heartbeat
+        (0x02, 130), // InstrumentDefinition
+        (0x04, 52),  // Trade
+        (0x06, 12),  // EndOfSession
+        (0x07, 24),  // ManifestSummary
+        (0x08, 48),  // Liquidation
+        (0x09, 40),  // StrikeInterval
+        (0x13, 16),  // BatchBoundary
+        (0x14, 28),  // InstrumentReset
+        (0x20, 40),  // SnapshotBegin
+        (0x22, 20),  // SnapshotEnd
+        (0x40, 48),  // LevelUpdate
+        (0x41, 36),  // BookClear
+        (0x42, 32),  // SnapshotLevel
     ];
 }

@@ -1,5 +1,11 @@
-//! The three messages of a snapshot, which is one book state cut into a
-//! sequence of datagrams.
+//! The messages of a snapshot, which is one book state cut into a sequence of
+//! datagrams.
+//!
+//! `SnapshotBegin` and `SnapshotLevel` are this feed's own. The `SnapshotEnd`
+//! that closes a snapshot is byte-identical in market-by-order, so it lives in
+//! `dz-edge-core`. This module re-exports it, so
+//! `dz_edge_mbp::snapshot::SnapshotEnd` keeps naming it as it did before the
+//! move.
 //!
 //! A snapshot is only useful if a subscriber can tell whether it received all
 //! of it, and against which point in the live feed it applies. `anchor_seq`
@@ -9,6 +15,8 @@
 //! the wrong point in the feed has a book that never existed.
 
 use dz_edge_core::{AppMessage, DecodeError, PortRole};
+
+pub use dz_edge_core::SnapshotEnd;
 
 /// `0x20 SnapshotBegin` (40 bytes). Opens one instrument's snapshot.
 ///
@@ -132,52 +140,6 @@ impl SnapshotLevel {
             order_count: u16::from_le_bytes([buf[24], buf[25]]),
             side: buf[26],
             level_flags: buf[27],
-        })
-    }
-}
-
-/// `0x22 SnapshotEnd` (20 bytes). Closes one instrument's snapshot.
-///
-/// It repeats `anchor_seq` and `snapshot_id` rather than leaving them to be
-/// remembered: a subscriber that lost the [`SnapshotBegin`] would otherwise
-/// have a run of levels it cannot place, and one that lost the end would apply
-/// a snapshot it never saw completed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SnapshotEnd {
-    pub instrument_id: u32,
-    pub anchor_seq: u64,
-    pub snapshot_id: u32,
-}
-
-impl AppMessage for SnapshotEnd {
-    const TYPE_ID: u8 = 0x22;
-    const SIZE: usize = 20;
-    const PORT_ROLES: &'static [PortRole] = &[PortRole::Snapshot];
-
-    fn encode_into(&self, dst: &mut [u8]) {
-        debug_assert_eq!(dst.len(), Self::SIZE);
-        dst[0] = Self::TYPE_ID;
-        dst[1] = Self::SIZE as u8;
-        dst[2..4].copy_from_slice(&0u16.to_le_bytes());
-        dst[4..8].copy_from_slice(&self.instrument_id.to_le_bytes());
-        dst[8..16].copy_from_slice(&self.anchor_seq.to_le_bytes());
-        dst[16..20].copy_from_slice(&self.snapshot_id.to_le_bytes());
-    }
-
-    fn stamp_channel_id(_dst: &mut [u8], _channel_id: u8) {}
-}
-
-impl SnapshotEnd {
-    /// # Errors
-    ///
-    /// The header errors [`LevelUpdate::decode`](crate::LevelUpdate::decode)
-    /// returns.
-    pub fn decode(buf: &[u8]) -> Result<Self, DecodeError> {
-        crate::check_header::<Self>(buf)?;
-        Ok(Self {
-            instrument_id: crate::u32_at(buf, 4),
-            anchor_seq: crate::u64_at(buf, 8),
-            snapshot_id: crate::u32_at(buf, 16),
         })
     }
 }

@@ -17,7 +17,10 @@ import (
 // ManifestSummary and StrikeInterval — were transcribed by hand from the field
 // tables in edge-feed-spec. The five `-from-event-` files are the shared
 // lowering's output for a normalized event, written by dz-publisher-lowering.
-// This side reads all fifteen with this parser's own decoder.
+// BatchBoundary and InstrumentReset were written field by field from the
+// market-by-order tables by dz-edge-mbo's generator, which never calls an
+// encoder; this feed carries both byte for byte. This side reads all
+// seventeen with this parser's own decoder.
 //
 // That is what makes them worth having. Two implementations tested only against
 // themselves agree with themselves — including when both are wrong in the same
@@ -35,9 +38,10 @@ import (
 // here as well as in the top-of-book and market-by-order parsers.
 // StrikeInterval is byte-identical in the two feeds that carry it, this one and
 // top-of-book, and is bound in both; market-by-order reserves 0x09. The depth
-// vectors are this feed's, with one exception in the other direction:
-// SnapshotEnd is the same 16-byte body under type id 0x22 in market-by-order,
-// and that parser binds snapshot-end-v3.bin too.
+// vectors are this feed's, and three are market-by-order's as much as this
+// feed's: SnapshotEnd, BatchBoundary and InstrumentReset are the same bodies
+// under the same type ids there, and that parser binds snapshot-end-v3.bin,
+// batch-boundary-v3.bin and instrument-reset-v3.bin too.
 //
 // The expected values are the `fields` block of testdata/golden/manifest.json,
 // which is where an implementation in any language reads them from, and the
@@ -56,7 +60,7 @@ import (
 //	cumulative_volume   -> CumulativeVolumeRaw  lower_bound    -> LowerBoundRaw
 //	source_timestamp_ns -> SourceTimestamp      upper_bound    -> UpperBoundRaw
 //	timestamp_ns        -> Timestamp            expiry_ns      -> Expiry
-//	                                            fixing_time_ns -> FixingTime
+//	batch_time_ns       -> BatchTime            fixing_time_ns -> FixingTime
 //
 // Every other field is the manifest's name in Go's capitalisation, and every
 // time.Time is compared as the nanoseconds the manifest states.
@@ -146,12 +150,52 @@ type goldenVector struct {
 }
 
 // goldenVectors is every vector this parser reads: its own five depth messages,
-// the five the family shares, and the five the shared lowering produced from a
-// normalized event. The one it does not read is quote-v3.bin, which this feed
-// has no message type for — goldenVectorsReadElsewhere names it and the suite
-// that reads it.
+// the five the family shares, the five the shared lowering produced from a
+// normalized event, and the two depth payloads market-by-order shares. The six
+// it does not read are quote-v3.bin and the five vectors only market-by-order
+// carries, which this feed has no message type for. goldenVectorsReadElsewhere
+// names each and the suite that reads it.
 func goldenVectors() []goldenVector {
-	return append(goldenDepthVectors(), append(goldenSharedVectors(), goldenLoweredVectors()...)...)
+	vectors := append(goldenDepthVectors(), goldenSharedVectors()...)
+	vectors = append(vectors, goldenLoweredVectors()...)
+	return append(vectors, goldenSharedDepthVectors()...)
+}
+
+// goldenSharedDepthVectors are the two depth payloads this feed carries byte
+// for byte as market-by-order does, written from that feed's tables by
+// dz-edge-mbo. go/marketbyorder-parser reads the same two files, so the two
+// decoders cannot drift apart over a message neither owns alone.
+func goldenSharedDepthVectors() []goldenVector {
+	return []goldenVector{
+		{
+			file: "batch-boundary-v3.bin", typeID: msgTypeBatchBoundary, size: 16, flags: 0, schema: mbpSchemaVersionV3,
+			rows: func(t *testing.T, body []byte) ([]goldenField, []goldenText) {
+				b, err := ParseBatchBoundary(body)
+				if err != nil {
+					t.Fatalf("ParseBatchBoundary: %v", err)
+				}
+				return []goldenField{
+					{Name: "batch_id", Got: int64(b.BatchID), Want: 123456},
+					{Name: "batch_time_ns", Got: b.BatchTime.UnixNano(), Want: 1700000000000000009},
+				}, nil
+			},
+		},
+		{
+			file: "instrument-reset-v3.bin", typeID: msgTypeInstrumentReset, size: 28, flags: 0, schema: mbpSchemaVersionV3,
+			rows: func(t *testing.T, body []byte) ([]goldenField, []goldenText) {
+				r, err := ParseInstrumentReset(body)
+				if err != nil {
+					t.Fatalf("ParseInstrumentReset: %v", err)
+				}
+				return []goldenField{
+					{Name: "instrument_id", Got: int64(r.InstrumentID), Want: 1},
+					{Name: "reason", Got: int64(r.Reason), Want: 3},
+					{Name: "new_anchor_seq", Got: int64(r.NewAnchorSeq), Want: 918273700},
+					{Name: "timestamp_ns", Got: r.Timestamp.UnixNano(), Want: 1700000000000000010},
+				}, nil
+			},
+		},
+	}
 }
 
 // goldenDepthVectors are the depth-grain messages only this feed has, written
@@ -519,6 +563,12 @@ func TestGoldenLoweredSnapshotEnd(t *testing.T) {
 	runGoldenVector(t, "snapshot-end-from-event-v3.bin")
 }
 
+// The two depth payloads this feed shares with market-by-order.
+
+func TestGoldenBatchBoundary(t *testing.T) { runGoldenVector(t, "batch-boundary-v3.bin") }
+
+func TestGoldenInstrumentReset(t *testing.T) { runGoldenVector(t, "instrument-reset-v3.bin") }
+
 // ---------------------------------------------------------------------------
 // The manifest, made load-bearing
 // ---------------------------------------------------------------------------
@@ -566,13 +616,18 @@ func TestGoldenManifestStatesWhatTheseCasesAssert(t *testing.T) {
 // goldenVectorsReadElsewhere names the vectors the manifest carries that this
 // parser has no message type for, and the suite that reads each.
 //
-// This parser decodes fifteen of the sixteen, which makes it the one place a
-// vector nobody reads can be noticed at all. That is what the list is for: a
-// vector no suite reads and no document mentions is invisible rather than
-// merely unbound, and it stays that way until someone counts the files by
+// This parser decodes seventeen of the twenty-three, which makes it the one
+// place a vector nobody reads can be noticed at all. That is what the list is
+// for: a vector no suite reads and no document mentions is invisible rather
+// than merely unbound, and it stays that way until someone counts the files by
 // hand.
 var goldenVectorsReadElsewhere = map[string]string{
-	"quote-v3.bin": "go/topofbook-parser's tob.TestGoldenQuote; market-by-price carries no Quote",
+	"quote-v3.bin":                          "go/topofbook-parser's tob.TestGoldenQuote; market-by-price carries no Quote",
+	"order-add-v3.bin":                      "go/marketbyorder-parser's TestGoldenOrderAdd; market-by-price carries no OrderAdd",
+	"order-cancel-v3.bin":                   "go/marketbyorder-parser's TestGoldenOrderCancel; market-by-price carries no OrderCancel",
+	"order-execute-v3.bin":                  "go/marketbyorder-parser's TestGoldenOrderExecute; market-by-price carries no OrderExecute",
+	"snapshot-begin-market-by-order-v3.bin": "go/marketbyorder-parser's TestGoldenSnapshotBeginMarketByOrder; this feed's SnapshotBegin is 40 bytes, not 36",
+	"snapshot-order-v3.bin":                 "go/marketbyorder-parser's TestGoldenSnapshotOrder; market-by-price carries no SnapshotOrder",
 }
 
 // TestGoldenManifestHasNoVectorNobodyReads holds the corpus to being wholly

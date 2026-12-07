@@ -37,6 +37,18 @@ same type id, and its `golden_test.go` binds that decoder to the same bytes.
 Hand-transcribing them from the spec tables would settle the remainder, and is
 worth doing when the spec text is next open.
 
+**The market-by-order vectors were transcribed from the spec tables by a
+program**, `dz-edge-mbo`'s `tests/generate_golden.rs`. It writes each field at
+the offset `market-by-order/spec.md` gives it, with its own little-endian writer
+and the `Flags` the table's port column implies, and it never calls an encoder.
+The encoder is then held to those bytes, so this is the hand-transcribed
+guarantee with the typing done once, in code a reviewer can read against the
+table. `go/marketbyorder-parser` reads all seven with its own decoder, written
+independently against the same specification. `batch-boundary-v3.bin` and
+`instrument-reset-v3.bin` are read a third time, by `go/marketbyprice-parser`:
+market-by-price carries both byte for byte. Each manifest entry names the spec
+revision it was written from in its own `spec_revision`.
+
 **A codec vector is the message on the wire, not the encoder's output.** The
 three snapshot vectors carry `Flags` bit 0, which the builder stamps at push —
 after the body is encoded — because every message travelling the snapshot port
@@ -54,7 +66,8 @@ by the manifest's name for each field and in both directions: a value the
 manifest states differently fails, and so does a field named on one side and
 not the other. In Go that is `TestGoldenManifestStatesWhatTheseCasesAssert` in
 each of the three parsers; in Rust it is `the_manifest_states_*` in
-`dz-edge-tob`, `dz-edge-refdata`, `dz-edge-mbp` and `dz-publisher-lowering`.
+`dz-edge-tob`, `dz-edge-refdata`, `dz-edge-mbp`, `dz-edge-mbo` and
+`dz-publisher-lowering`.
 Each also checks the `size`, `type_id`, `flags_on_wire` and `schema_version` the
 manifest records. So the manifest cannot drift from the bytes, and an assertion
 cannot drift from the manifest, in either language and either direction.
@@ -73,9 +86,14 @@ about the fixture rather than a value the lowering read.
 Who reads what is worth stating exactly, because a vector no suite reads and no
 document mentions is invisible rather than merely unbound — which is how the
 five `-from-event-` vectors below stayed bound in one language only. Every
-vector in the two tables is read by `go/marketbyprice-parser` except one:
+vector in the two tables is read by `go/marketbyprice-parser` except six:
 `quote-v3.bin`, which that feed has no message type for and which
-`go/topofbook-parser` reads.
+`go/topofbook-parser` reads, and the five only market-by-order carries, which
+`go/marketbyorder-parser` reads: `order-add-v3.bin`, `order-cancel-v3.bin`,
+`order-execute-v3.bin`, `snapshot-begin-market-by-order-v3.bin` and
+`snapshot-order-v3.bin`. That parser also reads the two depth payloads
+the feeds share, `batch-boundary-v3.bin` and `instrument-reset-v3.bin`, and
+`snapshot-end-v3.bin`.
 `TestGoldenManifestHasNoVectorNobodyReads` holds
 the corpus to that, so a vector added here and asserted nowhere fails rather
 than sitting unnoticed.
@@ -95,6 +113,13 @@ than sitting unnoticed.
 | `snapshot-begin-v3.bin` | SnapshotBegin | `0x20` | 40 | 3 |
 | `snapshot-level-v3.bin` | SnapshotLevel | `0x42` | 32 | 3 |
 | `snapshot-end-v3.bin` | SnapshotEnd | `0x22` | 20 | 3 |
+| `order-add-v3.bin` | OrderAdd | `0x10` | 52 | 3 |
+| `order-cancel-v3.bin` | OrderCancel | `0x11` | 32 | 3 |
+| `order-execute-v3.bin` | OrderExecute | `0x12` | 56 | 3 |
+| `batch-boundary-v3.bin` | BatchBoundary | `0x13` | 16 | 3 |
+| `instrument-reset-v3.bin` | InstrumentReset | `0x14` | 28 | 3 |
+| `snapshot-begin-market-by-order-v3.bin` | SnapshotBegin | `0x20` | 36 | 3 |
+| `snapshot-order-v3.bin` | SnapshotOrder | `0x21` | 44 | 3 |
 
 The five market-by-price vectors are the depth-grain messages — the ones the
 top-of-book feed does not have. Its `Heartbeat`, `Trade` and
@@ -102,6 +127,16 @@ top-of-book feed does not have. Its `Heartbeat`, `Trade` and
 duplicated here. `SnapshotEnd` is shared in the other direction: market-by-order
 sends the same 16-byte body under `0x22`, so `snapshot-end-v3.bin` is the
 market-by-order parser's vector as much as this feed's.
+
+The seven market-by-order vectors follow. `batch-boundary-v3.bin` and
+`instrument-reset-v3.bin` are shared the same way: both depth feeds carry the
+two byte for byte, so they are one file each, read by both depth parsers.
+`SnapshotBegin` is the one Type ID with two layouts, 40 bytes in market-by-price
+and 36 here, so `snapshot-begin-v3.bin` keeps naming market-by-price's and this
+feed's adds the feed's name. The canonical values join across files:
+`order-execute-v3.bin` carries `trade-v3.bin`'s `Trade ID`, `Instrument ID`,
+`Source ID`, buy `Aggressor Side`, price and quantity, and fully fills the ask
+`order-add-v3.bin` adds at that same price and quantity.
 
 `instrument-definition-v1.bin` and `instrument-definition-v3.bin` carry the
 same logical field values apart from `source_id`, which schema 1 has no field

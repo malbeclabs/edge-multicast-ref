@@ -34,6 +34,25 @@ pub enum EncodeError {
     #[error("the {feed} feed does not carry message type {type_id:#04x}")]
     NotCarriedByFeed { feed: &'static str, type_id: u8 },
 
+    /// This feed carries the Type ID at another size: the message is another
+    /// feed's layout under a shared number.
+    ///
+    /// The case [`Self::NotCarriedByFeed`] cannot see. `0x20 SnapshotBegin` is
+    /// 40 bytes in market-by-price and 36 in market-by-order, so the Type ID is
+    /// in both tables and only the size tells the two layouts apart. A
+    /// subscriber reading the wrong one either fails the datagram on its length
+    /// or reads fields that are not there.
+    ///
+    /// Recoverable, like the others: the send path counts it and drops the
+    /// message rather than aborting, because a publisher that panics goes dark.
+    #[error("the {feed} feed carries message type {type_id:#04x} at {carried} bytes, not {size}")]
+    NotCarriedAtSize {
+        feed: &'static str,
+        type_id: u8,
+        size: usize,
+        carried: usize,
+    },
+
     /// The message's fields are individually representable and their
     /// combination is one its own specification forbids.
     ///

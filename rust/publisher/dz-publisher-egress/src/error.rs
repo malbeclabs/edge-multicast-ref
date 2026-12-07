@@ -209,11 +209,35 @@ impl EgressError {
                     EgressErrorReason::MtuExceeded
                 }
                 EncodeError::WrongPortRole { .. } => EgressErrorReason::WrongPortRole,
-                EncodeError::NotCarriedByFeed { .. } => EgressErrorReason::NotCarriedByFeed,
+                // Another feed's layout under a Type ID this feed shares is a
+                // message this feed does not carry, and the operator's fix is
+                // the same: compose with this feed's type.
+                EncodeError::NotCarriedByFeed { .. } | EncodeError::NotCarriedAtSize { .. } => {
+                    EgressErrorReason::NotCarriedByFeed
+                }
                 EncodeError::MalformedMessage { .. } => EgressErrorReason::MalformedMessage,
             },
             Self::NotRegistered { .. } => EgressErrorReason::NotRegistered,
             Self::Sink { source } => source.reason(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn not_carried_at_size_counts_as_not_carried_by_feed() {
+        // No new label value: a message of another feed's layout under a shared
+        // Type ID is the same mistake as a Type ID the feed does not carry, and
+        // a new value would split one panel in two.
+        let refused = EgressError::from(EncodeError::NotCarriedAtSize {
+            feed: "market-by-order",
+            type_id: 0x20,
+            size: 40,
+            carried: 36,
+        });
+        assert_eq!(refused.reason(), EgressErrorReason::NotCarriedByFeed);
     }
 }

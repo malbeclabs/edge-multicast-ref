@@ -573,3 +573,97 @@ fn a_pair_that_would_be_the_256th_message_writes_neither() {
     assert_eq!(out[20], 254, "offset 20: Message Count");
     assert_eq!(out.len(), DATAGRAM_HEADER_SIZE + 254 * 4);
 }
+
+// ---------------------------------------------------------------------------
+// Feed::SIZES: a Type ID at the size this feed gives it
+// ---------------------------------------------------------------------------
+//
+// Two feeds in the family give `0x20` two sizes, so a Type ID check alone lets
+// one feed's layout into the other's datagram. `TestFeed` states no sizes and
+// stands for every feed that shares no Type ID at another size.
+
+/// A feed that carries `0x7F` at 8 bytes, as a depth feed carries `0x20` at its
+/// own size.
+struct SizedFeed;
+impl Feed for SizedFeed {
+    const MAGIC: u16 = 0x5A5A;
+    const NAME: &'static str = "sized";
+    /// A test feed's table: the one Type ID this section pushes.
+    const CARRIES: &'static [u8] = &[0x7F];
+    const SIZES: &'static [(u8, usize)] = &[(0x7F, 8)];
+}
+
+/// `0x7F` at the size `SizedFeed` gives it.
+struct EightAt7F;
+impl AppMessage for EightAt7F {
+    const TYPE_ID: u8 = 0x7F;
+    const SIZE: usize = 8;
+    const PORT_ROLES: &'static [PortRole] = &[PortRole::Mktdata];
+    fn encode_into(&self, dst: &mut [u8]) {
+        dst.fill(0);
+    }
+
+    // EightAt7F carries no redundant Channel ID.
+    fn stamp_channel_id(_dst: &mut [u8], _channel_id: u8) {}
+}
+
+/// `0x7F` at another feed's size for it.
+struct TwelveAt7F;
+impl AppMessage for TwelveAt7F {
+    const TYPE_ID: u8 = 0x7F;
+    const SIZE: usize = 12;
+    const PORT_ROLES: &'static [PortRole] = &[PortRole::Mktdata];
+    fn encode_into(&self, dst: &mut [u8]) {
+        dst.fill(0);
+    }
+
+    // TwelveAt7F carries no redundant Channel ID.
+    fn stamp_channel_id(_dst: &mut [u8], _channel_id: u8) {}
+}
+
+#[test]
+fn a_type_id_the_feed_carries_at_another_size_is_refused() {
+    let channel = ChannelSequence::new(0, ResetCount(0));
+    let mut b = DatagramBuilder::<SizedFeed>::new(channel, PortRole::Mktdata, 1232);
+    b.push(&EightAt7F)
+        .expect("the size the feed's table gives 0x7F");
+    let after_eight = (b.remaining(), b.is_empty());
+
+    assert_eq!(
+        b.push(&TwelveAt7F),
+        Err(EncodeError::NotCarriedAtSize {
+            feed: "sized",
+            type_id: 0x7F,
+            size: 12,
+            carried: 8,
+        })
+    );
+    assert_eq!(
+        (b.remaining(), b.is_empty()),
+        after_eight,
+        "the refused message wrote nothing"
+    );
+
+    // And on a builder that holds nothing, it stays holding nothing.
+    let mut empty = DatagramBuilder::<SizedFeed>::new(channel, PortRole::Mktdata, 1232);
+    assert!(matches!(
+        empty.push(&TwelveAt7F),
+        Err(EncodeError::NotCarriedAtSize { .. })
+    ));
+    assert!(empty.is_empty());
+    assert!(empty.finish(0).is_none());
+}
+
+#[test]
+fn a_feed_that_states_no_sizes_checks_type_ids_only() {
+    // The default, and every feed that shares no Type ID at another size: the
+    // size check must not refuse what the Type ID check lets through.
+    let channel = ChannelSequence::new(0, ResetCount(0));
+    let mut b = DatagramBuilder::<TestFeed>::new(channel, PortRole::Mktdata, 1232);
+    b.push(&EightAt7F).expect("TestFeed carries 0x7F");
+    b.push(&TwelveAt7F)
+        .expect("at any size, since it states none");
+    let out = b.finish(0).expect("datagram has messages");
+    assert_eq!(out[20], 2, "offset 20: Message Count");
+    assert_eq!(out.len(), DATAGRAM_HEADER_SIZE + 8 + 12);
+}
