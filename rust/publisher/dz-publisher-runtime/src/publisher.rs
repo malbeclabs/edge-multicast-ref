@@ -1948,8 +1948,9 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     ///
     /// Non-zero on a depth feed means `[[feed]] snapshot_rate` cannot carry
     /// the channel's books within its `[[feed]] snapshot_cycle`: a deep book's
-    /// snapshot was still in flight when the next instrument fell due, and
-    /// the rotation waited for it. Nothing else says so: the rate is held and
+    /// snapshot was still in flight when the next instrument fell due, or the
+    /// channel's pacer still owed for one a reset finished whole, and the
+    /// rotation waited for it. Nothing else says so: the rate is held and
     /// every snapshot is whole. A lap the loop's own timing stretches is not
     /// counted, because no rate fixes it. Counted rather than refused, for
     /// the reason the schedule overrun is: the books' sizes are not known at
@@ -1972,9 +1973,12 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// every call it is due for while the last shard's rotation waited behind
     /// it.
     ///
-    /// A shard whose channel still has a snapshot in flight is passed over
-    /// without reading its rotation, so the instrument it would take is still
-    /// due once the slot is free: the rotation's debt is read off the clock.
+    /// A shard whose channel still has a snapshot in flight, or whose pacer
+    /// still owes for one finished whole, is passed over without reading its
+    /// rotation, so the instrument it would take is still due once the slot
+    /// is free and the debt repaid: the rotation's debt is read off the
+    /// clock. The pacer's debt is read on the same timeline the pacer reads,
+    /// `now_mono_ns`.
     fn due_snapshot(&mut self, now_mono_ns: u64) -> Option<InstrumentRef> {
         let shards = self.snapshots.len();
         if shards == 0 {
@@ -1993,17 +1997,24 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             let Some(published) = self.refdata.published_on(name) else {
                 continue;
             };
-            let busy = self
-                .feeds
-                .depth_on(shard)
-                .is_some_and(DepthPipeline::snapshot_in_flight);
+            // A pacer that still owes for a snapshot finished whole holds the
+            // rotation as a snapshot in flight does: the debt is the time the
+            // rate needs for what that snapshot sent. Captured while it was
+            // owed, the next snapshot would send nothing until it was paid,
+            // so a reset in that time would finish it whole and charge it
+            // again, and repeated resets would pile up a debt with no bound.
+            let busy = self.feeds.depth_on_mut(shard).is_some_and(|depth| {
+                depth.snapshot_in_flight() || depth.snapshot_in_debt(now_mono_ns)
+            });
             let Some(rotation) = self.snapshots[shard].as_mut() else {
                 continue;
             };
             if busy {
                 // Told rather than asked, so a lap the slot holds back is
                 // counted late and a lap the loop's own timing stretches is
-                // not.
+                // not. The instrument due stays due, read off the clock, and
+                // is taken on the first call that finds the slot free and
+                // the debt repaid.
                 rotation.slot_busy(now_mono_ns);
                 continue;
             }
@@ -3270,9 +3281,9 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
     /// whichever instrument it is for, so a reset never falls inside another
     /// instrument's group on the snapshot port. That burst is the pacing
     /// bound's one exemption (see [`crate::pacing`]). What it sent is charged
-    /// to the channel's pacer as a debt, so the next capture on the channel
-    /// waits until the rate has repaid it. With nothing in flight, nothing is
-    /// charged.
+    /// to the channel's pacer as a debt, and the rotation captures nothing on
+    /// the channel until the rate has repaid it. With nothing in flight,
+    /// nothing is charged, so a reset during the debt adds none.
     fn desynchronised(&mut self, instrument: InstrumentRef, reason: Desync) {
         self.reset_instrument(instrument, ResetCause::Adapter(reason));
     }

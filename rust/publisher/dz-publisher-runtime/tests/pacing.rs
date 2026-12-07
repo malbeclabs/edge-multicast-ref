@@ -7,7 +7,8 @@
 //! second, 8 datagrams per 10 ms tick. A recovery is sent whole, because its
 //! instrument is held until its end leaves (design, Part 3, Decision 12). A
 //! paced snapshot that has to end now, as on a reset, is sent whole and
-//! charged to the pacer as a debt the next ticks repay.
+//! charged to the pacer as a debt the next ticks repay, and the rotation
+//! captures nothing on that channel until it is repaid.
 
 mod harness;
 
@@ -591,6 +592,251 @@ fn a_reset_with_no_snapshot_in_flight_charges_nothing() {
     h.clock.advance(TICK);
     assert!(h.publisher.pace_snapshots().is_empty());
     assert_eq!(h.snapshot().len() - DEEP_DATAGRAMS, 2 * PER_TICK);
+}
+
+/// A deep book for the first instrument listed, and one order for every
+/// other: a snapshot of the first is 371 datagrams, and any snapshot of
+/// another, periodic or recovery, is one.
+struct OneDeepBook {
+    deep: FakeAdapter,
+    shallow: FakeAdapter,
+}
+
+impl Adapter for OneDeepBook {
+    fn message_types(&self) -> &[&'static str] {
+        self.deep.message_types()
+    }
+
+    fn poll_listings(&mut self, out: &mut dyn dz_adapter_core::ListingSink) {
+        self.deep.poll_listings(out);
+    }
+
+    fn on_payload(
+        &mut self,
+        payload: &dz_adapter_core::Payload<'_>,
+        out: &mut dyn EventSink,
+    ) -> Result<(), dz_adapter_core::ParseError> {
+        self.deep.on_payload(payload, out)
+    }
+
+    fn snapshot_orders(
+        &self,
+        instrument: dz_adapter_core::InstrumentRef,
+        out: &mut dyn dz_adapter_core::OrderSnapshotSink,
+    ) -> Result<(), dz_adapter_core::AdapterError> {
+        if self.deep.handles().first() == Some(&instrument) {
+            self.deep.snapshot_orders(instrument, out)
+        } else {
+            self.shallow.snapshot_orders(instrument, out)
+        }
+    }
+}
+
+/// The real tick body on a rotation over two instruments on one channel,
+/// the first with a deep book. The second is the one reset, so each of its
+/// recoveries is one datagram.
+struct DeepRotation {
+    clock: dz_publisher_runtime::ManualClock,
+    snapshot: Recorder,
+    publisher: RefCell<
+        dz_publisher_runtime::Publisher<
+            dz_publisher_refdata::MemoryStore,
+            dz_publisher_runtime::ManualClock,
+        >,
+    >,
+    adapter: Arc<Mutex<Box<dyn Adapter>>>,
+    shallow_book: FakeAdapter,
+    ticker: Ticker,
+    shallow: dz_adapter_core::InstrumentRef,
+}
+
+impl DeepRotation {
+    fn new(cycle: Duration) -> Self {
+        let mut h = harness(order_feed_with_rotation(cycle));
+        let one_order =
+            || FakeAdapter::new(&["A-B", "C-D"]).with_orders(&[(7, Side::Ask, "100.75", "1.250")]);
+        let mut book = OneDeepBook {
+            deep: book_of(&["A-B", "C-D"], DEEP),
+            shallow: one_order(),
+        };
+        h.publisher.poll_listings(&mut book);
+        let shallow = book.deep.handles()[1];
+        h.publisher.arrive(order_add(shallow, 1, 1));
+        Self {
+            clock: h.clock.clone(),
+            snapshot: h.snapshot().clone(),
+            publisher: RefCell::new(h.publisher),
+            adapter: Arc::new(Mutex::new(Box::new(book))),
+            shallow_book: one_order(),
+            ticker: Ticker::new(),
+            shallow,
+        }
+    }
+
+    /// One tick of the real body. Returns the snapshot datagrams it sent.
+    fn tick(&mut self) -> usize {
+        self.clock.advance(TICK);
+        let before = self.snapshot.len();
+        let tick = Tick {
+            now_ns: Some(self.publisher.borrow().unix_ns()),
+            late: Duration::ZERO,
+            listings: Listings::Gate,
+            snapshots: Snapshots::Clock,
+        };
+        assert!(self
+            .ticker
+            .tick(&self.publisher, &self.adapter, tick)
+            .is_none());
+        self.snapshot.len() - before
+    }
+
+    fn in_flight(&self) -> bool {
+        self.publisher
+            .borrow()
+            .feeds()
+            .depth_on(0)
+            .is_some_and(dz_publisher_runtime::DepthPipeline::snapshot_in_flight)
+    }
+
+    /// A reset for the shallow instrument and its recovery, between ticks.
+    /// Returns what the reset finished whole.
+    fn reset_shallow(&mut self) -> usize {
+        let before = self.snapshot.len();
+        self.publisher
+            .borrow_mut()
+            .desynchronised(self.shallow, Desync::UpstreamGap);
+        let finished = self.snapshot.len() - before;
+        assert!(self
+            .publisher
+            .borrow_mut()
+            .recover_owed(&self.shallow_book)
+            .is_empty());
+        assert_eq!(
+            self.snapshot.len() - before - finished,
+            1,
+            "the recovery of one order"
+        );
+        finished
+    }
+
+    /// Every snapshot begin sent so far, in order.
+    fn begins(&self) -> Vec<SnapshotBegin> {
+        self.snapshot
+            .messages()
+            .iter()
+            .filter(|(type_id, _)| *type_id == TYPE_SNAPSHOT_BEGIN)
+            .map(|(_, bytes)| SnapshotBegin::decode(bytes).expect("composed"))
+            .collect()
+    }
+}
+
+/// Twenty resets 50 ms apart on one channel, while the rotation keeps both
+/// instruments overdue on a 100 ms cycle. A reset that finds the deep
+/// snapshot in flight finishes it and charges it. The rotation captures
+/// nothing while that debt is owed, so the resets in that time find nothing
+/// in flight: they neither burst nor charge. Two of the twenty finish a deep
+/// snapshot, and from the first reset to the first periodic datagram after
+/// the last, the channel is never silent longer than one deep snapshot's
+/// repayment, 47 ticks at 8 a tick. It is silent for 45 at most.
+///
+/// **The revert:** let the rotation capture while its pacer is in debt. A
+/// capture sends nothing while the debt is owed, so the next reset finishes
+/// it whole and charges it again. Every reset charges, all 371 of each deep
+/// snapshot, and the channel is silent for 464 ticks.
+#[test]
+fn repeated_resets_owe_at_most_one_snapshot_on_their_channel() {
+    let mut run = DeepRotation::new(Duration::from_millis(100));
+    let mut ticks = 0;
+    while !run.in_flight() {
+        ticks += 1;
+        assert!(ticks < 100, "the rotation never captured");
+        run.tick();
+    }
+
+    // Snapshot datagrams per tick, the recoveries left out: each is sent
+    // with its reset, between ticks.
+    let mut per_tick = Vec::new();
+    let mut finished = Vec::new();
+    for _ in 0..20 {
+        finished.push(run.reset_shallow());
+        for _ in 0..5 {
+            per_tick.push(run.tick());
+        }
+    }
+    let storm = per_tick.len();
+    while per_tick.len() == storm || per_tick.last() == Some(&0) {
+        assert!(per_tick.len() < 5_000, "the channel never sent again");
+        per_tick.push(run.tick());
+    }
+
+    let silent = per_tick
+        .split(|n| *n > 0)
+        .map(<[usize]>::len)
+        .max()
+        .unwrap_or(0);
+    assert!(
+        silent <= DEEP_DATAGRAMS.div_ceil(PER_TICK),
+        "silent for {silent} ticks: {finished:?}"
+    );
+    let deep: Vec<usize> = finished.iter().copied().filter(|n| *n > 1).collect();
+    assert_eq!(deep, [363, 331], "{finished:?}");
+}
+
+/// A reset finishes a deep snapshot 4 ticks after its capture, and the
+/// shallow instrument falls due 6 ticks later, while the debt is owed. The
+/// rotation keeps its place: the next snapshot is the shallow instrument's,
+/// and it leaves on the tick the debt is repaid, the 41st after the reset,
+/// as the debt test's direct capture does. The lap the debt held back is
+/// counted late, as one a snapshot in flight holds back is.
+///
+/// **The reverts:** read the rotation while the pacer is in debt and drop
+/// what it hands back. Every instrument due during the debt is skipped, and
+/// the next capture waits for the next one's time, on the 45th tick. Or
+/// pass over an indebted channel without telling the rotation: no lap is
+/// counted late.
+#[test]
+fn a_rotation_held_by_a_debt_takes_the_instrument_it_owed_once_repaid() {
+    // 100 ms per instrument: the deep one is captured on the 11th tick, the
+    // shallow one is due on the 21st.
+    let mut run = DeepRotation::new(Duration::from_millis(200));
+    let mut ticks = 0;
+    while !run.in_flight() {
+        ticks += 1;
+        assert!(ticks < 100, "the rotation never captured");
+        run.tick();
+    }
+    for _ in 0..4 {
+        assert_eq!(run.tick(), PER_TICK);
+    }
+    run.clock.advance(TICK);
+    assert_eq!(run.reset_shallow(), 331, "the deep snapshot's rest");
+    let begins = run.begins().len();
+    assert_eq!(begins, 2, "the deep snapshot and the recovery");
+
+    let mut after = Vec::new();
+    while run.begins().len() == begins {
+        assert!(after.len() < 200, "nothing was captured again");
+        after.push(run.tick());
+    }
+    assert_eq!(after.len(), 41, "{after:?}");
+    assert_eq!(after[..40], [0; 40]);
+    let next = run.begins()[begins];
+    assert_eq!(
+        next.total_orders, 1,
+        "the shallow instrument's snapshot, not the deep one's"
+    );
+    // The deep instrument's next capture begins the next lap and closes
+    // this one, which waited on the debt and on nothing else.
+    assert_eq!(run.publisher.borrow().snapshot_laps_late(), 0);
+    while run.begins().len() == begins + 1 {
+        assert!(
+            after.len() < 400,
+            "the deep instrument was not captured again"
+        );
+        after.push(run.tick());
+    }
+    assert_eq!(run.begins()[begins + 1].total_orders, DEEP as u32);
+    assert_eq!(run.publisher.borrow().snapshot_laps_late(), 1);
 }
 
 /// One datagram's sequence number and its messages, as `(type_id, bytes)`.

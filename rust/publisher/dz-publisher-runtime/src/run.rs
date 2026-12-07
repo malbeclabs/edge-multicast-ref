@@ -1857,7 +1857,8 @@ impl Ticker {
                 // The periodic rotation, which is what a subscriber joining
                 // mid-session bootstraps from. One instrument per tick, so this
                 // is O(1) in the published set; see `crate::rotation`. A shard
-                // whose channel still has a snapshot in flight captures none.
+                // whose channel still has a snapshot in flight, or whose pacer
+                // still owes for one finished whole, captures none.
                 //
                 // A refusal is reported and the rotation has already stepped
                 // past the instrument, so a book that has not bootstrapped

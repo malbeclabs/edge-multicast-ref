@@ -765,6 +765,19 @@ impl<F: EmittedFeed> FeedPipeline<F> {
         self.in_flight.is_some()
     }
 
+    /// Whether this channel's pacer still owes, at `now_ns`, for a snapshot
+    /// [finished](Self::finish_snapshot) whole. Read on the pacer's
+    /// timeline, as [`pace_snapshot`](Self::pace_snapshot) reads it.
+    ///
+    /// The rotation captures nothing on the channel until it is repaid, as
+    /// for a snapshot in flight. A reset in that time finds nothing in
+    /// flight, so it sends no burst and adds no debt, and what the channel
+    /// owes stays at most one snapshot. A recovery does not ask: it draws
+    /// nothing from the pacer.
+    pub fn snapshot_in_debt(&mut self, now_ns: u64) -> bool {
+        self.pacer.in_debt(now_ns)
+    }
+
     /// Send the snapshot in flight, as far as `allowance` datagrams carry it.
     ///
     /// Messages go in order, and the send stops before the one that would
@@ -884,8 +897,11 @@ impl<F: EmittedFeed> FeedPipeline<F> {
     /// capture that finds its slot busy, an exhausted channel or a teardown,
     /// so a group that began always ends. The burst passes the pacing bound,
     /// which is the exemption [`crate::pacing`] states. The debt is repaid at
-    /// the rate before the pacer allows anything more, so the next capture
-    /// waits instead of adding a full burst on top.
+    /// the rate before the pacer allows anything more, and the rotation
+    /// captures nothing on the channel until then (see
+    /// [`snapshot_in_debt`](Self::snapshot_in_debt)). So the next periodic
+    /// snapshot waits instead of adding a full burst on top, and a reset
+    /// while it waits has nothing in flight to finish.
     ///
     /// # Errors
     ///

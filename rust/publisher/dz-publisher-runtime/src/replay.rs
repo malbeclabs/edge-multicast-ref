@@ -3111,10 +3111,12 @@ mod replay_tests {
 
     /// **A replay drains its last snapshot.** At 10 datagrams a second, a
     /// book of 1,000 orders is 38 datagrams, which the second of recorded
-    /// tail cannot carry. The reset on the last payload owes `X-Y` a
+    /// tail cannot carry. A reset before the rotation's first capture finds
+    /// nothing in flight, so it charges the pacer nothing. It owes `X-Y` a
     /// recovery that the adapter refuses until it has read `Z-W`, and by
     /// then the rotation's capture of `Z-W` holds the slot, so the recovery
-    /// waits behind it. The last recorded tick finishes the snapshot in
+    /// waits behind it. A reset with a snapshot in flight would leave a debt
+    /// that holds the rotation, and nothing would fill the slot. The last recorded tick finishes the snapshot in
     /// flight, serves the recovery at the reset's anchor, and starts no new
     /// capture. The drain calls no adapter method but the recovery's, so two
     /// hosts of different speeds log the same calls.
@@ -3127,8 +3129,8 @@ mod replay_tests {
         let records = || {
             vec![
                 message("book", 0, b"X-Y"),
-                message("book", 150 * MS, b"X-Y"),
-                message("book", 160 * MS, b"reset X-Y"),
+                message("book", 20 * MS, b"reset X-Y"),
+                message("book", 160 * MS, b"X-Y"),
             ]
         };
         let declared = [ConnectionId::new("book")];

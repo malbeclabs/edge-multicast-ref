@@ -35,8 +35,17 @@
 //! [charged](SnapshotPacer::charge) to the pacer as a debt, which later
 //! readings repay at the rate before the channel may send anything more. So
 //! over any window that ends with the debt repaid, the channel still sends
-//! at most `B + rate x W`, the finished datagrams included, and the next
-//! capture waits rather than adding a full burst on top.
+//! at most `B + rate x W`, the finished datagrams included.
+//!
+//! While the debt is owed, the rotation captures nothing on the channel, as
+//! while a snapshot is in flight (see
+//! [`FeedPipeline::snapshot_in_debt`](crate::FeedPipeline::snapshot_in_debt)).
+//! So the next periodic snapshot waits rather than adding a full burst on
+//! top, and a reset in that time finds nothing in flight: it sends no burst
+//! and adds no debt. What a channel owes is then at most one snapshot, and
+//! repeated resets cannot stall it for longer than one snapshot takes at the
+//! rate. The rotation keeps its place: the instrument due is taken on the
+//! first tick the debt is repaid.
 //!
 //! # Per channel, and never for a recovery
 //!
@@ -175,6 +184,18 @@ impl SnapshotPacer {
     /// module's exemption.
     pub fn charge(&mut self, datagrams: usize) {
         self.allowance_milli = self.allowance_milli.saturating_sub(milli(datagrams));
+    }
+
+    /// Whether a [charge](Self::charge) is still owed at `now_ns`, after
+    /// crediting the time since the last reading as
+    /// [`allowance`](Self::allowance) does.
+    ///
+    /// Only a charge puts the pacer below zero, so this is true from a
+    /// finish until the rate has repaid it, and never for a pacer that only
+    /// [spent](Self::spend).
+    pub fn in_debt(&mut self, now_ns: u64) -> bool {
+        self.allowance(now_ns);
+        self.allowance_milli < 0
     }
 
     fn whole(&self) -> usize {
@@ -345,6 +366,27 @@ mod tests {
             sent.iter().any(|(_, n, repaid)| *n > 8 && !*repaid),
             "the fixture must hold a debt"
         );
+    }
+
+    /// A pacer that spent all it held owes nothing. One holding 8 and
+    /// charged 16 owes 8, still owes a fraction 9 ms on, and owes nothing at
+    /// 10 ms, when the rate has repaid it exactly.
+    ///
+    /// **The revert:** count a pacer at zero as in debt. The spent pacer and
+    /// the one repaid to zero both read as owing.
+    #[test]
+    fn only_a_charge_puts_a_pacer_in_debt_until_the_rate_repays_it() {
+        let mut spent = pacer(800);
+        let allowed = spent.allowance(0);
+        spent.spend(allowed);
+        assert!(!spent.in_debt(0), "a spend is not a debt");
+
+        let mut charged = pacer(800);
+        let _ = charged.allowance(0);
+        charged.charge(16);
+        assert!(charged.in_debt(0));
+        assert!(charged.in_debt(9 * MS), "a fraction is still owed");
+        assert!(!charged.in_debt(10 * MS), "repaid at the rate");
     }
 
     fn feed(spec: FeedSpec, cycle: Option<std::time::Duration>, rate: Option<u32>) -> Feed {

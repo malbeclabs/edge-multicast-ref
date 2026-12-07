@@ -93,7 +93,10 @@
 //! So each rotation counts the laps a busy slot held back:
 //! [`Publisher::snapshot_laps_late`](crate::publisher::Publisher::snapshot_laps_late).
 //! A lap is late when the rotation had an instrument due and could not take
-//! it because its channel's slot still held a paced snapshot, and only then.
+//! it because its channel's slot still held a paced snapshot, or its pacer
+//! still owed for one a reset finished whole, and only then. The debt is the
+//! time the rate needs for what that snapshot sent, so it holds the lap back
+//! as the snapshot would have.
 //! The lap's wall length is not the measure. The loop finds an instrument due
 //! on the first tick at or after its time, and a live loop schedules each
 //! tick from the end of the last body, so every lap runs a little long on a
@@ -210,7 +213,8 @@ impl SnapshotRotation {
     }
 
     /// Laps a busy slot held back: the rotation had an instrument due, and
-    /// its channel's slot still held a paced snapshot.
+    /// its channel's slot still held a paced snapshot, or its pacer still
+    /// owed for one.
     ///
     /// A lap runs from the instrument it took first to the first instrument
     /// of the next, and the wait before that one is the lap's it closes. On a
@@ -224,7 +228,8 @@ impl SnapshotRotation {
     }
 
     /// The caller could not ask for an instrument at `now_ns`, because its
-    /// channel's slot still holds a paced snapshot.
+    /// channel's slot still holds a paced snapshot, or its pacer still owes
+    /// for one that was finished whole.
     ///
     /// If an instrument is due, the rotation is waiting from here, and the
     /// wait counts against the lap when the rotation is next asked. If none is

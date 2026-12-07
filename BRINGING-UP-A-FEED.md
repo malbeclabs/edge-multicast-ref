@@ -846,8 +846,11 @@ kind = "a-venue-tob"
   allowed: a reset for any instrument on a channel first sends the rest of a
   paced snapshot in flight there at once, up to about 360 datagrams for a
   10,000-order book, so the reset never falls inside another instrument's
-  group. Those datagrams are a debt the next ticks repay at the rate, so the
-  next snapshot on that channel waits until it is paid.
+  group. Those datagrams are a debt the next ticks repay at the rate, and the
+  rotation captures nothing on that channel until it is paid. So a channel
+  owes at most one snapshot: a reset while it is paying finds nothing to
+  finish, and a storm of resets stalls the channel no longer than one deep
+  snapshot takes at the rate. A recovery does not wait for the debt.
 - **Addresses in examples are documentation ranges** (RFC 5737 and
   MCAST-TEST-NET). `scripts/check-public-repo-rules.sh` enforces that for code
   in this repository, and it is the same habit worth keeping in a config
