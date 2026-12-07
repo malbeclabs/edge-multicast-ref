@@ -1444,9 +1444,9 @@ fn report<S: StateStore, K: Clock + Clone>(
     }
     if publisher.batch_ids_replaced() > 0 {
         eprintln!(
-            "dz-publisher-runtime: {} batch boundaries stated a `Batch ID` that did not rise above \
-             the last one sent or did not fit in 32 bits, and went out numbered one above the \
-             last instead",
+            "dz-publisher-runtime: {} batch boundaries stated a `Batch ID` whose low 32 bits did \
+             not rise above the last one sent, and went out numbered one above the last \
+             instead",
             publisher.batch_ids_replaced()
         );
     }

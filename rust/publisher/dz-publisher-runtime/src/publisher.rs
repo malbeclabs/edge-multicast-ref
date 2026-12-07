@@ -1017,7 +1017,7 @@ pub struct Publisher<S: StateStore, K: Clock + Clone> {
     refused_liquidations: Vec<(InstrumentRef, LoweringError)>,
     /// How many of `refused_liquidations` have been handed out.
     refused_liquidations_taken: usize,
-    /// Stated `Batch ID`s replaced to keep the series rising. See
+    /// Stated `Batch ID`s replaced by the channel's last plus one. See
     /// [`Self::batch_ids_replaced`].
     batch_ids_replaced: u64,
     /// Order events dropped because their instrument was held for recovery.
@@ -1998,9 +1998,13 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// last plus one: one whose low 32 bits did not rise above the last ID
     /// sent in the era, including a block number whose low bits wrapped.
     ///
-    /// An adapter breaking its contract, not a wire fault: the boundary went
-    /// out, with a number that keeps the series rising. Counted once per
-    /// boundary, not per channel.
+    /// The boundary went out, numbered one above the last ID sent. That keeps
+    /// the series rising until `u32::MAX`; past it the replacement wraps to
+    /// 0, as truncation would, so block numbers that run on through `2^32`
+    /// count once here and the series falls once (the design's open
+    /// question 11). Any other replacement is an adapter breaking its
+    /// contract, not a wire fault. Counted once per boundary, not per
+    /// channel.
     #[must_use]
     pub const fn batch_ids_replaced(&self) -> u64 {
         self.batch_ids_replaced
@@ -3072,13 +3076,14 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
     /// per-batch state to save one 16-byte message on a quiet channel.
     /// Top-of-book does not carry `0x13`.
     ///
-    /// Each channel keeps its `Batch ID` rising within its era: `None` takes
+    /// Each channel keeps its `Batch ID` rising until `u32::MAX`: `None` takes
     /// the channel's last ID plus one, and `Some(id)` is sent as its low 32
     /// bits when they rise, and replaced by the last plus one when they do
-    /// not. A replaced ID is counted once per boundary, however many
-    /// channels replaced it; see [`Self::batch_ids_replaced`] and
-    /// [`FeedPipeline::take_batch_id`]. With no depth feed in the process the
-    /// boundary has nowhere to go and is counted unroutable.
+    /// not. Past `u32::MAX` the last plus one wraps to 0. A replaced ID is
+    /// counted once per boundary, however many channels replaced it; see
+    /// [`Self::batch_ids_replaced`] and [`FeedPipeline::take_batch_id`]. With
+    /// no depth feed in the process the boundary has nowhere to go and is
+    /// counted unroutable.
     ///
     /// Market-by-price carries it too: the wire requires the boundary of a
     /// publisher whose upstream batches. An adapter that states none sends

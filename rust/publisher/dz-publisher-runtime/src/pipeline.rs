@@ -498,15 +498,23 @@ impl<F: EmittedFeed> FeedPipeline<F> {
     /// truncated to its low 32 bits, as the wire asks of a venue that numbers
     /// batches by block, and sent when that is greater than the last.
     /// Otherwise the boundary gets the last plus one instead, and the answer
-    /// says so for the caller to count. That covers a stated ID that does not
-    /// rise and a block number whose low 32 bits wrapped past 2^32. No
-    /// boundary is dropped: it is the batch's one atomicity mark, and its
+    /// says so for the caller to count. That covers any stated ID whose low
+    /// 32 bits do not rise, a block number whose low bits wrapped among them.
+    /// No boundary is dropped: it is the batch's one atomicity mark, and its
     /// number is the lesser loss.
+    ///
+    /// The series rises until `u32::MAX`. Past it, the last plus one wraps
+    /// to 0, as truncation would, and the boundary is still counted as
+    /// replaced. So block numbers that run on through `2^32` go out as
+    /// `u32::MAX`, 0, 1, which falls once. The wire asks a venue for the
+    /// block number truncated to 32 bits, so that wrap is one it sanctions;
+    /// the design's open question 11 asks what "monotonically increasing"
+    /// means there. A replacement keeps the series rising only while the
+    /// last ID is below `u32::MAX`.
     ///
     /// Per channel and not per process, because the wire mints `Batch ID` per
     /// channel instance: one counter shared by two channels would give each
-    /// of them every other number. The last plus one wraps at `u32::MAX`,
-    /// where no 32-bit series can rise further.
+    /// of them every other number.
     pub fn take_batch_id(&mut self, stated: Option<u64>) -> (u32, bool) {
         let next = self.last_batch_id.map_or(1, |last| last.wrapping_add(1));
         let (id, replaced) = match stated {
