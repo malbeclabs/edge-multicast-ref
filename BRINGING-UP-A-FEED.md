@@ -89,6 +89,7 @@ One type implementing `dz_adapter_core::Adapter`:
 | `on_disconnected` | the session ended, and why |
 | `on_tick` | time has passed: release any unit of work whose deadline has come. Optional, and called every 10 ms |
 | `snapshot` | the book it holds for one instrument, and how deep that book goes — depth feeds only |
+| `snapshot_orders` | every order resting in its book for one instrument; market-by-order only |
 
 Three rules that are easy to get wrong and expensive to get wrong:
 
@@ -128,6 +129,49 @@ Three rules that are easy to get wrong and expensive to get wrong:
   trade as record kind 6. Upgrade every publisher before that process writes
   one: a publisher built before kind 6 skips the record, and the trade is lost
   with it.
+- **A batching venue states its batch boundary.** After the last event of a
+  block, a matching round or a message group, call
+  `out.batch_boundary(batch_id, batch_ts_ns)`: from `on_payload` when the
+  payload completed the batch, from `on_tick` when its grace closed it, or from
+  `on_decoded` under the threaded model. It closes everything emitted since the
+  previous one, on every instrument and every shard. State the venue's own
+  number whole, a block number for a chain, or `None` on every boundary and the
+  runtime numbers them; never a mix. Market-by-price **requires** it of a
+  publisher whose upstream batches, and nothing above the adapter can tell
+  whether yours does, so a batching venue states it whichever depth feed it
+  publishes.
+- **A whole book lost is `book_lost`, not a reset per instrument.**
+  `desynchronised(instrument, reason)` is for one instrument's book. When the
+  adapter no longer trusts any of it, call `out.book_lost(reason)`: the runtime
+  ends the session, and the restart begins a new era.
+
+**A market-by-order venue states order events.** `Event::OrderAdd`,
+`Event::OrderCancel` and `Event::OrderExecute` state each change its book makes
+to one order, with the venue's own `order_id`. Each variant's documentation
+names what may be left unstated and what that publishes: `source_ts_ns` 0, no
+time; `OrderFlags::NONE` and `ExecFlags::NONE`, every flag clear, since the
+wire cannot say a flag is unknown; `CancelReason::Unknown` and
+`Aggressor::Unknown`, the wire's unknown; an execution's `trade_id: None`, a
+publisher that does not group executions into trades. The order ID, side,
+price and quantity cannot be left out. `full_fill` is the venue's statement
+that its book removed the order, never derived from a quantity of zero: a book
+that keeps an order executed to zero until a later cancel says so by leaving it
+clear. A venue with a trade concept emits its `Event::Trade` beside the
+executions, with the same `trade_id`. Order events never cross the threaded
+queue: a decoder that pushes one has the payload counted as a parse error, so
+a threaded venue emits them from its loop half.
+
+**An order snapshot writes the book as emitted.** `snapshot_orders` writes each
+resting order once, within the one call, and the runtime frames them. Write the
+book as it stands after the last order event the adapter emitted, never with a
+held block's changes in it: a subscriber applies the snapshot and then the held
+events when they are released, and counts each change twice. The same rule
+holds for `snapshot`. The runtime asks only between calls, so an adapter that
+emits each whole batch inside one `on_payload` or `on_tick`, then states its
+boundary, never has a snapshot fall inside a batch. An adapter with no order
+book leaves `snapshot_orders` defaulted, and it refuses, which is counted;
+writing no orders would claim the book is empty.
+`rust/adapter/dz-adapter-core/tests/order_book.rs` is a worked example.
 
 **A unit of work that ends by time is closed in `on_tick`.** Some venues write
 a block of events across several files, and a block is complete either when a

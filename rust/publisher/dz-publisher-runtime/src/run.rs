@@ -52,7 +52,7 @@ use std::time::Duration;
 
 use dz_adapter_core::{
     Adapter, AdapterError, ConnectionId, DepthBound, Desync, DisconnectReason, Event, EventSink,
-    InstrumentRef, ListingSink, ParseError, Payload, SnapshotSink, UpstreamSink,
+    InstrumentRef, ListingSink, OrderSnapshotSink, ParseError, Payload, SnapshotSink, UpstreamSink,
     VenueTimestampKind,
 };
 use dz_edge_core::{PortRole, MAX_DATAGRAM_SIZE};
@@ -1922,8 +1922,16 @@ impl<S: StateStore, K: Clock + Clone> EventSink for SharedSink<'_, S, K> {
         self.0.borrow_mut().event(event);
     }
 
+    fn batch_boundary(&mut self, batch_id: Option<u64>, batch_ts_ns: u64) {
+        self.0.borrow_mut().batch_boundary(batch_id, batch_ts_ns);
+    }
+
     fn desynchronised(&mut self, instrument: dz_adapter_core::InstrumentRef, reason: Desync) {
         self.0.borrow_mut().desynchronised(instrument, reason);
+    }
+
+    fn book_lost(&mut self, reason: Desync) {
+        self.0.borrow_mut().book_lost(reason);
     }
 }
 
@@ -1936,6 +1944,10 @@ impl<S: StateStore, K: Clock + Clone> EventSink for SharedSink<'_, S, K> {
 /// tick with nothing to publish would make the guard read *upstream in,
 /// nothing out* on a quiet market and end a healthy process. `drained` is
 /// dropped because the tick body flushes anyway.
+///
+/// What it forwards: `event`, `batch_boundary`, which a block closed by its
+/// grace states here, `desynchronised`, `book_lost`, and `payload_scope`,
+/// whose open scope [`close_scope`](Self::close_scope) closes.
 ///
 /// Every method is written out, for the reason [`SharedSink`]'s are: a method
 /// added to `EventSink` has to be decided here, not inherited.
@@ -1972,6 +1984,12 @@ impl<E: EventSink + ?Sized> EventSink for TickSink<'_, E> {
         self.out.event(event);
     }
 
+    /// Taken. A block closed by its grace states its boundary here, and it
+    /// leaves in this tick with the block's events.
+    fn batch_boundary(&mut self, batch_id: Option<u64>, batch_ts_ns: u64) {
+        self.out.batch_boundary(batch_id, batch_ts_ns);
+    }
+
     /// Taken, so an event held from an earlier payload is measured from that
     /// payload's receipt rather than from the tick.
     fn payload_scope(&mut self, recv_ts_ns: Option<u64>) {
@@ -1983,6 +2001,10 @@ impl<E: EventSink + ?Sized> EventSink for TickSink<'_, E> {
 
     fn desynchronised(&mut self, instrument: InstrumentRef, reason: Desync) {
         self.out.desynchronised(instrument, reason);
+    }
+
+    fn book_lost(&mut self, reason: Desync) {
+        self.out.book_lost(reason);
     }
 }
 
@@ -2099,6 +2121,18 @@ impl Adapter for SharedAdapter {
         out: &mut dyn SnapshotSink,
     ) -> Result<DepthBound, AdapterError> {
         self.held().snapshot(instrument, out)
+    }
+
+    /// Written out for the rule, and never called: the runtime snapshots the
+    /// shared box, not this delegate. The default refuses, so a delegate that
+    /// inherited it would report every venue's order book as unimplemented
+    /// the day something did ask it.
+    fn snapshot_orders(
+        &self,
+        instrument: InstrumentRef,
+        out: &mut dyn OrderSnapshotSink,
+    ) -> Result<(), AdapterError> {
+        self.held().snapshot_orders(instrument, out)
     }
 }
 
@@ -2891,6 +2925,73 @@ mod tests {
         );
     }
 
+    /// An adapter whose book holds one resting order, written by its order
+    /// snapshot.
+    struct OneOrder;
+
+    impl Adapter for OneOrder {
+        fn message_types(&self) -> &[&'static str] {
+            &["A-B"]
+        }
+
+        fn poll_listings(&mut self, _out: &mut dyn ListingSink) {}
+
+        fn on_payload(
+            &mut self,
+            _payload: &Payload<'_>,
+            _out: &mut dyn EventSink,
+        ) -> Result<(), ParseError> {
+            Ok(())
+        }
+
+        fn snapshot_orders(
+            &self,
+            instrument: InstrumentRef,
+            out: &mut dyn OrderSnapshotSink,
+        ) -> Result<(), AdapterError> {
+            out.order(dz_adapter_core::RestingOrder {
+                order_id: u64::from(instrument.index()) + 40,
+                side: dz_adapter_core::Side::Ask,
+                px: dz_adapter_core::Scalar::fixed(101, -2),
+                qty: dz_adapter_core::Scalar::fixed(2, 0),
+                flags: dz_adapter_core::OrderFlags::NONE,
+                enter_ts_ns: 0,
+            });
+            Ok(())
+        }
+    }
+
+    /// The order IDs an order snapshot wrote.
+    #[derive(Default)]
+    struct OrderIds(Vec<u64>);
+
+    impl OrderSnapshotSink for OrderIds {
+        fn order(&mut self, order: dz_adapter_core::RestingOrder<'_>) {
+            self.0.push(order.order_id);
+        }
+    }
+
+    /// The delegate forwards the order snapshot, with its instrument and its
+    /// sink.
+    ///
+    /// The runtime snapshots the shared box and never this delegate, so
+    /// nothing else would notice one that inherited the refusing default.
+    #[test]
+    fn the_delegate_forwards_the_order_snapshot() {
+        let inner: Arc<Mutex<Box<dyn Adapter>>> = Arc::new(Mutex::new(Box::new(OneOrder)));
+        let shared = SharedAdapter::new(inner, vec!["A-B"]);
+        let mut ids = OrderIds::default();
+
+        let written = shared.snapshot_orders(InstrumentRef::from_admission(2), &mut ids);
+
+        assert_eq!(written, Ok(()));
+        assert_eq!(
+            ids.0,
+            [42],
+            "the venue's adapter wrote into the sink it was handed"
+        );
+    }
+
     /// Every call a sink was handed, in order.
     #[derive(Default)]
     struct Calls(Vec<String>);
@@ -2915,6 +3016,41 @@ mod tests {
         fn drained(&mut self) {
             self.0.push("drained".to_owned());
         }
+
+        fn batch_boundary(&mut self, batch_id: Option<u64>, batch_ts_ns: u64) {
+            self.0
+                .push(format!("batch_boundary {batch_id:?} {batch_ts_ns}"));
+        }
+
+        fn book_lost(&mut self, reason: Desync) {
+            self.0.push(format!("book_lost {reason:?}"));
+        }
+    }
+
+    /// An adapter that finds its whole book gone on a tick says so from the
+    /// hook, so the hook's sink has to pass it on.
+    #[test]
+    fn a_tick_sink_forwards_a_lost_book() {
+        let mut calls = Calls::default();
+        let mut sink = TickSink::new(&mut calls);
+        sink.book_lost(Desync::UpstreamGap);
+
+        assert_eq!(calls.0, ["book_lost UpstreamGap"]);
+    }
+
+    /// A block closed by its grace states its boundary from the hook, so the
+    /// hook's sink has to pass it on.
+    #[test]
+    fn a_tick_sink_forwards_a_batch_boundary() {
+        let mut calls = Calls::default();
+        let mut sink = TickSink::new(&mut calls);
+        sink.batch_boundary(Some(9), 5);
+        sink.batch_boundary(None, 0);
+
+        assert_eq!(
+            calls.0,
+            ["batch_boundary Some(9) 5", "batch_boundary None 0"]
+        );
     }
 
     /// What the hook's sink passes on, and the scope it closes.

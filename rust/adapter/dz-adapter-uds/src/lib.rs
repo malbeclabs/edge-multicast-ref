@@ -37,7 +37,7 @@
 pub mod record;
 
 pub use record::{
-    decode, record_len, RecordError, RecordWriteError, RecordWriter, HEADER, VERSION,
+    decode, record_len, Record, RecordError, RecordWriteError, RecordWriter, HEADER, VERSION,
 };
 
 use std::collections::HashMap;
@@ -65,9 +65,14 @@ const MESSAGE_TYPES: &[&str] = &[RECORD, SKIPPED];
 /// # What it decides, which is almost nothing
 ///
 /// It resolves a record's symbol to the handle the runtime minted, and hands
-/// the event on. It holds no book, applies no microstructure and refuses no
-/// value — because the process on the other side already did all of that, and
-/// this is the seam it crosses rather than a second opinion about it.
+/// the event on, and a batch boundary record on as a batch boundary. It holds
+/// no book, applies no microstructure and refuses no value — because the
+/// process on the other side already did all of that, and this is the seam it
+/// crosses rather than a second opinion about it.
+///
+/// Holding no book, it refuses both snapshot pulls, `snapshot` and
+/// `snapshot_orders`, by their defaults. The record encoding carries no
+/// snapshot of either grain.
 ///
 /// # The listings are the caller's
 ///
@@ -229,7 +234,13 @@ impl Adapter for UdsAdapter {
                 _ => RECORD,
             });
             match decoded {
-                Ok(Some(event)) => out.event(event),
+                Ok(Some(Record::Event(event))) => out.event(event),
+                // Channel-wide: it names no instrument, so it is never a
+                // record this runtime did not admit.
+                Ok(Some(Record::BatchBoundary {
+                    batch_id,
+                    batch_ts_ns,
+                })) => out.batch_boundary(batch_id, batch_ts_ns),
                 // A record for an instrument this runtime did not admit. The
                 // selection policy is the runtime's, and a source offering more
                 // than it admits is the normal case.

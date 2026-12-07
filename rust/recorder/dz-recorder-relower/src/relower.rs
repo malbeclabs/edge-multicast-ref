@@ -37,7 +37,7 @@
 use std::collections::BTreeMap;
 
 use dz_adapter_core::{
-    Adapter, Event, EventSink, InstrumentRef, InstrumentSpec, ListingSink, ParseError,
+    Adapter, Desync, Event, EventSink, InstrumentRef, InstrumentSpec, ListingSink, ParseError,
     RecordedTicks, RECORDED_TICK_TAIL, TICK_INTERVAL,
 };
 use dz_edge_refdata::SYMBOL_LEN;
@@ -391,6 +391,18 @@ impl EventSink for TickCollector<'_, '_> {
     fn event(&mut self, event: Event<'_>) {
         self.0.event(event);
     }
+
+    /// Forwarded to the collector, which takes the default: the re-lowering
+    /// does not yet send a boundary to compare with a recorded one.
+    fn batch_boundary(&mut self, batch_id: Option<u64>, batch_ts_ns: u64) {
+        self.0.batch_boundary(batch_id, batch_ts_ns);
+    }
+
+    /// Forwarded to the collector, which takes the default, as it does for
+    /// `desynchronised`.
+    fn book_lost(&mut self, reason: Desync) {
+        self.0.book_lost(reason);
+    }
 }
 
 /// The detail string off a parse error, which is `&'static str` inside the error
@@ -660,10 +672,12 @@ impl EventSink for Collector<'_> {
                 Ok(clear) => self.keep(MessageBody::Clear(clear)),
                 Err(error) => self.refuse("BookClear", instrument, error),
             },
-            // `Event` is `#[non_exhaustive]`: the market-by-order variants land
-            // with their codec crate. Counted, so that a window of events this
-            // build cannot lower is visible rather than reported as a publisher
-            // inventing every message it sent.
+            // The order events, and any variant added to the boundary later.
+            // Re-lowering an order event is a follow-up: the wire walk decodes
+            // no order message, so there would be nothing recorded to compare
+            // it with. Counted, so that a window of events this build cannot
+            // lower is visible rather than reported as a publisher inventing
+            // every message it sent.
             _ => self.out.events_not_lowerable += 1,
         }
         self.event_index += 1;

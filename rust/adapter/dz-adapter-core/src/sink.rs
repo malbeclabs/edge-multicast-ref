@@ -9,7 +9,7 @@
 //! consumed as tagged releases, and a boundary whose every extension is a
 //! breaking change strands its consumers on old tags.
 
-use crate::event::{Desync, Event, Side};
+use crate::event::{Desync, Event, OrderFlags, Side};
 use crate::instrument::{InstrumentRef, InstrumentSpec};
 use crate::scalar::Scalar;
 use crate::strike::Strike;
@@ -132,6 +132,66 @@ pub trait EventSink {
     /// the stack.
     fn event(&mut self, event: Event<'_>);
 
+    /// The events this adapter has emitted since its previous boundary, or
+    /// since it started, are one atomic batch.
+    ///
+    /// `batch_id` is the venue's own number for the batch, a block number for
+    /// a venue that has blocks, stated whole: the lowering takes the wire's low
+    /// 32 bits, in one place. `None` where the venue numbers none, and the
+    /// runtime then numbers the boundaries itself. `batch_ts_ns` is the
+    /// venue's time for the batch, 0 where it states none, as
+    /// `source_ts_ns` is.
+    ///
+    /// # What a batch is
+    ///
+    /// Everything the adapter emitted since its last boundary, **across every
+    /// instrument and every shard**. The wire's boundary names no instrument
+    /// and applies to the whole channel, so it goes on every shard's depth
+    /// feed. Which is also why it is a method here and not an [`Event`]: every
+    /// event names an instrument, and the runtime routes it by that.
+    ///
+    /// State it after the batch's last event. A batch may span several
+    /// payloads; the boundary closes what was emitted since the one before.
+    /// Two boundaries with nothing between them are an empty batch, and are
+    /// sent.
+    ///
+    /// # Where it may be stated
+    ///
+    /// | From | What happens |
+    /// | --- | --- |
+    /// | [`Adapter::on_payload`](crate::Adapter::on_payload), after the last event of a batch the payload completed | Forwarded by the driver, then sent. |
+    /// | [`Adapter::on_tick`](crate::Adapter::on_tick), after a block closed by its grace | Sent in the same tick, with the events. |
+    /// | [`ThreadedAdapter::on_decoded`](crate::ThreadedAdapter::on_decoded) | Forwarded on the loop. A [`Decoder`](crate::Decoder) cannot state one: [`DecodedSink`](crate::DecodedSink) has no such method. |
+    ///
+    /// # `Some` always or `None` always
+    ///
+    /// An adapter states a number on every boundary or on none. The wire
+    /// requires `Batch ID` to rise within an era, so the runtime keeps each
+    /// channel's series rising whatever the adapter does: a boundary without
+    /// a number gets the channel's last ID plus one, and a stated number whose
+    /// low 32 bits do not rise is replaced by the last plus one and counted.
+    /// It never drops a boundary, the batch's one atomicity mark. A mix of the
+    /// two forms therefore still rises, but its stated numbers stop meaning
+    /// the venue's batch, so an adapter keeps to one.
+    ///
+    /// # A batching venue must state it for market-by-price
+    ///
+    /// Never stated, no `BatchBoundary` reaches the wire. That is legal on
+    /// market-by-order, whose subscribers must tolerate its absence. On
+    /// market-by-price a publisher whose upstream batches **must** send it, and
+    /// nothing above the adapter can tell whether the upstream batches. So a
+    /// venue with blocks, rounds or message groups states this, whichever depth
+    /// feed it publishes.
+    ///
+    /// # Defaulted, and what a default costs
+    ///
+    /// The default drops it, which is right for a sink that records events and
+    /// sends nothing. A sink that forwards to another must forward this, or
+    /// the batch's boundary is lost with no counter to show it.
+    fn batch_boundary(&mut self, batch_id: Option<u64>, batch_ts_ns: u64) {
+        let _ = (batch_id, batch_ts_ns);
+    }
+
     /// The receive stamp of the payload whose events follow, and its end.
     ///
     /// `Some(recv_ts_ns)` is
@@ -228,6 +288,32 @@ pub trait EventSink {
     /// implement it.
     fn desynchronised(&mut self, instrument: InstrumentRef, reason: Desync) {
         let _ = (instrument, reason);
+    }
+
+    /// This adapter no longer trusts any of its book: every instrument on
+    /// every shard.
+    ///
+    /// [`desynchronised`](Self::desynchronised) names one instrument, and an
+    /// adapter whose whole book is gone has no instrument to name. Nor may it
+    /// answer with one reset per instrument: the wire forbids that for a
+    /// channel-wide loss, because a subscriber cannot tell a burst of resets
+    /// from many independent ones.
+    ///
+    /// What happens next is the runtime's, as it is for `desynchronised`. It
+    /// ends the session, and the restart begins a new era, in which every
+    /// subscriber discards what it held and starts from the next snapshot. No
+    /// shard is named because the answer is the same for every shard of the
+    /// process. `reason` is there so the exit report says why, with the same
+    /// three readings as `desynchronised`.
+    ///
+    /// # Defaulted, and what a default costs
+    ///
+    /// Defaulted for the reason `desynchronised` is: a sink that merely records
+    /// events has nothing to do with it. A runtime that transmits must
+    /// implement it, and a sink that forwards to another must forward it, or a
+    /// subscriber goes on applying deltas to a book the venue has given up on.
+    fn book_lost(&mut self, reason: Desync) {
+        let _ = reason;
     }
 }
 
@@ -386,6 +472,41 @@ pub trait ListingSink {
 pub trait SnapshotSink {
     /// One resting price level.
     fn level(&mut self, side: Side, px: Scalar<'_>, qty: Scalar<'_>, order_count: Option<u16>);
+}
+
+/// Where an adapter writes its resting orders, when asked for an order
+/// snapshot.
+///
+/// The framing is the runtime's, as [`SnapshotSink`]'s is: the begin, the
+/// anchor, the snapshot's number, the count of orders and the end are what a
+/// subscriber's state machine depends on, and none of them is the adapter's
+/// to state. The adapter writes each resting order once, and nothing else.
+pub trait OrderSnapshotSink {
+    /// One resting order.
+    fn order(&mut self, order: RestingOrder<'_>);
+}
+
+/// One resting order, as an order snapshot captures it: the wire's
+/// `SnapshotOrder`, before the instrument is resolved and the scalars are
+/// scaled.
+///
+/// A struct rather than six arguments, because six would read badly at every
+/// call. Public fields and not `#[non_exhaustive]`, so a venue's own tests can
+/// build one, as [`Decoded`](crate::Decoded) is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestingOrder<'a> {
+    /// The venue's own identifier for the order, the one its
+    /// [`Event::OrderAdd`] stated.
+    pub order_id: u64,
+    pub side: Side,
+    pub px: Scalar<'a>,
+    /// What still rests, at capture: after every execution the adapter has
+    /// emitted for it.
+    pub qty: Scalar<'a>,
+    /// [`OrderFlags::NONE`] where the venue states none, as on the add.
+    pub flags: OrderFlags,
+    /// When the order entered the book, in the venue's time. 0 where unknown.
+    pub enter_ts_ns: u64,
 }
 
 /// Where an adapter writes what it needs to send upstream.
