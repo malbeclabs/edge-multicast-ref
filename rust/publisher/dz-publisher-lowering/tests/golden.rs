@@ -805,3 +805,271 @@ fn the_manifest_states_the_event_these_vectors_were_lowered_from() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Market by order, against the codec's own vectors
+// ---------------------------------------------------------------------------
+//
+// Unlike the depth vectors above, the codec's market-by-order vectors carry
+// nothing the boundary cannot state, so the lowering reproduces them
+// directly, from events at the same exponents as the top-of-book vectors.
+// They join as one sequence: a snapshot declaring `Last Instrument Seq` 4243,
+// then an add (4244), a cancel (4245) and an execution (4246) of the order
+// the add rested, as one fill of `trade-v3.bin`'s trade. So the lowering is
+// driven to that point rather than given the numbers.
+
+use dz_adapter_core::{CancelReason, ExecFlags, OrderFlags};
+use dz_edge_mbo::{OrderAdd, OrderCancel, OrderExecute};
+use dz_publisher_lowering::OrderLowering;
+
+/// The `Last Instrument Seq` the codec's snapshot vector declares, which the
+/// three order vectors follow.
+const MBO_LAST_SEQ_BEFORE_DELTAS: u32 = 4243;
+
+/// An order lowering that has stamped `MBO_LAST_SEQ_BEFORE_DELTAS` numbers
+/// on the vectors' instrument, as a live one would have after that many
+/// order messages.
+fn order_lowering_at_the_vectors_sequence() -> OrderLowering {
+    let mut orders = OrderLowering::new();
+    let handle = dz_adapter_core::InstrumentRef::from_admission(0);
+    for _ in 0..MBO_LAST_SEQ_BEFORE_DELTAS {
+        orders.sequence_mut().stamp(handle);
+    }
+    orders
+}
+
+#[test]
+fn normalized_order_events_lower_to_the_canonical_order_vectors() {
+    let instruments = table();
+    let mut orders = order_lowering_at_the_vectors_sequence();
+    let handle = dz_adapter_core::InstrumentRef::from_admission(0);
+
+    // `side = 1` is ask; `order_flags = 9` is post-only and stop.
+    let add = orders
+        .lower_add(
+            &instruments,
+            handle,
+            1_700_000_000_000_000_006,
+            5_000_000_001,
+            Side::Ask,
+            Scalar::text("1000.00"),
+            Scalar::text("5.00"),
+            OrderFlags {
+                post_only: true,
+                stop: true,
+                ..OrderFlags::NONE
+            },
+        )
+        .expect("the vector's values are exact at these exponents");
+    let mut bytes = [0u8; OrderAdd::SIZE];
+    add.encode_into(&mut bytes);
+    assert_eq!(
+        bytes.as_slice(),
+        golden("order-add-v3.bin").as_slice(),
+        "the lowering no longer reproduces the cross-language vector"
+    );
+    assert_eq!(OrderAdd::decode(&bytes).expect("decodes"), add);
+
+    // `reason = 3` is self-trade.
+    let cancel = orders
+        .lower_cancel(
+            &instruments,
+            handle,
+            1_700_000_000_000_000_007,
+            5_000_000_002,
+            CancelReason::SelfTrade,
+        )
+        .expect("held");
+    let mut bytes = [0u8; OrderCancel::SIZE];
+    cancel.encode_into(&mut bytes);
+    assert_eq!(
+        bytes.as_slice(),
+        golden("order-cancel-v3.bin").as_slice(),
+        "the lowering no longer reproduces the cross-language vector"
+    );
+    assert_eq!(OrderCancel::decode(&bytes).expect("decodes"), cancel);
+
+    // `aggressor = 1` is buy, hitting the ask above; `exec_flags = 3` is full
+    // fill and self match.
+    let execute = orders
+        .lower_execute(
+            &instruments,
+            handle,
+            1_700_000_000_000_000_008,
+            5_000_000_001,
+            Scalar::text("1000.00"),
+            Scalar::text("5.00"),
+            Aggressor::Buy,
+            Some(987_654_321),
+            ExecFlags {
+                full_fill: true,
+                self_match: true,
+            },
+        )
+        .expect("the vector's values are exact at these exponents");
+    let mut bytes = [0u8; OrderExecute::SIZE];
+    execute.encode_into(&mut bytes);
+    assert_eq!(
+        bytes.as_slice(),
+        golden("order-execute-v3.bin").as_slice(),
+        "the lowering no longer reproduces the cross-language vector"
+    );
+    assert_eq!(OrderExecute::decode(&bytes).expect("decodes"), execute);
+}
+
+#[test]
+fn a_stated_batch_boundary_and_a_reset_lower_to_their_canonical_vectors() {
+    // Both are the same bytes on market by price, which reads these files
+    // too. The boundary is a free function because either depth feed sends
+    // it; the reset is the order lowering's, from the reason a venue states.
+    let boundary = dz_publisher_lowering::lower_batch_boundary(123_456, 1_700_000_000_000_000_009);
+    let mut bytes = [0u8; dz_edge_core::BatchBoundary::SIZE];
+    boundary.encode_into(&mut bytes);
+    assert_eq!(
+        bytes.as_slice(),
+        golden("batch-boundary-v3.bin").as_slice(),
+        "the lowering no longer reproduces the cross-language vector"
+    );
+    assert_eq!(
+        dz_edge_core::BatchBoundary::decode(&bytes).expect("decodes"),
+        boundary
+    );
+
+    // `reason = 3` is upstream gap, and `new_anchor_seq` is the datagram the
+    // reset goes out in, which the runtime passes.
+    let instruments = table();
+    let mut orders = OrderLowering::new();
+    let reset = orders
+        .lower_instrument_reset(
+            &instruments,
+            dz_adapter_core::InstrumentRef::from_admission(0),
+            1_700_000_000_000_000_010,
+            dz_adapter_core::Desync::UpstreamGap,
+            918_273_700,
+        )
+        .expect("held");
+    let mut bytes = [0u8; dz_edge_core::InstrumentReset::SIZE];
+    reset.encode_into(&mut bytes);
+    assert_eq!(
+        bytes.as_slice(),
+        golden("instrument-reset-v3.bin").as_slice(),
+        "the lowering no longer reproduces the cross-language vector"
+    );
+    assert_eq!(
+        dz_edge_core::InstrumentReset::decode(&bytes).expect("decodes"),
+        reset
+    );
+}
+
+#[test]
+fn a_pulled_order_snapshot_lowers_to_the_canonical_snapshot_vectors() {
+    // The codec's snapshot vectors carry `Flags` bit 0, which the builder
+    // stamps for the snapshot port. So the framed messages go through a
+    // market-by-order builder on that port and are compared as they leave it.
+    //
+    // `snapshot-end-v3.bin` is market by price's, byte-identical here, and
+    // names snapshot 77 where the begin names 78. So the lowering takes 76
+    // empty snapshots, frames the 77th for the end and the 78th for the begin
+    // and its first order. Order 5_000_000_002 rests second in it, which is
+    // the order `order-cancel-v3.bin` later cancels.
+    use dz_adapter_core::{OrderSnapshotSink, RestingOrder};
+    use dz_edge_core::{
+        ChannelSequence, DatagramBuilder, PortRole, ResetCount, DATAGRAM_HEADER_SIZE,
+        MAX_DATAGRAM_SIZE,
+    };
+    use dz_edge_mbo::MarketByOrder;
+
+    let instruments = table();
+    let mut orders = order_lowering_at_the_vectors_sequence();
+    let handle = dz_adapter_core::InstrumentRef::from_admission(0);
+    let mut buffer = Vec::new();
+
+    for _ in 0..76 {
+        orders
+            .open_snapshot(&instruments, handle, ANCHOR_SEQ, 0, &mut buffer)
+            .expect("held")
+            .finish()
+            .expect("empty");
+    }
+    let seventy_seventh = orders
+        .open_snapshot(&instruments, handle, ANCHOR_SEQ, 0, &mut buffer)
+        .expect("held")
+        .finish()
+        .expect("empty");
+
+    let mut framer = orders
+        .open_snapshot(
+            &instruments,
+            handle,
+            ANCHOR_SEQ,
+            1_700_000_000_000_000_011,
+            &mut buffer,
+        )
+        .expect("held");
+    // `side = 0` is bid; `order_flags = 20` is hidden and TWAP child.
+    framer.order(RestingOrder {
+        order_id: 5_000_000_003,
+        side: Side::Bid,
+        px: Scalar::text("999.95"),
+        qty: Scalar::text("125.00"),
+        flags: OrderFlags {
+            hidden: true,
+            twap_child: true,
+            ..OrderFlags::NONE
+        },
+        enter_ts_ns: 1_700_000_000_000_000_012,
+    });
+    framer.order(RestingOrder {
+        order_id: 5_000_000_002,
+        side: Side::Ask,
+        px: Scalar::text("1000.10"),
+        qty: Scalar::text("1.00"),
+        flags: OrderFlags::NONE,
+        enter_ts_ns: 1_700_000_000_000_000_002,
+    });
+    let seventy_eighth = framer.finish().expect("both orders are exact");
+
+    let mut datagram = DatagramBuilder::<MarketByOrder>::new(
+        ChannelSequence::new(0, ResetCount::NEVER_RESET),
+        PortRole::Snapshot,
+        MAX_DATAGRAM_SIZE as u16,
+    );
+    datagram.push(&seventy_eighth.begin).expect("fits");
+    datagram.push(&buffer[0]).expect("fits");
+    datagram.push(&seventy_seventh.end).expect("fits");
+    let bytes = datagram.finish(0).expect("not empty");
+    let begin_at = DATAGRAM_HEADER_SIZE;
+    let order_at = begin_at + dz_edge_mbo::SnapshotBegin::SIZE;
+    let end_at = order_at + dz_edge_mbo::SnapshotOrder::SIZE;
+
+    assert_eq!(
+        &bytes[begin_at..order_at],
+        golden("snapshot-begin-market-by-order-v3.bin").as_slice(),
+        "the lowering no longer reproduces the cross-language vector"
+    );
+    assert_eq!(
+        &bytes[order_at..end_at],
+        golden("snapshot-order-v3.bin").as_slice(),
+        "the lowering no longer reproduces the cross-language vector"
+    );
+    assert_eq!(
+        &bytes[end_at..end_at + dz_edge_mbo::SnapshotEnd::SIZE],
+        golden("snapshot-end-v3.bin").as_slice(),
+        "the lowering no longer reproduces the cross-language vector"
+    );
+
+    // And back: the codec reads the vectors to what the lowering framed.
+    assert_eq!(
+        dz_edge_mbo::SnapshotBegin::decode(&golden("snapshot-begin-market-by-order-v3.bin"))
+            .expect("decodes"),
+        seventy_eighth.begin
+    );
+    assert_eq!(
+        dz_edge_mbo::SnapshotOrder::decode(&golden("snapshot-order-v3.bin")).expect("decodes"),
+        buffer[0]
+    );
+    assert_eq!(
+        dz_edge_mbo::SnapshotEnd::decode(&golden("snapshot-end-v3.bin")).expect("decodes"),
+        seventy_seventh.end
+    );
+}

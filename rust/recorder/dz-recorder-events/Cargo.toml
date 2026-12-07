@@ -16,5 +16,8 @@ dz-edge-refdata = { path = "../../codec/dz-edge-refdata" }
 dz-edge-mbp = { path = "../../codec/dz-edge-mbp" }
 dz-edge-tob = { path = "../../codec/dz-edge-tob" }
 
+# `dz-edge-mbo` builds market-by-order datagrams, to pin that the fold derives
+# rows only from what the walk decoded.
 [dev-dependencies]
+dz-edge-mbo = { path = "../../codec/dz-edge-mbo" }
 dz-recorder-replay = { path = "../dz-recorder-replay" }

@@ -6,12 +6,13 @@ use dz_adapter_core::{
 };
 use dz_edge_mbp::{
     BookClear, InstrumentReset, LevelUpdate, ACTION_CHANGE, ACTION_DELETE, ACTION_NEW,
-    ACTION_UNKNOWN, CLEAR_ASK, CLEAR_BID, CLEAR_BOTH, RESET_UNSPECIFIED, RESET_UPSTREAM_GAP,
-    RESET_VENUE_RESYNC, SCOPE_ENTIRE_SIDE, SCOPE_FROM_PRICE, SIDE_ASK, SIDE_BID, U16_UNAVAILABLE,
+    ACTION_UNKNOWN, CLEAR_ASK, CLEAR_BID, CLEAR_BOTH, SCOPE_ENTIRE_SIDE, SCOPE_FROM_PRICE,
+    SIDE_ASK, SIDE_BID, U16_UNAVAILABLE,
 };
 
 use crate::error::LoweringError;
 use crate::instrument::InstrumentTable;
+use crate::reset::reset_reason;
 use crate::scale::{price_for, qty_for};
 use crate::seq::PerInstrumentSeq;
 
@@ -356,20 +357,5 @@ const fn action_byte(qty_raw: u64, presence: Presence) -> u8 {
         Presence::Unknown => ACTION_UNKNOWN,
         Presence::New => ACTION_NEW,
         Presence::Change => ACTION_CHANGE,
-    }
-}
-
-/// The wire's reset reason for what a venue was able to say.
-///
-/// Exhaustive, so a fourth [`Desync`] fails to compile here rather than being
-/// silently reported as unspecified. The two publisher-side values of the wire
-/// table — an integrity failure and a venue-specific code — are absent because
-/// no adapter can reach them: they are statements about the publisher, and a
-/// runtime that makes one composes the message itself.
-const fn reset_reason(reason: Desync) -> u8 {
-    match reason {
-        Desync::Unspecified => RESET_UNSPECIFIED,
-        Desync::VenueResync => RESET_VENUE_RESYNC,
-        Desync::UpstreamGap => RESET_UPSTREAM_GAP,
     }
 }

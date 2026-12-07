@@ -16,12 +16,10 @@
 //! `tests/trade_is_one_implementation.rs` is what proves it stays that way.
 
 use dz_adapter_core::{Aggressor, InstrumentRef, Scalar, TradeFlags};
-use dz_edge_tob::{
-    Trade, AGGRESSOR_BUY, AGGRESSOR_SELL, AGGRESSOR_UNKNOWN, TRADE_FLAG_BLOCK, TRADE_FLAG_CROSS,
-    TRADE_FLAG_SWEEP,
-};
+use dz_edge_tob::{Trade, TRADE_FLAG_BLOCK, TRADE_FLAG_CROSS, TRADE_FLAG_SWEEP};
 
 use crate::error::LoweringError;
+use crate::flags::aggressor_byte;
 use crate::instrument::InstrumentTable;
 use crate::scale::{price_for, qty_for};
 
@@ -74,15 +72,6 @@ pub(crate) fn lower(
         trade_id: trade_id.unwrap_or(0),
         cumulative_volume,
     })
-}
-
-/// The aggressor byte. Exhaustive, so a fourth case fails to compile here.
-const fn aggressor_byte(aggressor: Aggressor) -> u8 {
-    match aggressor {
-        Aggressor::Unknown => AGGRESSOR_UNKNOWN,
-        Aggressor::Buy => AGGRESSOR_BUY,
-        Aggressor::Sell => AGGRESSOR_SELL,
-    }
 }
 
 /// The trade qualifier byte, composed from the three booleans the boundary
