@@ -629,6 +629,13 @@ fn compose_and_run(
         ),
         None => {}
     }
+    // What each channel's snapshot rate can carry in its cycle. The rate
+    // cannot be checked against the cycle at load, because the divisor is the
+    // books' sizes; this states the ceiling so an operator can compare it with
+    // the books, and a lap the rate cannot carry is counted at run time.
+    for line in config.feeds.iter().filter_map(crate::pacing::capacity_line) {
+        eprintln!("dz-publisher-runtime: {line}");
+    }
 
     // The same argument one section over. A `reconnect_backoff_max` equal to
     // `reconnect_backoff_initial` is a fixed reconnect delay: the jitter's
@@ -1472,6 +1479,9 @@ fn report<S: StateStore, K: Clock + Clone>(
             publisher.snapshot_schedule_overruns()
         );
     }
+    if publisher.snapshot_laps_late() > 0 {
+        eprintln!("{}", laps_late_line(publisher.snapshot_laps_late()));
+    }
     let counts = publisher.refdata().counts();
     if counts.declined_unknown_shard > 0 {
         eprintln!(
@@ -1558,6 +1568,16 @@ const fn reached_a_new_decade(before: u64, now: u64) -> bool {
     now > before && (before == 0 || now.ilog10() > before.ilog10())
 }
 
+/// The line for snapshot laps longer than their schedule allowed.
+fn laps_late_line(late: u64) -> String {
+    format!(
+        "dz-publisher-runtime: {late} snapshot laps so far were held back because a snapshot \
+         was still being sent when the next instrument fell due; `[[feed]] snapshot_rate` \
+         cannot carry those books in the `[[feed]] snapshot_cycle`, so raise the rate or \
+         lengthen the cycle"
+    )
+}
+
 /// The line for offers declined as stating a venue key the configuration did
 /// not declare.
 fn undeclared_venue_key_line(declined: u64) -> String {
@@ -1614,16 +1634,19 @@ pub enum Listings {
     Skip,
 }
 
-/// Which clock a tick body's periodic snapshot rotation reads.
+/// Which clock a tick body's periodic snapshot rotation and snapshot pacers
+/// read.
 ///
 /// The rotation calls [`Adapter::snapshot`], and when it falls decides which
-/// payloads a snapshot comes between. Live, that is the publisher's own clock.
-/// In a replay of a recording it is recorded time, for the reason
-/// [`Listings`] is: on the publisher's clock, where the snapshots fell would be
-/// a property of how fast the host ran the replay.
+/// payloads a snapshot comes between. The pacers decide which tick each of
+/// its datagrams leaves on. Live, that is the publisher's own clock. In a
+/// replay of a recording it is recorded time, for the reason [`Listings`] is:
+/// on the publisher's clock, where the snapshots fell would be a property of
+/// how fast the host ran the replay.
 ///
 /// The recovery snapshots a reset obliged are not paced by a clock at all.
-/// They are taken on whichever tick follows the reset, whatever this says.
+/// They are taken on whichever tick follows the reset, whatever this says,
+/// and sent whole.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Snapshots {
     /// Due on [`Publisher::periodic_snapshot`]'s reading of the publisher's
@@ -1633,8 +1656,19 @@ pub enum Snapshots {
     /// Every reading the rotation is handed must come from one timeline, as
     /// it schedules each snapshot from the last.
     At(u64),
-    /// Not at all: the rotation is neither read nor advanced on this tick.
+    /// Not at all: the rotation is neither read nor advanced, and no
+    /// snapshot in flight is sent, on this tick.
     Skip,
+    /// The last tick of a replay, at this reading of recorded time: every
+    /// channel's snapshot in flight is sent to its end, whole, before the
+    /// recoveries owed are served, and no periodic snapshot is captured.
+    ///
+    /// The run ends after this tick. Paced, a snapshot still in flight would
+    /// be cut short by the teardown, and a recovery owed on its channel waits
+    /// for the slot and would never be sent. The datagrams sent to finish a
+    /// snapshot call no adapter method, so the adapter's calls are the same
+    /// whichever host ran the replay.
+    Drain(u64),
 }
 
 /// One tick body, and what it remembers between ticks.
@@ -1665,6 +1699,11 @@ pub struct Ticker {
     /// adapter keeps until the clock passed its deadline a second time, and an
     /// adapter comparing two readings would see time run backwards.
     last_tick_ns: u64,
+    /// [`Publisher::snapshot_laps_late`] as of the last tick. A line is
+    /// printed when it moves to a count [`worth_a_line`] prints for: a lap
+    /// ends a few times a cycle, so a line per tick while the count holds
+    /// would repeat one line a hundred times a second.
+    laps_late: u64,
 }
 
 impl Ticker {
@@ -1676,6 +1715,7 @@ impl Ticker {
             routes: HashMap::new(),
             undeclared_venue_keys: 0,
             last_tick_ns: 0,
+            laps_late: 0,
         }
     }
 
@@ -1697,6 +1737,7 @@ impl Ticker {
             routes,
             undeclared_venue_keys,
             last_tick_ns,
+            laps_late,
         } = self;
         // One synchronous critical section, and nothing awaited inside it. See
         // the module note: a borrow held across an await here is a panic rather
@@ -1789,23 +1830,35 @@ impl Ticker {
                 // older anchor. Whatever `tick.snapshots` says: a recovery is
                 // owed, not paced.
                 //
-                // Each is captured and sent whole. A market-by-price capture
-                // that refuses is not retried: the next consistency check will
-                // announce the instrument again with a fresh anchor. A
-                // market-by-order one is retried next tick at the same anchor,
-                // because its instrument stays held until it succeeds.
+                // Each is captured and sent whole, never paced. A
+                // market-by-price capture that refuses is not retried: the
+                // next consistency check will announce the instrument again
+                // with a fresh anchor. A market-by-order one is retried next
+                // tick at the same anchor, because its instrument stays held
+                // until it succeeds. One whose channel still has a snapshot in
+                // flight waits for it, held, and is served on the tick after
+                // its end.
                 //
                 // Every refusal is counted before it is printed, and printed on
                 // the decade schedule `worth_a_line` states — including
                 // `NotReady`, which is filtered here as it is below because a
                 // book that has not bootstrapped is the expected refusal and the
                 // count is where it is recorded.
+                // The last tick of a replay ends every snapshot in flight
+                // first, so the recoveries waiting on those slots go out now.
+                if let Snapshots::Drain(_) = tick.snapshots {
+                    for error in publisher.finish_snapshots() {
+                        report_snapshot_refusal("a drained", &error, &publisher);
+                    }
+                }
                 for error in publisher.recover_owed(&**held) {
                     report_snapshot_refusal("a recovery", &error, &publisher);
                 }
                 // The periodic rotation, which is what a subscriber joining
                 // mid-session bootstraps from. One instrument per tick, so this
-                // is O(1) in the published set; see `crate::rotation`.
+                // is O(1) in the published set; see `crate::rotation`. A shard
+                // whose channel still has a snapshot in flight, or whose pacer
+                // still owes for one finished whole, captures none.
                 //
                 // A refusal is reported and the rotation has already stepped
                 // past the instrument, so a book that has not bootstrapped
@@ -1817,10 +1870,24 @@ impl Ticker {
                 let periodic = match tick.snapshots {
                     Snapshots::Clock => publisher.periodic_snapshot(&**held),
                     Snapshots::At(now_ns) => publisher.periodic_snapshot_at(&**held, now_ns),
-                    Snapshots::Skip => None,
+                    Snapshots::Skip | Snapshots::Drain(_) => None,
                 };
                 if let Some(Err(error)) = periodic {
                     report_snapshot_refusal("a periodic", &error, &publisher);
+                }
+                // Then every channel's snapshot in flight, as far as its pacer
+                // allows: on the clock the rotation read, so a replay's
+                // snapshot datagrams fall on recorded time too, and not at all
+                // on a tick that skips the rotation. See `crate::pacing`.
+                let paced = match tick.snapshots {
+                    Snapshots::Clock => publisher.pace_snapshots(),
+                    Snapshots::At(now_ns) | Snapshots::Drain(now_ns) => {
+                        publisher.pace_snapshots_at(now_ns)
+                    }
+                    Snapshots::Skip => Vec::new(),
+                };
+                for error in paced {
+                    report_snapshot_refusal("a paced", &error, &publisher);
                 }
             }
             // A fan-out member that has been dropped is silent by design — the
@@ -1852,6 +1919,13 @@ impl Ticker {
                     publisher.snapshot_schedule_overruns()
                 );
             }
+            // A lap the snapshot rate could not carry. Counted when the lap
+            // ends, so printed when the count moves, on the decade schedule.
+            let late = publisher.snapshot_laps_late();
+            if late != *laps_late && worth_a_line(late) {
+                eprintln!("{}", laps_late_line(late));
+            }
+            *laps_late = late;
             exit
         }
     }

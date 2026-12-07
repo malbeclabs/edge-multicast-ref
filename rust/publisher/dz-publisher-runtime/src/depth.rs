@@ -34,7 +34,7 @@ use dz_publisher_egress::EgressError;
 use dz_publisher_lowering::SourceId;
 
 use crate::config::FeedSpec;
-use crate::pipeline::{Arrival, DroppedSink, FeedPipeline, RouteSink};
+use crate::pipeline::{Arrival, DroppedSink, FeedPipeline, Progress, RouteSink};
 
 /// Run one expression over whichever send path a [`DepthPipeline`] holds.
 ///
@@ -128,6 +128,54 @@ impl DepthPipeline {
     #[must_use]
     pub const fn snapshot_cycle(&self) -> Option<Duration> {
         dispatch!(self, pipeline => pipeline.snapshot_cycle())
+    }
+
+    /// See [`FeedPipeline::snapshot_rate`].
+    #[must_use]
+    pub const fn snapshot_rate(&self) -> u64 {
+        dispatch!(self, pipeline => pipeline.snapshot_rate())
+    }
+
+    /// See [`FeedPipeline::snapshot_in_flight`].
+    #[must_use]
+    pub const fn snapshot_in_flight(&self) -> bool {
+        dispatch!(self, pipeline => pipeline.snapshot_in_flight())
+    }
+
+    /// See [`FeedPipeline::snapshot_in_debt`].
+    pub fn snapshot_in_debt(&mut self, now_ns: u64) -> bool {
+        dispatch!(self, pipeline => pipeline.snapshot_in_debt(now_ns))
+    }
+
+    /// See [`FeedPipeline::pace_snapshot`].
+    ///
+    /// # Errors
+    ///
+    /// As [`FeedPipeline::pace_snapshot`].
+    pub fn pace_snapshot(
+        &mut self,
+        now_ns: u64,
+        send_ts_ns: u64,
+    ) -> Result<Option<Progress>, EgressError> {
+        dispatch!(self, pipeline => pipeline.pace_snapshot(now_ns, send_ts_ns))
+    }
+
+    /// See [`FeedPipeline::finish_snapshot`].
+    ///
+    /// # Errors
+    ///
+    /// As [`FeedPipeline::finish_snapshot`].
+    pub fn finish_snapshot(&mut self, send_ts_ns: u64) -> Result<Option<Progress>, EgressError> {
+        dispatch!(self, pipeline => pipeline.finish_snapshot(send_ts_ns))
+    }
+
+    /// See [`FeedPipeline::send_recovery`].
+    ///
+    /// # Errors
+    ///
+    /// As [`FeedPipeline::send_recovery`].
+    pub fn send_recovery(&mut self, send_ts_ns: u64) -> Result<Progress, EgressError> {
+        dispatch!(self, pipeline => pipeline.send_recovery(send_ts_ns))
     }
 
     /// See [`FeedPipeline::send_trade`]. One lowered value on whichever depth

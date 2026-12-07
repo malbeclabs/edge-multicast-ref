@@ -1418,6 +1418,47 @@ fn a_zero_snapshot_cycle_is_refused_rather_than_run_every_tick() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// `[[feed]] snapshot_rate`: how fast a captured snapshot leaves.
+// ---------------------------------------------------------------------------
+
+/// A stated rate resolves and an absent one is the default. Zero is refused,
+/// because it sends no snapshot datagram ever, and so is a rate on a feed
+/// with no snapshot port role, which is a key nobody reads.
+///
+/// **The revert:** accept 0 as the default. The first document resolves.
+#[test]
+fn a_zero_rate_and_a_rate_without_a_snapshot_port_are_refused() {
+    let resolve = |feed: String| {
+        Document::parse(&Doc::valid().feed(feed).render())
+            .expect("parses")
+            .resolve()
+    };
+
+    let error = resolve(format!("{}snapshot_rate = 0\n", Doc::depth_feed_block())).unwrap_err();
+    assert!(matches!(error, StartupError::ZeroSnapshotRate), "{error}");
+
+    let error = resolve(format!("{}snapshot_rate = 800\n", Doc::valid().feed)).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            StartupError::SnapshotRateWithoutPort {
+                spec: "top-of-book"
+            }
+        ),
+        "{error}"
+    );
+
+    let config =
+        resolve(format!("{}snapshot_rate = 400\n", Doc::depth_feed_block())).expect("resolvable");
+    assert_eq!(
+        config.feeds[0].snapshot_rate.map(std::num::NonZeroU32::get),
+        Some(400)
+    );
+    let config = resolve(Doc::depth_feed_block()).expect("resolvable");
+    assert_eq!(config.feeds[0].snapshot_rate, None);
+}
+
 /// A document whose `[refdata]` section also states `forget_delisted_after`.
 fn with_forget_delisted_after(value: &str) -> String {
     let mut doc = Doc::valid();

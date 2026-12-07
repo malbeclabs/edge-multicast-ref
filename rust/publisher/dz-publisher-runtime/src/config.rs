@@ -34,7 +34,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::num::NonZeroU8;
+use std::num::{NonZeroU32, NonZeroU8};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -440,6 +440,27 @@ pub struct FeedSection {
     /// [`StartupError::SnapshotCycleWithoutPort`].
     #[serde(default, deserialize_with = "de_optional_duration")]
     pub snapshot_cycle: Option<Duration>,
+
+    /// Snapshot datagrams per second this channel may send. Depth feeds only,
+    /// and optional: absent is [`DEFAULT_SNAPSHOT_RATE`](crate::pacing::DEFAULT_SNAPSHOT_RATE),
+    /// 800.
+    ///
+    /// # Why a captured snapshot needs a rate
+    ///
+    /// An order snapshot of a deep book is hundreds of datagrams, and sent in
+    /// the tick that captured it, it is a line-rate burst a buffer on the path
+    /// drops part of. So it is captured once and sent over ticks at this rate,
+    /// one tick's worth at most per tick. See [`crate::pacing`].
+    ///
+    /// Per channel, because each channel's snapshot role is its own port, and
+    /// the wire separates that port so it can be rate-limited per port. A
+    /// recovery snapshot is not paced: it is sent whole.
+    ///
+    /// Refused at 0, which would send no snapshot ever, and on a feed with no
+    /// snapshot port role, for the reason `snapshot_cycle` is: see
+    /// [`StartupError::SnapshotRateWithoutPort`].
+    #[serde(default)]
+    pub snapshot_rate: Option<u32>,
 
     #[serde(default = "default_heartbeat", deserialize_with = "de_duration")]
     pub heartbeat_interval: Duration,
@@ -983,6 +1004,11 @@ pub struct Feed {
     /// One full pass of the snapshot rotation; `None` for recovery snapshots
     /// only. See [`FeedSection::snapshot_cycle`].
     pub snapshot_cycle: Option<Duration>,
+    /// Snapshot datagrams per second; `None` for the default,
+    /// [`DEFAULT_SNAPSHOT_RATE`](crate::pacing::DEFAULT_SNAPSHOT_RATE). Never
+    /// stated on a feed with no snapshot port role. See
+    /// [`FeedSection::snapshot_rate`].
+    pub snapshot_rate: Option<NonZeroU32>,
     pub heartbeat_interval: Duration,
     /// The publisher-wide value, which every feed carries identically: it paces
     /// one reference-data registry. Either the one an enabled `[[feed]]` block
@@ -1602,6 +1628,18 @@ impl FeedSection {
                 spec: spec.as_str(),
             });
         }
+        // The same rule for the rate, and zero after it: a rate of zero is not
+        // a slow snapshot, it is none, and a channel whose snapshots never
+        // leave holds its rotation on one instrument forever.
+        let snapshot_rate = match self.snapshot_rate {
+            None => None,
+            Some(_) if self.snapshot_port.is_none() => {
+                return Err(StartupError::SnapshotRateWithoutPort {
+                    spec: spec.as_str(),
+                })
+            }
+            Some(rate) => Some(NonZeroU32::new(rate).ok_or(StartupError::ZeroSnapshotRate)?),
+        };
 
         // `definition_cycle` and `idle_guard` are not here: they are checked
         // once, across every enabled block, by `one_stated`.
@@ -1629,6 +1667,7 @@ impl FeedSection {
             refdata_port: self.refdata_port,
             snapshot_port: self.snapshot_port,
             snapshot_cycle: self.snapshot_cycle,
+            snapshot_rate,
             heartbeat_interval: self.heartbeat_interval,
             definition_cycle,
             manifest_cadence: self.manifest_cadence,
