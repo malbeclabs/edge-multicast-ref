@@ -189,10 +189,17 @@ pub fn two_source_id_block_list() -> Vec<String> {
     .into()
 }
 
+/// One count for every recording sink in the process, so the order of
+/// datagrams across two port roles can be compared. Tests run in parallel and
+/// share it, so only the order within one test means anything.
+static SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// What a recording sink kept.
 #[derive(Clone)]
 pub struct Recorder {
     datagrams: Rc<RefCell<Vec<Vec<u8>>>>,
+    /// Where each datagram fell in [`SENT`], parallel to `datagrams`.
+    sent: Rc<RefCell<Vec<u64>>>,
     /// The feed's own `Magic`, so that decoding here is the comparison a
     /// subscriber makes: a datagram misrouted from another feed in the family
     /// is refusable rather than parseable at the wrong layout.
@@ -204,8 +211,16 @@ impl Recorder {
     pub fn new(magic: u16) -> Self {
         Self {
             datagrams: Rc::new(RefCell::new(Vec::new())),
+            sent: Rc::new(RefCell::new(Vec::new())),
             magic,
         }
+    }
+
+    /// Where each datagram fell among every recording sink's, in order: a
+    /// datagram on another port role with a smaller value was sent first.
+    #[must_use]
+    pub fn sent_order(&self) -> Vec<u64> {
+        self.sent.borrow().clone()
     }
 
     /// Every datagram this recorder was handed, in order.
@@ -365,6 +380,10 @@ impl DatagramSink for RecordingSink {
             return Err(SinkError::WouldBlock);
         }
         self.recorder.datagrams.borrow_mut().push(datagram.to_vec());
+        self.recorder
+            .sent
+            .borrow_mut()
+            .push(SENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         Ok(())
     }
 
@@ -513,6 +532,7 @@ pub fn feed() -> Feed {
         snapshot_port: None,
         // No snapshot port role, so no rotation to configure.
         snapshot_cycle: None,
+        snapshot_rate: None,
         heartbeat_interval: Duration::from_secs(1),
         definition_cycle: Duration::from_secs(30),
         manifest_cadence: Duration::from_secs(1),
@@ -539,6 +559,9 @@ pub fn depth_feed() -> Feed {
         // cycle running underneath them would put datagrams on the snapshot
         // port that no test sent. `depth_feed_with_rotation` is the opt-in.
         snapshot_cycle: None,
+        // The default rate, 800 datagrams a second: every snapshot a test
+        // here pulls is small enough to leave in the call that captured it.
+        snapshot_rate: None,
         heartbeat_interval: Duration::from_secs(1),
         definition_cycle: Duration::from_secs(30),
         manifest_cadence: Duration::from_secs(1),

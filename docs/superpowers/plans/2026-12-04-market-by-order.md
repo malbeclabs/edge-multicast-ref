@@ -838,7 +838,7 @@ Further: `a_lost_book_from_a_tick_ends_the_process`, through `TickSink`. Mutatio
 
 ### 1. The pacer
 
-- [ ] `src/pacing.rs`: `SnapshotPacer { rate_per_s, burst, allowance_milli, last_ns }`, `new(rate)`, `allowance(now_ns) -> usize`, `spend(n)`. `burst = max(1, ceil(rate x TICK))`.
+- [x] `src/pacing.rs`: `SnapshotPacer { rate_per_s, burst, allowance_milli, last_ns }`, `new(rate)`, `allowance(now_ns) -> usize`, `spend(n)`. `burst = max(1, ceil(rate x TICK))`.
 
 **Test** (`pacing.rs` unit test, `a_channel_never_sends_more_than_its_rate_plus_one_burst`): rate 800. Over 10,000 calls at random steps of 0 to 50 ms on a stated clock, spending all it allows each time, the total over every window `W` is at most `8 + 800 x W`.
 
@@ -850,9 +850,9 @@ Further: `a_rate_below_one_per_tick_still_makes_progress`: rate 10 allows one da
 
 ### 2. The in-flight slot and the paced send
 
-- [ ] `pipeline.rs`: `InFlight` per depth pipeline (the captured parts and a cursor); `send_snapshot_paced(&mut self, allowance, send_ts_ns) -> Result<Progress, EgressError>`, packing until the next message would open datagram `allowance + 1`.
-- [ ] `publisher.rs`: a capture needs a free slot; the tick's snapshot step runs recoveries (whole), one periodic capture, then every slot's paced send, under `Tick::snapshots`.
-- [ ] `config.rs`: `[[feed]] snapshot_rate`, `SnapshotRateWithoutPort`, zero refused.
+- [x] `pipeline.rs`: `InFlight` per depth pipeline (the captured parts and a cursor); `send_snapshot_paced(&mut self, allowance, send_ts_ns) -> Result<Progress, EgressError>`, packing until the next message would open datagram `allowance + 1`.
+- [x] `publisher.rs`: a capture needs a free slot; the tick's snapshot step runs recoveries (whole), one periodic capture, then every slot's paced send, under `Tick::snapshots`.
+- [x] `config.rs`: `[[feed]] snapshot_rate`, `SnapshotRateWithoutPort`, zero refused.
 
 **Test** (`tests/pacing.rs`, `a_deep_order_snapshot_leaves_at_or_under_the_stated_rate`): a market-by-order harness, one instrument with 10,000 orders, rate 800. The snapshot's 371 datagrams leave over 47 ticks, at most 8 per tick, in order, one group.
 
@@ -876,8 +876,8 @@ Further tests:
 
 ### 4. Saying when the cycle cannot be met
 
-- [ ] `rotation.rs`: lap start; a late lap counted. `Publisher::snapshot_laps_late`; the decade-schedule line in `run.rs`; the exit report line. The startup capacity line per depth feed with a cycle.
-- [ ] `rotation.rs:86-91`, `pipeline.rs:32-46`, `rust/publisher/README.md`, `BRINGING-UP-A-FEED.md`, the metrics README: the pacing and the key.
+- [x] `rotation.rs`: lap start; a late lap counted. `Publisher::snapshot_laps_late`; the decade-schedule line in `run.rs`; the exit report line. The startup capacity line per depth feed with a cycle.
+- [x] `rotation.rs:86-91`, `pipeline.rs:32-46`, `rust/publisher/README.md`, `BRINGING-UP-A-FEED.md`, the metrics README: the pacing and the key.
 
 **Test** (`tests/pacing.rs`, `a_lap_the_rate_cannot_carry_is_counted_late`): two instruments of 10,000 orders, a 500 ms cycle, rate 800: each lap takes about 940 ms and `snapshot_laps_late()` counts it. With a 2 s cycle it counts none.
 
@@ -893,12 +893,12 @@ Further tests:
 
 ### Review fixes
 
-- [ ] The live pacer reads the clock after capture; `Snapshots::At` keeps its stated time. Test: a capture that advances the injected clock sends no more than the burst. Mutation: read before capture.
-- [ ] A late lap counts only the delay a busy snapshot slot caused. Test: one-datagram snapshots under a 100 µs body count no late lap, and a rate too low to carry the book does. Mutations for both.
-- [ ] A replay drains when its cursor is spent: the snapshot in flight finishes and owed recoveries are served, with no new periodic capture. Test and mutation.
-- [ ] A reset on a channel with a paced snapshot in flight finishes that snapshot whole first. Test the datagram order, with a mutation.
-- [ ] That finish is the second exemption from the pacing bound, stated in `pacing.rs` next to the bound (design, Part 3, 3.7). It covers every finish: a reset, a busy-slot capture, an exhausted channel, a teardown, a replay's last tick. `finish_snapshot` charges what it sent to the pacer with `SnapshotPacer::charge`, as debt, which later ticks repay before the channel's next paced datagram, so the next periodic capture gets no full burst on top. A recovery goes through `send_recovery` and is charged nothing. Test: over every window that ends with the debt repaid, the channel sends at most `B + rate x W`, the finished datagrams included. Mutation: drop the charge.
-- [ ] Not built: holding the reset instrument's deltas until the in-flight group completes at its pace (design, Follow-up 10).
+- [x] The live pacer reads the clock after capture; `Snapshots::At` keeps its stated time. Test: a capture that advances the injected clock sends no more than the burst. Mutation: read before capture.
+- [x] A late lap counts only the delay a busy snapshot slot caused. Test: one-datagram snapshots under a 100 µs body count no late lap, and a rate too low to carry the book does. Mutations for both.
+- [x] A replay drains when its cursor is spent: the snapshot in flight finishes and owed recoveries are served, with no new periodic capture. Test and mutation.
+- [x] A reset on a channel with a paced snapshot in flight finishes that snapshot whole first. Test the datagram order, with a mutation.
+- [x] That finish is the second exemption from the pacing bound, stated in `pacing.rs` next to the bound (design, Part 3, 3.7). It covers every finish: a reset, a busy-slot capture, an exhausted channel, a teardown, a replay's last tick. `finish_snapshot` charges what it sent to the pacer with `SnapshotPacer::charge`, as debt, which later ticks repay before the channel's next paced datagram, so the next periodic capture gets no full burst on top. A recovery goes through `send_recovery` and is charged nothing. Test: over every window that ends with the debt repaid, the channel sends at most `B + rate x W`, the finished datagrams included. Mutation: drop the charge.
+- [x] Not built: holding the reset instrument's deltas until the in-flight group completes at its pace (design, Follow-up 10).
 
 ## Pull request 8: conformance for market-by-order (#265)
 
