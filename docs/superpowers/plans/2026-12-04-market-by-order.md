@@ -592,7 +592,7 @@ Further tests:
 
 ### Review fixes
 
-- [ ] `OrderLowering` refuses a delta that would need a number past `u32::MAX` as `OrderLoweringError::SequenceExhausted`, stamping nothing, through `PerInstrumentSeq::try_stamp`. `OrderLoweringError` is its own type, `{ Refused(LoweringError), SequenceExhausted { instrument_id } }`, returned by `lower_add`, `lower_cancel` and `lower_execute` only; `LoweringError` and `Refusals` do not change shape (Part 3, Decision 2). `PerInstrumentSeq::stamp` still saturates for market-by-price. Test: an instrument at `u32::MAX - 1` takes one delta, numbered `u32::MAX`, and refuses the next. Mutation: saturate.
+- [x] `OrderLowering` refuses a delta that would need a number past `u32::MAX` as `OrderLoweringError::SequenceExhausted`, stamping nothing, through `PerInstrumentSeq::try_stamp`. `OrderLoweringError` is its own type, `{ Refused(LoweringError), SequenceExhausted { instrument_id } }`, returned by `lower_add`, `lower_cancel` and `lower_execute` only; `LoweringError` and `Refusals` do not change shape (Part 3, Decision 2). `PerInstrumentSeq::stamp` still saturates for market-by-price. Test: an instrument at `u32::MAX - 1` takes one delta, numbered `u32::MAX`, and refuses the next. Mutation: saturate.
 
 ## Pull request 5: the egress labels for market-by-order (#264)
 
