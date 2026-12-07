@@ -42,12 +42,17 @@
 //! - **Top-of-book** (batching is a MAY), heartbeat, `EndOfSession` and
 //!   `InstrumentReset` send at once.
 //! - **The definition cycle and a snapshot pack.** Both are bulk state the
-//!   publisher chose the moment of, both are already paced or bounded by
-//!   something else, and a snapshot in particular is *one book state* — a
-//!   subscriber applies all of it or none of it, so splitting it one level per
-//!   datagram would cost a sequence number per level for nothing. A snapshot
-//!   still leaves whole, in the tick that captured it; pacing one across
-//!   ticks is not built yet.
+//!   publisher chose the moment of, and a snapshot in particular is *one book
+//!   state*: a subscriber applies all of it or none of it, so splitting it
+//!   one level per datagram would cost a sequence number per level for
+//!   nothing.
+//! - **A snapshot is paced.** It is captured once into the channel's slot and
+//!   sent at `[[feed]] snapshot_rate`, one tick's worth at most per tick: each
+//!   send stops before the message that would open one datagram more than the
+//!   pacer allows, so every datagram but the last leaves full. A snapshot of
+//!   at most that many datagrams, 8 at the default, still leaves in the tick
+//!   that captured it. A recovery is sent whole. See [`crate::pacing`] and
+//!   [`FeedPipeline::send_snapshot_paced`].
 //! - **A trade and its liquidation go as a pair**, on either kind of path:
 //!   both into the open datagram, or it is sent and both start the next one.
 //!   On a path that sends at once, the pair is its own datagram. Subscribers
@@ -60,10 +65,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dz_edge_core::{
-    AppMessage, BatchBoundary, EndOfSession, Heartbeat, PortRole, ResetCount, MAX_DATAGRAM_SIZE,
+    AppMessage, BatchBoundary, EndOfSession, Heartbeat, PortRole, ResetCount, DATAGRAM_HEADER_SIZE,
+    MAX_DATAGRAM_SIZE,
 };
 use dz_edge_mbo::{MarketByOrder, OrderAdd, OrderCancel, OrderExecute, SnapshotOrder};
-use dz_edge_mbp::{BookClear, InstrumentReset, LevelUpdate};
+use dz_edge_mbp::{BookClear, InstrumentReset, LevelUpdate, MarketByPrice};
 use dz_edge_refdata::{ManifestSummary, StrikeInterval};
 use dz_edge_tob::{Liquidation, Quote, Trade};
 use dz_publisher_egress::{
@@ -74,6 +80,7 @@ use dz_publisher_metrics::{EgressMessageType, EventKind, PublisherMetrics};
 use dz_publisher_refdata::PublishedDefinition;
 
 use crate::config::{EmittedFeed, Feed, FeedSpec, ShardName};
+use crate::pacing::{SnapshotPacer, DEFAULT_SNAPSHOT_RATE};
 
 /// `(recv_ts_ns, source_ts_ns, kind)` of one live message from upstream.
 pub type Arrival = (u64, u64, EventKind);
@@ -253,7 +260,97 @@ pub struct FeedPipeline<F: EmittedFeed> {
     /// allocates only while this channel's deepest book grows. Empty, and
     /// never grown, on a feed that sends no order snapshot.
     capture: Vec<SnapshotOrder>,
+    /// This channel's snapshot allowance. Read on a feed with a snapshot
+    /// port role only. See [`crate::pacing`].
+    pacer: SnapshotPacer,
+    /// The snapshot captured and not yet wholly sent. One per channel, so
+    /// two instruments' groups never interleave on the snapshot port.
+    in_flight: Option<InFlight>,
     feed: PhantomData<F>,
+}
+
+/// A captured snapshot held across ticks, and how far it has been sent.
+///
+/// The framing is fixed at capture: `Anchor Seq`, `Last Instrument Seq` and
+/// `Snapshot ID` are in the begin and the end held here, and sending later
+/// changes none of them. Deltas for the instrument keep going out on mktdata
+/// above the anchor, and a subscriber buffers them until the end and applies
+/// them after, which is the arrangement the wire was written for.
+#[derive(Debug)]
+enum InFlight {
+    /// A level snapshot, held whole as the framing returned it.
+    Levels { snapshot: Snapshot, next: usize },
+    /// An order snapshot: the begin and the end here, the orders in the
+    /// channel's [capture buffer](FeedPipeline::capture_buffer).
+    Orders {
+        snapshot: OrderSnapshot,
+        next: usize,
+    },
+}
+
+/// What one paced send did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    /// Datagrams this call sent on the snapshot port role.
+    pub datagrams: usize,
+    /// Whether the snapshot's end left, which frees the channel's slot.
+    pub complete: bool,
+}
+
+impl Progress {
+    /// Nothing was in flight.
+    const IDLE: Self = Self {
+        datagrams: 0,
+        complete: false,
+    };
+}
+
+/// The datagrams one paced send may fill, counted as the egress fills them.
+///
+/// The egress decides every boundary: a message that does not fit sends the
+/// open datagram and starts the next (`ChannelEgress::push`). This follows
+/// the same two limits, bytes and `Message Count`, so a paced send can stop
+/// *before* the message that would open one datagram more than it is
+/// allowed, rather than after it opened. Every datagram but a snapshot's
+/// last then leaves exactly as full as an unpaced send would have left it.
+///
+/// It starts with no datagram open, which holds because a paced send ends
+/// with a flush and nothing else packs on the snapshot port role.
+struct Room {
+    datagrams: usize,
+    bytes: usize,
+    messages: usize,
+}
+
+impl Room {
+    /// What one datagram holds after its header.
+    const PAYLOAD: usize = MAX_DATAGRAM_SIZE - DATAGRAM_HEADER_SIZE;
+
+    const fn new(datagrams: usize) -> Self {
+        Self {
+            datagrams,
+            bytes: 0,
+            messages: 0,
+        }
+    }
+
+    /// Whether a message of `size` bytes goes in, into the open datagram or
+    /// a new one the allowance still covers.
+    fn admits(&mut self, size: usize) -> bool {
+        if size <= self.bytes && self.messages > 0 {
+            self.bytes -= size;
+            self.messages -= 1;
+            return true;
+        }
+        if self.datagrams == 0 {
+            return false;
+        }
+        self.datagrams -= 1;
+        self.bytes = Self::PAYLOAD.saturating_sub(size);
+        // `Message Count` is a `u8`, and this message is the first.
+        self.messages = usize::from(u8::MAX) - 1;
+        true
+    }
 }
 
 impl<F: EmittedFeed> FeedPipeline<F> {
@@ -334,6 +431,8 @@ impl<F: EmittedFeed> FeedPipeline<F> {
             next_manifest_ns: None,
             last_batch_id: None,
             capture: Vec::new(),
+            pacer: SnapshotPacer::new(feed.snapshot_rate.unwrap_or(DEFAULT_SNAPSHOT_RATE)),
+            in_flight: None,
             feed: PhantomData,
         }
     }
@@ -647,6 +746,192 @@ impl<F: EmittedFeed> FeedPipeline<F> {
             send_ts_ns,
         )?;
         egress.flush(channel_id, send_ts_ns)
+    }
+
+    /// `[[feed]] snapshot_rate`, in datagrams per second.
+    #[must_use]
+    pub const fn snapshot_rate(&self) -> u64 {
+        self.pacer.rate_per_s()
+    }
+
+    /// Whether a captured snapshot is still being sent on this channel.
+    ///
+    /// A channel holds one at a time. The publisher captures no other here
+    /// until it completes: groups for two instruments never interleave on
+    /// one channel, and an order capture would overwrite the buffer the one
+    /// in flight is sent from.
+    #[must_use]
+    pub const fn snapshot_in_flight(&self) -> bool {
+        self.in_flight.is_some()
+    }
+
+    /// Whether this channel's pacer still owes, at `now_ns`, for a snapshot
+    /// [finished](Self::finish_snapshot) whole. Read on the pacer's
+    /// timeline, as [`pace_snapshot`](Self::pace_snapshot) reads it.
+    ///
+    /// The rotation captures nothing on the channel until it is repaid, as
+    /// for a snapshot in flight. A reset in that time finds nothing in
+    /// flight, so it sends no burst and adds no debt, and what the channel
+    /// owes stays at most one snapshot. A recovery does not ask: it draws
+    /// nothing from the pacer.
+    pub fn snapshot_in_debt(&mut self, now_ns: u64) -> bool {
+        self.pacer.in_debt(now_ns)
+    }
+
+    /// Send the snapshot in flight, as far as `allowance` datagrams carry it.
+    ///
+    /// Messages go in order, and the send stops before the one that would
+    /// open datagram `allowance + 1`, then flushes. So every datagram but the
+    /// snapshot's last leaves full, and the next call resumes at the message
+    /// this one stopped before. With the end sent, the slot is free.
+    ///
+    /// A pacer does not decide anything here: the allowance is the caller's.
+    /// [`pace_snapshot`](Self::pace_snapshot) takes it from this channel's
+    /// pacer, [`finish_snapshot`](Self::finish_snapshot) sends the rest whole
+    /// and charges it to the pacer, and [`send_recovery`](Self::send_recovery)
+    /// sends a recovery whole and charges nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`EgressError`], counted under its own reason. The snapshot is
+    /// abandoned and the slot freed: what was sent stays on the wire, and the
+    /// begin's total is what lets a subscriber notice the group is short.
+    pub fn send_snapshot_paced(
+        &mut self,
+        allowance: usize,
+        send_ts_ns: u64,
+    ) -> Result<Progress, EgressError> {
+        let (datagrams, outcome) = self.send_in_flight(allowance, send_ts_ns);
+        outcome.map(|complete| Progress {
+            datagrams,
+            complete,
+        })
+    }
+
+    /// [`send_snapshot_paced`](Self::send_snapshot_paced), returning the
+    /// datagrams that left even when the send refused, so a finish can
+    /// charge what reached the wire before the refusal.
+    fn send_in_flight(
+        &mut self,
+        allowance: usize,
+        send_ts_ns: u64,
+    ) -> (usize, Result<bool, EgressError>) {
+        let (Some(egress), Some(in_flight)) = (self.snapshot.as_mut(), self.in_flight.as_mut())
+        else {
+            return (Progress::IDLE.datagrams, Ok(Progress::IDLE.complete));
+        };
+        let channel_id = self.channel_id;
+        let instance = egress.endpoint().instance(channel_id);
+        let sequence = |egress: &ChannelEgress<F, Tee>| {
+            egress
+                .sequencer()
+                .current(&instance)
+                .map_or(0, |sequence| sequence.sequence_number())
+        };
+        let before = sequence(egress);
+        let mut room = Room::new(allowance);
+        let pushed = match in_flight {
+            InFlight::Levels { snapshot, next } => push_group(
+                egress,
+                channel_id,
+                &mut room,
+                next,
+                (&snapshot.begin, &snapshot.levels, &snapshot.end),
+                EgressMessageType::SnapshotLevel,
+                send_ts_ns,
+            ),
+            InFlight::Orders { snapshot, next } => push_group(
+                egress,
+                channel_id,
+                &mut room,
+                next,
+                (&snapshot.begin, &self.capture, &snapshot.end),
+                EgressMessageType::SnapshotOrder,
+                send_ts_ns,
+            ),
+        };
+        // Attempted after a refusal too, so what was packed before it leaves
+        // rather than waiting in the egress for the next snapshot.
+        let flushed = egress.flush(channel_id, send_ts_ns);
+        let datagrams = usize::try_from(sequence(egress).saturating_sub(before)).unwrap_or(0);
+        let outcome = pushed.and_then(|complete| flushed.map(|()| complete));
+        if outcome.as_ref().map_or(true, |complete| *complete) {
+            self.in_flight = None;
+        }
+        (datagrams, outcome)
+    }
+
+    /// Send what this channel's pacer allows of the snapshot in flight, read
+    /// at `now_ns`. `None` when nothing is in flight.
+    ///
+    /// `now_ns` is the pacer's timeline: the publisher's monotonic clock
+    /// live, a recording's time in a replay. `send_ts_ns` stamps the
+    /// datagrams, as every send does.
+    ///
+    /// # Errors
+    ///
+    /// As [`send_snapshot_paced`](Self::send_snapshot_paced). The allowance
+    /// is spent.
+    pub fn pace_snapshot(
+        &mut self,
+        now_ns: u64,
+        send_ts_ns: u64,
+    ) -> Result<Option<Progress>, EgressError> {
+        if self.in_flight.is_none() {
+            return Ok(None);
+        }
+        let allowance = self.pacer.allowance(now_ns);
+        let sent = self.send_snapshot_paced(allowance, send_ts_ns);
+        self.pacer.spend(
+            sent.as_ref()
+                .map_or(allowance, |progress| progress.datagrams),
+        );
+        sent.map(Some)
+    }
+
+    /// Send the rest of the paced snapshot in flight whole, now, and charge
+    /// what it sent to this channel's pacer as a debt. `None`, and nothing
+    /// charged, when nothing is in flight.
+    ///
+    /// For when the channel cannot wait for the pacer: a reset on it, a
+    /// capture that finds its slot busy, an exhausted channel or a teardown,
+    /// so a group that began always ends. The burst passes the pacing bound,
+    /// which is the exemption [`crate::pacing`] states. The debt is repaid at
+    /// the rate before the pacer allows anything more, and the rotation
+    /// captures nothing on the channel until then (see
+    /// [`snapshot_in_debt`](Self::snapshot_in_debt)). So the next periodic
+    /// snapshot waits instead of adding a full burst on top, and a reset
+    /// while it waits has nothing in flight to finish.
+    ///
+    /// # Errors
+    ///
+    /// As [`send_snapshot_paced`](Self::send_snapshot_paced). What left
+    /// before the refusal is charged.
+    pub fn finish_snapshot(&mut self, send_ts_ns: u64) -> Result<Option<Progress>, EgressError> {
+        if self.in_flight.is_none() {
+            return Ok(None);
+        }
+        let (datagrams, outcome) = self.send_in_flight(usize::MAX, send_ts_ns);
+        self.pacer.charge(datagrams);
+        outcome.map(|complete| {
+            Some(Progress {
+                datagrams,
+                complete,
+            })
+        })
+    }
+
+    /// Send a recovery held in the slot whole, drawing nothing from the
+    /// pacer and charging nothing to it.
+    ///
+    /// A recovery is never paced: its instrument is held until the end
+    /// leaves (see [`crate::pacing`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`send_snapshot_paced`](Self::send_snapshot_paced).
+    pub fn send_recovery(&mut self, send_ts_ns: u64) -> Result<Progress, EgressError> {
+        self.send_snapshot_paced(usize::MAX, send_ts_ns)
     }
 
     /// One `0x01 Heartbeat`, sent.
@@ -1158,6 +1443,20 @@ impl<F: EmittedFeed> FeedPipeline<F> {
     }
 }
 
+/// The level feed's snapshot slot.
+impl FeedPipeline<MarketByPrice> {
+    /// Hold a captured level snapshot in this channel's slot, to be sent by
+    /// [`pace_snapshot`](Self::pace_snapshot) or
+    /// [`finish_snapshot`](Self::finish_snapshot).
+    ///
+    /// The caller has freed the slot first; a snapshot still in flight is
+    /// replaced, and its group never ends.
+    pub fn hold_snapshot(&mut self, snapshot: Snapshot) {
+        debug_assert!(self.in_flight.is_none(), "a snapshot is still in flight");
+        self.in_flight = Some(InFlight::Levels { snapshot, next: 0 });
+    }
+}
+
 /// The order feed's own messages: its three deltas and its snapshot.
 impl FeedPipeline<MarketByOrder> {
     /// One `0x10 OrderAdd`, packed.
@@ -1269,6 +1568,86 @@ impl FeedPipeline<MarketByOrder> {
         )?;
         egress.flush(channel_id, send_ts_ns)
     }
+
+    /// Hold a captured order snapshot in this channel's slot: the begin and
+    /// the end here, the orders already in the
+    /// [capture buffer](Self::capture_buffer). Sent by
+    /// [`pace_snapshot`](Self::pace_snapshot) or
+    /// [`finish_snapshot`](Self::finish_snapshot).
+    ///
+    /// The caller has freed the slot before opening the framer on the
+    /// buffer: the framer clears it, and a snapshot in flight is sent from
+    /// it.
+    pub fn hold_order_snapshot(&mut self, snapshot: OrderSnapshot) {
+        debug_assert!(self.in_flight.is_none(), "a snapshot is still in flight");
+        self.in_flight = Some(InFlight::Orders { snapshot, next: 0 });
+    }
+}
+
+/// Push a snapshot's messages from `next` on, while `room` admits them:
+/// `next` 0 is the begin, `1..=items.len()` the items, and one past them the
+/// end. `Ok(true)` once the end is in.
+fn push_group<F: dz_edge_core::Feed, B: AppMessage, I: AppMessage, E: AppMessage>(
+    egress: &mut ChannelEgress<F, Tee>,
+    channel_id: u8,
+    room: &mut Room,
+    next: &mut usize,
+    (begin, items, end): (&B, &[I], &E),
+    item_type: EgressMessageType,
+    send_ts_ns: u64,
+) -> Result<bool, EgressError> {
+    let last = items.len() + 1;
+    while *next <= last {
+        let pushed = if *next == 0 {
+            push_within(
+                egress,
+                channel_id,
+                room,
+                begin,
+                EgressMessageType::SnapshotBegin,
+                send_ts_ns,
+            )?
+        } else if *next == last {
+            push_within(
+                egress,
+                channel_id,
+                room,
+                end,
+                EgressMessageType::SnapshotEnd,
+                send_ts_ns,
+            )?
+        } else {
+            push_within(
+                egress,
+                channel_id,
+                room,
+                &items[*next - 1],
+                item_type,
+                send_ts_ns,
+            )?
+        };
+        if !pushed {
+            return Ok(false);
+        }
+        *next += 1;
+    }
+    Ok(true)
+}
+
+/// One message, if `room` admits it. `Ok(false)` leaves it for the next send.
+fn push_within<F: dz_edge_core::Feed, M: AppMessage>(
+    egress: &mut ChannelEgress<F, Tee>,
+    channel_id: u8,
+    room: &mut Room,
+    message: &M,
+    message_type: EgressMessageType,
+    send_ts_ns: u64,
+) -> Result<bool, EgressError> {
+    if !room.admits(M::SIZE) {
+        return Ok(false);
+    }
+    egress.push(channel_id, message, message_type, send_ts_ns)?;
+    Ok(true)
 }
 
 fn nanos(duration: std::time::Duration) -> u64 {

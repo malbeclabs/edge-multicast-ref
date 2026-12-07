@@ -70,6 +70,7 @@ pub fn feeds(form: Form, to: Destinations) -> Vec<Feed> {
         // Top-of-book carries no snapshot port, so there is no rotation to
         // configure; a cycle here would be refused at load.
         snapshot_cycle: None,
+        snapshot_rate: None,
         heartbeat_interval: Duration::from_secs(1),
         definition_cycle: Duration::from_secs(1),
         manifest_cadence: Duration::from_millis(200),
