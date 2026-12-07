@@ -40,6 +40,7 @@ use std::time::Duration;
 
 use dz_adapter_core::ConnectionId;
 use dz_edge_core::{Feed as WireFeed, PortRole};
+use dz_edge_mbo::MarketByOrder;
 use dz_edge_mbp::MarketByPrice;
 use dz_edge_tob::TopOfBook;
 use dz_ingress_core::{IngressConfig, Kind, Policy, PolicyOverrides};
@@ -870,6 +871,10 @@ impl EmittedFeed for TopOfBook {
 
 impl EmittedFeed for MarketByPrice {
     const SPEC: FeedSpec = FeedSpec::MarketByPrice;
+}
+
+impl EmittedFeed for MarketByOrder {
+    const SPEC: FeedSpec = FeedSpec::MarketByOrder;
 }
 
 /// Which shard of the instrument set a block carries, as a venue names it.
@@ -1789,6 +1794,9 @@ fn shared_port(
 /// So it is a startup refusal, and it names the shard and the specification it
 /// has no block for — the two things an operator has to edit.
 ///
+/// The same pass refuses a shard that names both depth feeds; see
+/// [`StartupError::TwoDepthFeedsOnOneShard`].
+///
 /// [`ListingSink::list_on`]: dz_adapter_core::ListingSink::list_on
 fn check_shards_carry_the_same_specifications(feeds: &[Feed]) -> Result<(), StartupError> {
     let mut by_shard: BTreeMap<&str, Vec<FeedSpec>> = BTreeMap::new();
@@ -1797,6 +1805,18 @@ fn check_shards_carry_the_same_specifications(feeds: &[Feed]) -> Result<(), Star
             .entry(feed.shard.as_str())
             .or_default()
             .push(feed.spec);
+    }
+    // One depth feed per shard, checked first so a shard naming both is told
+    // so by name rather than as a shard missing what another has.
+    for (shard, specs) in &by_shard {
+        let mut depth = specs.iter().filter(|spec| spec.has_snapshot_port());
+        if let (Some(first), Some(second)) = (depth.next(), depth.next()) {
+            return Err(StartupError::TwoDepthFeedsOnOneShard {
+                shard: (*shard).to_owned(),
+                first: first.as_str(),
+                second: second.as_str(),
+            });
+        }
     }
     // The union, because the question is not what the first shard carries but
     // what any of them does: a specification one shard has is one every shard

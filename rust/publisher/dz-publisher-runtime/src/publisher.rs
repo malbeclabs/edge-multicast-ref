@@ -19,14 +19,21 @@
 //!
 //! # The routing, and why `Trade` is lowered once
 //!
-//! | Event | Top-of-book feed | Market-by-price feed |
-//! |---|---|---|
-//! | `Quote` | `0x03` on mktdata | — |
-//! | `Trade` | `0x04` on mktdata | `0x04` on mktdata |
-//! | `Trade` with a liquidation | `0x04` and `0x08`, in one mktdata datagram | the same |
-//! | `Level` | — | `0x40` on mktdata |
-//! | `Clear` | — | `0x41` on mktdata |
-//! | a pulled snapshot | — | `0x20`/`0x42`/`0x22` on snapshot |
+//! A shard carries top-of-book and at most one depth feed, market-by-price or
+//! market-by-order.
+//!
+//! | Event | Top-of-book feed | Market-by-price feed | Market-by-order feed |
+//! |---|---|---|---|
+//! | `Quote` | `0x03` on mktdata | — | — |
+//! | `Trade` | `0x04` on mktdata | `0x04` on mktdata | `0x04` on mktdata |
+//! | `Trade` with a liquidation | `0x04` and `0x08`, in one mktdata datagram | the same | the same |
+//! | `Level` | — | `0x40` on mktdata | — |
+//! | `Clear` | — | `0x41` on mktdata | — |
+//! | `OrderAdd`, `OrderCancel`, `OrderExecute` | — | — | `0x10`, `0x11`, `0x12` on mktdata |
+//! | `batch_boundary` | — | `0x13` on mktdata, every shard | the same |
+//! | `desynchronised` | — | `0x14` on mktdata | `0x14`, and the instrument is held |
+//! | `book_lost` | the process exits | the process exits | the process exits |
+//! | a pulled snapshot | — | `0x20`/`0x42`/`0x22` on snapshot | `0x20`/`0x21`/`0x22` on snapshot |
 //!
 //! `Trade` is the row that needs an argument. The wire's cross-specification
 //! policy requires `0x04` to be **byte-for-byte identical** across the feeds in
@@ -40,13 +47,24 @@
 //!
 //! A liquidation follows the same rule. It is lowered once, from the lowered
 //! trade, so its `Trade ID` is the trade's by construction, and the pair goes
-//! to both send paths, which push it into one datagram. A liquidation the
+//! to both send paths, whichever the depth feed is, which push it into one
+//! datagram. A liquidation the
 //! lowering refuses is counted and the trade goes alone; a refused trade takes
 //! its liquidation with it and counts once.
 //!
 //! An event no enabled feed carries — a `Quote` on a publisher that emits only
 //! depth, or a variant a later boundary release adds — is counted and dropped
 //! **before** it is lowered. See [`Publisher::unroutable`].
+//!
+//! # The hold, the batch boundary and the lost book
+//!
+//! After a market-by-order reset, the instrument's order events are dropped
+//! until its recovery snapshot has been sent, which the wire requires; the
+//! recovery reads the adapter's book after them, so nothing is lost. See
+//! [`Publisher::recover_owed`]. The batch boundary names no shard, so it goes
+//! on every shard's depth feed. A lost book is channel-wide, and the answer is
+//! a new era, which is a restart: the next tick exits through the consistency
+//! guard.
 //!
 //! # Which shard, and where that answer comes from
 //!
@@ -76,21 +94,45 @@ use dz_adapter_core::{
     Adapter, AdapterError, DepthBound, Desync, Event, EventSink, InstrumentRef, VenueTimestampKind,
 };
 use dz_edge_core::fixed_point::ScaleError;
+use dz_edge_core::{InstrumentReset, RESET_PUBLISHER_INCONSISTENCY};
+use dz_edge_mbo::MarketByOrder;
 use dz_edge_mbp::MarketByPrice;
 use dz_edge_refdata::ManifestSummary;
 use dz_edge_tob::TopOfBook;
-use dz_publisher_lowering::{DepthLowering, Lowering, LoweringError, Snapshot, SourceId};
+use dz_publisher_egress::EgressError;
+use dz_publisher_lowering::{
+    lower_batch_boundary, DepthLowering, Lowering, LoweringError, OrderLowering,
+    OrderLoweringError, OrderSnapshot, Snapshot, SourceId,
+};
 use dz_publisher_metrics::{
-    EgressMessageType, EventKind, LoweringRefusalReason, PublisherMetrics, RefdataLoadErrorReason,
-    TimestampKind,
+    EgressMessageType, EventKind, LoweringRefusalReason, PublisherMetrics, RecoveryOutcome,
+    RefdataLoadErrorReason, TimestampKind,
 };
 use dz_publisher_refdata::{Counts, PublishedDefinition, Registry, StateStore, UnavailableId};
 
 use crate::clock::Clock;
 use crate::config::EmittedFeed;
+use crate::depth::{dispatch, DepthPipeline};
 use crate::guard::{ConsistencyGuard, Exit, IdleGuard, Inconsistency};
 use crate::pipeline::{Arrival, DroppedSink, FeedPipeline, RouteSink};
 use crate::rotation::{schedule_share, SnapshotRotation, WHOLE_SNAPSHOT_CAPACITY};
+
+/// Why the runtime resets one instrument, which is what the reset's reason
+/// byte states.
+///
+/// Private, so [`Desync`] stays the adapter's vocabulary: an adapter cannot
+/// claim the publisher's own book diverged, and nothing outside this crate
+/// needs to.
+#[derive(Clone, Copy, Debug)]
+enum ResetCause {
+    /// The adapter said so, through
+    /// [`desynchronised`](EventSink::desynchronised), in its own words.
+    Adapter(Desync),
+    /// The order lowering refused a delta the adapter had applied, so the
+    /// published book is no longer the adapter's. The wire's
+    /// `RESET_PUBLISHER_INCONSISTENCY`.
+    PublisherInconsistency,
+}
 
 /// How often the runtime drains the adapter's listings.
 ///
@@ -131,8 +173,8 @@ const MAX_NAMED_REFUSED_LIQUIDATIONS: usize = 64;
 /// One shard's send paths: a channel instance per feed specification it carries.
 ///
 /// A shard is a partition of the instrument set and a channel instance is the
-/// unit of sequencing, so a shard carrying both specifications is two channel
-/// instances over one published set. This type is that pairing, and it is a
+/// unit of sequencing, so a shard carrying top-of-book and a depth feed is two
+/// channel instances over one published set. This type is that pairing, and it is a
 /// type rather than a position in two collections because the pairing is what
 /// routing depends on: an instrument's quotes and its levels have to leave by
 /// the channels of the *same* shard, and a shape that holds them apart can be
@@ -158,6 +200,12 @@ const MAX_NAMED_REFUSED_LIQUIDATIONS: usize = 64;
 /// publisher's vector would be sized for it. A document carries the same
 /// specifications on every shard, so that padding would be paid on all of them
 /// or none.
+///
+/// # One depth feed, market-by-price or market-by-order
+///
+/// The depth slot is a [`DepthPipeline`], so a shard holding two depth feeds
+/// cannot be built. The load refuses a document naming both on one shard; see
+/// [`crate::StartupError::TwoDepthFeedsOnOneShard`].
 pub struct ShardFeeds {
     /// The shard these send paths carry, as the reference-data owner keys its
     /// published sets on.
@@ -169,13 +217,16 @@ pub struct ShardFeeds {
     /// names, and this cannot fall out of step with anything.
     name: String,
     top_of_book: Option<FeedPipeline<TopOfBook>>,
-    market_by_price: Option<FeedPipeline<MarketByPrice>>,
+    depth: Option<DepthPipeline>,
+    /// The depth feed has ended for the rest of the process. See
+    /// [`end_depth`](Self::end_depth).
+    depth_ended: bool,
 }
 
 impl ShardFeeds {
     /// One shard's send paths, from the blocks that composed for it.
     ///
-    /// `None` when neither specification composed, which no resolved document
+    /// `None` when neither composed, which no resolved document
     /// produces: the shard set is the distinct shards *of the enabled blocks*,
     /// so a shard with neither is a shard nothing named. It is returned rather
     /// than asserted because the caller has somewhere honest to put it — see
@@ -184,18 +235,43 @@ impl ShardFeeds {
     #[must_use]
     pub fn new(
         top_of_book: Option<FeedPipeline<TopOfBook>>,
-        market_by_price: Option<FeedPipeline<MarketByPrice>>,
+        depth: Option<DepthPipeline>,
     ) -> Option<Self> {
         let name = top_of_book
             .as_ref()
             .map(FeedPipeline::shard)
-            .or_else(|| market_by_price.as_ref().map(FeedPipeline::shard))?
+            .or_else(|| depth.as_ref().map(DepthPipeline::shard))?
             .to_owned();
         Some(Self {
             name,
             top_of_book,
-            market_by_price,
+            depth,
+            depth_ended: false,
         })
+    }
+
+    /// End this shard's depth feed: from now on nothing is sent on any of its
+    /// port roles, the teardown's manifest and `EndOfSession` included.
+    ///
+    /// For a channel whose state cannot go on in this era, where any further
+    /// datagram would be a statement about a book subscribers can no longer
+    /// follow. The process ends at the next tick through the consistency
+    /// guard, and the restart begins a new era. See
+    /// [`crate::Inconsistency::SequenceExhausted`].
+    ///
+    /// Every send path is reached through [`depth_mut`](Self::depth_mut),
+    /// which answers `None` from here on, so no caller has to remember the
+    /// flag. The read-only accessors still answer, because the shard's
+    /// identity and its transmitters' states are still true.
+    pub fn end_depth(&mut self) {
+        self.depth_ended = true;
+    }
+
+    /// Whether this shard's depth feed has ended. See
+    /// [`end_depth`](Self::end_depth).
+    #[must_use]
+    pub const fn depth_ended(&self) -> bool {
+        self.depth_ended
     }
 
     /// The shard these send paths carry.
@@ -219,16 +295,56 @@ impl ShardFeeds {
         self.top_of_book.as_mut()
     }
 
-    /// This shard's market-by-price send path, or `None` if it carries no depth
-    /// block.
+    /// This shard's depth send path, whichever depth feed it is, or `None` if
+    /// it carries no depth block.
+    #[must_use]
+    pub const fn depth(&self) -> Option<&DepthPipeline> {
+        self.depth.as_ref()
+    }
+
+    /// This shard's depth send path, to send on. `None` once the depth feed
+    /// has [ended](Self::end_depth).
+    pub const fn depth_mut(&mut self) -> Option<&mut DepthPipeline> {
+        if self.depth_ended {
+            return None;
+        }
+        self.depth.as_mut()
+    }
+
+    /// This shard's market-by-price send path, or `None` if its depth block is
+    /// another feed or it carries none.
     #[must_use]
     pub const fn market_by_price(&self) -> Option<&FeedPipeline<MarketByPrice>> {
-        self.market_by_price.as_ref()
+        match &self.depth {
+            Some(depth) => depth.market_by_price(),
+            None => None,
+        }
     }
 
     /// This shard's market-by-price send path, to send on.
     pub const fn market_by_price_mut(&mut self) -> Option<&mut FeedPipeline<MarketByPrice>> {
-        self.market_by_price.as_mut()
+        match self.depth_mut() {
+            Some(depth) => depth.market_by_price_mut(),
+            None => None,
+        }
+    }
+
+    /// This shard's market-by-order send path, or `None` if its depth block is
+    /// another feed or it carries none.
+    #[must_use]
+    pub const fn market_by_order(&self) -> Option<&FeedPipeline<MarketByOrder>> {
+        match &self.depth {
+            Some(depth) => depth.market_by_order(),
+            None => None,
+        }
+    }
+
+    /// This shard's market-by-order send path, to send on.
+    pub const fn market_by_order_mut(&mut self) -> Option<&mut FeedPipeline<MarketByOrder>> {
+        match self.depth_mut() {
+            Some(depth) => depth.market_by_order_mut(),
+            None => None,
+        }
     }
 
     /// The `Source ID` this shard stamps, read off a send path as
@@ -240,20 +356,20 @@ impl ShardFeeds {
     pub fn source_id(&self) -> SourceId {
         self.top_of_book()
             .map(FeedPipeline::source_id)
-            .or_else(|| self.market_by_price().map(FeedPipeline::source_id))
+            .or_else(|| self.depth().map(DepthPipeline::source_id))
             .expect("a shard has a send path; see `new`")
     }
 
     /// The `Channel ID`s this shard publishes on: one per block it carries.
     ///
-    /// A shard carrying both specifications is two channel instances over one
-    /// published set, so a gauge keyed on `Channel ID` and fed from a shard's
-    /// reference data has two numbers to write and not one.
+    /// A shard carrying top-of-book and a depth feed is two channel instances
+    /// over one published set, so a gauge keyed on `Channel ID` and fed from a
+    /// shard's reference data has two numbers to write and not one.
     pub fn channel_ids(&self) -> impl Iterator<Item = u8> + '_ {
         self.top_of_book()
             .map(FeedPipeline::channel_id)
             .into_iter()
-            .chain(self.market_by_price().map(FeedPipeline::channel_id))
+            .chain(self.depth().map(DepthPipeline::channel_id))
     }
 
     /// A dropped fan-out member whose failure darkens this shard, on either
@@ -262,10 +378,7 @@ impl ShardFeeds {
     pub fn dark_transmitter(&self) -> Option<&str> {
         self.top_of_book()
             .and_then(FeedPipeline::dark_transmitter)
-            .or_else(|| {
-                self.market_by_price()
-                    .and_then(FeedPipeline::dark_transmitter)
-            })
+            .or_else(|| self.depth().and_then(DepthPipeline::dark_transmitter))
     }
 
     /// Every fan-out member of this shard, on either feed and any port role,
@@ -276,7 +389,7 @@ impl ShardFeeds {
         if let Some(pipeline) = self.top_of_book() {
             dropped.extend(pipeline.dropped_sinks());
         }
-        if let Some(pipeline) = self.market_by_price() {
+        if let Some(pipeline) = self.depth() {
             dropped.extend(pipeline.dropped_sinks());
         }
         dropped
@@ -290,7 +403,7 @@ impl ShardFeeds {
         if let Some(pipeline) = self.top_of_book() {
             states.extend(pipeline.route_states());
         }
-        if let Some(pipeline) = self.market_by_price() {
+        if let Some(pipeline) = self.depth() {
             states.extend(pipeline.route_states());
         }
         states
@@ -315,8 +428,8 @@ impl ShardFeeds {
         if let Some(pipeline) = self.top_of_book_mut() {
             tick_pipeline(pipeline, owed, manifest, now_mono_ns, now_unix_ns);
         }
-        if let Some(pipeline) = self.market_by_price_mut() {
-            tick_pipeline(pipeline, owed, manifest, now_mono_ns, now_unix_ns);
+        if let Some(depth) = self.depth_mut() {
+            dispatch!(depth, pipeline => tick_pipeline(pipeline, owed, manifest, now_mono_ns, now_unix_ns));
         }
     }
 }
@@ -447,6 +560,40 @@ impl Feeds {
             .and_then(ShardFeeds::market_by_price_mut)
     }
 
+    /// One shard's market-by-order send path, or `None` if this publisher
+    /// carries no market-by-order feed for it.
+    #[must_use]
+    pub fn market_by_order_on(&self, shard: usize) -> Option<&FeedPipeline<MarketByOrder>> {
+        self.shard(shard).and_then(ShardFeeds::market_by_order)
+    }
+
+    /// One shard's market-by-order send path, to send on.
+    pub fn market_by_order_on_mut(
+        &mut self,
+        shard: usize,
+    ) -> Option<&mut FeedPipeline<MarketByOrder>> {
+        self.shard_mut(shard)
+            .and_then(ShardFeeds::market_by_order_mut)
+    }
+
+    /// One shard's depth send path, whichever depth feed it is.
+    #[must_use]
+    pub fn depth_on(&self, shard: usize) -> Option<&DepthPipeline> {
+        self.shard(shard).and_then(ShardFeeds::depth)
+    }
+
+    /// One shard's depth send path, to send on.
+    pub fn depth_on_mut(&mut self, shard: usize) -> Option<&mut DepthPipeline> {
+        self.shard_mut(shard).and_then(ShardFeeds::depth_mut)
+    }
+
+    /// Whether the depth feed of the shard at an index has ended. See
+    /// [`ShardFeeds::end_depth`].
+    #[must_use]
+    pub fn depth_ended(&self, shard: usize) -> bool {
+        self.shard(shard).is_some_and(ShardFeeds::depth_ended)
+    }
+
     /// Whether any shard carries a top-of-book feed.
     ///
     /// The question a publisher answers before it considers a handle at all: a
@@ -460,6 +607,18 @@ impl Feeds {
     #[must_use]
     pub fn carries_market_by_price(&self) -> bool {
         self.shards().any(|shard| shard.market_by_price().is_some())
+    }
+
+    /// Whether any shard carries a market-by-order feed.
+    #[must_use]
+    pub fn carries_market_by_order(&self) -> bool {
+        self.shards().any(|shard| shard.market_by_order().is_some())
+    }
+
+    /// Whether any shard carries a depth feed of either kind.
+    #[must_use]
+    pub fn carries_depth(&self) -> bool {
+        self.shards().any(|shard| shard.depth().is_some())
     }
 
     /// The `Channel ID`s one shard publishes on. See
@@ -494,6 +653,54 @@ impl Feeds {
     }
 }
 
+/// One snapshot as it was captured and sent: what a caller logs and a test
+/// asserts.
+///
+/// Not the framed messages, because the two depth feeds capture different
+/// shapes: levels into a value the framing returns, orders into a buffer the
+/// channel keeps. What both share is the framing a subscriber's recovery
+/// reads, and that is this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Captured {
+    /// The instrument, as the runtime's handle.
+    pub instrument: InstrumentRef,
+    /// Its `Instrument ID` on the wire.
+    pub instrument_id: u32,
+    /// `Anchor Seq`: the mktdata datagram the book is true as of.
+    pub anchor_seq: u64,
+    /// `Last Instrument Seq`: the last delta's number at the capture, from
+    /// which a subscriber resumes.
+    pub last_instrument_seq: u32,
+    /// `Snapshot ID`.
+    pub snapshot_id: u32,
+    /// The levels or orders written: `Total Levels` or `Total Orders`.
+    pub count: u32,
+}
+
+impl Captured {
+    fn levels(instrument: InstrumentRef, snapshot: &Snapshot) -> Self {
+        Self {
+            instrument,
+            instrument_id: snapshot.begin.instrument_id,
+            anchor_seq: snapshot.begin.anchor_seq,
+            last_instrument_seq: snapshot.begin.last_instrument_seq,
+            snapshot_id: snapshot.begin.snapshot_id,
+            count: snapshot.begin.total_levels,
+        }
+    }
+
+    fn orders(instrument: InstrumentRef, snapshot: &OrderSnapshot) -> Self {
+        Self {
+            instrument,
+            instrument_id: snapshot.begin.instrument_id,
+            anchor_seq: snapshot.begin.anchor_seq,
+            last_instrument_seq: snapshot.begin.last_instrument_seq,
+            snapshot_id: snapshot.begin.snapshot_id,
+            count: snapshot.begin.total_orders,
+        }
+    }
+}
+
 /// Why a pulled snapshot did not reach the wire.
 ///
 /// Four cases, because the caller does different things with them. An adapter
@@ -525,6 +732,20 @@ pub enum SnapshotError {
     /// The snapshot framed and did not send.
     #[error(transparent)]
     Egress(#[from] dz_publisher_egress::EgressError),
+
+    /// A market-by-order recovery was sent and a datagram of it did not
+    /// leave: the fan-out took it with `Ok` while an essential transmitter's
+    /// send buffer was full or its route was down.
+    ///
+    /// Only a recovery is checked, because only a recovery releases a hold.
+    /// Released on a recovery no subscriber received, the instrument's next
+    /// delta would follow a reset with no snapshot behind it. The debt and
+    /// its anchor are kept, and the next tick sends the recovery again.
+    #[error(
+        "a datagram of the recovery snapshot did not leave: the transmitter's send buffer was \
+         full or its route was down; it is sent again on the next tick"
+    )]
+    NotDelivered,
 }
 
 /// Snapshots that were asked for and did not go out.
@@ -580,7 +801,8 @@ impl SnapshotRefusals {
             )
             | SnapshotError::NoDepthFeed
             | SnapshotError::Lowering(_)
-            | SnapshotError::Egress(_) => self.refused += 1,
+            | SnapshotError::Egress(_)
+            | SnapshotError::NotDelivered => self.refused += 1,
         }
     }
 
@@ -766,6 +988,10 @@ pub struct Publisher<S: StateStore, K: Clock + Clone> {
     /// `Per-Instrument Seq`. Rebuilding it mid-era restarts a sequence a
     /// subscriber reads as a channel reset.
     depth: DepthLowering,
+    /// The market-by-order lowering, with its own `Per-Instrument Seq`, held
+    /// and never rebuilt for the same reason. One serves every shard: its
+    /// series is keyed by handle, and one table mints every handle.
+    orders: OrderLowering,
     feeds: Feeds,
     idle: IdleGuard,
     consistency: ConsistencyGuard,
@@ -791,9 +1017,19 @@ pub struct Publisher<S: StateStore, K: Clock + Clone> {
     refused_liquidations: Vec<(InstrumentRef, LoweringError)>,
     /// How many of `refused_liquidations` have been handed out.
     refused_liquidations_taken: usize,
+    /// Stated `Batch ID`s replaced by the channel's last plus one. See
+    /// [`Self::batch_ids_replaced`].
+    batch_ids_replaced: u64,
+    /// Order events dropped because their instrument was held for recovery.
+    /// See [`Self::held_for_recovery`].
+    held_for_recovery: u64,
     /// Instruments announced as discarded, each with the anchor its
     /// `InstrumentReset` promised. See [`Self::owed_snapshots`].
     owed: Vec<(InstrumentRef, u64)>,
+    /// Which market-by-order instruments are held between their reset and
+    /// the end of their recovery snapshot, by handle. Grown to the largest
+    /// handle held: retained state bounded by the admitted set.
+    held: Vec<bool>,
     /// The receive stamp of the payload currently being mapped, stated by the
     /// transport's wrapper before the adapter is handed anything and withdrawn
     /// when the mapping ends. `None` means no payload is in force — a snapshot
@@ -877,7 +1113,8 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         idle_guard: std::time::Duration,
     ) -> Self {
         // One per shard, in the send paths' own order, so that the rotation at
-        // an index and the shard at that index are the same channel instance. A
+        // an index and the shard at that index are the same channel instance,
+        // whichever depth feed the shard carries. A
         // shard that carries no depth block, or one whose block states no
         // cycle, holds `None` rather than being left out: leaving it out would
         // shift every later shard's rotation onto another shard's instruments.
@@ -885,8 +1122,8 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             .shards()
             .map(|shard| {
                 shard
-                    .market_by_price()
-                    .and_then(FeedPipeline::snapshot_cycle)
+                    .depth()
+                    .and_then(DepthPipeline::snapshot_cycle)
                     .map(SnapshotRotation::new)
             })
             .collect();
@@ -896,6 +1133,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             clock,
             lowering: Lowering::new(),
             depth: DepthLowering::new(),
+            orders: OrderLowering::new(),
             feeds,
             idle: IdleGuard::new(idle_guard),
             consistency: ConsistencyGuard::new(),
@@ -908,7 +1146,10 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             liquidations_refused: 0,
             refused_liquidations: Vec::new(),
             refused_liquidations_taken: 0,
+            batch_ids_replaced: 0,
+            held_for_recovery: 0,
             owed: Vec::new(),
+            held: Vec::new(),
             payload_recv_ts_ns: None,
             venue_timestamp_kind: None,
             last_poll_ns: None,
@@ -962,6 +1203,10 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// instrument owed twice: the second reset supersedes the first, and a
     /// snapshot at the older anchor is one the second reset has already told
     /// subscribers to discard.
+    ///
+    /// [`recover_owed`](Self::recover_owed) drains this and serves it, and is
+    /// what releases a market-by-order hold. A caller that drains it itself
+    /// leaves any such instrument held.
     pub fn owed_snapshots(&mut self) -> Vec<(InstrumentRef, u64)> {
         let mut owed = std::mem::take(&mut self.owed);
         // Instrument ascending, anchor **descending**, so the first entry for
@@ -971,6 +1216,82 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         owed.sort_unstable_by_key(|(instrument, anchor)| (*instrument, std::cmp::Reverse(*anchor)));
         owed.dedup_by_key(|(instrument, _)| *instrument);
         owed
+    }
+
+    /// Capture and send every owed recovery snapshot, each whole, at the
+    /// anchor its reset promised. Returns the refusals, each already counted,
+    /// for the caller to report.
+    ///
+    /// **Market-by-order keeps a refused debt.** Its instrument is held until
+    /// the recovery's end leaves, so a dropped debt would hold it for the
+    /// rest of the process. The anchor stays valid while nothing for the
+    /// instrument is sent, so the next call retries at the same one. A later
+    /// reset supersedes it, as [`owed_snapshots`](Self::owed_snapshots) says.
+    /// On success the hold is released, and only when every datagram of the
+    /// recovery left: the fan-out answers `Ok` for one its essential
+    /// transmitter lost to a full buffer or a route that is down, and a hold
+    /// released on a recovery nobody received lets the next delta follow a
+    /// reset with no snapshot behind it. Such a recovery is
+    /// [`SnapshotError::NotDelivered`], and its debt is kept as for any
+    /// refusal.
+    ///
+    /// **Market-by-price drops a refused debt**, as it always has: nothing is
+    /// held, and the next consistency check announces the instrument again.
+    ///
+    /// **Sent whole, in this call.** If a recovery spread over ticks, an event
+    /// for its instrument between the capture and the end could neither be
+    /// sent, because the instrument is held, nor dropped, because the
+    /// captured book lacks it.
+    ///
+    /// A held instrument withdrawn before its recovery has its debt and its
+    /// hold dropped: it has left the manifest, and the capture would refuse
+    /// it on every call.
+    ///
+    /// `dz_publisher_book_recovery_total` moves here, for both depth feeds:
+    /// `success` once the snapshot's end has been sent, `failed` for a
+    /// capture or a send that refused.
+    pub fn recover_owed(&mut self, adapter: &dyn Adapter) -> Vec<SnapshotError> {
+        let mut refused = Vec::new();
+        for (instrument, anchor) in self.owed_snapshots() {
+            let shard = self.shard_of(instrument);
+            if shard.is_none() && self.is_held(instrument) {
+                self.release(instrument);
+                continue;
+            }
+            let orders = shard.is_some_and(|shard| self.feeds.market_by_order_on(shard).is_some());
+            let undelivered_before = self.recovery_undelivered(shard);
+            let outcome = match self.snapshot_anchored_at(adapter, instrument, anchor) {
+                Ok(_) if orders && self.recovery_undelivered(shard) != undelivered_before => {
+                    let error = SnapshotError::NotDelivered;
+                    self.snapshot_refusals.record(&error);
+                    Err(error)
+                }
+                outcome => outcome,
+            };
+            match outcome {
+                Ok(_) => {
+                    self.metrics.book().recovery(RecoveryOutcome::Success);
+                    self.release(instrument);
+                }
+                Err(error) => {
+                    self.metrics.book().recovery(RecoveryOutcome::Failed);
+                    if orders {
+                        self.owed.push((instrument, anchor));
+                    }
+                    refused.push(error);
+                }
+            }
+        }
+        refused
+    }
+
+    /// How many snapshot datagrams a shard's market-by-order feed has sent
+    /// and not delivered, for [`recover_owed`](Self::recover_owed) to read
+    /// either side of a recovery. Zero for any other shard.
+    fn recovery_undelivered(&self, shard: Option<usize>) -> u64 {
+        shard
+            .and_then(|shard| self.feeds.market_by_order_on(shard))
+            .map_or(0, FeedPipeline::snapshot_undelivered)
     }
 
     /// Read the adapter's venue-timestamp declaration, once, at startup.
@@ -1086,7 +1407,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             if let Some(pipeline) = shard.top_of_book_mut() {
                 let _ = pipeline.send_manifest(&manifest, now_mono, now_unix);
             }
-            if let Some(pipeline) = shard.market_by_price_mut() {
+            if let Some(pipeline) = shard.depth_mut() {
                 let _ = pipeline.send_manifest(&manifest, now_mono, now_unix);
             }
         }
@@ -1178,8 +1499,14 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// [`periodic_snapshot`](Self::periodic_snapshot) drives `[[feed]]
     /// snapshot_cycle`.
     ///
-    /// Returns the snapshot as it went out, so a caller can log the level count
-    /// and a test can assert the framing.
+    /// **The shard's depth feed decides the shape.** Market-by-price pulls
+    /// [`Adapter::snapshot`] and anchors at the next mktdata number, as it
+    /// always has. Market-by-order pulls [`Adapter::snapshot_orders`] into the
+    /// channel's own buffer and anchors at the last mktdata datagram sent; see
+    /// [`FeedPipeline::capture_anchor`].
+    ///
+    /// Returns what was captured, so a caller can log the count and a test can
+    /// assert the framing.
     ///
     /// # Errors
     ///
@@ -1190,7 +1517,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         &mut self,
         adapter: &dyn Adapter,
         instrument: InstrumentRef,
-    ) -> Result<Snapshot, SnapshotError> {
+    ) -> Result<Captured, SnapshotError> {
         // The point in the live feed this book state is true as of, which is
         // what tells a subscriber which live messages to apply after it and
         // which to discard — read off **this instrument's own shard**. Another
@@ -1208,10 +1535,16 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
         let now_unix = self.clock.unix_ns();
         let anchor = shard
-            .and_then(|shard| self.feeds.market_by_price_on_mut(shard))
-            .map_or(0, |pipeline| {
-                pipeline.anchor_sequence(now_mono, now_unix).unwrap_or(0)
-            });
+            .and_then(|shard| self.feeds.depth_on_mut(shard))
+            .and_then(|depth| match depth {
+                DepthPipeline::MarketByPrice(pipeline) => {
+                    pipeline.anchor_sequence(now_mono, now_unix)
+                }
+                DepthPipeline::MarketByOrder(pipeline) => {
+                    pipeline.capture_anchor(now_mono, now_unix)
+                }
+            })
+            .unwrap_or(0);
         self.settle_live(shard);
         self.snapshot_anchored_at(adapter, instrument, anchor)
     }
@@ -1235,7 +1568,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         adapter: &dyn Adapter,
         instrument: InstrumentRef,
         anchor: u64,
-    ) -> Result<Snapshot, SnapshotError> {
+    ) -> Result<Captured, SnapshotError> {
         // **Counted here rather than by the caller**, because both entry points
         // reach this one and a count a caller has to remember to take is a count
         // that is missing from whichever path was added last. See
@@ -1254,9 +1587,27 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         adapter: &dyn Adapter,
         instrument: InstrumentRef,
         anchor: u64,
-    ) -> Result<Snapshot, SnapshotError> {
+    ) -> Result<Captured, SnapshotError> {
         let now_unix = self.clock.unix_ns();
         let shard = self.depth_shard(instrument)?;
+        let depth = shard.and_then(|shard| self.feeds.depth_on_mut(shard));
+        if let Some(DepthPipeline::MarketByOrder(pipeline)) = depth {
+            // Into the channel's own buffer, which the framer clears and
+            // fills and the send reads back. The capture is one call to the
+            // adapter, in this body, so the book, the anchor and
+            // `Last Instrument Seq` describe one point.
+            let mut framer = self.orders.open_snapshot(
+                self.refdata.instruments(),
+                instrument,
+                anchor,
+                now_unix,
+                pipeline.capture_buffer(),
+            )?;
+            adapter.snapshot_orders(instrument, &mut framer)?;
+            let snapshot = framer.finish()?;
+            pipeline.send_order_snapshot(&snapshot, now_unix)?;
+            return Ok(Captured::orders(instrument, &snapshot));
+        }
         let mut framer =
             self.depth
                 .open_snapshot(self.refdata.instruments(), instrument, anchor, now_unix)?;
@@ -1266,11 +1617,11 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         // is the one field of the framing that is the venue's.
         let depth_bound: DepthBound = adapter.snapshot(instrument, &mut framer)?;
         let snapshot = framer.finish(depth_bound)?;
-        shard
-            .and_then(|shard| self.feeds.market_by_price_on_mut(shard))
+        depth
+            .and_then(DepthPipeline::market_by_price_mut)
             .expect("the framing resolved this instrument, so it is on a shard with a depth feed")
             .send_snapshot(&snapshot, now_unix)?;
-        Ok(snapshot)
+        Ok(Captured::levels(instrument, &snapshot))
     }
 
     /// Which shard's depth send path serves an instrument's snapshots.
@@ -1289,7 +1640,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// [`SnapshotError::NoDepthFeed`], and nothing else.
     fn depth_shard(&self, instrument: InstrumentRef) -> Result<Option<usize>, SnapshotError> {
         let shard = self.shard_of(instrument);
-        if self.market_by_price_carries(shard) {
+        if self.depth_carries(shard) {
             Ok(shard)
         } else {
             Err(SnapshotError::NoDepthFeed)
@@ -1326,7 +1677,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     pub fn periodic_snapshot(
         &mut self,
         adapter: &dyn Adapter,
-    ) -> Option<Result<Snapshot, SnapshotError>> {
+    ) -> Option<Result<Captured, SnapshotError>> {
         let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
         self.periodic_snapshot_at(adapter, now_mono)
     }
@@ -1345,7 +1696,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         &mut self,
         adapter: &dyn Adapter,
         now_ns: u64,
-    ) -> Option<Result<Snapshot, SnapshotError>> {
+    ) -> Option<Result<Captured, SnapshotError>> {
         let due = self.due_snapshot(now_ns)?;
         Some(self.snapshot(adapter, due))
     }
@@ -1442,6 +1793,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             let Some(rotation) = self.snapshots[shard].as_mut() else {
                 continue;
             };
+            let held = &self.held;
             let due = rotation.due(
                 now_mono_ns,
                 self.refdata.instruments(),
@@ -1449,8 +1801,16 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
                 // The slots are shared across shards, so a rotation that
                 // walked all of them would spend most of its ticks on
                 // instruments another channel serves and lap its own set as
-                // many times too slowly as there are shards.
-                |instrument| self.refdata.shard_of(instrument) == Some(shard),
+                // many times too slowly as there are shards. A held
+                // instrument is skipped: its recovery covers it, and it comes
+                // back on the next lap.
+                |instrument| {
+                    self.refdata.shard_of(instrument) == Some(shard)
+                        && !held
+                            .get(instrument.index() as usize)
+                            .copied()
+                            .unwrap_or(false)
+                },
             );
             if let Some(instrument) = due {
                 self.snapshot_cursor = (shard + 1) % shards;
@@ -1542,7 +1902,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             if let Some(pipeline) = shard.top_of_book_mut() {
                 let _ = pipeline.send_manifest(&manifest, now_mono, now_unix);
             }
-            if let Some(pipeline) = shard.market_by_price_mut() {
+            if let Some(pipeline) = shard.depth_mut() {
                 let _ = pipeline.send_manifest(&manifest, now_mono, now_unix);
             }
         }
@@ -1556,7 +1916,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             if let Some(pipeline) = shard.top_of_book_mut() {
                 let _ = pipeline.send_end_of_session(now_mono, now_unix);
             }
-            if let Some(pipeline) = shard.market_by_price_mut() {
+            if let Some(pipeline) = shard.depth_mut() {
                 let _ = pipeline.send_end_of_session(now_mono, now_unix);
             }
         }
@@ -1566,7 +1926,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             if let Some(pipeline) = shard.top_of_book_mut() {
                 let _ = pipeline.flush(now_unix);
             }
-            if let Some(pipeline) = shard.market_by_price_mut() {
+            if let Some(pipeline) = shard.depth_mut() {
                 let _ = pipeline.flush(now_unix);
             }
         }
@@ -1594,9 +1954,10 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// Events no enabled feed carried.
     ///
     /// A `Quote` on a publisher that emits only depth, a `Level` on one that
-    /// emits only top-of-book, or an event variant a later boundary release
-    /// adds that this build does not know. **Refused before the lowering rather
-    /// than after**, which is the load-bearing part for the depth path:
+    /// emits only top-of-book, an order event on a shard with no
+    /// market-by-order feed, an event variant a later boundary release adds
+    /// that this build does not know, or a batch boundary in a process with
+    /// no depth feed. **Refused before the lowering rather than after**, which is the load-bearing part for the depth path:
     /// lowering a `Level` stamps `Per-Instrument Seq`, and a number spent on a
     /// message that never reached the wire is a gap every subscriber reads as
     /// packet loss.
@@ -1631,6 +1992,57 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         let taken = self.refused_liquidations[self.refused_liquidations_taken..].to_vec();
         self.refused_liquidations_taken = self.refused_liquidations.len();
         taken
+    }
+
+    /// Batch boundaries whose stated `Batch ID` was replaced by the channel's
+    /// last plus one: one whose low 32 bits did not rise above the last ID
+    /// sent in the era, including a block number whose low bits wrapped.
+    ///
+    /// The boundary went out, numbered one above the last ID sent. That keeps
+    /// the series rising until `u32::MAX`; past it the replacement wraps to
+    /// 0, as truncation would, so block numbers that run on through `2^32`
+    /// count once here and the series falls once (the design's open
+    /// question 11). Any other replacement is an adapter breaking its
+    /// contract, not a wire fault. Counted once per boundary, not per
+    /// channel.
+    #[must_use]
+    pub const fn batch_ids_replaced(&self) -> u64 {
+        self.batch_ids_replaced
+    }
+
+    /// Order events dropped because their instrument was held between its
+    /// reset and its recovery snapshot.
+    ///
+    /// Counted and not lost: the recovery reads the adapter's book after
+    /// them, so what they did is in it. A number that keeps growing for one
+    /// instrument is a recovery that keeps refusing, which the recovery
+    /// refusals name.
+    #[must_use]
+    pub const fn held_for_recovery(&self) -> u64 {
+        self.held_for_recovery
+    }
+
+    /// Whether an instrument is held for its recovery snapshot.
+    #[must_use]
+    pub fn is_held(&self, instrument: InstrumentRef) -> bool {
+        self.held
+            .get(instrument.index() as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn hold(&mut self, instrument: InstrumentRef) {
+        let index = instrument.index() as usize;
+        if self.held.len() <= index {
+            self.held.resize(index + 1, false);
+        }
+        self.held[index] = true;
+    }
+
+    fn release(&mut self, instrument: InstrumentRef) {
+        if let Some(held) = self.held.get_mut(instrument.index() as usize) {
+            *held = false;
+        }
     }
 
     /// Every fan-out member that is no longer being fed, on any feed and any
@@ -1731,6 +2143,13 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         &mut self.depth
     }
 
+    /// The market-by-order lowering, which carries that feed's own
+    /// `Per-Instrument Seq`. Exposed for the reason
+    /// [`depth_lowering_mut`](Self::depth_lowering_mut) is.
+    pub fn order_lowering_mut(&mut self) -> &mut OrderLowering {
+        &mut self.orders
+    }
+
     /// Which shard's send paths carry an instrument's messages.
     ///
     /// Resolved once per event, beside the instrument lookup the lowering
@@ -1769,7 +2188,263 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// market-by-price feed. As [`top_of_book_carries`](Self::top_of_book_carries).
     fn market_by_price_carries(&self, shard: Option<usize>) -> bool {
         self.feeds.carries_market_by_price()
-            && shard.is_none_or(|shard| self.feeds.market_by_price_on(shard).is_some())
+            && shard.is_none_or(|shard| {
+                self.feeds.market_by_price_on(shard).is_some() && !self.feeds.depth_ended(shard)
+            })
+    }
+
+    /// Whether an instrument on this shard has a depth feed of either kind.
+    /// As [`top_of_book_carries`](Self::top_of_book_carries), and a depth
+    /// feed that has [ended](ShardFeeds::end_depth) carries nothing.
+    fn depth_carries(&self, shard: Option<usize>) -> bool {
+        self.feeds.carries_depth()
+            && shard.is_none_or(|shard| {
+                self.feeds.depth_on(shard).is_some() && !self.feeds.depth_ended(shard)
+            })
+    }
+
+    /// Whether a message for an instrument on this shard reaches a
+    /// market-by-order feed. As [`top_of_book_carries`](Self::top_of_book_carries).
+    fn market_by_order_carries(&self, shard: Option<usize>) -> bool {
+        self.feeds.carries_market_by_order()
+            && shard.is_none_or(|shard| {
+                self.feeds.market_by_order_on(shard).is_some() && !self.feeds.depth_ended(shard)
+            })
+    }
+
+    /// The shard an order event leaves by, or `None` when it is counted and
+    /// dropped instead: no market-by-order feed carries it, or its instrument
+    /// is held for recovery.
+    ///
+    /// **Asked before the lowering**, which stamps `Per-Instrument Seq`: a
+    /// number spent on a message no feed carries is a gap every subscriber
+    /// reads as loss. `Some(None)` is a handle the published set does not
+    /// hold, left for the lowering to refuse as an unknown instrument, as the
+    /// depth branches do.
+    fn order_route(&mut self, instrument: InstrumentRef) -> Option<Option<usize>> {
+        let shard = self.shard_of(instrument);
+        if !self.market_by_order_carries(shard) {
+            self.unroutable += 1;
+            return None;
+        }
+        if self.is_held(instrument) {
+            self.held_for_recovery += 1;
+            return None;
+        }
+        Some(shard)
+    }
+
+    /// Send one lowered order message on its shard's market-by-order feed, or
+    /// count its refusal and reset its instrument, or end the channel when
+    /// its series has run out.
+    ///
+    /// One body for the three order branches, which differ only in the
+    /// message and the send it takes.
+    ///
+    /// # A refused order delta resets its instrument
+    ///
+    /// The adapter applied the event to its own book, and subscribers never
+    /// see it. A refused execution leaves an order they already hold at its
+    /// old quantity, 10 where the adapter holds 6, and a refused add or
+    /// cancel leaves an order missing or left behind. No number was spent,
+    /// so no subscriber sees a gap, and the book would stay wrong until the
+    /// order next changes, or for good. So the refusal is announced as
+    /// [`desynchronised`](EventSink::desynchronised) is: one
+    /// `InstrumentReset`, the hold, and the recovery snapshot, which reads
+    /// the adapter's book with the refused event in it.
+    ///
+    /// The reset carries `RESET_PUBLISHER_INCONSISTENCY`, not the
+    /// unspecified reason an adapter's [`Desync::Unspecified`] maps to. The
+    /// publisher found its own published book diverged, and an operator
+    /// reading the reason can tell this from a venue that gave none.
+    ///
+    /// One reset for any number of refusals: while the instrument is held
+    /// its events are dropped before the lowering, so nothing is refused
+    /// again until the recovery has left. A recovery that refuses is retried
+    /// at the same anchor, as for any reset.
+    ///
+    /// A handle on no shard is not reset: it names no instrument this
+    /// publisher announced, so subscribers hold no book for it to correct.
+    fn send_order<M>(
+        &mut self,
+        instrument: InstrumentRef,
+        shard: Option<usize>,
+        lowered: Result<M, OrderLoweringError>,
+        arrival: Option<Arrival>,
+        message_type: EgressMessageType,
+        send: impl FnOnce(&mut FeedPipeline<MarketByOrder>, &M) -> Result<(), EgressError>,
+    ) {
+        let message = match lowered {
+            Ok(message) => message,
+            Err(OrderLoweringError::Refused(error)) => {
+                self.refusals.record(error, &self.metrics);
+                if shard.is_some() {
+                    self.reset_instrument(instrument, ResetCause::PublisherInconsistency);
+                }
+                return;
+            }
+            Err(OrderLoweringError::SequenceExhausted { instrument_id }) => {
+                self.sequence_exhausted(shard, instrument_id);
+                return;
+            }
+        };
+        // Resolved before the send, not unwrapped inside it, for the reason
+        // the `Level` branch gives.
+        let Some(pipeline) = shard.and_then(|shard| self.feeds.market_by_order_on_mut(shard))
+        else {
+            self.unroutable += 1;
+            return;
+        };
+        let sent = timed(&self.metrics, message_type, || send(pipeline, &message));
+        if let (Ok(()), Some(arrival)) = (sent, arrival) {
+            pipeline.packed_arrival(arrival);
+        }
+        self.settle_live(shard);
+    }
+
+    /// An order delta found its instrument's `Per-Instrument Seq` at
+    /// `u32::MAX`: the channel ends here, and the process at the next tick.
+    ///
+    /// Not a refusal to count and move past. Every later delta for the
+    /// instrument would meet the same end, so its book on every subscriber
+    /// would stop while the channel went on, and a reset cannot help: the
+    /// recovery snapshot states the series where it is. Only a new era
+    /// restarts it, and the era is the process. So the finding goes to the
+    /// consistency guard, as [`Inconsistency::BookLost`] does, and the shard's
+    /// depth feed sends nothing more from here, its teardown included.
+    ///
+    /// What was packed before the refused delta is true and leaves first: it
+    /// is what subscribers were owed before the series ran out.
+    fn sequence_exhausted(&mut self, shard: Option<usize>, instrument_id: u32) {
+        // The lowering resolved the instrument before it looked at the
+        // series, so the handle is on a shard.
+        let Some(shard) = shard else {
+            return;
+        };
+        let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
+        let now_unix = self.clock.unix_ns();
+        if let Some(pipeline) = self.feeds.depth_on_mut(shard) {
+            let _ = pipeline.flush_mktdata(now_mono, now_unix);
+        }
+        self.settle_live(Some(shard));
+        let channel_id = self
+            .feeds
+            .depth_on(shard)
+            .map_or(0, DepthPipeline::channel_id);
+        if let Some(feeds) = self.feeds.shard_mut(shard) {
+            feeds.end_depth();
+        }
+        self.consistency.found(Inconsistency::SequenceExhausted {
+            channel_id,
+            instrument_id,
+        });
+    }
+
+    /// Reset one instrument: announce the discard on the wire, record the
+    /// recovery it owes and, on market-by-order, hold it. What
+    /// [`desynchronised`](EventSink::desynchronised) documents, for either
+    /// cause; the cause decides only the reason byte.
+    fn reset_instrument(&mut self, instrument: InstrumentRef, cause: ResetCause) {
+        let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
+        let now_unix = self.clock.unix_ns();
+
+        let shard = self.shard_of(instrument);
+        if !self.depth_carries(shard) {
+            // No depth feed on this instrument's shard carries `0x14`, so there
+            // is nothing to announce and nothing to recover. Counted as
+            // unroutable, which is what every other event no enabled feed
+            // carries is counted as.
+            self.unroutable += 1;
+            return;
+        }
+        // The anchor is where **this instrument's own channel** is now: the
+        // reset takes effect immediately, so it is the number the datagram
+        // carrying it will take, read off that shard's send path because
+        // nothing else knows it. Read off another shard's it is a number from
+        // another channel instance's series, which the subscriber will compare
+        // against its own — a wrong answer, not a late one.
+        let anchor = shard
+            .and_then(|shard| self.feeds.depth_on_mut(shard))
+            .and_then(|depth| depth.anchor_sequence(now_mono, now_unix))
+            .unwrap_or(0);
+        self.settle_live(shard);
+
+        // The same message from either lowering, and neither touches its
+        // series; the reset is lowered by the feed's own.
+        let orders = shard.is_some_and(|shard| self.feeds.market_by_order_on(shard).is_some());
+        let lowered = match cause {
+            ResetCause::Adapter(reason) if orders => self.orders.lower_instrument_reset(
+                self.refdata.instruments(),
+                instrument,
+                now_unix,
+                reason,
+                anchor,
+            ),
+            ResetCause::Adapter(reason) => self.depth.lower_instrument_reset(
+                self.refdata.instruments(),
+                instrument,
+                now_unix,
+                reason,
+                anchor,
+            ),
+            // The lowerings map the adapter's vocabulary and nothing else, so
+            // the publisher's own statement is composed here, from the same
+            // table and with the same anchor.
+            ResetCause::PublisherInconsistency => {
+                self.refdata.instruments().get(instrument).map(|inst| {
+                    InstrumentReset::anchored_at(
+                        inst.instrument_id,
+                        RESET_PUBLISHER_INCONSISTENCY,
+                        anchor,
+                        now_unix,
+                    )
+                })
+            }
+        };
+        match lowered {
+            Ok(reset) => {
+                // **Resolved before the send, not unwrapped inside
+                // it.** The guard above answers `true` for an
+                // instrument on no shard, deliberately, so that the
+                // lowering refuses it as an unknown instrument — a
+                // better diagnostic than *unroutable*. What that leaves
+                // is a send path reached with an index the send paths
+                // may not hold, and it panicked. It survives today only
+                // because the lowering opens with `instruments.get(..)?`
+                // and the registry clears that table and the slot
+                // together — an invariant in another crate that nothing
+                // here states. Counted instead.
+                let Some(pipeline) = shard.and_then(|shard| self.feeds.depth_on_mut(shard)) else {
+                    self.unroutable += 1;
+                    return;
+                };
+                let (source_id, feed) = (pipeline.source_id(), pipeline.feed());
+                let channel_id = pipeline.channel_id();
+                let sent = timed(&self.metrics, EgressMessageType::InstrumentReset, || {
+                    pipeline.send_instrument_reset(&reset, now_mono, now_unix)
+                });
+                let reached_wire = !pipeline.mktdata_route_down();
+                if sent.is_ok() {
+                    // Recorded only once the announcement reached the wire. A
+                    // snapshot owed for a reset no subscriber saw would arrive
+                    // with an anchor nobody is waiting for, and a hold for one
+                    // would pause an instrument no subscriber was told about.
+                    self.owed.push((instrument, reset.new_anchor_seq));
+                    if orders {
+                        self.hold(instrument);
+                    }
+                    self.published(
+                        source_id,
+                        feed,
+                        channel_id,
+                        reached_wire,
+                        now_mono,
+                        now_unix,
+                    );
+                }
+            }
+            Err(error) => self.refusals.record(error, &self.metrics),
+        }
     }
 
     /// Forward the reference-data owner's counts to the registry, as deltas.
@@ -1929,14 +2604,14 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
 
     /// Send every packed live datagram.
     ///
-    /// Market-by-price on every shard, and top-of-book where it packs, which
+    /// The depth feed on every shard, and top-of-book where it packs, which
     /// is under the threaded model only: an inline venue's top-of-book sent
     /// each message as it came and has nothing open here.
     fn flush_live(&mut self) {
         let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
         let now_unix = self.clock.unix_ns();
         for shard in 0..self.feeds.shard_count() {
-            if let Some(pipeline) = self.feeds.market_by_price_on_mut(shard) {
+            if let Some(pipeline) = self.feeds.depth_on_mut(shard) {
                 let _ = pipeline.flush_mktdata(now_mono, now_unix);
             }
             if let Some(pipeline) = self.feeds.top_of_book_on_mut(shard) {
@@ -1969,12 +2644,12 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         for shard in 0..self.feeds.shard_count() {
             let expired = self
                 .feeds
-                .market_by_price_on(shard)
-                .and_then(FeedPipeline::live_held_since)
+                .depth_on(shard)
+                .and_then(DepthPipeline::live_held_since)
                 .is_some_and(|since| now_mono.saturating_sub(since) >= hold);
             if expired {
                 let now_unix = self.clock.unix_ns();
-                if let Some(pipeline) = self.feeds.market_by_price_on_mut(shard) {
+                if let Some(pipeline) = self.feeds.depth_on_mut(shard) {
                     let _ = pipeline.flush_mktdata(now_mono, now_unix);
                 }
                 self.settle_live(Some(shard));
@@ -1998,19 +2673,16 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
                 self.trade_outcomes.extend(pipeline.resolved_tokens());
                 settled
             });
-        let depth = self
-            .feeds
-            .market_by_price_on_mut(shard)
-            .and_then(|pipeline| {
+        let deferred = &mut self.deferred_fallbacks;
+        let depth = self.feeds.depth_on_mut(shard).and_then(|depth| {
+            dispatch!(depth, pipeline => {
                 let reached_wire = !pipeline.mktdata_route_down();
-                self.deferred_fallbacks
-                    .extend(pipeline.sent_fallback_arrivals().map(
-                        |(arrival, sent_unix_ns, token)| {
-                            (arrival, sent_unix_ns, token, reached_wire)
-                        },
-                    ));
+                deferred.extend(pipeline.sent_fallback_arrivals().map(
+                    |(arrival, sent_unix_ns, token)| (arrival, sent_unix_ns, token, reached_wire),
+                ));
                 settle(pipeline, metrics, timestamp_kind)
-            });
+            })
+        });
         // A trade on both feeds is measured on top-of-book where that copy
         // left, and on depth where it did not, each decided by its own
         // datagram. A fallback whose top-of-book copy is still packed waits.
@@ -2345,83 +3017,20 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
     /// snapshot for the instrument with an older anchor, so it has to be
     /// captured after this message and before the next delta for that
     /// instrument — and capturing a book costs a walk of it, which does not
-    /// belong inside an adapter's callback. [`owed_snapshots`](Self::owed_snapshots)
-    /// is what the caller drains.
+    /// belong inside an adapter's callback. [`recover_owed`](Self::recover_owed)
+    /// is what the caller runs.
+    ///
+    /// **On market-by-order the instrument is also held**: its order events
+    /// are dropped, uncounted against its series, until the recovery
+    /// snapshot's end has left. The wire requires the pause, and an order
+    /// message between the reset and the recovery is a delta for a book the
+    /// subscriber has just been told to discard. Dropping loses nothing: the
+    /// recovery reads the adapter's book as it then stands, which includes
+    /// every dropped event, and no number was spent on them. Market-by-price
+    /// is not held: its levels are absolute, and one between the reset and
+    /// the recovery is harmless to a level book.
     fn desynchronised(&mut self, instrument: InstrumentRef, reason: Desync) {
-        let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
-        let now_unix = self.clock.unix_ns();
-
-        let shard = self.shard_of(instrument);
-        if !self.market_by_price_carries(shard) {
-            // No depth feed on this instrument's shard carries `0x14`, so there
-            // is nothing to announce and nothing to recover. Counted as
-            // unroutable, which is what every other event no enabled feed
-            // carries is counted as.
-            self.unroutable += 1;
-            return;
-        }
-        // The anchor is where **this instrument's own channel** is now: the
-        // reset takes effect immediately, so it is the number the datagram
-        // carrying it will take, read off that shard's send path because
-        // nothing else knows it. Read off another shard's it is a number from
-        // another channel instance's series, which the subscriber will compare
-        // against its own — a wrong answer, not a late one.
-        let anchor = shard
-            .and_then(|shard| self.feeds.market_by_price_on_mut(shard))
-            .map_or(0, |pipeline| {
-                pipeline.anchor_sequence(now_mono, now_unix).unwrap_or(0)
-            });
-        self.settle_live(shard);
-
-        let lowered = self.depth.lower_instrument_reset(
-            self.refdata.instruments(),
-            instrument,
-            now_unix,
-            reason,
-            anchor,
-        );
-        match lowered {
-            Ok(reset) => {
-                // **Resolved before the send, not unwrapped inside
-                // it.** The guard above answers `true` for an
-                // instrument on no shard, deliberately, so that the
-                // lowering refuses it as an unknown instrument — a
-                // better diagnostic than *unroutable*. What that leaves
-                // is a send path reached with an index the send paths
-                // may not hold, and it panicked. It survives today only
-                // because the lowering opens with `instruments.get(..)?`
-                // and the registry clears that table and the slot
-                // together — an invariant in another crate that nothing
-                // here states. Counted instead.
-                let Some(pipeline) =
-                    shard.and_then(|shard| self.feeds.market_by_price_on_mut(shard))
-                else {
-                    self.unroutable += 1;
-                    return;
-                };
-                let (source_id, feed) = (pipeline.source_id(), pipeline.feed());
-                let channel_id = pipeline.channel_id();
-                let sent = timed(&self.metrics, EgressMessageType::InstrumentReset, || {
-                    pipeline.send_instrument_reset(&reset, now_mono, now_unix)
-                });
-                let reached_wire = !pipeline.mktdata_route_down();
-                if sent.is_ok() {
-                    // Recorded only once the announcement reached the wire. A
-                    // snapshot owed for a reset no subscriber saw would arrive
-                    // with an anchor nobody is waiting for.
-                    self.owed.push((instrument, reset.new_anchor_seq));
-                    self.published(
-                        source_id,
-                        feed,
-                        channel_id,
-                        reached_wire,
-                        now_mono,
-                        now_unix,
-                    );
-                }
-            }
-            Err(error) => self.refusals.record(error, &self.metrics),
-        }
+        self.reset_instrument(instrument, ResetCause::Adapter(reason));
     }
 
     /// The transport states which payload is being mapped, and withdraws it.
@@ -2439,9 +3048,72 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
         self.payload_recv_ts_ns = recv_ts_ns;
     }
 
+    /// The adapter lost its whole book. Recorded in the consistency guard, so
+    /// the next tick ends the process and the restart begins a new era; see
+    /// [`Inconsistency::BookLost`].
+    ///
+    /// Not one reset per instrument: the wire forbids that for a channel-wide
+    /// loss, because a subscriber cannot tell a burst of resets from many
+    /// independent ones. Recorded rather than acted on here, because the
+    /// teardown sends a manifest and `EndOfSession` on every channel and
+    /// belongs between ticks, not inside an adapter's callback.
+    fn book_lost(&mut self, reason: Desync) {
+        self.consistency.found(Inconsistency::BookLost { reason });
+    }
+
     /// The input has nothing more ready, so what is packed goes out now.
     fn drained(&mut self) {
         self.flush_live();
+    }
+
+    /// The adapter's batch is complete: one `0x13 BatchBoundary` on every
+    /// shard's depth feed, then that feed's open datagram, sent.
+    ///
+    /// **Every shard's**, because the boundary names no shard: it closes
+    /// everything the adapter emitted since its last one, across the
+    /// process. A shard the batch did not touch states an empty batch, which
+    /// reads correctly; tracking which shards a batch touched would cost
+    /// per-batch state to save one 16-byte message on a quiet channel.
+    /// Top-of-book does not carry `0x13`.
+    ///
+    /// Each channel keeps its `Batch ID` rising until `u32::MAX`: `None` takes
+    /// the channel's last ID plus one, and `Some(id)` is sent as its low 32
+    /// bits when they rise, and replaced by the last plus one when they do
+    /// not. Past `u32::MAX` the last plus one wraps to 0. A replaced ID is
+    /// counted once per boundary, however many channels replaced it; see
+    /// [`Self::batch_ids_replaced`] and [`FeedPipeline::take_batch_id`]. With
+    /// no depth feed in the process the boundary has nowhere to go and is
+    /// counted unroutable.
+    ///
+    /// Market-by-price carries it too: the wire requires the boundary of a
+    /// publisher whose upstream batches. An adapter that states none sends
+    /// none, so its output does not change.
+    fn batch_boundary(&mut self, batch_id: Option<u64>, batch_ts_ns: u64) {
+        self.flush_expired_live();
+        if !self.feeds.carries_depth() {
+            self.unroutable += 1;
+            return;
+        }
+        let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
+        let now_unix = self.clock.unix_ns();
+        let mut replaced_on_any = false;
+        for shard in 0..self.feeds.shard_count() {
+            let Some(depth) = self.feeds.depth_on_mut(shard) else {
+                continue;
+            };
+            // Narrowed here, so the lowering's truncation to the low 32 bits
+            // never sees an ID past `u32::MAX`.
+            let (id, replaced) = depth.take_batch_id(batch_id);
+            replaced_on_any |= replaced;
+            let boundary = lower_batch_boundary(u64::from(id), batch_ts_ns);
+            let _ = timed(&self.metrics, EgressMessageType::BatchBoundary, || {
+                depth.send_batch_boundary(&boundary, now_mono, now_unix)
+            });
+            self.settle_live(Some(shard));
+        }
+        if replaced_on_any {
+            self.batch_ids_replaced += 1;
+        }
     }
 
     fn event(&mut self, event: Event<'_>) {
@@ -2661,8 +3333,11 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
                                     ));
                                 }
                             }
+                            // The shard's depth feed, whichever it is: the
+                            // same value on market-by-order as on
+                            // market-by-price.
                             if let Some(pipeline) =
-                                shard.and_then(|shard| self.feeds.market_by_price_on_mut(shard))
+                                shard.and_then(|shard| self.feeds.depth_on_mut(shard))
                             {
                                 let sent =
                                     pipeline.send_trade(&trade, liquidation, now_mono, now_unix);
@@ -2803,10 +3478,106 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
                 }
             }
 
-            // The order events, whose branches arrive with market-by-order as
-            // a runtime feed (#262), and any variant a later boundary release
-            // adds. Counted and dropped without being lowered, for the same
-            // reason the depth branches check first.
+            // The order events, on the shard's market-by-order feed and no
+            // other. Each is routed before it is lowered, as a level is.
+            Event::OrderAdd {
+                instrument,
+                source_ts_ns,
+                order_id,
+                side,
+                px,
+                qty,
+                flags,
+            } => {
+                let Some(shard) = self.order_route(instrument) else {
+                    return;
+                };
+                let lowered = self.orders.lower_add(
+                    self.refdata.instruments(),
+                    instrument,
+                    source_ts_ns,
+                    order_id,
+                    side,
+                    px,
+                    qty,
+                    flags,
+                );
+                let arrival = self.arrival(source_ts_ns, kind);
+                self.send_order(
+                    instrument,
+                    shard,
+                    lowered,
+                    arrival,
+                    EgressMessageType::OrderAdd,
+                    |pipeline, add| pipeline.send_order_add(add, now_mono, now_unix),
+                );
+            }
+
+            Event::OrderCancel {
+                instrument,
+                source_ts_ns,
+                order_id,
+                reason,
+            } => {
+                let Some(shard) = self.order_route(instrument) else {
+                    return;
+                };
+                let lowered = self.orders.lower_cancel(
+                    self.refdata.instruments(),
+                    instrument,
+                    source_ts_ns,
+                    order_id,
+                    reason,
+                );
+                let arrival = self.arrival(source_ts_ns, kind);
+                self.send_order(
+                    instrument,
+                    shard,
+                    lowered,
+                    arrival,
+                    EgressMessageType::OrderCancel,
+                    |pipeline, cancel| pipeline.send_order_cancel(cancel, now_mono, now_unix),
+                );
+            }
+
+            Event::OrderExecute {
+                instrument,
+                source_ts_ns,
+                order_id,
+                px,
+                qty,
+                aggressor,
+                trade_id,
+                flags,
+            } => {
+                let Some(shard) = self.order_route(instrument) else {
+                    return;
+                };
+                let lowered = self.orders.lower_execute(
+                    self.refdata.instruments(),
+                    instrument,
+                    source_ts_ns,
+                    order_id,
+                    px,
+                    qty,
+                    aggressor,
+                    trade_id,
+                    flags,
+                );
+                let arrival = self.arrival(source_ts_ns, kind);
+                self.send_order(
+                    instrument,
+                    shard,
+                    lowered,
+                    arrival,
+                    EgressMessageType::OrderExecute,
+                    |pipeline, execute| pipeline.send_order_execute(execute, now_mono, now_unix),
+                );
+            }
+
+            // A variant a later boundary release adds. Counted and dropped
+            // without being lowered, for the same reason the depth branches
+            // check first.
             _ => self.unroutable += 1,
         }
     }

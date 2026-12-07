@@ -23,6 +23,7 @@ use std::path::PathBuf;
 
 use dz_adapter_core::ConnectionId;
 use dz_edge_core::{Feed as WireFeed, PortRole};
+use dz_edge_mbo::MarketByOrder;
 use dz_edge_mbp::MarketByPrice;
 use dz_edge_tob::TopOfBook;
 use dz_ingress_core::Kind;
@@ -303,18 +304,23 @@ pub enum FeedSpec {
     /// is byte-identical to top-of-book's, per the wire's cross-specification
     /// policy for `0x04`.
     MarketByPrice,
+    /// `dz-edge-mbo`: `OrderAdd`, `OrderCancel` and `OrderExecute` on mktdata,
+    /// its own three snapshot message types on the snapshot port role, and the
+    /// same `Trade` and `Liquidation` as the other two. A shard carries it or
+    /// market-by-price, never both.
+    MarketByOrder,
 }
 
 impl FeedSpec {
     /// Every specification, in the order an error message names them.
-    pub const ALL: [Self; 2] = [Self::TopOfBook, Self::MarketByPrice];
+    pub const ALL: [Self; 3] = [Self::TopOfBook, Self::MarketByPrice, Self::MarketByOrder];
 
     /// The specifications this build can emit, for an error message.
     ///
     /// A literal so that it is a `&'static str` usable in a `thiserror` format
     /// string; held to [`ALL`](Self::ALL) by `dz-publisher-runtime`'s
     /// `tests/feed_specs.rs::the_supported_list_is_the_specification_set`.
-    pub const SUPPORTED: &'static str = "top-of-book, market-by-price";
+    pub const SUPPORTED: &'static str = "top-of-book, market-by-price, market-by-order";
 
     /// The configuration token, which is the codec crate's own `Feed::NAME`.
     #[must_use]
@@ -322,6 +328,7 @@ impl FeedSpec {
         match self {
             Self::TopOfBook => <TopOfBook as WireFeed>::NAME,
             Self::MarketByPrice => <MarketByPrice as WireFeed>::NAME,
+            Self::MarketByOrder => <MarketByOrder as WireFeed>::NAME,
         }
     }
 
@@ -339,7 +346,9 @@ impl FeedSpec {
             // subscriber to a depth feed holds a book that only exists because
             // it applied every message in order, so it needs somewhere to
             // recover from.
-            Self::MarketByPrice => &[PortRole::Mktdata, PortRole::Refdata, PortRole::Snapshot],
+            Self::MarketByPrice | Self::MarketByOrder => {
+                &[PortRole::Mktdata, PortRole::Refdata, PortRole::Snapshot]
+            }
         }
     }
 
@@ -348,7 +357,7 @@ impl FeedSpec {
     pub const fn has_snapshot_port(self) -> bool {
         match self {
             Self::TopOfBook => false,
-            Self::MarketByPrice => true,
+            Self::MarketByPrice | Self::MarketByOrder => true,
         }
     }
 

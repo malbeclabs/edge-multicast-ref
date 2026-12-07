@@ -167,9 +167,11 @@ pub trait EventSink {
     ///
     /// An adapter states a number on every boundary or on none. The wire
     /// requires `Batch ID` to rise within an era, so the runtime keeps each
-    /// channel's series rising whatever the adapter does: a boundary without
-    /// a number gets the channel's last ID plus one, and a stated number whose
-    /// low 32 bits do not rise is replaced by the last plus one and counted.
+    /// channel's series rising until `u32::MAX` whatever the adapter does: a
+    /// boundary without a number gets the channel's last ID plus one, and a
+    /// stated number whose low 32 bits do not rise is replaced by the last
+    /// plus one and counted. Past `u32::MAX` the last plus one wraps to 0, as
+    /// truncating a block number would.
     /// It never drops a boundary, the batch's one atomicity mark. A mix of the
     /// two forms therefore still rises, but its stated numbers stop meaning
     /// the venue's batch, so an adapter keeps to one.
@@ -262,10 +264,14 @@ pub trait EventSink {
     /// only the events that did come out.
     ///
     /// What happens next is not the adapter's to decide, and that is why this
-    /// says nothing about it. The runtime pauses the instrument, announces the
-    /// discard on the wire, and schedules the recovery snapshot a subscriber
-    /// needs before it can apply another delta — spec-timed work, on a port
-    /// this boundary cannot reach.
+    /// says nothing about it. The runtime announces the discard on the wire
+    /// and schedules the recovery snapshot a subscriber needs before it can
+    /// apply another delta. That is spec-timed work, on a port this boundary
+    /// cannot reach. On market-by-order it also pauses the instrument until the
+    /// recovery has been sent, dropping its order events, which the recovery
+    /// then carries in the book it captures. On market-by-price the pause is
+    /// not built yet: its levels are absolute, so one sent before the recovery
+    /// is harmless.
     ///
     /// # Why the alternatives are worse
     ///

@@ -29,21 +29,25 @@
 //! which is the difference between this and the publisher that shipped 1448
 //! bytes to production from a key exactly like the one that is missing.
 //!
-//! # Market-by-price packs its live path, and nothing waits past the hold
+//! # The depth feeds pack their live path, and nothing waits past the hold
 //!
-//! - **Market-by-price** (rule 7 is a MUST) packs live messages and flushes when
+//! - **Market-by-price** (rule 7 is a MUST) and **market-by-order** (its
+//!   specification requires packing too) pack live messages and flush when
 //!   the input drains ([`EventSink::drained`](dz_adapter_core::EventSink::drained)),
-//!   on the MTU, on the tick, or once its first message has waited
-//!   [`MAX_LIVE_HOLD`](crate::publisher::MAX_LIVE_HOLD). A datagram holds only
-//!   messages that arrived together; `Send Timestamp` and the number are stamped
-//!   at the flush.
+//!   on the MTU, on the tick, at a batch boundary, or once the first message
+//!   has waited [`MAX_LIVE_HOLD`](crate::publisher::MAX_LIVE_HOLD). A datagram
+//!   holds only messages that arrived together; `Send Timestamp` and the
+//!   number are stamped at the flush. The boundary flushes because the batch
+//!   is complete, and holding its last datagram delays all of it.
 //! - **Top-of-book** (batching is a MAY), heartbeat, `EndOfSession` and
 //!   `InstrumentReset` send at once.
 //! - **The definition cycle and a snapshot pack.** Both are bulk state the
 //!   publisher chose the moment of, both are already paced or bounded by
 //!   something else, and a snapshot in particular is *one book state* — a
 //!   subscriber applies all of it or none of it, so splitting it one level per
-//!   datagram would cost a sequence number per level for nothing.
+//!   datagram would cost a sequence number per level for nothing. A snapshot
+//!   still leaves whole, in the tick that captured it; pacing one across
+//!   ticks is not built yet.
 //! - **A trade and its liquidation go as a pair**, on either kind of path:
 //!   both into the open datagram, or it is sent and both start the next one.
 //!   On a path that sends at once, the pair is its own datagram. Subscribers
@@ -55,14 +59,17 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dz_edge_core::{AppMessage, EndOfSession, Heartbeat, PortRole, ResetCount, MAX_DATAGRAM_SIZE};
+use dz_edge_core::{
+    AppMessage, BatchBoundary, EndOfSession, Heartbeat, PortRole, ResetCount, MAX_DATAGRAM_SIZE,
+};
+use dz_edge_mbo::{MarketByOrder, OrderAdd, OrderCancel, OrderExecute, SnapshotOrder};
 use dz_edge_mbp::{BookClear, InstrumentReset, LevelUpdate};
-use dz_edge_refdata::ManifestSummary;
+use dz_edge_refdata::{ManifestSummary, StrikeInterval};
 use dz_edge_tob::{Liquidation, Quote, Trade};
 use dz_publisher_egress::{
     ChannelEgress, DatagramSink, EgressEndpoint, EgressError, RouteState, Tee,
 };
-use dz_publisher_lowering::{Snapshot, SourceId};
+use dz_publisher_lowering::{OrderSnapshot, Snapshot, SourceId};
 use dz_publisher_metrics::{EgressMessageType, EventKind, PublisherMetrics};
 use dz_publisher_refdata::PublishedDefinition;
 
@@ -205,7 +212,7 @@ pub struct FeedPipeline<F: EmittedFeed> {
     last_mktdata_ns: Option<u64>,
     /// Whether live messages are packed rather than sent one per datagram.
     ///
-    /// Always for market-by-price. For top-of-book only once
+    /// Always for both depth feeds. For top-of-book only once
     /// [`pack_live`](Self::pack_live) is called, which the runtime does for a
     /// threaded venue, whose loop sends what is packed at the end of every
     /// batch. An inline venue's top-of-book keeps one datagram per message.
@@ -235,6 +242,17 @@ pub struct FeedPipeline<F: EmittedFeed> {
     live_sent: Option<(u64, u64)>,
     /// Monotonic. When the manifest is next due.
     next_manifest_ns: Option<u64>,
+    /// The last `Batch ID` this channel sent, or `None` before its first
+    /// boundary. Beside the mktdata sequencer because it belongs to the
+    /// channel instance and its era as `Sequence Number` does: never reset
+    /// within the process, because the era is the process. Read on depth
+    /// feeds only.
+    last_batch_id: Option<u32>,
+    /// The buffer an order snapshot is captured into, for the life of the
+    /// process. Cleared at each capture with its capacity kept, so a capture
+    /// allocates only while this channel's deepest book grows. Empty, and
+    /// never grown, on a feed that sends no order snapshot.
+    capture: Vec<SnapshotOrder>,
     feed: PhantomData<F>,
 }
 
@@ -303,7 +321,7 @@ impl<F: EmittedFeed> FeedPipeline<F> {
             manifest_cadence_ns: nanos(feed.manifest_cadence),
             snapshot_cycle: feed.snapshot_cycle,
             last_mktdata_ns: None,
-            packs_live: matches!(F::SPEC, FeedSpec::MarketByPrice),
+            packs_live: matches!(F::SPEC, FeedSpec::MarketByPrice | FeedSpec::MarketByOrder),
             live_packed: false,
             live_since_ns: None,
             packed_arrivals: Vec::new(),
@@ -314,6 +332,8 @@ impl<F: EmittedFeed> FeedPipeline<F> {
             resolved_tokens: Vec::new(),
             live_sent: None,
             next_manifest_ns: None,
+            last_batch_id: None,
+            capture: Vec::new(),
             feed: PhantomData,
         }
     }
@@ -438,6 +458,79 @@ impl<F: EmittedFeed> FeedPipeline<F> {
         }
         self.live_packed_at(now_mono_ns);
         Ok(())
+    }
+
+    /// One `0x13 BatchBoundary`, then the open mktdata datagram, sent.
+    ///
+    /// Depth feeds only: top-of-book does not carry `0x13`, and the builder
+    /// refuses it there. The boundary closes the batch, so holding its last
+    /// datagram for [`MAX_LIVE_HOLD`](crate::publisher::MAX_LIVE_HOLD) or for
+    /// the next batch's events would delay the whole batch for nothing. The
+    /// flush is attempted even when the boundary is refused, so what was
+    /// packed before it still leaves.
+    ///
+    /// # Errors
+    ///
+    /// As [`send_quote`](Self::send_quote): the push's error first, else the
+    /// flush's.
+    pub fn send_batch_boundary(
+        &mut self,
+        boundary: &BatchBoundary,
+        now_mono_ns: u64,
+        send_ts_ns: u64,
+    ) -> Result<(), EgressError> {
+        let pushed = self.live_mktdata(
+            boundary,
+            EgressMessageType::BatchBoundary,
+            now_mono_ns,
+            send_ts_ns,
+        );
+        let flushed = self.flush_mktdata(now_mono_ns, send_ts_ns);
+        pushed.and(flushed)
+    }
+
+    /// This channel's `Batch ID` for the next boundary, taken, and whether
+    /// the adapter's stated ID was replaced to get it.
+    ///
+    /// The wire requires `Batch ID` to rise within an era, so the series
+    /// moves above the last ID sent, whoever chose it. A boundary stated
+    /// without an ID gets the last plus one, 1 first. A stated ID is
+    /// truncated to its low 32 bits, as the wire asks of a venue that numbers
+    /// batches by block, and sent when that is greater than the last.
+    /// Otherwise the boundary gets the last plus one instead, and the answer
+    /// says so for the caller to count. That covers any stated ID whose low
+    /// 32 bits do not rise, a block number whose low bits wrapped among them.
+    /// No boundary is dropped: it is the batch's one atomicity mark, and its
+    /// number is the lesser loss.
+    ///
+    /// The series rises until `u32::MAX`. Past it, the last plus one wraps
+    /// to 0, as truncation would, and the boundary is still counted as
+    /// replaced. So block numbers that run on through `2^32` go out as
+    /// `u32::MAX`, 0, 1, which falls once. The wire asks a venue for the
+    /// block number truncated to 32 bits, so that wrap is one it sanctions;
+    /// the design's open question 11 asks what "monotonically increasing"
+    /// means there. A replacement keeps the series rising only while the
+    /// last ID is below `u32::MAX`.
+    ///
+    /// Per channel and not per process, because the wire mints `Batch ID` per
+    /// channel instance: one counter shared by two channels would give each
+    /// of them every other number.
+    pub fn take_batch_id(&mut self, stated: Option<u64>) -> (u32, bool) {
+        let next = self.last_batch_id.map_or(1, |last| last.wrapping_add(1));
+        let (id, replaced) = match stated {
+            None => (next, false),
+            Some(stated) => {
+                // The low 32 bits, as the wire's Batch ID row asks.
+                let low = stated as u32;
+                if self.last_batch_id.is_none_or(|last| low > last) {
+                    (low, false)
+                } else {
+                    (next, true)
+                }
+            }
+        };
+        self.last_batch_id = Some(id);
+        (id, replaced)
     }
 
     /// One `0x40 LevelUpdate`, packed.
@@ -614,6 +707,11 @@ impl<F: EmittedFeed> FeedPipeline<F> {
     /// for the definition and not for the pair is sent first and the pair
     /// starts the next.
     ///
+    /// **A feed that does not carry `0x09` gets the definition alone.**
+    /// Market-by-order lists no `StrikeInterval`, so the builder would refuse
+    /// the pair as not carried and the definition would go with it: an
+    /// instrument with a strike would have no definition on that feed at all.
+    ///
     /// **Packed and not flushed.** The definition cycle's whole point is that a
     /// lap is spread across the cycle rather than emitted as a burst, and the
     /// pacer has already decided how many this tick owes — so the ones it owes
@@ -629,7 +727,11 @@ impl<F: EmittedFeed> FeedPipeline<F> {
         entry: &PublishedDefinition,
         send_ts_ns: u64,
     ) -> Result<(), EgressError> {
-        match &entry.strike {
+        let strike = entry
+            .strike
+            .as_ref()
+            .filter(|_| <F as dz_edge_core::Feed>::carries(StrikeInterval::TYPE_ID));
+        match strike {
             None => self.refdata.push(
                 self.channel_id,
                 &entry.definition,
@@ -812,6 +914,19 @@ impl<F: EmittedFeed> FeedPipeline<F> {
         self.mktdata.sink().essential_route_down()
     }
 
+    /// How many snapshot datagrams the fan-out took with `Ok` and did not
+    /// deliver, since composition: a full send buffer or a route that is
+    /// down on an essential transmitter. See
+    /// [`ChannelEgress::undelivered`]. Zero on a feed with no snapshot port
+    /// role.
+    ///
+    /// Read before and after a recovery, which must not release its hold
+    /// unless every datagram of it left.
+    #[must_use]
+    pub fn snapshot_undelivered(&self) -> u64 {
+        self.snapshot.as_ref().map_or(0, ChannelEgress::undelivered)
+    }
+
     /// Send the mktdata datagram under construction, if any.
     ///
     /// # Errors
@@ -871,9 +986,42 @@ impl<F: EmittedFeed> FeedPipeline<F> {
     }
 
     /// `Anchor Seq` for a book captured now; sends the open datagram first.
+    ///
+    /// The number the **next** mktdata datagram takes. That is the reset's
+    /// anchor, which is the datagram the reset itself takes, and
+    /// market-by-price's periodic anchor. Market-by-order's periodic anchor is
+    /// [`capture_anchor`](Self::capture_anchor).
     pub fn anchor_sequence(&mut self, now_mono_ns: u64, send_ts_ns: u64) -> Option<u64> {
         let _ = self.flush_mktdata(now_mono_ns, send_ts_ns);
         self.mktdata_sequence()
+    }
+
+    /// `Anchor Seq` for an order snapshot captured now: the number of the
+    /// last mktdata datagram sent before the capture.
+    ///
+    /// The wire defines the anchor so that every delta in a datagram at or
+    /// below it is in the book and none after, and a subscriber discards
+    /// buffered deltas at or below it. Anchored at the next number instead,
+    /// the instrument's next delta lands in that datagram, is discarded, and
+    /// leaves a per-instrument gap the subscriber waits a cycle on (design,
+    /// Part 3, Decision 6).
+    ///
+    /// 1. The open datagram is sent, so what is packed is below the anchor.
+    /// 2. With nothing sent yet in this era, a heartbeat goes first, so
+    ///    datagram 0 exists before the capture. The wire has no anchor that
+    ///    means "before datagram 0", and an anchor of 0 with no datagram 0
+    ///    would discard the first datagram's deltas, which come after the
+    ///    capture. It costs at most one heartbeat per channel per era.
+    /// 3. The next number, less one.
+    ///
+    /// A datagram lost to the socket spent its number before the send, so it
+    /// is still the last one sent.
+    pub fn capture_anchor(&mut self, now_mono_ns: u64, send_ts_ns: u64) -> Option<u64> {
+        let _ = self.flush_mktdata(now_mono_ns, send_ts_ns);
+        if self.mktdata_sequence() == Some(0) {
+            let _ = self.send_heartbeat(now_mono_ns, send_ts_ns);
+        }
+        self.mktdata_sequence().map(|next| next.saturating_sub(1))
     }
 
     /// The `Sequence Number` this feed's mktdata series will stamp next.
@@ -1007,6 +1155,119 @@ impl<F: EmittedFeed> FeedPipeline<F> {
             self.live_finished(sent, now_mono_ns, send_ts_ns);
         }
         result
+    }
+}
+
+/// The order feed's own messages: its three deltas and its snapshot.
+impl FeedPipeline<MarketByOrder> {
+    /// One `0x10 OrderAdd`, packed.
+    ///
+    /// # Errors
+    ///
+    /// As [`send_quote`](Self::send_quote).
+    pub fn send_order_add(
+        &mut self,
+        add: &OrderAdd,
+        now_mono_ns: u64,
+        send_ts_ns: u64,
+    ) -> Result<(), EgressError> {
+        self.live_mktdata(add, EgressMessageType::OrderAdd, now_mono_ns, send_ts_ns)
+    }
+
+    /// One `0x11 OrderCancel`, packed.
+    ///
+    /// # Errors
+    ///
+    /// As [`send_quote`](Self::send_quote).
+    pub fn send_order_cancel(
+        &mut self,
+        cancel: &OrderCancel,
+        now_mono_ns: u64,
+        send_ts_ns: u64,
+    ) -> Result<(), EgressError> {
+        self.live_mktdata(
+            cancel,
+            EgressMessageType::OrderCancel,
+            now_mono_ns,
+            send_ts_ns,
+        )
+    }
+
+    /// One `0x12 OrderExecute`, packed.
+    ///
+    /// # Errors
+    ///
+    /// As [`send_quote`](Self::send_quote).
+    pub fn send_order_execute(
+        &mut self,
+        execute: &OrderExecute,
+        now_mono_ns: u64,
+        send_ts_ns: u64,
+    ) -> Result<(), EgressError> {
+        self.live_mktdata(
+            execute,
+            EgressMessageType::OrderExecute,
+            now_mono_ns,
+            send_ts_ns,
+        )
+    }
+
+    /// The buffer an order snapshot is captured into: the one an
+    /// [`OrderSnapshotFramer`](dz_publisher_lowering::OrderSnapshotFramer) is
+    /// opened on, and the one [`send_order_snapshot`](Self::send_order_snapshot)
+    /// sends from.
+    ///
+    /// One per channel and kept for the process, because a deep book is
+    /// thousands of orders and a buffer per capture would allocate that many
+    /// every time.
+    pub fn capture_buffer(&mut self) -> &mut Vec<SnapshotOrder> {
+        &mut self.capture
+    }
+
+    /// One instrument's resting orders, on the snapshot port role: the begin,
+    /// every order in the [capture buffer](Self::capture_buffer), and the end,
+    /// packed and then flushed together, as
+    /// [`send_snapshot`](Self::send_snapshot) sends levels.
+    ///
+    /// The egress decides every datagram boundary: an order that does not fit
+    /// sends the open datagram and starts the next. The snapshot flag is the
+    /// builder's, from the port role.
+    ///
+    /// # Errors
+    ///
+    /// As [`send_snapshot`](Self::send_snapshot). The begin's `Total Orders`
+    /// is what lets a subscriber notice a refusal partway through.
+    pub fn send_order_snapshot(
+        &mut self,
+        snapshot: &OrderSnapshot,
+        send_ts_ns: u64,
+    ) -> Result<(), EgressError> {
+        let Some(egress) = self.snapshot.as_mut() else {
+            // Unreachable through `new`, as in `send_snapshot`.
+            return Ok(());
+        };
+        let channel_id = self.channel_id;
+        egress.push(
+            channel_id,
+            &snapshot.begin,
+            EgressMessageType::SnapshotBegin,
+            send_ts_ns,
+        )?;
+        for order in &self.capture {
+            egress.push(
+                channel_id,
+                order,
+                EgressMessageType::SnapshotOrder,
+                send_ts_ns,
+            )?;
+        }
+        egress.push(
+            channel_id,
+            &snapshot.end,
+            EgressMessageType::SnapshotEnd,
+            send_ts_ns,
+        )?;
+        egress.flush(channel_id, send_ts_ns)
     }
 }
 

@@ -672,9 +672,9 @@ Further: `a_snapshot_message_on_mktdata_is_refused_and_a_delta_on_snapshot_too`:
 
 ### 1. The specification and the document
 
-- [ ] `dz-venue-composition/src/config.rs`: `FeedSpec::MarketByOrder`; `ALL`, `SUPPORTED`, `as_str`, `port_roles`, `has_snapshot_port`.
-- [ ] `dz-publisher-runtime/src/config.rs`: `impl EmittedFeed for MarketByOrder`.
-- [ ] `tests/feed_specs.rs`: `the_supported_list_is_the_specification_set` covers the third.
+- [x] `dz-venue-composition/src/config.rs`: `FeedSpec::MarketByOrder`; `ALL`, `SUPPORTED`, `as_str`, `port_roles`, `has_snapshot_port`.
+- [x] `dz-publisher-runtime/src/config.rs`: `impl EmittedFeed for MarketByOrder`.
+- [x] `tests/feed_specs.rs`: `the_supported_list_is_the_specification_set` covers the third.
 
 **Test** (`tests/config_document.rs`, `a_market_by_order_block_resolves_with_three_ports_and_is_refused_without_its_snapshot_port`): a block with the three ports and a cycle resolves to `FeedSpec::MarketByOrder`. Without `snapshot_port`: `SnapshotPortRequired { spec: "market-by-order" }`. With `snapshot_port` equal to `mktdata_port`: `PortsCollide`.
 
@@ -684,7 +684,7 @@ Further: `a_snapshot_message_on_mktdata_is_refused_and_a_delta_on_snapshot_too`:
 
 ### 2. One depth feed per shard
 
-- [ ] `config.rs`: in the per-shard pass beside `ShardSpecsDisagree` (`config.rs:1794-1822`), `TwoDepthFeedsOnOneShard { shard, first, second }`. `error.rs`: the variant and its doc (Part 3, Decision 4).
+- [x] `config.rs`: in the per-shard pass beside `ShardSpecsDisagree` (`config.rs:1794-1822`), `TwoDepthFeedsOnOneShard { shard, first, second }`. `error.rs`: the variant and its doc (Part 3, Decision 4).
 
 **Test** (`tests/config_document.rs`, `a_shard_naming_both_depth_feeds_is_refused_by_name`): one shard with market-by-price and market-by-order is refused, naming the shard and both. One shard with top-of-book and market-by-order resolves.
 
@@ -694,10 +694,10 @@ Further: `a_snapshot_message_on_mktdata_is_refused_and_a_delta_on_snapshot_too`:
 
 ### 3. `DepthPipeline` and the reshaped shard
 
-- [ ] `pipeline.rs` or a new `depth.rs`: `DepthPipeline` and the dispatching macro.
-- [ ] `publisher.rs`: `ShardFeeds { top_of_book, depth }`; `new(top_of_book, depth)`; `market_by_price()` matches the variant; `market_by_order()` added; `channel_ids`, `dark_transmitter`, `dropped_sinks`, `route_states`, `tick`, `source_id` read `depth`. `flush_live`, `flush_expired_live`, `settle_live`, `depth_shard`, the rotation's construction and the trade branch read the shard's depth feed.
-- [ ] `run.rs:1087-1134`: the third branch; a second depth block returns `TwoDepthFeedsOnOneShard`.
-- [ ] `tests/harness/mod.rs`: the new constructor shape.
+- [x] `pipeline.rs` or a new `depth.rs`: `DepthPipeline` and the dispatching macro.
+- [x] `publisher.rs`: `ShardFeeds { top_of_book, depth }`; `new(top_of_book, depth)`; `market_by_price()` matches the variant; `market_by_order()` added; `channel_ids`, `dark_transmitter`, `dropped_sinks`, `route_states`, `tick`, `source_id` read `depth`. `flush_live`, `flush_expired_live`, `settle_live`, `depth_shard`, the rotation's construction and the trade branch read the shard's depth feed.
+- [x] `run.rs:1087-1134`: the third branch; a second depth block returns `TwoDepthFeedsOnOneShard`.
+- [x] `tests/harness/mod.rs`: the new constructor shape.
 
 **Test:** every existing test in `dz-publisher-runtime`, `dz-publisher-egress` and `dz-recorder-e2e` passes. New: `a_shard_holds_no_second_depth_feed` (`publisher.rs` unit test): `compose_feeds` with two depth blocks on one shard returns the error.
 
@@ -707,8 +707,8 @@ Further: `a_snapshot_message_on_mktdata_is_refused_and_a_delta_on_snapshot_too`:
 
 ### 4. The market-by-order send path and its anchor
 
-- [ ] `pipeline.rs`: `packs_live` for `MarketByOrder`; `send_order_add`, `send_order_cancel`, `send_order_execute`, `send_order_snapshot`; `capture_anchor` (Part 3, Decision 6).
-- [ ] `Publisher`: `orders: OrderLowering`, `order_lowering_mut`.
+- [x] `pipeline.rs`: `packs_live` for `MarketByOrder`; `send_order_add`, `send_order_cancel`, `send_order_execute`, `send_order_snapshot`; `capture_anchor` (Part 3, Decision 6).
+- [x] `Publisher`: `orders: OrderLowering`, `order_lowering_mut`.
 
 **Test** (`tests/order_snapshot.rs`, `the_order_snapshot_anchor_is_the_last_mktdata_datagram_sent`): a market-by-order harness. Three order adds on three ticks, so mktdata datagrams 0, 1, 2. A snapshot: `Anchor Seq` 2, `Last Instrument Seq` 3. A second harness with no mktdata sent: the capture sends one heartbeat (datagram 0) first and anchors at 0.
 
@@ -720,7 +720,7 @@ Further: `the_next_delta_after_a_capture_is_above_the_anchor`. Mutation: as abov
 
 ### 5. Routing the order events and the trade
 
-- [ ] `publisher.rs`: the order branches (Part 3, 3.8, steps 1 to 4); the trade branch sends the trade and its liquidation to the shard's depth feed, whichever it is.
+- [x] `publisher.rs`: the order branches (Part 3, 3.8, steps 1 to 4); the trade branch sends the trade and its liquidation to the shard's depth feed, whichever it is.
 
 **Test** (`tests/order_feed.rs`, `top_of_book_and_market_by_order_from_one_adapter_share_one_trade_value`): a harness with both on one shard. Quotes, adds, an execute with a trade and a liquidation, a cancel. Top-of-book's mktdata holds the quotes, the trade and the liquidation. Market-by-order's holds the adds, the execute, the cancel, and the same trade and liquidation bytes in one datagram, with order messages at seq 1 to 4.
 
@@ -732,8 +732,8 @@ Further: `an_order_event_on_a_shard_with_no_order_feed_is_unroutable_and_spends_
 
 ### 6. The batch boundary on every depth feed
 
-- [ ] `pipeline.rs`: `send_batch_boundary` for both depth feeds, then a flush of the shard's packed live datagrams; `take_batch_id(stated)`, over the last `Batch ID` the depth feed's `FeedPipeline` sent, by the design's rule "One batch boundary": `None` gets the last plus one, 1 first; a stated ID is truncated to its low 32 bits and goes out when they rise; any other stated ID gets the last plus one, and the answer says it was replaced.
-- [ ] `publisher.rs`: `EventSink::batch_boundary` sends on every shard's depth feed: the channel's `take_batch_id(batch_id)`, lowered with `lower_batch_boundary`. A replaced ID is counted once per boundary in `Publisher::batch_ids_replaced`, with a line in the exit report. With no depth feed in the process, counted unroutable.
+- [x] `pipeline.rs`: `send_batch_boundary` for both depth feeds, then a flush of the shard's packed live datagrams; `take_batch_id(stated)`, over the last `Batch ID` the depth feed's `FeedPipeline` sent, by the design's rule "One batch boundary": `None` gets the last plus one, 1 first; a stated ID is truncated to its low 32 bits and goes out when they rise; any other stated ID gets the last plus one, and the answer says it was replaced.
+- [x] `publisher.rs`: `EventSink::batch_boundary` sends on every shard's depth feed: the channel's `take_batch_id(batch_id)`, lowered with `lower_batch_boundary`. A replaced ID is counted once per boundary in `Publisher::batch_ids_replaced`, with a line in the exit report. With no depth feed in the process, counted unroutable.
 
 **Test** (`tests/batch_boundary.rs`, `a_batch_boundary_goes_on_every_depth_feed_and_never_on_top_of_book`): two shards, one with top-of-book and market-by-price, one with top-of-book and market-by-order. The adapter states `batch_boundary(Some(5), 9)`. Each depth feed's mktdata holds one `0x13` with `Batch ID` 5 and `Batch Time` 9; neither top-of-book feed holds one.
 
@@ -751,7 +751,7 @@ Further tests:
 
 ### 7. Reference data without a strike interval
 
-- [ ] `pipeline.rs:597-616`: `pack_definition` pushes a definition alone on a feed whose `CARRIES` lacks `0x09`, and the pair otherwise.
+- [x] `pipeline.rs:597-616`: `pack_definition` pushes a definition alone on a feed whose `CARRIES` lacks `0x09`, and the pair otherwise.
 
 **Test** (`tests/order_feed.rs`, `a_definition_with_a_strike_goes_out_alone_on_market_by_order`): an instrument with a strike on a shard with top-of-book and market-by-order. Market-by-order's refdata holds the definition and no `0x09`; top-of-book's holds both.
 
@@ -761,8 +761,8 @@ Further tests:
 
 ### 8. Recovery: reset, hold, capture, release
 
-- [ ] `publisher.rs`: in `desynchronised`, after a market-by-order reset is sent, mark the instrument held. The hold (`Vec<bool>` by handle), `held_for_recovery`, and its exit report line.
-- [ ] `run.rs:1722-1727`: a market-by-order debt is captured and sent whole. On success the hold is released and `book_recovery_total{success}` moves; on refusal the debt goes back with its anchor, `{failed}` moves, and the decade schedule reports it. Both depth feeds write the recovery family. A withdrawn instrument's debt and hold are dropped. The rotation skips held instruments.
+- [x] `publisher.rs`: in `desynchronised`, after a market-by-order reset is sent, mark the instrument held. The hold (`Vec<bool>` by handle), `held_for_recovery`, and its exit report line.
+- [x] `run.rs:1722-1727`: a market-by-order debt is captured and sent whole. On success the hold is released and `book_recovery_total{success}` moves; on refusal the debt goes back with its anchor, `{failed}` moves, and the decade schedule reports it. Both depth feeds write the recovery family. A withdrawn instrument's debt and hold are dropped. The rotation skips held instruments.
 
 **Test** (`tests/order_recovery.rs`, `a_held_instrument_sends_nothing_until_its_recovery_and_resumes_at_k_plus_one`): adds at seq 1 and 2, `desynchronised`, an add and a cancel before the tick, a tick, an add. Mktdata holds the two adds, the reset alone, and after the recovery's datagrams the last add at seq 3. The recovery's `Anchor Seq` equals the reset's `New Anchor Seq`, its `Last Instrument Seq` is 2, and it holds the adapter's book including the held add's order. `held_for_recovery() == 2`.
 
@@ -779,8 +779,8 @@ Further tests:
 
 ### 9. The periodic rotation over market-by-order
 
-- [ ] `publisher.rs`: `periodic_snapshot_at` captures through `snapshot_orders` when the shard's depth feed is market-by-order. `snapshot`, `periodic_snapshot`, `periodic_snapshot_at` return `Captured`. The per-channel order buffer lives with the depth pipeline.
-- [ ] Callers in `run.rs`, `replay.rs`, tests.
+- [x] `publisher.rs`: `periodic_snapshot_at` captures through `snapshot_orders` when the shard's depth feed is market-by-order. `snapshot`, `periodic_snapshot`, `periodic_snapshot_at` return `Captured`. The per-channel order buffer lives with the depth pipeline.
+- [x] Callers in `run.rs`, `replay.rs`, tests.
 
 **Test** (`tests/order_snapshot.rs`, `a_rotation_laps_the_order_feed_and_each_snapshot_is_one_group`): three instruments, a 300 ms cycle, a `ManualClock` stepped by ticks. Over one lap each instrument has one begin, its orders and one end on the snapshot port, groups never interleave, and every message carries the snapshot flag.
 
@@ -790,7 +790,7 @@ Further tests:
 
 ### 10. The channel-wide case
 
-- [ ] `guard.rs`: `Inconsistency::BookLost { reason: Desync }` and its `Display`. `Publisher`'s `EventSink::book_lost` records it.
+- [x] `guard.rs`: `Inconsistency::BookLost { reason: Desync }` and its `Display`. `Publisher`'s `EventSink::book_lost` records it.
 
 **Test** (`tests/guards.rs`, `a_lost_book_ends_the_process_through_the_consistency_guard`): `book_lost(Desync::UpstreamGap)` stated through `run()`'s `SharedSink`, then a tick, returns `Exit::ConsistencyGuard`, and the teardown sends `EndOfSession` on every channel of every shard.
 
@@ -802,7 +802,7 @@ Further: `a_lost_book_from_a_tick_ends_the_process`, through `TickSink`. Mutatio
 
 ### 11. The loopback example
 
-- [ ] `examples/loopback_publisher.rs`: a second document form with top-of-book and market-by-order on one shard and a fake adapter that states orders and boundaries.
+- [x] `examples/loopback_publisher.rs`: a second document form with top-of-book and market-by-order on one shard and a fake adapter that states orders and boundaries.
 
 **Test** (`tests/order_feed.rs`, `the_loopback_example_publishes_both_feeds_from_one_adapter`), over the example's own composition with recording sinks.
 
@@ -812,16 +812,16 @@ Further: `a_lost_book_from_a_tick_ends_the_process`, through `TickSink`. Mutatio
 
 ### 12. Documents
 
-- [ ] The files in Part 3's "Docs to update" that this pull request touches: `publisher.rs:20-42`, `pipeline.rs:32-46`, `sink.rs:204-208`, `rust/publisher/README.md`, `rust/publisher/dz-publisher-metrics/README.md` (the recovery family), `BRINGING-UP-A-FEED.md`.
+- [x] The files in Part 3's "Docs to update" that this pull request touches: `publisher.rs:20-42`, `pipeline.rs:32-46`, `sink.rs:204-208`, `rust/publisher/README.md`, `rust/publisher/dz-publisher-metrics/README.md` (the recovery family), `BRINGING-UP-A-FEED.md`.
 
 ### Review fixes
 
-- [ ] `OrderLoweringError::SequenceExhausted` ends the process through the consistency guard, with its own `Inconsistency::SequenceExhausted` variant. Test (`an_exhausted_order_sequence_ends_the_channel_and_the_process`) and mutation.
-- [ ] A refused order delta is one `InstrumentReset` and the recovery hold, as `desynchronised` is; further refusals while held cause no second reset. Test (`a_refused_execution_resets_its_instrument_and_holds_it_until_recovery`): a refused execution gives one reset, the hold, the recovery, and then deltas resume. Mutation: count the refusal and carry on.
-- [ ] A recovery the fan-out did not deliver keeps the hold, if the fan-out can report delivery; see the PR for what it reports.
-- [ ] That reset carries `RESET_PUBLISHER_INCONSISTENCY` (1), through a private reset path that lowers with it; `Desync` gains nothing (design, Part 3, "What a refusal leaves on the wire"). Test (`a_refused_order_delta_resets_with_the_publisher_inconsistency_reason`) and mutation.
-- [ ] `Batch ID` rises within the era on each channel, as task 6 now states: the counter moves above a stated ID, and a stated ID whose low 32 bits do not rise gets the last plus one and is counted. No boundary is dropped. Tests and mutations as task 6 lists.
-- [ ] `TwoDepthFeedsOnOneShard`'s text and `BRINGING-UP-A-FEED.md` give the remedy as separate processes for market-by-order and market-by-price, each with its own `[refdata] state_dir`, because every shard carries the same specifications (`ShardSpecsDisagree`). The rule itself does not change.
+- [x] `OrderLoweringError::SequenceExhausted` ends the process through the consistency guard, with its own `Inconsistency::SequenceExhausted` variant. Test (`an_exhausted_order_sequence_ends_the_channel_and_the_process`) and mutation.
+- [x] A refused order delta is one `InstrumentReset` and the recovery hold, as `desynchronised` is; further refusals while held cause no second reset. Test (`a_refused_execution_resets_its_instrument_and_holds_it_until_recovery`): a refused execution gives one reset, the hold, the recovery, and then deltas resume. Mutation: count the refusal and carry on.
+- [x] A recovery the fan-out did not deliver keeps the hold, if the fan-out can report delivery; see the PR for what it reports.
+- [x] That reset carries `RESET_PUBLISHER_INCONSISTENCY` (1), through a private reset path that lowers with it; `Desync` gains nothing (design, Part 3, "What a refusal leaves on the wire"). Test (`a_refused_order_delta_resets_with_the_publisher_inconsistency_reason`) and mutation.
+- [x] `Batch ID` rises within the era on each channel, as task 6 now states: the counter moves above a stated ID, and a stated ID whose low 32 bits do not rise gets the last plus one and is counted. No boundary is dropped. Tests and mutations as task 6 lists.
+- [x] `TwoDepthFeedsOnOneShard`'s text and `BRINGING-UP-A-FEED.md` give the remedy as separate processes for market-by-order and market-by-price, each with its own `[refdata] state_dir`, because every shard carries the same specifications (`ShardSpecsDisagree`). The rule itself does not change.
 
 ## Pull request 7: pacing a snapshot across ticks (#263)
 

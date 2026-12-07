@@ -451,6 +451,32 @@ pub enum StartupError {
     )]
     ShardSpecsDisagree { shard: String, spec: String },
 
+    /// A shard naming both depth feeds, market-by-price and market-by-order.
+    ///
+    /// A shard keeps one snapshot rotation, one list of owed recovery
+    /// snapshots and one pull of one book shape per snapshot. Two depth feeds
+    /// on it would need each of those per feed, and the adapter would answer
+    /// both snapshot calls from one book. A shard carries top-of-book and one
+    /// depth feed (design, Part 3, Decision 4).
+    ///
+    /// The remedy is a second process, not a second shard. Every shard
+    /// carries the same specifications ([`Self::ShardSpecsDisagree`]), so a
+    /// document with market-by-price on one shard and market-by-order on
+    /// another is refused too.
+    ///
+    /// `first` and `second` are the two specifications in the order the
+    /// document states them.
+    #[error(
+        "shard `{shard}` names both `{first}` and `{second}`. A shard carries at most one depth \
+         feed, beside top-of-book, and every shard carries the same specifications: run the second \
+         depth feed in a separate process with its own `[refdata] state_dir`, or remove it."
+    )]
+    TwoDepthFeedsOnOneShard {
+        shard: String,
+        first: &'static str,
+        second: &'static str,
+    },
+
     /// A shard reached the composition with no send path of either
     /// specification.
     ///

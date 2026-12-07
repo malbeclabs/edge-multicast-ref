@@ -15,140 +15,70 @@
 //! cargo run -p dz-publisher-runtime --example loopback_publisher -- \
 //!     --group 233.252.0.9 --mktdata-port 41003 --refdata-port 41004
 //! ```
+//!
+//! With `--market-by-order`, the same adapter also feeds a market-by-order
+//! block on the same shard: orders, an execution with its trade, a cancel, a
+//! batch boundary, and one order snapshot, on three more ports
+//! (`--order-mktdata-port`, `--order-refdata-port`, `--order-snapshot-port`).
+//! The document and the adapter are in `loopback/document.rs`, which
+//! `tests/order_feed.rs` runs over recording sinks.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 
-use dz_adapter_core::{
-    Adapter, Aggressor, AssetClass, EventSink, InstrumentRef, InstrumentSpec, ListingSink,
-    MarketModel, ParseError, Payload, PriceBound, Scalar, SettleType, SideUpdate, TradeFlags,
-};
+use dz_adapter_core::{Adapter, Payload};
 use dz_edge_core::PortRole;
-use dz_edge_tob::TopOfBook;
 use dz_publisher_egress::{
     EgressPolicy, EraStore, FailureScope, KernelRoute, MulticastTransmitter, Tee, DEFAULT_TTL,
 };
-use dz_publisher_lowering::SourceId;
 use dz_publisher_metrics::{PublisherMetrics, PublisherMetricsConfig};
 use dz_publisher_refdata::{
     CycleSchedule, FileStore, Registry, RegistryConfig, SelectionPolicy, ShardConfig,
 };
-use dz_publisher_runtime::config::{Feed, FeedSpec, ShardName};
-use dz_publisher_runtime::pipeline::{FeedPipeline, Port, Ports};
-use dz_publisher_runtime::publisher::{Feeds, Publisher, ShardFeeds};
-use dz_publisher_runtime::{Exit, SystemClock};
+use dz_publisher_runtime::config::{Feed, ShardName};
+use dz_publisher_runtime::pipeline::{Port, Ports};
+use dz_publisher_runtime::{compose_feeds, Exit, PortOpener, Publisher, StartupError, SystemClock};
 
-/// The one instrument this publishes, and the values a subscriber will see.
-const SYMBOL: &str = "LOOPBACK-1";
-const INSTRUMENT_ID: u32 = 1;
-const SOURCE_ID: u16 = 1;
-const CHANNEL_ID: u8 = 0;
-const PRICE_EXPONENT: i8 = -4;
-const QTY_EXPONENT: i8 = -2;
+#[path = "loopback/document.rs"]
+mod document;
 
-/// An adapter that offers one instrument and emits three events.
-///
-/// A real venue's adapter in place of this is the only difference between this
-/// example and a publisher: everything below it is the shared runtime.
-struct Fixture {
-    offered: bool,
-    handle: Option<InstrumentRef>,
-    emitted: bool,
+use document::{Destinations, Fixture, Form, CHANNEL_ID, INSTRUMENT_ID, SOURCE_ID};
+
+/// Opens each block's port roles as real transmitters, pinned to one source
+/// address, each in a fan-out of its own.
+struct Transmitters {
+    policy: EgressPolicy,
+    metrics: Arc<PublisherMetrics>,
 }
 
-impl Adapter for Fixture {
-    fn message_types(&self) -> &[&'static str] {
-        &["fixture"]
-    }
-
-    fn poll_listings(&mut self, out: &mut dyn ListingSink) {
-        if self.offered {
-            return;
-        }
-        self.offered = true;
-        self.handle = out.list(&InstrumentSpec {
-            symbol: SYMBOL,
-            venue_key: None,
-            leg1: None,
-            leg2: None,
-            asset_class: AssetClass::CryptoSpot,
-            price_exponent: PRICE_EXPONENT,
-            qty_exponent: QTY_EXPONENT,
-            market_model: MarketModel::Clob,
-            tick_size: Scalar::text("0.0001"),
-            lot_size: Scalar::text("0.01"),
-            contract_value: None,
-            quoted_per_contract: None,
-            expiry_ns: None,
-            settle_type: SettleType::Cash,
-            price_bound: PriceBound::NonNegative,
-        });
-    }
-
-    fn on_payload(
-        &mut self,
-        _payload: &Payload<'_>,
-        out: &mut dyn EventSink,
-    ) -> Result<(), ParseError> {
-        let Some(instrument) = self.handle else {
-            return Ok(());
+impl PortOpener for Transmitters {
+    fn open(&self, feed: &Feed) -> Result<Ports, StartupError> {
+        let open = |name: &'static str, role: PortRole, port: u16| -> Result<Port, StartupError> {
+            let transmitter = MulticastTransmitter::open(
+                name,
+                &self.policy,
+                SocketAddrV4::new(feed.group, port),
+                role,
+                FailureScope::Process,
+                &KernelRoute,
+            )?;
+            let endpoint = transmitter.endpoint();
+            let mut fan_out = Tee::new(role, Arc::clone(&self.metrics));
+            fan_out.add(Box::new(transmitter));
+            Ok(Port {
+                endpoint,
+                sink: fan_out,
+            })
         };
-        if self.emitted {
-            return Ok(());
-        }
-        self.emitted = true;
-        out.upstream_message("fixture");
-
-        // A two-sided quote. 999.95 / 1000.05 at the price exponent, 125.00 /
-        // 72.50 at the quantity exponent - the same values the cross-language
-        // golden vector carries, so a subscriber's output can be read against
-        // `testdata/golden/manifest.json`.
-        out.event(dz_adapter_core::Event::Quote {
-            instrument,
-            source_ts_ns: 1_700_000_000_000_000_000,
-            bid: SideUpdate::Present {
-                px: Scalar::text("999.95"),
-                qty: Scalar::text("125.00"),
-                source_count: Some(3),
-            },
-            ask: SideUpdate::Present {
-                px: Scalar::text("1000.05"),
-                qty: Scalar::text("72.50"),
-                source_count: Some(4),
-            },
-            venue_update_id: None,
-        });
-
-        // A one-sided quote, so the gone flag reaches a subscriber that has
-        // never been sent one.
-        out.event(dz_adapter_core::Event::Quote {
-            instrument,
-            source_ts_ns: 1_700_000_000_000_000_002,
-            bid: SideUpdate::Gone,
-            ask: SideUpdate::Present {
-                px: Scalar::text("1000.05"),
-                qty: Scalar::text("72.50"),
-                source_count: None,
-            },
-            venue_update_id: None,
-        });
-
-        out.event(dz_adapter_core::Event::Trade {
-            instrument,
-            source_ts_ns: 1_700_000_000_000_000_001,
-            px: Scalar::text("1000.00"),
-            qty: Scalar::text("5.00"),
-            aggressor: Aggressor::Buy,
-            trade_id: Some(987_654_321),
-            cumulative_volume: Some(Scalar::text("10000.00")),
-            flags: TradeFlags {
-                sweep: true,
-                ..TradeFlags::NONE
-            },
-            liquidation: None,
-        });
-        Ok(())
+        Ok(Ports {
+            mktdata: open("mktdata", PortRole::Mktdata, feed.mktdata_port)?,
+            refdata: open("refdata", PortRole::Refdata, feed.refdata_port)?,
+            snapshot: feed
+                .snapshot_port
+                .map(|port| open("snapshot", PortRole::Snapshot, port))
+                .transpose()?,
+        })
     }
 }
 
@@ -162,16 +92,27 @@ fn arg(name: &str) -> Option<String> {
     None
 }
 
+fn port(name: &str, default: u16) -> Result<u16, Box<dyn std::error::Error>> {
+    Ok(arg(name).map_or(Ok(default), |value| value.parse())?)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let group: Ipv4Addr = arg("--group")
         .unwrap_or_else(|| "233.252.0.9".to_string())
         .parse()?;
-    let mktdata_port: u16 = arg("--mktdata-port")
-        .unwrap_or_else(|| "41003".to_string())
-        .parse()?;
-    let refdata_port: u16 = arg("--refdata-port")
-        .unwrap_or_else(|| "41004".to_string())
-        .parse()?;
+    let form = if std::env::args().any(|a| a == "--market-by-order") {
+        Form::WithOrders
+    } else {
+        Form::TopOfBook
+    };
+    let to = Destinations {
+        group,
+        mktdata_port: port("--mktdata-port", 41003)?,
+        refdata_port: port("--refdata-port", 41004)?,
+        order_mktdata_port: port("--order-mktdata-port", 41005)?,
+        order_refdata_port: port("--order-refdata-port", 41006)?,
+        order_snapshot_port: port("--order-snapshot-port", 41007)?,
+    };
     let state_dir = arg("--state-dir").unwrap_or_else(|| {
         std::env::temp_dir()
             .join(format!("dz-loopback-{}", std::process::id()))
@@ -179,25 +120,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .into_owned()
     });
 
-    let source_id = SourceId::new(SOURCE_ID).ok_or("the source registry reserves that id")?;
+    let feeds = document::feeds(form, to);
+    let first = feeds[0].clone();
+    let source_id = first.source_id;
     let clock = SystemClock::default();
+    let mut port_roles: Vec<PortRole> = Vec::new();
+    for feed in &feeds {
+        for role in feed.spec.port_roles() {
+            if !port_roles.contains(role) {
+                port_roles.push(*role);
+            }
+        }
+    }
+    let channels: Vec<dz_publisher_metrics::ChannelLabels<'_>> = feeds
+        .iter()
+        .map(|feed| dz_publisher_metrics::ChannelLabels {
+            source_id: SOURCE_ID,
+            feed: feed.spec.as_str(),
+            channel_id: feed.channel_id,
+        })
+        .collect();
     let metrics = Arc::new(PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "loopback",
         source_ids: &[SOURCE_ID],
-        port_roles: &[PortRole::Mktdata, PortRole::Refdata],
+        port_roles: &port_roles,
         connections: &["fixture"],
-        channels: &[dz_publisher_metrics::ChannelLabels {
-            source_id: SOURCE_ID,
-            feed: <TopOfBook as dz_edge_core::Feed>::NAME,
-            channel_id: CHANNEL_ID,
-        }],
+        channels: &channels,
         ingress_message_types: &["fixture"],
     }));
 
-    // The transmitter resolves its own source address off the route to the
-    // group, which is the discipline: an address a publisher was told rather
-    // than one the send path would actually use is how a feed ends up
-    // unjoinable.
     // **Pinned, and a real run is what showed why.** Left unpinned, the
     // transmitter resolves its source address off the route to the group —
     // which is the discipline, and on this host that route leaves by the
@@ -219,71 +170,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // zero does not compile.
         ttl: DEFAULT_TTL,
     };
-    let route = KernelRoute;
 
-    let open = |name: &'static str,
-                role: PortRole,
-                port: u16|
-     -> Result<Port, Box<dyn std::error::Error>> {
-        let transmitter = MulticastTransmitter::open(
-            name,
-            &policy,
-            SocketAddrV4::new(group, port),
-            role,
-            FailureScope::Process,
-            &route,
-        )?;
-        let endpoint = transmitter.endpoint();
-        let mut tee = Tee::new(role, Arc::clone(&metrics));
-        tee.add(Box::new(transmitter));
-        Ok(Port {
-            endpoint,
-            sink: tee,
-        })
-    };
-
-    let feed = Feed {
-        spec: FeedSpec::TopOfBook,
-        shard: ShardName::default_shard(),
-        channel_id: CHANNEL_ID,
-        source_id,
-        group,
-        mktdata_port,
-        refdata_port,
-        snapshot_port: None,
-        // Top-of-book carries no snapshot port, so there is no rotation to
-        // configure; a cycle here would be refused at load.
-        snapshot_cycle: None,
-        heartbeat_interval: Duration::from_secs(1),
-        definition_cycle: Duration::from_secs(1),
-        manifest_cadence: Duration::from_millis(200),
-        idle_guard: Duration::from_secs(3600),
-    };
-
-    let era = EraStore::open(&state_dir)?
-        // One feed, no shard named: the file this example has always written.
-        .begin_era::<dz_edge_tob::TopOfBook>(dz_publisher_egress::Shard::DEFAULT)?;
-    eprintln!("era {} state {state_dir}", era.get());
-
-    let ports = Ports {
-        mktdata: open("mktdata", PortRole::Mktdata, mktdata_port)?,
-        refdata: open("refdata", PortRole::Refdata, refdata_port)?,
-        snapshot: None,
-    };
-    // One shard, top-of-book only, so every routed index is 0.
-    let mut feeds = Feeds::default();
-    feeds.push(
-        ShardFeeds::new(
-            Some(FeedPipeline::<TopOfBook>::new(
-                &feed,
-                Arc::clone(&metrics),
-                era,
-                ports,
-            )),
-            None,
-        )
-        .expect("one top-of-book send path is a shard"),
-    );
+    // One shard, no shard named: the default shard's era files, which for
+    // top-of-book is the file this example has always written.
+    let eras = EraStore::open(&state_dir)?;
+    eprintln!("state {state_dir}");
+    let composed = compose_feeds(
+        &[ShardName::default_shard()],
+        &feeds,
+        &eras,
+        &metrics,
+        &Transmitters {
+            policy,
+            metrics: Arc::clone(&metrics),
+        },
+    )?;
 
     let registry = Registry::open(
         RegistryConfig {
@@ -291,7 +192,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // this example carries.
             shards: vec![ShardConfig::default_shard(CHANNEL_ID, source_id)],
             selection: SelectionPolicy::new(8, 16, 8)?,
-            schedule: CycleSchedule::new(feed.definition_cycle, 1232, 1),
+            schedule: CycleSchedule::new(first.definition_cycle, 1232, 1),
             forget_delisted_after: None,
             id_allocation: dz_publisher_refdata::IdAllocation::Sequential,
             identity: dz_publisher_refdata::Identity::Symbol,
@@ -305,15 +206,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&metrics),
         registry,
         clock.clone(),
-        feeds,
-        feed.idle_guard,
+        composed,
+        first.idle_guard,
     );
 
-    let mut adapter = Fixture {
-        offered: false,
-        handle: None,
-        emitted: false,
-    };
+    let mut adapter = Fixture::new(form);
 
     // Admit the instrument, then let the definition cycle put its definition on
     // refdata before the quotes reference it — a subscriber that saw a quote for
@@ -336,6 +233,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     adapter.on_payload(&payload, &mut publisher)?;
     // What the driver says when the input has nothing more ready.
     dz_adapter_core::EventSink::drained(&mut publisher);
+    // One order snapshot, so the snapshot port carries a group a subscriber
+    // can bootstrap from.
+    if let (Form::WithOrders, Some(instrument)) = (form, adapter.handle()) {
+        let captured = publisher.snapshot(&adapter, instrument)?;
+        eprintln!(
+            "order snapshot: {} orders anchored at {}",
+            captured.count, captured.anchor_seq
+        );
+    }
     for _ in 0..8 {
         // A guard firing here is the run reporting itself, so it ends the loop
         // rather than being discarded.

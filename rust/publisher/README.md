@@ -55,6 +55,7 @@ Refused at load, each for a failure that is otherwise silent:
 | a `channel_id` shared across two shards of one `Source ID` | one ID naming two instrument sets of one engine, and the reference-data gauges keyed on it one series for both |
 | two blocks on one `channel_id` sharing a destination port, whatever their shard or `Source ID` | one channel instance carrying two `Sequence Number` series |
 | two blocks of different `Source ID`s on one group sharing a destination port, whatever their `channel_id`s (`SourceIdsShareAPort`) | two matching engines in what one recorder feed archives and one parser reads, since both take one group and one port per port role and key on `Channel ID`. One engine's two shards may share a port set |
+| a shard naming both depth feeds, `market-by-price` and `market-by-order` (`TwoDepthFeedsOnOneShard`) | a second rotation, owed list and book shape per shard that nothing keeps, and an adapter answering two snapshot pulls from one book |
 | a shard with no block for a specification another shard has one for | an instrument admitted to it has quotes that reach no wire, which is the check that makes `list_on` total. It holds across engines: an engine published on fewer feeds runs as a second process with its own `state_dir` |
 | a shard name that is not one lowercase path component of at most sixty-four bytes | the name becomes a path component later, and one with a slash in it writes somewhere nobody configured |
 | a block spelling the default shard's own token | two spellings of one shard, and so two era files for one channel instance |
@@ -80,6 +81,22 @@ It serves a top-of-book feed and **refuses a depth one at startup**. The record 
 
 `snapshot_cycle` is optional, and absent means recovery snapshots and nothing else. Both shipped publishers run a periodic snapshot at five seconds; a depth feed configured without one says so at startup, because the symptom otherwise is a subscriber that can never build a book and a publisher that looks healthy throughout.
 
+## Market-by-order
+
+A shard carries top-of-book and at most one depth feed, market-by-price or market-by-order; the shard's depth slot is a `DepthPipeline` holding one or the other. On market-by-order:
+
+| | What the runtime does |
+|---|---|
+| Order events | `OrderAdd`, `OrderCancel`, `OrderExecute` on the shard's order feed, packed. Routed before the lowering, so an event no order feed carries spends no `Per-Instrument Seq` |
+| A trade | one lowered value on top-of-book and the depth feed, whichever it is, with its liquidation in the same datagram on each |
+| A definition with a strike | alone: market-by-order carries no `StrikeInterval` |
+| A snapshot | `snapshot_orders` into a buffer the channel keeps, anchored at the last mktdata datagram sent; a heartbeat first when nothing has been sent in the era |
+| `desynchronised` | the reset, then the instrument is **held**: its order events are dropped and counted (`held_for_recovery`) until the recovery, captured at the reset's anchor and sent whole on the next tick. A refused capture is retried at the same anchor. Market-by-price is not held |
+
+**The batch boundary goes on every shard's depth feed**, market-by-price as well as market-by-order, because `EventSink::batch_boundary` names no shard. Each channel keeps `Batch ID` rising within its era until `u32::MAX`: a boundary with no stated ID gets the last ID plus one, from 1, and a stated ID goes out as its low 32 bits when they rise, as the wire asks of a venue that numbers batches by block. One that does not rise goes out as the last plus one instead and is counted in `Publisher::batch_ids_replaced`. Past `u32::MAX` the last plus one wraps to 0, as truncation would, so block numbers that run on through `2^32` go out as `u32::MAX`, 0, 1 and fall once. The wire sanctions that wrap, and the design's open question 11 asks about it. The boundary sends its feed's open datagram. An adapter that states no boundary sends none, so market-by-price output is unchanged for it.
+
+**A lost book ends the process.** `EventSink::book_lost` records an inconsistency, the next tick exits through the consistency guard, and the restart begins a new era. It ends every shard of the process.
+
 ## The tick under a backlog
 
 The tick sends heartbeats, manifests, definitions and snapshots, and flushes what the live path packed. An input that stays ready, such as a file the publisher is behind on, must not hold it off. Each driver ends its turn after `TURN_BUDGET` (1 ms) or `TURN_PAYLOADS` (256 payloads), whichever comes first, and yields. The bound that gives:
@@ -101,7 +118,6 @@ Under the inline model, two heartbeats on a channel with nothing else to send ar
 |---|---|
 | `dz-ingress-fix` and the other transports | A venue that needs one; `dz-ingress-websocket` is the shape they follow |
 | `dz-ingress-uds` | The production half of the non-Rust path; the adapter and the record encoding exist, the socket reader does not |
-| The market-by-order boundary, lowering and runtime path | The codec exists, `dz-edge-mbo`; #259 to #265 |
 | A level-budget snapshot scheduler | A published set large enough to need one: the rotation is one instrument per tick, and a set whose per-instrument tick falls below the runtime's own laps more slowly than configured |
 
 Design: [the publisher crates](../../docs/superpowers/specs/2026-08-26-edge-publisher-crates-design.md) and [the venue adapter interface](../../docs/superpowers/specs/2026-09-02-venue-adapter-interface-design.md).
