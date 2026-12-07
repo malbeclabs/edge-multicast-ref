@@ -893,12 +893,12 @@ Further tests:
 
 ### Review fixes
 
-- [ ] The live pacer reads the clock after capture; `Snapshots::At` keeps its stated time. Test: a capture that advances the injected clock sends no more than the burst. Mutation: read before capture.
-- [ ] A late lap counts only the delay a busy snapshot slot caused. Test: one-datagram snapshots under a 100 µs body count no late lap, and a rate too low to carry the book does. Mutations for both.
-- [ ] A replay drains when its cursor is spent: the snapshot in flight finishes and owed recoveries are served, with no new periodic capture. Test and mutation.
-- [ ] A reset on a channel with a paced snapshot in flight finishes that snapshot whole first. Test the datagram order, with a mutation.
-- [ ] That finish is the second exemption from the pacing bound, stated in `pacing.rs` next to the bound (design, Part 3, 3.7). It covers every finish: a reset, a busy-slot capture, an exhausted channel, a teardown, a replay's last tick. `finish_snapshot` charges what it sent to the pacer with `SnapshotPacer::charge`, as debt, which later ticks repay before the channel's next paced datagram, so the next periodic capture gets no full burst on top. A recovery goes through `send_recovery` and is charged nothing. Test: over every window that ends with the debt repaid, the channel sends at most `B + rate x W`, the finished datagrams included. Mutation: drop the charge.
-- [ ] Not built: holding the reset instrument's deltas until the in-flight group completes at its pace (design, Follow-up 10).
+- [x] The live pacer reads the clock after capture; `Snapshots::At` keeps its stated time. Test: a capture that advances the injected clock sends no more than the burst. Mutation: read before capture.
+- [x] A late lap counts only the delay a busy snapshot slot caused. Test: one-datagram snapshots under a 100 µs body count no late lap, and a rate too low to carry the book does. Mutations for both.
+- [x] A replay drains when its cursor is spent: the snapshot in flight finishes and owed recoveries are served, with no new periodic capture. Test and mutation.
+- [x] A reset on a channel with a paced snapshot in flight finishes that snapshot whole first. Test the datagram order, with a mutation.
+- [x] That finish is the second exemption from the pacing bound, stated in `pacing.rs` next to the bound (design, Part 3, 3.7). It covers every finish: a reset, a busy-slot capture, an exhausted channel, a teardown, a replay's last tick. `finish_snapshot` charges what it sent to the pacer with `SnapshotPacer::charge`, as debt, which later ticks repay before the channel's next paced datagram, so the next periodic capture gets no full burst on top. A recovery goes through `send_recovery` and is charged nothing. Test: over every window that ends with the debt repaid, the channel sends at most `B + rate x W`, the finished datagrams included. Mutation: drop the charge.
+- [x] Not built: holding the reset instrument's deltas until the in-flight group completes at its pace (design, Follow-up 10).
 
 ## Pull request 8: conformance for market-by-order (#265)
 
