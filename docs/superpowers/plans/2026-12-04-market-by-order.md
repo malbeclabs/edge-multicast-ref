@@ -609,9 +609,9 @@ Further tests:
 
 ### 1. The message types
 
-- [ ] `labels.rs`: `OrderAdd`, `OrderCancel`, `OrderExecute`, `BatchBoundary`, `SnapshotOrder`, with tokens and port roles. `ALL` at 19.
-- [ ] `port_roles_match_the_codec` (`labels.rs:650-689`): one check per new value, and `dz_edge_mbo::SnapshotBegin` and `SnapshotEnd` against the shared values. The count at 19.
-- [ ] `Cargo.toml`: `dz-edge-mbo` as a normal dependency, because `buckets.rs` derives library constants from its sizes, as it does from `dz-edge-tob`'s.
+- [x] `labels.rs`: `OrderAdd`, `OrderCancel`, `OrderExecute`, `BatchBoundary`, `SnapshotOrder`, with tokens and port roles. `ALL` at 19.
+- [x] `port_roles_match_the_codec` (`labels.rs:650-689`): one check per new value, and `dz_edge_mbo::SnapshotBegin` and `SnapshotEnd` against the shared values. The count at 19.
+- [x] `Cargo.toml`: `dz-edge-mbo` as a normal dependency, because `buckets.rs` derives library constants from its sizes, as it does from `dz-edge-tob`'s.
 
 **Test** (`port_roles_match_the_codec`, extended).
 
@@ -623,9 +623,9 @@ Further: `every_message_type_is_precreated_on_its_own_port_only` (`tests/precrea
 
 ### 2. The feed label and the buckets
 
-- [ ] `buckets.rs`: `SNAPSHOT_ORDERS_PER_DATAGRAM`, `ORDER_CANCELS_PER_DATAGRAM` and `ORDER_EXECUTES_PER_DATAGRAM`, derived from the codec sizes; all three join `messages_per_datagram_buckets`, which gains five bounds: 21, 26, 27, 36 and 37 (Part 3, 3.9).
-- [ ] `metrics/egress.rs:184-195`: the help text names the new full-datagram bounds.
-- [ ] `README.md`: `market-by-order` as a `feed` value, the new message types, the bounds.
+- [x] `buckets.rs`: `SNAPSHOT_ORDERS_PER_DATAGRAM`, `ORDER_CANCELS_PER_DATAGRAM` and `ORDER_EXECUTES_PER_DATAGRAM`, derived from the codec sizes; all three join `messages_per_datagram_buckets`, which gains five bounds: 21, 26, 27, 36 and 37 (Part 3, 3.9).
+- [x] `metrics/egress.rs:184-195`: the help text names the new full-datagram bounds.
+- [x] `README.md`: `market-by-order` as a `feed` value, the new message types, the bounds.
 
 **Test** (`tests/buckets.rs`, `a_full_datagram_of_snapshot_orders_has_a_bound_of_its_own`): the three constants equal the room over each codec size, and the buckets contain 26 and 27, 36 and 37, and 20 and 21.
 
@@ -637,8 +637,8 @@ Further: `a_market_by_order_channel_precreates_its_three_roles` (`tests/feed_lab
 
 ### 3. The `event_kind` mapping
 
-- [ ] `publisher.rs:2076-2085`: the order variants map to `BookUpdate` by name, before the wildcard. A batch boundary records no arrival.
-- [ ] `README.md`: the mapping, and why there are no new values.
+- [x] `publisher.rs:2076-2085`: the order variants map to `BookUpdate` by name, before the wildcard. A batch boundary records no arrival.
+- [x] `README.md`: the mapping, and why there are no new values.
 
 **Test** (`dz-publisher-runtime` unit test, `order_events_are_book_updates_and_a_trade_is_a_trade`): `event_kind` of each order variant is `BookUpdate`, of a trade with a liquidation `Trade`.
 
@@ -648,8 +648,8 @@ Further: `a_market_by_order_channel_precreates_its_three_roles` (`tests/feed_lab
 
 ### 4. Datagrams of an order snapshot, through the egress
 
-- [ ] `dz-publisher-egress/Cargo.toml`: `dz-edge-mbo` as a dev-dependency.
-- [ ] `tests/order_snapshot_datagrams.rs`, beside `tests/pairs.rs`, over a recording sink.
+- [x] `dz-publisher-egress/Cargo.toml`: `dz-edge-mbo` as a dev-dependency.
+- [x] `tests/order_snapshot_datagrams.rs`, beside `tests/pairs.rs`, over a recording sink.
 
 **Test** (`an_order_snapshot_of_n_orders_fills_the_expected_datagrams`): for N in 0, 26, 27, 53, 54 and 10,000, push a begin, N orders and an end through `ChannelEgress<MarketByOrder, _>::push` on the snapshot role and flush. The datagram counts are 1, 1, 2, 2, 3 and 371 (Part 3, 3.3). Every message has the snapshot flag.
 
