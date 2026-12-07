@@ -40,7 +40,8 @@
 //! sides can both state.
 
 use dz_adapter_core::{
-    Aggressor, ClearScope, Event, InstrumentRef, Presence, Scalar, Side, SideUpdate, TradeFlags,
+    Aggressor, ClearScope, Event, InstrumentRef, LiquidatedSide, Liquidation, LiquidationMethod,
+    Presence, Scalar, Side, SideUpdate, TradeFlags,
 };
 
 /// This encoding's version. Bumped when a body changes shape, never when a new
@@ -68,6 +69,34 @@ const KIND_CLEAR: u8 = 4;
 /// alternative, a presence tag appended to every quote under a new
 /// [`VERSION`], would have rewritten every existing record to say nothing new.
 const KIND_QUOTE_UPDATE_ID: u8 = 5;
+/// A trade that was a liquidation: [`KIND_TRADE`]'s body, then the
+/// liquidation.
+///
+/// ```text
+/// u8      liquidated side   0 long, 1 short
+/// u8      ADL               0 or 1
+/// u8      method            0 unknown, 1 market, 2 backstop
+/// opt     mark price        presence tag, then a scalar
+/// opt     account           presence tag, then 20 bytes
+/// ```
+///
+/// A kind of its own, for the reason [`KIND_QUOTE_UPDATE_ID`] is: a trade
+/// with no liquidation is written as it always was, byte for byte, and a
+/// reader that predates this kind skips the record by its length. The method
+/// codes are this encoding's own, as its aggressor codes are, so a writer in
+/// another language names our variants rather than a wire byte.
+///
+/// **Upgrade every publisher before any writer emits this kind.** Skipping
+/// keeps the stream readable, but the record it skips is the whole trade, not
+/// only its liquidation. A publisher built before this kind drops every
+/// liquidation trade from the tape. The built-in adapter counts what it skips
+/// under the `skipped` message type, so the loss shows in
+/// `dz_publisher_ingress_messages_total`, but only on a publisher built after
+/// that count was added.
+const KIND_TRADE_LIQUIDATION: u8 = 6;
+
+/// The width of a liquidated account.
+const ACCOUNT_LEN: usize = 20;
 
 const SCALAR_TEXT: u8 = 0;
 const SCALAR_FIXED: u8 = 1;
@@ -278,6 +307,58 @@ impl<'a> Reader<'a> {
         })
     }
 
+    fn liquidation(&mut self) -> Result<Liquidation<'a>, RecordError> {
+        let liquidated = match self.u8()? {
+            0 => LiquidatedSide::Long,
+            1 => LiquidatedSide::Short,
+            _ => {
+                return Err(RecordError::Malformed {
+                    detail: "a liquidated side is outside its range",
+                })
+            }
+        };
+        let adl = match self.u8()? {
+            0 => false,
+            1 => true,
+            _ => {
+                return Err(RecordError::Malformed {
+                    detail: "an ADL byte is neither 0 nor 1",
+                })
+            }
+        };
+        let method = match self.u8()? {
+            0 => LiquidationMethod::Unknown,
+            1 => LiquidationMethod::Market,
+            2 => LiquidationMethod::Backstop,
+            _ => {
+                return Err(RecordError::Malformed {
+                    detail: "a liquidation method is outside its range",
+                })
+            }
+        };
+        let mark_px = self.optional_scalar()?;
+        let user = match self.u8()? {
+            ABSENT => None,
+            PRESENT => Some(
+                self.take(ACCOUNT_LEN)?
+                    .try_into()
+                    .expect("take returned the width it was asked for"),
+            ),
+            _ => {
+                return Err(RecordError::Malformed {
+                    detail: "a presence tag is outside its range",
+                })
+            }
+        };
+        Ok(Liquidation {
+            liquidated,
+            adl,
+            method,
+            mark_px,
+            user,
+        })
+    }
+
     fn clear_scope(&mut self) -> Result<ClearScope<'a>, RecordError> {
         match self.u8()? {
             SCOPE_ENTIRE_SIDE => Ok(ClearScope::EntireSide(self.side()?)),
@@ -353,7 +434,7 @@ pub fn decode<'a>(
             ask: r.side_update()?,
             venue_update_id: Some(r.u64()?),
         },
-        KIND_TRADE => Event::Trade {
+        KIND_TRADE | KIND_TRADE_LIQUIDATION => Event::Trade {
             instrument,
             source_ts_ns,
             px: r.scalar()?,
@@ -362,6 +443,11 @@ pub fn decode<'a>(
             trade_id: r.optional_u64()?,
             cumulative_volume: r.optional_scalar()?,
             flags: r.trade_flags()?,
+            liquidation: if kind == KIND_TRADE_LIQUIDATION {
+                Some(r.liquidation()?)
+            } else {
+                None
+            },
         },
         KIND_LEVEL => Event::Level {
             instrument,
@@ -455,9 +541,15 @@ impl RecordWriter {
                 trade_id,
                 cumulative_volume,
                 flags,
+                liquidation,
                 ..
             } => {
-                self.body.push(KIND_TRADE);
+                // As the two quote kinds are picked: a trade with no
+                // liquidation is the record it always was.
+                self.body.push(match liquidation {
+                    None => KIND_TRADE,
+                    Some(_) => KIND_TRADE_LIQUIDATION,
+                });
                 self.str(symbol);
                 self.body.extend_from_slice(&source_ts_ns.to_le_bytes());
                 self.scalar(px);
@@ -492,6 +584,9 @@ impl RecordWriter {
                     byte |= 0x04;
                 }
                 self.body.push(byte);
+                if let Some(liquidation) = liquidation {
+                    self.liquidation(liquidation);
+                }
             }
             Event::Level {
                 source_ts_ns,
@@ -590,6 +685,33 @@ impl RecordWriter {
             Side::Bid => 0,
             Side::Ask => 1,
         });
+    }
+
+    fn liquidation(&mut self, liquidation: &Liquidation<'_>) {
+        self.body.push(match liquidation.liquidated {
+            LiquidatedSide::Long => 0,
+            LiquidatedSide::Short => 1,
+        });
+        self.body.push(u8::from(liquidation.adl));
+        self.body.push(match liquidation.method {
+            LiquidationMethod::Unknown => 0,
+            LiquidationMethod::Market => 1,
+            LiquidationMethod::Backstop => 2,
+        });
+        match &liquidation.mark_px {
+            None => self.body.push(ABSENT),
+            Some(px) => {
+                self.body.push(PRESENT);
+                self.scalar(px);
+            }
+        }
+        match &liquidation.user {
+            None => self.body.push(ABSENT),
+            Some(account) => {
+                self.body.push(PRESENT);
+                self.body.extend_from_slice(account);
+            }
+        }
     }
 
     fn side_update(&mut self, side: &SideUpdate<'_>) {

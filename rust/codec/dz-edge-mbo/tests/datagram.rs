@@ -386,3 +386,41 @@ fn another_feeds_magic_refuses_this_feeds_datagram() {
         })
     );
 }
+
+/// A `Trade` and its `Liquidation` ride one market-by-order datagram as they
+/// ride a top-of-book one: this feed carries both (`0x04` and `0x08` are in
+/// `CARRIES`), `push_pair` keeps them together, and the walk joins them on
+/// `Trade ID`. On mktdata each message's `Flags` is 0: the pair is live data.
+#[test]
+fn a_trade_and_its_liquidation_walk_back_from_a_market_by_order_datagram() {
+    use dz_edge_tob::{LiquidatedSide, Liquidation, LiquidationFlags, LiquidationMethod, Trade};
+    let trade = trade();
+    let liquidation = Liquidation {
+        instrument_id: trade.instrument_id,
+        source_id: trade.source_id,
+        flags: LiquidationFlags::new(LiquidatedSide::Short, false),
+        method: LiquidationMethod::MARKET,
+        trade_id: trade.trade_id,
+        mark_price: 10_000_250,
+        liquidated_user: [0xCD; 20],
+    };
+    let mut dg = builder(PortRole::Mktdata);
+    dg.push_pair(&trade, &liquidation)
+        .expect("this feed carries a Trade and its Liquidation");
+    let out = dg.finish(1).expect("the pair");
+    let walked = Datagram::decode(&out, MAGIC_MBO).expect("a datagram this feed built");
+    let msgs: Vec<_> = walked.messages().collect();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0].type_id, Trade::TYPE_ID);
+    assert_eq!(msgs[1].type_id, Liquidation::TYPE_ID);
+    assert_eq!(flags(msgs[0].bytes), 0, "a live Trade");
+    assert_eq!(flags(msgs[1].bytes), 0, "a live Liquidation");
+    let walked_trade = Trade::decode(msgs[0].bytes).expect("decodes");
+    let walked_liquidation = Liquidation::decode(msgs[1].bytes).expect("decodes");
+    assert_eq!(walked_trade, trade);
+    assert_eq!(walked_liquidation, liquidation);
+    assert!(
+        walked_liquidation.annotates(&walked_trade),
+        "joined on Trade ID"
+    );
+}

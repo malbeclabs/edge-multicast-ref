@@ -598,6 +598,12 @@ impl EventSink for Collector<'_> {
             // channel would have produced, so this comparison does not have to
             // know which channel emitted it — which is just as well, because the
             // event does not say.
+            //
+            // A liquidation is not re-lowered. The wire walk does not decode
+            // `0x08`, it counts it as an unknown type, so a re-lowered
+            // `Liquidation` would have nothing recorded to be compared with.
+            // Decoding and re-lowering it is a follow-up; the trade it
+            // annotates is compared as any other.
             Event::Trade {
                 instrument,
                 source_ts_ns,
@@ -607,6 +613,7 @@ impl EventSink for Collector<'_> {
                 trade_id,
                 cumulative_volume,
                 flags,
+                liquidation: _,
             } => match self.tob.lower_trade(
                 self.table,
                 instrument,

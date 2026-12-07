@@ -259,6 +259,7 @@ impl Adapter for LineAdapter {
                     trade_id: None,
                     cumulative_volume: None,
                     flags: TradeFlags::NONE,
+                    liquidation: None,
                 });
                 Ok(())
             }

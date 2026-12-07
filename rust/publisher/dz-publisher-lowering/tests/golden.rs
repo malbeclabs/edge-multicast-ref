@@ -18,7 +18,9 @@
 
 use std::path::PathBuf;
 
-use dz_adapter_core::{Aggressor, Scalar, SideUpdate, TradeFlags};
+use dz_adapter_core::{
+    Aggressor, LiquidatedSide, Liquidation, LiquidationMethod, Scalar, SideUpdate, TradeFlags,
+};
 use dz_edge_core::AppMessage;
 use dz_edge_tob::{Quote, Trade};
 use dz_publisher_lowering::{Instrument, InstrumentTable, Lowering, SourceId};
@@ -139,6 +141,64 @@ fn a_normalized_trade_lowers_to_the_canonical_trade_vector() {
     assert_eq!(
         Trade::decode(&bytes).expect("the canonical bytes decode"),
         trade
+    );
+}
+
+#[test]
+fn a_normalized_liquidation_lowers_to_the_canonical_liquidation_vector() {
+    // `liquidation-v3.bin` annotates `trade-v3.bin`, so the trade is lowered
+    // first, from the event the trade vector's own case states, and the
+    // liquidation from it. Its flags are 3, short liquidated and ADL; its
+    // method 1 is backstop; its mark price 10_000_250 at -4 is 1000.025.
+    let instruments = table();
+    let lowering = Lowering::new();
+    let handle = dz_adapter_core::InstrumentRef::from_admission(0);
+
+    let trade = lowering
+        .lower_trade(
+            &instruments,
+            handle,
+            1_700_000_000_000_000_001,
+            Scalar::text("1000.00"),
+            Scalar::text("5.00"),
+            Aggressor::Buy,
+            Some(987_654_321),
+            Some(Scalar::text("10000.00")),
+            TradeFlags {
+                sweep: true,
+                ..TradeFlags::NONE
+            },
+        )
+        .expect("the vector's values are exact at these exponents");
+    let mut user = [0u8; 20];
+    for (i, b) in user.iter_mut().enumerate() {
+        *b = i as u8 + 1;
+    }
+    let liquidation = lowering
+        .lower_liquidation(
+            &instruments,
+            handle,
+            &trade,
+            &Liquidation {
+                liquidated: LiquidatedSide::Short,
+                adl: true,
+                method: LiquidationMethod::Backstop,
+                mark_px: Some(Scalar::text("1000.025")),
+                user: Some(user),
+            },
+        )
+        .expect("the vector's mark price is exact at this exponent");
+
+    let mut bytes = [0u8; dz_edge_tob::Liquidation::SIZE];
+    liquidation.encode_into(&mut bytes);
+    assert_eq!(
+        bytes.as_slice(),
+        golden("liquidation-v3.bin").as_slice(),
+        "the lowering no longer reproduces the cross-language vector"
+    );
+    assert_eq!(
+        dz_edge_tob::Liquidation::decode(&bytes).expect("the canonical bytes decode"),
+        liquidation
     );
 }
 

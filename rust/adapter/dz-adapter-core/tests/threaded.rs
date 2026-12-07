@@ -10,8 +10,9 @@ use dz_adapter_core::threaded::{
     ThreadedAdapter, IDENTITY_WINDOW, MAX_TRACKED_INSTRUMENTS,
 };
 use dz_adapter_core::{
-    Adapter, Aggressor, ClearScope, ConnectionId, Event, EventSink, InstrumentRef, ListingSink,
-    ParseError, Payload, Presence, Scalar, Side, SideUpdate, TradeFlags,
+    Adapter, Aggressor, ClearScope, ConnectionId, Event, EventSink, InstrumentRef, LiquidatedSide,
+    Liquidation, LiquidationMethod, ListingSink, ParseError, Payload, Presence, Scalar, Side,
+    SideUpdate, TradeFlags,
 };
 
 fn instrument(index: u32) -> InstrumentRef {
@@ -42,6 +43,32 @@ fn trade(index: u32, px: i64, trade_id: u64) -> Event<'static> {
         trade_id: Some(trade_id),
         cumulative_volume: None,
         flags: TradeFlags::NONE,
+        liquidation: None,
+    }
+}
+
+fn liquidation(mark_px: Scalar<'static>) -> Liquidation<'static> {
+    Liquidation {
+        liquidated: LiquidatedSide::Short,
+        adl: false,
+        method: LiquidationMethod::Market,
+        mark_px: Some(mark_px),
+        user: Some([7; 20]),
+    }
+}
+
+/// A trade that was a liquidation, with a fixed mark price.
+fn liquidation_trade(index: u32, px: i64, trade_id: u64) -> Event<'static> {
+    Event::Trade {
+        instrument: instrument(index),
+        source_ts_ns: 0,
+        px: Scalar::fixed(px, -2),
+        qty: Scalar::fixed(1, 0),
+        aggressor: Aggressor::Sell,
+        trade_id: Some(trade_id),
+        cumulative_volume: None,
+        flags: TradeFlags::NONE,
+        liquidation: Some(liquidation(Scalar::fixed(px + 1, -2))),
     }
 }
 
@@ -221,6 +248,7 @@ fn push_carries_quotes_and_trades_with_fixed_scalars_only() {
         trade_id: None,
         cumulative_volume: Some(Scalar::text("10")),
         flags: TradeFlags::NONE,
+        liquidation: None,
     };
     for refused in [level, clear, text_quote, text_volume] {
         assert!(
@@ -230,10 +258,32 @@ fn push_carries_quotes_and_trades_with_fixed_scalars_only() {
     }
 }
 
+#[test]
+fn push_carries_a_liquidation_with_its_trade_and_refuses_a_text_mark_price() {
+    assert_eq!(carried(&liquidation_trade(6, 100, 3)), Ok(instrument(6)));
+
+    let text_mark = Event::Trade {
+        instrument: instrument(6),
+        source_ts_ns: 0,
+        px: Scalar::fixed(1, 0),
+        qty: Scalar::fixed(1, 0),
+        aggressor: Aggressor::Sell,
+        trade_id: Some(3),
+        cumulative_volume: None,
+        flags: TradeFlags::NONE,
+        liquidation: Some(liquidation(Scalar::text("1.0"))),
+    };
+    assert!(
+        matches!(carried(&text_mark), Err(ParseError::Schema { .. })),
+        "a text mark price is decode work handed back to the loop"
+    );
+}
+
 /// Payloads of space-separated messages, each `<kind>:<instrument>:<key>:<px>`:
-/// `q` a quote under `Supersedes`, `t` a trade under `Identity`, `n` a trade
-/// with no order, `l` a level (refused), `x` a quote with a text price
-/// (refused). A `q` is claimed before its price is read.
+/// `q` a quote under `Supersedes`, `t` a trade under `Identity`, `L` a trade
+/// that was a liquidation under `Identity`, `n` a trade with no order, `l` a
+/// level (refused), `x` a quote with a text price (refused). A `q` is claimed
+/// before its price is read.
 pub struct Fixture {
     inline: Option<Inline>,
     /// Quotes `on_decoded` saw, so an override is observable.
@@ -295,6 +345,10 @@ impl Decoder for FixtureDecoder {
                 "n" => {
                     let px = field(&mut fields)? as i64;
                     out.push(trade(index, px, key), Order::None);
+                }
+                "L" => {
+                    let px = field(&mut fields)? as i64;
+                    out.push(liquidation_trade(index, px, key), Order::Identity(key));
                 }
                 "l" => out.push(
                     Event::Level {
@@ -432,6 +486,29 @@ fn a_refused_push_is_a_parse_error_and_the_rest_of_the_payload_still_applies() {
     assert_eq!(
         out.events,
         vec![format!("{:?}", quote(1, 100)), format!("{:?}", quote(2, 5))]
+    );
+}
+
+#[test]
+fn a_liquidation_trade_reaches_on_decoded_once_and_whole() {
+    // Two connections deliver the same liquidation trade under one key. The
+    // pair is one event on the queue, so the copy is dropped whole and the
+    // survivor carries its liquidation: the dedupe can never divide the two.
+    let mut adapter = Fixture::new(false);
+    let mut out = Recorded::default();
+    for connection in ["a", "b"] {
+        adapter
+            .on_payload(&payload("L:1:7:100", connection), &mut out)
+            .expect("parses");
+    }
+    assert_eq!(adapter.decoded, 1, "one event reaches on_decoded");
+    assert_eq!(
+        out.events,
+        vec![format!("{:?}", liquidation_trade(1, 100, 7))]
+    );
+    assert!(
+        out.events[0].contains("liquidation: Some("),
+        "the liquidation crossed with its trade"
     );
 }
 

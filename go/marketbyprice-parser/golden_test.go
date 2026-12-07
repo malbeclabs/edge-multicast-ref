@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,12 +16,15 @@ import (
 // writes the five depth files and asserts the same field values against them;
 // the five below them — Trade, both InstrumentDefinition generations,
 // ManifestSummary and StrikeInterval — were transcribed by hand from the field
-// tables in edge-feed-spec. The five `-from-event-` files are the shared
-// lowering's output for a normalized event, written by dz-publisher-lowering.
-// BatchBoundary and InstrumentReset were written field by field from the
-// market-by-order tables by dz-edge-mbo's generator, which never calls an
-// encoder; this feed carries both byte for byte. This side reads all
-// seventeen with this parser's own decoder.
+// tables in edge-feed-spec. Liquidation was transcribed from the top-of-book
+// table by a Rust generator that writes each field at its offset and never
+// calls the encoder, and this parser is its one Go reader: neither the
+// top-of-book nor the market-by-order parser decodes 0x08. The five
+// `-from-event-` files are the shared lowering's output for a normalized
+// event, written by dz-publisher-lowering. BatchBoundary and InstrumentReset
+// were written field by field from the market-by-order tables by dz-edge-mbo's
+// generator, which never calls an encoder; this feed carries both byte for
+// byte. This side reads all eighteen with this parser's own decoder.
 //
 // That is what makes them worth having. Two implementations tested only against
 // themselves agree with themselves — including when both are wrong in the same
@@ -35,7 +39,8 @@ import (
 //
 // Trade, InstrumentDefinition and ManifestSummary are byte-identical across the
 // family and this parser decodes its own copy of each, so the vectors bind them
-// here as well as in the top-of-book and market-by-order parsers.
+// here as well as in the top-of-book and market-by-order parsers. Liquidation
+// is byte-identical across the family too, and is bound here only.
 // StrikeInterval is byte-identical in the two feeds that carry it, this one and
 // top-of-book, and is bound in both; market-by-order reserves 0x09. The depth
 // vectors are this feed's, and three are market-by-order's as much as this
@@ -61,6 +66,8 @@ import (
 //	source_timestamp_ns -> SourceTimestamp      upper_bound    -> UpperBoundRaw
 //	timestamp_ns        -> Timestamp            expiry_ns      -> Expiry
 //	batch_time_ns       -> BatchTime            fixing_time_ns -> FixingTime
+//	mark_price          -> MarkPriceRaw
+//	liquidation_flags   -> Flags
 //
 // Every other field is the manifest's name in Go's capitalisation, and every
 // time.Time is compared as the nanoseconds the manifest states.
@@ -150,7 +157,7 @@ type goldenVector struct {
 }
 
 // goldenVectors is every vector this parser reads: its own five depth messages,
-// the five the family shares, the five the shared lowering produced from a
+// the six the family shares, the five the shared lowering produced from a
 // normalized event, and the two depth payloads market-by-order shares. The six
 // it does not read are quote-v3.bin and the five vectors only market-by-order
 // carries, which this feed has no message type for. goldenVectorsReadElsewhere
@@ -293,6 +300,29 @@ func goldenSharedVectors() []goldenVector {
 					{Name: "trade_id", Got: int64(tr.TradeID), Want: 987654321},
 					{Name: "cumulative_volume", Got: int64(tr.CumulativeVolumeRaw), Want: 1000000},
 				}, nil
+			},
+		},
+		{
+			// The annotation of trade-v3.bin: the same trade_id, instrument_id
+			// and source_id. Both flag bits are set and Method is backstop, so
+			// neither byte reads as its zero. liquidated_user is twenty raw
+			// bytes, which the manifest states as hex text.
+			file: "liquidation-v3.bin", typeID: msgTypeLiquidation, size: 48, flags: 0, schema: mbpSchemaVersionV3,
+			rows: func(t *testing.T, body []byte) ([]goldenField, []goldenText) {
+				l, err := ParseLiquidation(body)
+				if err != nil {
+					t.Fatalf("ParseLiquidation: %v", err)
+				}
+				return []goldenField{
+						{Name: "instrument_id", Got: int64(l.InstrumentID), Want: 1},
+						{Name: "source_id", Got: int64(l.SourceID), Want: 2},
+						{Name: "liquidation_flags", Got: int64(l.Flags), Want: 3},
+						{Name: "method", Got: int64(l.Method), Want: 1},
+						{Name: "trade_id", Got: int64(l.TradeID), Want: 987654321},
+						{Name: "mark_price", Got: l.MarkPriceRaw, Want: 10000250},
+					}, []goldenText{
+						{Name: "liquidated_user", Got: "0x" + hex.EncodeToString(l.LiquidatedUser[:]), Want: "0x0102030405060708090a0b0c0d0e0f1011121314"},
+					}
 			},
 		},
 		{
@@ -527,6 +557,8 @@ func TestGoldenSnapshotEnd(t *testing.T) { runGoldenVector(t, "snapshot-end-v3.b
 
 func TestGoldenTrade(t *testing.T) { runGoldenVector(t, "trade-v3.bin") }
 
+func TestGoldenLiquidation(t *testing.T) { runGoldenVector(t, "liquidation-v3.bin") }
+
 func TestGoldenInstrumentDefinitionV3(t *testing.T) {
 	runGoldenVector(t, "instrument-definition-v3.bin")
 }
@@ -616,7 +648,7 @@ func TestGoldenManifestStatesWhatTheseCasesAssert(t *testing.T) {
 // goldenVectorsReadElsewhere names the vectors the manifest carries that this
 // parser has no message type for, and the suite that reads each.
 //
-// This parser decodes seventeen of the twenty-three, which makes it the one
+// This parser decodes eighteen of the twenty-four, which makes it the one
 // place a vector nobody reads can be noticed at all. That is what the list is
 // for: a vector no suite reads and no document mentions is invisible rather
 // than merely unbound, and it stays that way until someone counts the files by

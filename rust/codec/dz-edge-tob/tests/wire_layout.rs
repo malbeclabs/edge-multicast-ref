@@ -1,7 +1,10 @@
 use dz_edge_core::{
     AppMessage, ChannelSequence, DatagramBuilder, DecodeError, EncodeError, PortRole, ResetCount,
 };
-use dz_edge_tob::{Quote, TopOfBook, Trade, MAGIC_TOB};
+use dz_edge_tob::{
+    LiquidatedSide, Liquidation, LiquidationFlags, LiquidationMethod, Quote, TopOfBook, Trade,
+    MAGIC_TOB,
+};
 
 #[test]
 fn magic_tob_matches_the_spec() {
@@ -317,4 +320,221 @@ fn a_quote_pushed_into_a_refdata_builder_is_a_countable_error() {
             role: "refdata",
         }
     );
+}
+
+// ---------------------------------------------------------------------------
+// Liquidation
+// ---------------------------------------------------------------------------
+
+/// Distinct values in every field, so a transposed pair cannot pass, and
+/// `liquidated_user` bytes `1..=20`, so a slice taken one byte off fails.
+fn sample_liquidation() -> Liquidation {
+    let mut liquidated_user = [0u8; 20];
+    for (i, b) in liquidated_user.iter_mut().enumerate() {
+        *b = i as u8 + 1;
+    }
+    Liquidation {
+        instrument_id: 0x1112_1314,
+        source_id: 0x2122,
+        flags: LiquidationFlags::new(LiquidatedSide::Short, true),
+        method: LiquidationMethod::BACKSTOP,
+        trade_id: 0x3132_3334_3536_3738,
+        mark_price: 0x4142_4344_4546_4748,
+        liquidated_user,
+    }
+}
+
+fn encoded_liquidation(l: &Liquidation) -> [u8; Liquidation::SIZE] {
+    let mut b = [0u8; Liquidation::SIZE];
+    l.encode_into(&mut b);
+    b
+}
+
+#[test]
+fn liquidation_fields_land_at_their_spec_offsets() {
+    // Into a buffer of 0xFF, so a byte the encoder forgot to write shows.
+    let mut b = [0xFFu8; Liquidation::SIZE];
+    sample_liquidation().encode_into(&mut b);
+
+    assert_eq!(b.len(), 48);
+    assert_eq!(b[0], 0x08, "offset 0: Type");
+    assert_eq!(b[1], 48, "offset 1: Length");
+    assert_eq!(&b[2..4], &[0, 0], "offset 2: Flags, the builder's to stamp");
+    assert_eq!(
+        &b[4..8],
+        &0x1112_1314u32.to_le_bytes(),
+        "offset 4: Instrument ID"
+    );
+    assert_eq!(&b[8..10], &0x2122u16.to_le_bytes(), "offset 8: Source ID");
+    assert_eq!(b[10], 0b11, "offset 10: Liquidation Flags, short and ADL");
+    assert_eq!(b[11], 1, "offset 11: Method, backstop");
+    assert_eq!(
+        &b[12..20],
+        &0x3132_3334_3536_3738u64.to_le_bytes(),
+        "offset 12: Trade ID"
+    );
+    assert_eq!(
+        &b[20..28],
+        &0x4142_4344_4546_4748i64.to_le_bytes(),
+        "offset 20: Mark Price"
+    );
+    let user: Vec<u8> = (1..=20).collect();
+    assert_eq!(&b[28..48], user.as_slice(), "offset 28: Liquidated User");
+}
+
+#[test]
+fn a_liquidation_round_trips_through_its_own_bytes() {
+    let mut l = sample_liquidation();
+    // Mark Price is i64. A sign error would decode as a huge positive price
+    // with nothing on the wire to reveal it.
+    l.mark_price = i64::MIN + 1;
+    assert_eq!(Liquidation::decode(&encoded_liquidation(&l)).unwrap(), l);
+}
+
+#[test]
+fn liquidation_decode_rejects_a_short_buffer() {
+    let b = encoded_liquidation(&sample_liquidation());
+    assert!(matches!(
+        Liquidation::decode(&b[..47]),
+        Err(DecodeError::ShortBuffer { need: 48, got: 47 })
+    ));
+}
+
+#[test]
+fn liquidation_decode_rejects_another_type_id() {
+    let mut b = encoded_liquidation(&sample_liquidation());
+    b[0] = 0x04;
+    assert!(matches!(
+        Liquidation::decode(&b),
+        Err(DecodeError::BadTypeId(0x04))
+    ));
+}
+
+#[test]
+fn liquidation_decode_rejects_a_declared_length_that_is_not_48() {
+    let mut b = encoded_liquidation(&sample_liquidation());
+    b[1] = 52;
+    assert!(matches!(
+        Liquidation::decode(&b),
+        Err(DecodeError::LengthMismatch {
+            type_id: 0x08,
+            declared: 52,
+            expected: 48
+        })
+    ));
+}
+
+#[test]
+fn the_liquidated_side_is_bit_zero_and_adl_is_bit_one() {
+    for (side, adl, byte) in [
+        (LiquidatedSide::Long, false, 0),
+        (LiquidatedSide::Short, false, 1),
+        (LiquidatedSide::Long, true, 2),
+        (LiquidatedSide::Short, true, 3),
+    ] {
+        let flags = LiquidationFlags::new(side, adl);
+        assert_eq!(flags.get(), byte, "{side:?}, adl {adl}");
+        assert_eq!(flags.liquidated_side(), side, "{byte:#04b} reads back");
+        assert_eq!(flags.is_adl(), adl, "{byte:#04b} reads back");
+    }
+}
+
+#[test]
+fn flag_bits_two_to_seven_survive_decode_and_are_not_a_defect() {
+    // The specification does not reserve them, so a decoder keeps them and the
+    // push does not refuse them. Short liquidated, not ADL, and every high bit.
+    let mut b = encoded_liquidation(&sample_liquidation());
+    b[10] = 0xFD;
+    let l = Liquidation::decode(&b).unwrap();
+    assert_eq!(l.flags.get(), 0xFD);
+    assert_eq!(l.flags.liquidated_side(), LiquidatedSide::Short);
+    assert!(!l.flags.is_adl());
+    assert_eq!(l.defect(), None);
+}
+
+#[test]
+fn an_unlisted_method_decodes_and_is_refused_at_the_push() {
+    let mut b = encoded_liquidation(&sample_liquidation());
+    b[11] = 7;
+    let l = Liquidation::decode(&b).expect("an unlisted Method is not a framing error");
+    assert_eq!(l.method.get(), 7);
+    assert!(!l.method.is_assigned());
+    assert!(l.defect().is_some(), "defect names the unlisted Method");
+
+    let channel = ChannelSequence::new(0, ResetCount(0));
+    let mut builder = DatagramBuilder::<TopOfBook>::new(channel, PortRole::Mktdata, 1232);
+    assert!(matches!(
+        builder.push(&l),
+        Err(EncodeError::MalformedMessage { .. })
+    ));
+    assert!(builder.is_empty());
+}
+
+#[test]
+fn the_method_table_is_the_specifications() {
+    // Market 0, backstop 1, unknown 0xFF, and nothing else.
+    for byte in 0..=u8::MAX {
+        let listed = matches!(byte, 0 | 1 | 0xFF);
+        assert_eq!(
+            LiquidationMethod::assigned(byte).is_some(),
+            listed,
+            "byte {byte:#04x}"
+        );
+    }
+    assert_eq!(LiquidationMethod::MARKET.get(), 0);
+    assert_eq!(LiquidationMethod::BACKSTOP.get(), 1);
+    assert_eq!(LiquidationMethod::UNKNOWN.get(), 0xFF);
+    let mut all: Vec<u8> = LiquidationMethod::ALL.iter().map(|m| m.get()).collect();
+    all.sort_unstable();
+    assert_eq!(all, [0, 1, 0xFF], "ALL lists each assigned value once");
+}
+
+#[test]
+fn annotates_needs_the_trade_id_the_instrument_and_the_engine() {
+    let l = sample_liquidation();
+    let trade = Trade {
+        instrument_id: l.instrument_id,
+        source_id: l.source_id,
+        aggressor_side: 2,
+        trade_flags: 0,
+        source_timestamp_ns: 1,
+        trade_price: 100,
+        trade_qty: 200,
+        trade_id: l.trade_id,
+        cumulative_volume: 0,
+    };
+    assert!(l.annotates(&trade));
+    assert!(!l.annotates(&Trade {
+        trade_id: l.trade_id + 1,
+        ..trade
+    }));
+    assert!(!l.annotates(&Trade {
+        instrument_id: l.instrument_id + 1,
+        ..trade
+    }));
+    assert!(!l.annotates(&Trade {
+        source_id: l.source_id + 1,
+        ..trade
+    }));
+}
+
+#[test]
+fn a_liquidation_is_refused_on_the_refdata_role() {
+    let channel = ChannelSequence::new(0, ResetCount(0));
+    let mut b = DatagramBuilder::<TopOfBook>::new(channel, PortRole::Refdata, 1232);
+    assert_eq!(
+        b.push(&sample_liquidation()).unwrap_err(),
+        EncodeError::WrongPortRole {
+            message: core::any::type_name::<Liquidation>(),
+            role: "refdata",
+        }
+    );
+}
+
+#[test]
+fn a_liquidation_stamps_no_channel_id_over_its_own_body() {
+    let mut b = encoded_liquidation(&sample_liquidation());
+    let before = b;
+    Liquidation::stamp_channel_id(&mut b, 0xAB);
+    assert_eq!(b, before);
 }

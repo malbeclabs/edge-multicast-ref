@@ -564,6 +564,7 @@ impl Adapter for LineAdapter {
                     trade_id: Some(trade_id),
                     cumulative_volume: None,
                     flags: TradeFlags::NONE,
+                    liquidation: None,
                 });
             }
             "l" => {

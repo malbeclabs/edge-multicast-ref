@@ -47,11 +47,18 @@ use dz_adapter_core::{
     ParseError, Payload,
 };
 
-/// The upstream message type this adapter counts.
+/// The upstream message types this adapter counts.
 ///
-/// One, and it is this encoding's own name rather than a venue's: whatever the
-/// process on the other end calls its messages, what arrives here is a record.
-const MESSAGE_TYPES: &[&str] = &["record"];
+/// This encoding's own names rather than a venue's: whatever the process on
+/// the other end calls its messages, what arrives here is a record. A record
+/// this build read is a `record`.
+const RECORD: &str = "record";
+/// A record skipped because its version or kind is one this build does not
+/// know. Counted apart, because a skipped record is an event that never
+/// reached the lowering: a writer upgraded before its publisher drops every
+/// record of the new kind, and under `record` that loss would not show.
+const SKIPPED: &str = "skipped";
+const MESSAGE_TYPES: &[&str] = &[RECORD, SKIPPED];
 
 /// The built-in adapter for a source that is another process.
 ///
@@ -197,7 +204,9 @@ impl Adapter for UdsAdapter {
     ///
     /// A record whose version or kind this build does not know is **skipped**,
     /// not failed. That is the reason the length comes first: a newer writer
-    /// stays readable, and one unknown record does not end the stream.
+    /// stays readable, and one unknown record does not end the stream. It is
+    /// counted as a `skipped` message rather than a `record`, because the
+    /// event it held is lost.
     fn on_payload(
         &mut self,
         payload: &Payload<'_>,
@@ -211,8 +220,15 @@ impl Adapter for UdsAdapter {
             let (record, tail) = rest.split_at(len);
             rest = tail;
 
-            out.upstream_message("record");
-            match decode(record, |symbol| self.admitted.get(symbol).copied()) {
+            // Decoded before the message is counted, so the count can say
+            // whether this build read it. The sink still sees the message
+            // before its event.
+            let decoded = decode(record, |symbol| self.admitted.get(symbol).copied());
+            out.upstream_message(match decoded {
+                Err(RecordError::Version { .. } | RecordError::Kind { .. }) => SKIPPED,
+                _ => RECORD,
+            });
+            match decoded {
                 Ok(Some(event)) => out.event(event),
                 // A record for an instrument this runtime did not admit. The
                 // selection policy is the runtime's, and a source offering more
