@@ -768,8 +768,8 @@ const CRC32_TABLE: [u32; 256] = {
 /// recompute IDs: a seeded symbol keeps its sequential ID and the floor is not
 /// on the wire. The result may be `0`, `u32::MAX`, below a record's floor, or
 /// already held, and the registry declines all four rather than moving the
-/// ID. `u32::MAX` is order-intent's "no instrument", so no instrument on any
-/// feed may hold it.
+/// ID. `u32::MAX` is order-intent's "no instrument", so no new instrument on
+/// any feed is given it. One a record already holds is recalled unchanged.
 #[must_use]
 pub fn derive_instrument_id(symbol: &[u8; SYMBOL_LEN]) -> u32 {
     crc32(unpadded(symbol))

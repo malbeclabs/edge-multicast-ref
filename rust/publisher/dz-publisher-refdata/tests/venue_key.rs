@@ -868,10 +868,12 @@ fn a_derived_id_of_u32_max_is_declined() {
 }
 
 #[test]
-fn a_recalled_id_of_u32_max_is_declined() {
+fn a_recalled_id_of_u32_max_is_recalled_unchanged() {
     // A record written before order-intent reserved 0xFFFFFFFF can hold a
-    // symbol that derived it. Recalled, it would be published and its intents
-    // read as account-wide, so it is declined like a derived one, not moved.
+    // symbol that derived it, and a book feed has published it since. It keeps
+    // its ID, as any recalled one does: declining it would drop a live
+    // instrument with no delisting. Its intents are refused at the push by the
+    // codec, which holds 0xFFFFFFFF to account-wide messages.
     let key = key_deriving_u32_max();
     let record = StateRecord {
         source_ids: dz_publisher_refdata::RecordSourceIds::One(SOURCE_ID),
@@ -892,19 +894,14 @@ fn a_recalled_id_of_u32_max_is_declined() {
         config(Identity::Symbol, VenueKeys::Symbol, IdAllocation::Derived),
     );
     let (appends, stores) = (store.appends(), store.stores());
-    assert_eq!(
-        registry.offer("default", &spec(&key, None)),
-        Err(Refusal::IdUnavailable)
-    );
+    assert!(registry.offer("default", &spec(&key, None)).is_ok());
+    assert_eq!(id_of(&mut registry, &key, None), Some(u32::MAX));
     assert_eq!(
         (store.appends(), store.stores()),
         (appends, stores),
-        "nothing is written for a declined recall"
+        "a recall writes nothing"
     );
-    let declined = registry.take_unavailable_ids();
-    assert_eq!(declined.len(), 1);
-    assert_eq!(declined[0].instrument_id, u32::MAX);
-    assert!(declined[0].below_floor);
+    assert!(registry.take_unavailable_ids().is_empty());
 }
 
 #[test]

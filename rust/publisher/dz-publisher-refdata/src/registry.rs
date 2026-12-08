@@ -146,8 +146,8 @@ pub struct UnavailableId {
     /// The ID it derives or states.
     pub instrument_id: u32,
     /// The symbol the record holds under that ID. `None` when no symbol does:
-    /// the ID is `0` or `u32::MAX`, or below the floor and never issued. One
-    /// below the floor that a seeded symbol holds names it.
+    /// the ID is `0`, `u32::MAX` that no record holds, or below the floor and
+    /// never issued. One that a recorded symbol holds names it.
     pub holder: Option<[u8; SYMBOL_LEN]>,
     /// Whether the ID is below the floor, `0` and `u32::MAX` included. Such an
     /// ID is closed to every publisher started from the same seed, so the
@@ -1839,15 +1839,16 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
         // Declined, never moved: see `Refusal::IdUnavailable`. `next_id` is the
         // floor here, and nothing below it is derived into. `u32::MAX` is
         // order-intent's "no instrument", and one published set serves every
-        // feed of a shard, so no feed's instrument may hold it: not one derived
-        // now, and not one recalled from a record written before it was
-        // reserved. A sequential mint never reaches it (see `next_id` below).
-        let reserved = instrument_id == u32::MAX && (derived || recalled.is_some());
-        if reserved
-            || (derived
-                && (instrument_id == 0
-                    || instrument_id < self.next_id
-                    || self.in_use.contains_key(&instrument_id)))
+        // feed of a shard, so no new instrument on any feed is given it. A
+        // sequential mint never reaches it (see `next_id` below), and a stated
+        // one is refused above. One already in a record is recalled unchanged:
+        // a book feed has published it, and the codec refuses its intents at
+        // the push.
+        if derived
+            && (instrument_id == 0
+                || instrument_id == u32::MAX
+                || instrument_id < self.next_id
+                || self.in_use.contains_key(&instrument_id))
         {
             self.remember_unavailable(key, symbol, instrument_id);
             return Err(Refusal::IdUnavailable);
