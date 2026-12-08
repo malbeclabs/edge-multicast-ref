@@ -21,7 +21,7 @@ Seven pull requests on top of the design's own, each based on the one before it.
 
 ## Global constraints
 
-- **"How the parts fit together" in the design overrides any part.** In particular: `FEED_MAGIC` refuses another feed's payload under `0x30`; `Event::Intent(&Intent)` and `Event::PerpStats { instrument, stats: &PerpStats }` are borrowed and `Event` stays 152 bytes; order-intent refuses an inexact conversion by reason and perp-stats publishes the field unavailable and counts it; order-intent may share a shard on `Channel ID` 0 and perp-stats names no other feed; an account-wide intent goes to every order-intent shard with that shard's `Source ID`; a restart is a new era; the adapter dedupes intents; UDS kinds 11 to 16, with an empty symbol where a record names no instrument.
+- **"How the parts fit together" in the design overrides any part.** In particular: `FEED_MAGIC` refuses another feed's payload under `0x30`; `Event::Intent(&Intent)` and `Event::PerpStats { instrument, stats: &PerpStats }` are borrowed and `Event` stays 152 bytes; order-intent refuses an inexact conversion by reason and perp-stats publishes the field unavailable and counts it; order-intent may share a shard on `Channel ID` 0, on one shard per document, and perp-stats names no other feed; an account-wide intent is sent once, on the one order-intent shard, with that shard's `Source ID`; a restart is a new era; the adapter dedupes intents; UDS kinds 11 to 16, with an empty symbol where a record names no instrument.
 - **Vocabulary:** `.github/skills/code-review/GLOSSARY.md` governs identifiers, comments, test names, error messages and commit messages. "Source" is never bare. "Datagram", never "frame". A `match` branch is a "branch". The dead-man switch is set and cleared.
 - **Every new test fails under a mutation of the code it covers.** Each task names its central test and that test's mutation. The mutation for each further test is found and run during the task, and listed in the pull request.
 - **A document and an adapter valid on `main` keep their meaning.** Every existing test stays green without changing what it asserts, except where a task names the change: the `ShardFeeds::new` call shape, the `EgressMessageType::ALL` count, pre-created series, and struct literals gaining a defaulted field.
@@ -304,7 +304,7 @@ Further tests:
 
 - **Labels first.** Task 1 lands before any send path. The pull request says why the metrics work is here and not in an issue of its own.
 - **No output changes for a document without order-intent.** Top-of-book, market-by-price and market-by-order bytes, eras and teardowns stay as they are. The only test edits are the `ShardFeeds::new` call shape, the `ALL` count, and the series named in task 1.
-- **New identifiers:** `FeedSpec::OrderIntent`, `StartupError::OrderIntentChannelNotZero`, `ShardFeeds::order_intent`, `Feeds::order_intent_on`, `send_intent`, `EgressMessageType::{OrderNew, OrderCancelByOrderId, OrderCancelByClientId, OrderModify, ScheduleCancel}`, the four `*_PER_DATAGRAM` constants.
+- **New identifiers:** `FeedSpec::OrderIntent`, `StartupError::OrderIntentChannelNotZero`, `StartupError::OrderIntentOnTwoShards`, `ShardFeeds::order_intent`, `Feeds::order_intent_on`, `send_intent`, `EgressMessageType::{OrderNew, OrderCancelByOrderId, OrderCancelByClientId, OrderModify, ScheduleCancel}`, the four `*_PER_DATAGRAM` constants.
 - **Nothing in the threaded model changes.** `carried()` still refuses `Event::Intent`. An intent reaches the publisher from `on_payload`, `on_tick` or `on_decoded` only.
 - **#268 counts #267's refusal reasons** through `Refusals::record`.
 
@@ -345,16 +345,21 @@ Further tests:
 
 ---
 
-### 3. `Channel ID` 0
+### 3. `Channel ID` 0, on one shard
 
 - [ ] `config.rs`: in `FeedSection::resolve`, after the spec resolves, refuse `channel_id != 0` on order-intent. `error.rs`: `OrderIntentChannelNotZero { shard, channel_id }` and its message.
+- [ ] `config.rs`: in `check_shards_carry_the_same_specifications`, beside `TwoDepthFeedsOnOneShard` and before `ShardSpecsDisagree`, refuse a second shard that carries order-intent (Part 2, Decision 3). `error.rs`: `OrderIntentOnTwoShards { first_shard, second_shard }` and its message, as the design states it.
 
 **Test** (`tests/config_document.rs`, `an_order_intent_block_off_channel_zero_is_refused_by_name`): `channel_id = 1` is refused naming the shard and the ID. With `channel_id = 0` it resolves, and a top-of-book block on `channel_id = 1` beside it still resolves.
 
 **Mutation:** check `channel_id` against 0 for every spec. The top-of-book block on 1 is refused.
 
+**Test** (`tests/config_document.rs`, `a_second_order_intent_shard_is_refused_naming_both_shards`): shards `a` and `b`, each with top-of-book and order-intent on `channel_id = 0`, under `Source ID`s 32768 and 32769 with ports of their own, are refused as `OrderIntentOnTwoShards { first_shard: "a", second_shard: "b" }`, and the message names both. Shard `a` alone resolves.
+
+**Mutation:** drop the check. The two-shard document resolves.
+
 Further tests:
-- `two_shards_carry_order_intent_only_under_two_source_ids`: two shards with order-intent on `channel_id = 0` under one `Source ID` are `ChannelIdOnTwoShards`; under two, with their own ports, they resolve. Mutation: drop the `source_id` comparison from rule 2 of `check_channel_claim`.
+- `order_intent_on_two_shards_is_named_before_a_shard_missing_a_feed`: shard `a` with order-intent only and shard `b` with top-of-book and order-intent, under two `Source ID`s, is `OrderIntentOnTwoShards`, not `ShardSpecsDisagree`. Mutation: run the check after `ShardSpecsDisagree`.
 
 ---
 
@@ -391,16 +396,16 @@ Further tests:
 
 ### 6. Routing, refusals and `event_kind`
 
-- [ ] `publisher.rs`: the `Event::Intent` branch of `event` (Part 2, Decision 5): an instrument's intent to its shard after `order_intent_carries`; an account-wide one to every shard's order-intent feed, lowered with that shard's `ShardFeeds::source_id`; unroutable with no order-intent feed. Refusals through `Refusals::record`.
+- [ ] `publisher.rs`: the `Event::Intent` branch of `event` (Part 2, Decision 5): an instrument's intent to its shard after `order_intent_carries`; an account-wide one once, to the one shard that carries order-intent, lowered with that shard's `ShardFeeds::source_id`; unroutable with no order-intent feed. Refusals through `Refusals::record`.
 - [ ] `event_kind`: `Event::Intent` maps to `BookUpdate` by name, before the wildcard.
 - [ ] The routing table at `publisher.rs:20-42`.
 
-**Test** (`tests/order_intent.rs`, `an_account_wide_intent_leaves_on_every_shard_with_that_shards_source_id`): two shards, `Source ID`s 32768 and 32769, each with order-intent on `channel_id = 0`. One `ScheduleCancel` is emitted. Each shard's mktdata holds one `0x34` with `Instrument ID` `0xFFFFFFFF` and its own shard's `Source ID`.
+**Test** (`tests/order_intent.rs`, `an_account_wide_intent_leaves_once_with_its_shards_source_id`): one shard, `Source ID` 32769, with top-of-book and order-intent on `channel_id = 0`. One `ScheduleCancel` is emitted. Order-intent's mktdata holds one `0x34` with `Instrument ID` `0xFFFFFFFF` and `Source ID` 32769; top-of-book's mktdata holds nothing; `unroutable` is 0.
 
-**Mutation:** lower the account-wide intent once, with the first shard's `Source ID`, and send that value on every shard. The second shard's copy carries 32768.
+**Mutation:** route an intent only by `Intent::instrument()`, so one with none is counted unroutable. Mktdata holds nothing, and `unroutable` is 1.
 
 Further tests:
-- `an_instruments_intent_leaves_only_on_its_own_shard`. Mutation: send it on every shard.
+- `an_intent_for_an_unknown_instrument_is_refused_by_the_lowering`: a handle the registry never admitted adds 1 to `refusals().unknown_instrument` and nothing to `unroutable` (Part 2, Decision 5, step 2). Mutation: count an unresolved handle unroutable before lowering.
 - `an_intent_with_no_order_intent_feed_is_unroutable_and_not_lowered`: top-of-book only; `unroutable` is 1 and no refusal is counted. Mutation: lower before the routing check.
 - `a_refused_intent_is_counted_by_reason_and_sends_nothing`: a too-precise price adds 1 to `refusals().too_precise` and mktdata holds nothing. Mutation: drop the `Refusals::record` call.
 - `an_intent_is_a_book_update` (`event_kind` unit test). Mutation: map `Event::Intent` to `Trade`.

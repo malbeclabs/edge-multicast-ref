@@ -31,45 +31,47 @@ One design settles them before any is built. Order-intent is built next, as four
 
 ## Decisions at a glance
 
+Numbered across the document. Each item ends with the decision it summarizes, by part, which is how the parts and the plan cite it.
+
 Order-intent, the codec and the boundary (Part 1):
 
-1. **`dz-edge-order-intent`** holds the feed (magic `0x494F`) and its five messages, wire-shaped: a conditional field is held as its bytes, with a reader accessor that applies the receiver's rule. `Side`, `OrderType`, `TimeInForce`, `Grouping` and `EventFlags` are newtypes over the wire byte.
-2. **The codec holds the unused-field rule by refusing, not masking.** Encode writes every field as held. `defect` names a set field whose condition is not met, and the push refuses it.
-3. **A message may name the one feed it belongs to.** `AppMessage::FEED_MAGIC`, defaulted to `None`, is checked by the builder after `SIZES`. The five intent messages state `0x494F` (#266), and `PerpStats` states `0x4450` (#270).
-4. **Golden vectors are transcribed from the spec tables**: eight `order-intent-*` files and two `perp-stats-*` files, read by Rust only.
-5. **One borrowed `Event::Intent(&'a Intent<'a>)`.** `Event` stays 152 bytes.
-6. **"Not present" is a type at the boundary.** Every conditional field is an `Option` or an enum case, and the lowering derives every flag bit that marks presence.
-7. **Account-wide is a kind, not a field.** `IntentKind::ScheduleCancel` has no instrument and no entry position. The registry declines a derived `0xFFFFFFFF`.
-8. **`lower_intent` is one stateless function.** It is exact or refused by the five existing reasons, and returns the reason.
-9. **UDS record kinds 11 to 15**, one per intent kind. Kind 15 carries an empty symbol.
+1. **`dz-edge-order-intent`** holds the feed (magic `0x494F`) and its five messages, wire-shaped: a conditional field is held as its bytes, with a reader accessor that applies the receiver's rule. `Side`, `OrderType`, `TimeInForce`, `Grouping` and `EventFlags` are newtypes over the wire byte. (Part 1, Decisions 1 to 3)
+2. **The codec holds the unused-field rule by refusing, not masking.** Encode writes every field as held. `defect` names a set field whose condition is not met, and the push refuses it. (Part 1, Decision 4)
+3. **A message may name the one feed it belongs to.** `AppMessage::FEED_MAGIC`, defaulted to `None`, is checked by the builder after `SIZES`. The five intent messages state `0x494F` (#266), and `PerpStats` states `0x4450` (#270). (Part 1, Decision 5; Part 3, Decision 3)
+4. **Golden vectors are transcribed from the spec tables**: eight `order-intent-*` files and two `perp-stats-*` files, read by Rust only. (Part 1, Decision 6; Part 3, 3.1)
+5. **One borrowed `Event::Intent(&'a Intent<'a>)`.** `Event` stays 152 bytes. (Part 1, Decision 7)
+6. **"Not present" is a type at the boundary.** Every conditional field is an `Option` or an enum case, and the lowering derives every flag bit that marks presence. (Part 1, Decision 8)
+7. **Account-wide is a kind, not a field.** `IntentKind::ScheduleCancel` has no instrument and no entry position. The registry declines a derived `0xFFFFFFFF`. (Part 1, Decision 9)
+8. **`lower_intent` is one stateless function.** It is exact or refused by the five existing reasons, and returns the reason. (Part 1, Decision 10)
+9. **UDS record kinds 11 to 15**, one per intent kind. Kind 15 carries an empty symbol. (Part 1, Decision 11)
 
 Order-intent, the runtime and the threaded model (Part 2):
 
-10. **`FeedSpec::OrderIntent`**, on mktdata and refdata, with no snapshot role.
-11. **Order-intent may share a shard with top-of-book and a depth feed, on `Channel ID` 0 only** (`StartupError::OrderIntentChannelNotZero`). The documented deployment runs it in its own process.
-12. **`ShardFeeds` gains an `order_intent` slot** with its own era. The feed packs live, heartbeats on mktdata, and takes its shard's paced definitions and manifest.
-13. **An instrument's intent goes to its shard. An account-wide intent goes to every shard's order-intent feed**, each copy with that shard's `Source ID`.
-14. **No `EndOfSession`** on a feed whose `CARRIES` lacks `0x06`.
-15. **A restart is a new era**: `Reset Count` plus one, each port's sequence from 0, and the file tail attached at the end.
-16. **The runtime does not dedupe intents.** The adapter claims an action in its decoder, before signer recovery.
-17. **An intent crosses the queue owned**, through `DecodedSink::push_intent(Intent<'static>, Order)`, which accepts only `Order::None`, and a defaulted `ThreadedAdapter::on_decoded_intent`. `carried()` keeps its signature.
-18. **`Inline` drives the same decoder**, so both models publish the same messages in the same order. Publication follows push order, and a venue that needs a pool runs it inside its one decoder per connection.
-19. **Five egress labels**, four new bucket bounds, the feed label `order-intent`, and `event_kind` `book_update`.
-20. **Correctness without a checker**: the golden vectors on the wire, a self-check suite over a recording, and the recorder reading it to the end.
+10. **`FeedSpec::OrderIntent`**, on mktdata and refdata, with no snapshot role. (Part 2, Decision 1)
+11. **Order-intent may share a shard with top-of-book and a depth feed, on `Channel ID` 0 only** (`StartupError::OrderIntentChannelNotZero`), **and on one shard per document** (`StartupError::OrderIntentOnTwoShards`). The documented deployment runs it alone, in one process per venue. (Part 2, Decisions 2 and 3)
+12. **`ShardFeeds` gains an `order_intent` slot** with its own era. The feed packs live, heartbeats on mktdata, and takes its shard's paced definitions and manifest. (Part 2, Decisions 4 and 6)
+13. **An intent goes to the one order-intent shard**: an instrument's by `shard_of`, an account-wide one once, with that shard's `Source ID`. (Part 2, Decision 5)
+14. **No `EndOfSession`** on a feed whose `CARRIES` lacks `0x06`. (Part 2, Decision 7)
+15. **A restart is a new era**: `Reset Count` plus one, each port's sequence from 0, and the file tail attached at the end. (Part 2, Decision 8)
+16. **The runtime does not dedupe intents.** The adapter claims an action in its decoder, before signer recovery. (Part 2, Decision 9)
+17. **An intent crosses the queue owned**, through `DecodedSink::push_intent(Intent<'static>, Order)`, which accepts only `Order::None`, and a defaulted `ThreadedAdapter::on_decoded_intent`. `carried()` keeps its signature. (Part 2, Decisions 10 and 11)
+18. **`Inline` drives the same decoder**, so both models publish the same messages in the same order. Publication follows push order, and a venue that needs a pool runs it inside its one decoder per connection. (Part 2, Decisions 12 to 14)
+19. **Five egress labels**, four new bucket bounds, the feed label `order-intent`, and `event_kind` `book_update`. (Part 2, Decision 15)
+20. **Correctness without a checker**: the golden vectors on the wire, a self-check suite over a recording, and the recorder reading it to the end. (Part 2, Decision 16)
 
 Perp-stats (Part 3):
 
-21. **`dz-edge-perp-stats`** holds `PerpStatsFeed` and one message, `PerpStats`. The fixed exponents are codec constants, and `0`, the wire's marker for a missing value, is named once.
-22. **One borrowed `Event::PerpStats { instrument, stats: &'a PerpStats<'a> }` per instrument.** Every value is an `Option`; the integer ones hold a `NonZero`.
-23. **The wire's `Source Timestamp` is the fetch time**, `fetched_ts_ns`, copied from `Payload::recv_ts_ns`. One pass carries one value.
-24. **Perp-stats never crosses the threaded queue.**
-25. **`lower_perp_stats` is a free function.** Prices and quantities scale at the instrument's exponents, through its contract factor; rates and the notional at the fixed exponents, without one. **A field that does not convert is published unavailable and counted**; only an unknown instrument refuses the message.
-26. **UDS record kind 16.**
-27. **`FeedSpec::PerpStats`, two ports, packed live. A perp-stats shard names no other feed** (`StartupError::PerpStatsNotAlone`) **and admits perpetuals only** (`Refusal::AssetClassNotCarried`).
-28. **No latency arrival, and nothing paced.** The adapter emits the whole pass from the poll's payload.
-29. **`dz-ingress-poll` gains `deliver_unchanged`**, so every poll is a payload and every poll is a pass.
-30. **One new egress message type, `perp_stats`**, and no new bucket bound.
-31. **CI judges perp-stats with a local judge in `dz-recorder-e2e`** until the checker exists.
+21. **`dz-edge-perp-stats`** holds `PerpStatsFeed` and one message, `PerpStats`. The fixed exponents are codec constants, and `0`, the wire's marker for a missing value, is named once. (Part 3, Decisions 1 and 2)
+22. **One borrowed `Event::PerpStats { instrument, stats: &'a PerpStats<'a> }` per instrument.** Every value is an `Option`; the integer ones hold a `NonZero`. (Part 3, Decision 4)
+23. **The wire's `Source Timestamp` is the fetch time**, `fetched_ts_ns`, copied from `Payload::recv_ts_ns`. One pass carries one value. (Part 3, Decision 5)
+24. **Perp-stats never crosses the threaded queue.** (Part 3, Decision 6)
+25. **`lower_perp_stats` is a free function.** Prices and quantities scale at the instrument's exponents, through its contract factor; rates and the notional at the fixed exponents, without one. **A field that does not convert is published unavailable and counted**; only an unknown instrument refuses the message. (Part 3, Decisions 7 and 8)
+26. **UDS record kind 16.** (Part 3, 3.2)
+27. **`FeedSpec::PerpStats`, two ports, packed live. A perp-stats shard names no other feed** (`StartupError::PerpStatsNotAlone`) **and admits perpetuals only** (`Refusal::AssetClassNotCarried`). (Part 3, Decisions 9 to 11)
+28. **No latency arrival, and nothing paced.** The adapter emits the whole pass from the poll's payload. (Part 3, Decisions 11 and 12)
+29. **`dz-ingress-poll` gains `deliver_unchanged`**, so every poll is a payload and every poll is a pass. (Part 3, Decision 13)
+30. **One new egress message type, `perp_stats`**, and no new bucket bound. (Part 3, 3.5)
+31. **CI judges perp-stats with a local judge in `dz-recorder-e2e`** until the checker exists. (Part 3, 3.6)
 
 ## How the parts fit together
 
@@ -111,22 +113,18 @@ The reason is who owns the exponent. An intent's price and quantity scale at the
 
 ### What a shard may carry
 
-- **Order-intent may sit on a shard beside top-of-book and one depth feed** (Part 2, Decision 2). It must use `Channel ID` 0, refused otherwise as `OrderIntentChannelNotZero` (Part 2, Decision 3).
+- **Order-intent may sit on a shard beside top-of-book and one depth feed** (Part 2, Decision 2). It must use `Channel ID` 0, refused otherwise as `OrderIntentChannelNotZero`, and only one shard may carry it, refused otherwise as `OrderIntentOnTwoShards` (Part 2, Decision 3). With `ShardSpecsDisagree`, a document that names order-intent has one shard.
 - **A perp-stats shard names no other feed** (Part 3, Decision 10).
 
 They differ because admission is per shard and every feed of a shard publishes its whole set (`publisher.rs:186-197`). Order-intent restricts no asset class, so it can share. Perp-stats admits perpetuals only (`perp-stats/spec.md:163-167`): beside top-of-book, either top-of-book loses every spot instrument or perp-stats is handed them. **The documented deployment runs each feed in its own process**, and `BRINGING-UP-A-FEED.md` says why.
 
-### One account-wide intent per order-intent shard
+### One order-intent shard, so one account-wide intent
 
-An account-wide `ScheduleCancel` is sent on every shard that carries an order-intent feed, one copy per shard, each lowered with that shard's `Source ID` and sent on that shard's channel (Part 1, Decision 9; Part 2, Decision 5). With no order-intent feed in the process it is counted unroutable. The registry declines a derived `Instrument ID` of `0xFFFFFFFF` on every feed (Part 1, Decision 9).
+A document may carry order-intent on one shard only (Part 2, Decision 3). An account-wide `ScheduleCancel` is sent once, on that shard's channel, lowered with that shard's `Source ID` (Part 1, Decision 9; Part 2, Decision 5). With no order-intent feed in the process it is counted unroutable. The registry declines a derived `Instrument ID` of `0xFFFFFFFF` on every feed (Part 1, Decision 9).
 
-Why every shard:
+Why one shard: order-intent makes `Source ID` the venue. Every host of a venue emits the same one (`order-intent/spec.md:206`), it is part of the subscriber's dedupe key `(Source ID, Action Tag, Batch Index, Signer)` (`:383`), and account ids "MUST only be compared within one venue (one Source ID)" (`:216`). Two shards need two `Source ID`s (`ChannelIdOnTwoShards`), which would split one signer's actions across two venues as a subscriber reads them, and turn one account-wide cancel into one event per shard. **The deployment is one order-intent process per venue**, on one shard under the venue's `Source ID`.
 
-- **Its scope is the account.** "A set dead-man switch signals imminent mass cancellation" (`order-intent/spec.md:371`) across every instrument, and a subscriber of each shard's channel must see it set or cleared.
-- **The adapter does not route.** "Routing an adapter could influence per event is routing an adapter decides" (`publisher.rs:2159-2161`).
-- **Each copy is one engine's observation.** Under Part 2, Decision 3 each order-intent shard has its own `Source ID`, and subscribers do not dedupe across `Source ID`s (`order-intent/spec.md:383`). Open questions 2 and 3.
-
-Rejected: the first shard only. It would hide an account-wide fact from every other channel's subscribers.
+Rejected: **several order-intent shards**, an account-wide intent then sent either on every shard under each shard's `Source ID`, which is one event per shard for the reason above, or on the first shard only, which hides an account-wide fact from every other channel's subscribers. The refusal stands until open questions 2 and 3 are answered, and lifting it then accepts documents and refuses none.
 
 ### A restart is a new era
 
@@ -177,7 +175,7 @@ An intent carries the venue's time, so it records an arrival and its `recv_to_se
 - The subscriber side: Go parsers and book-builders. Go changes are `go/marketbyprice-parser/golden_test.go` and the golden manifest only.
 - A change to either wire format, including renumbering `0x30`. Book feeds.
 - A runtime dedupe rule for intents, and several runtime decoders for one connection.
-- Order-intent on a `Channel ID` other than 0, and perp-stats beside another feed on one shard.
+- Order-intent on a `Channel ID` other than 0 or on more than one shard, and perp-stats beside another feed on one shard.
 - Decoding or re-lowering either feed in the recorder.
 - Deriving any perp-stats statistic, and pacing a pass.
 - A polled request with a body. The motivating perp-stats upstream needs the runtime-model plan's follow-up B; #272 does not build it.
@@ -187,9 +185,9 @@ An intent carries the venue's time, so it records an arrival and its `recv_to_se
 The code does not wait on any of these. Each says what this design does meanwhile.
 
 1. **`0x30` is two payloads.** Order-intent says its Type ID range overlaps no other feed in the family, and that a shared Type ID carries one meaning (`order-intent/spec.md:137`); market-by-order says a Type ID "MUST NOT be reassigned to a different payload in another feed in the family" (`market-by-order/spec.md:178`); `VERSIONING.md:47` relies on the magic. Which spec moves, or does the rule change? The design dispatches on the magic and guards the builder.
-2. **`Source ID`: venue or matching engine?** Order-intent says it "identifies the venue ... one stable id per venue" and every host emits the same one (`order-intent/spec.md:206`, `:383`, `:439`). The registry says it "names a matching engine, not a venue" (`sources/spec.md:5-7`), as does the glossary. The design stamps each shard's `Source ID`, as every other feed does.
-3. **An account-wide intent under several `Source ID`s.** One `ScheduleCancel` per engine's channel, or one in all? Subscribers do not dedupe across `Source ID`s (`order-intent/spec.md:383`). The design sends one per order-intent shard, each with its shard's.
-4. **An action whose entries span channels.** `Batch Count` is the whole action's, and an index gap with full count means a withheld entry (`order-intent/spec.md:212`), so a subscriber of one channel reads the other channel's entries as withheld. The design keeps the adapter's index and count.
+2. **`Source ID`: venue or matching engine?** Order-intent says it "identifies the venue ... one stable id per venue" and every host emits the same one (`order-intent/spec.md:206`, `:383`, `:439`). The registry says it "names a matching engine, not a venue" (`sources/spec.md:5-7`), as does the glossary. The design stamps the shard's `Source ID`, as every other feed does, and refuses a second order-intent shard (`OrderIntentOnTwoShards`), so the two readings agree: a venue's intents leave under one `Source ID`.
+3. **An account-wide intent under several `Source ID`s.** One `ScheduleCancel` per engine's channel, or one in all? Subscribers do not dedupe across `Source ID`s (`order-intent/spec.md:383`). The design allows one order-intent shard, so it sends one. An answer to this and question 2 lifts `OrderIntentOnTwoShards`.
+4. **An action whose entries span channels.** `Batch Count` is the whole action's, and an index gap with full count means a withheld entry (`order-intent/spec.md:212`), so a subscriber of one channel reads the other channel's entries as withheld. The design keeps the adapter's index and count; with one order-intent shard, no action spans two channels yet.
 5. **A `Channel ID` other than 0.** "`0` in v1" and "a single channel (ID 0)" (`order-intent/spec.md:69`, `:93`) against a sharded deployment keyed on `(Channel ID, Instrument ID)` (`:205`). The design refuses a non-zero one.
 6. **Bits 0 to 2, 6 and 7 on the cancel types.** The rule zeroes "any flag bit that does not apply to a message type" with one example (`order-intent/spec.md:247`). Reduce-only and the trigger roles describe an order, and a cancel carries none (`:291`). The design treats them as not applying.
 7. **Bit 3 clear with an all-zero `Signer`.** "An all-zero signer is never a real account" (`order-intent/spec.md:210`). Is setting bit 3 then a MUST? The codec refuses the pairing, and its `signer()` reads such a `Signer` as none.
@@ -590,7 +588,7 @@ Why this shape:
 | A UDS record names its symbol first | Kind 15 carries an empty one (Decision 11) |
 | The recorder's venue derivation resolves an instrument first (`dz-recorder-venue/src/derive.rs:732-906`) | Its `_` branch counts the event and folds nothing (`:906`) |
 
-**In the runtime** it goes to every order-intent shard, each copy with that shard's `Source ID` ("How the parts fit together"; Part 2, Decision 5). Rejected: **the adapter names a shard.** That is routing by adapter.
+**In the runtime** it goes to the one order-intent shard, with that shard's `Source ID` ("How the parts fit together"; Part 2, Decision 5). Rejected: **the adapter names a shard.** That is routing by adapter.
 
 **A real instrument at `0xFFFFFFFF`.** The registry admits a derived ID of `u32::MAX` today: it declines 0, an ID below the floor, and a held ID (`dz-publisher-refdata/src/registry.rs:1628-1634`). Sequential allocation cannot reach it, because minting `u32::MAX` fails `checked_add` (`:1641-1647`). On an order-intent feed that instrument's intents would carry the account-wide value. #267 adds `instrument_id == u32::MAX` to the derived decline at `registry.rs:1629`, for every feed: one published set serves every feed of a shard, and the runtime-model design already reserves `u32::MAX` for stated IDs (`docs/superpowers/specs/2026-12-03-runtime-model-for-a-file-writing-venue-design.md:1457`). An ID of `u32::MAX` already in a record is recalled unchanged, and Decision 4's defect refuses its intents at the push.
 
@@ -612,7 +610,7 @@ pub enum IntentMessage {
 /// `Event::Intent` to its order-intent message.
 ///
 /// `account_source_id` is read only for an account-wide intent: the `Source
-/// ID` of the shard whose feed this copy is sent on. Every other intent reads
+/// ID` of the shard whose feed it is sent on. Every other intent reads
 /// its instrument's own, which admission set to its shard's.
 pub fn lower_intent(
     instruments: &InstrumentTable,
@@ -756,11 +754,11 @@ refdata_port    = 7101
 
 #### Decision 2: what a shard may carry
 
-**Top-of-book, one depth feed and order-intent, in any combination with at least one.** Nothing new is refused but the `Channel ID` (Decision 3).
+**Top-of-book, one depth feed and order-intent, in any combination with at least one.** Nothing new is refused on a shard but the `Channel ID`, and across shards a second order-intent shard (Decision 3).
 
 Each feed on a shard is its own `FeedPipeline`, with its own ports and channel egress (`pipeline.rs:192-209`) and its own era, keyed by specification and shard (`dz-publisher-egress/src/era.rs:18-21`). An order-intent pipeline shares only the shard's reference data, which every feed of a shard shares (`publisher.rs:357-379`), and order-intent restricts no asset class. The rules that bind a shard's feeds apply unchanged:
 
-- `ShardSpecsDisagree` (`config.rs:1840-1882`): if one shard carries order-intent, every shard does.
+- `ShardSpecsDisagree` (`config.rs:1840-1882`): if one shard carries order-intent, every shard does. With Decision 3's refusal, a document that names order-intent has one shard.
 - `DuplicateChannelId` is per specification (`config.rs:1754-1763`), so an order-intent block may share `Channel ID` 0 with its shard's top-of-book block. `ChannelInstancePortShared` (`:1774-1785`) gives it ports of its own.
 
 **The documented deployment runs it alone**, as the motivating venue does. `BRINGING-UP-A-FEED.md` gives the reasons:
@@ -772,7 +770,7 @@ Each feed on a shard is its own `FeedPipeline`, with its own ports and channel e
 
 Rejected: **refusing order-intent beside another feed.** It encodes a deployment choice as a load rule: a venue whose one upstream connection delivers both its book and its actions would need two processes reading it. Rejected: **a separate binary or venue kind.** It is the same runtime, composed from a document that names one feed.
 
-#### Decision 3: `Channel ID` 0
+#### Decision 3: `Channel ID` 0, on one shard
 
 "This version uses a single channel (ID 0)" (`spec.md:69`), and `Channel ID` is "`0` in v1" (`:93`). The spec also tells a v1 subscriber that the channel component of an instrument's key is constant (`:205`), so a non-zero one is something such a subscriber may not handle. `FeedSection::resolve` (`config.rs:1528`) refuses it after the spec resolves:
 
@@ -788,9 +786,29 @@ Rejected: **refusing order-intent beside another feed.** It encodes a deployment
 OrderIntentChannelNotZero { shard: String, channel_id: u8 },
 ```
 
-**What follows.** `ChannelIdOnTwoShards` refuses two shards on one `Channel ID` under one `Source ID` (`config.rs:1764-1773`), so a process with one `Source ID` carries order-intent on one shard, and by `ShardSpecsDisagree` has one shard. Several shards need several `Source ID`s, each on `Channel ID` 0 with ports of its own, which the runtime-model design allows (Part 1, Decision 3).
+**What follows: one shard.** `ChannelIdOnTwoShards` refuses two shards on one `Channel ID` under one `Source ID` (`config.rs:1764-1773`), so a second order-intent shard would need a second `Source ID`. The spec makes `Source ID` the venue: every host of a venue emits the same one (`spec.md:206`), it is part of the subscriber's dedupe key (`:383`), and account ids are compared only within one (`:216`). Separate `Source ID`s would split one signer's actions, and turn one account-wide cancel into one event per shard. So the load refuses a second shard that carries order-intent, in `dz-publisher-runtime/src/config.rs` beside the shard checks (`:1840-1882`). `StartupError` gains the variant, which names its two shards as `ChannelIdOnTwoShards` does:
+
+```rust
+/// Two shards that both carry `order-intent`.
+///
+/// The order-intent specification makes `Source ID` the venue: one per
+/// venue, part of the subscriber's dedupe key, and the scope account ids are
+/// compared in. Two shards need two, which would split one signer's actions
+/// and send one account-wide cancel as two events.
+#[error(
+    "the `[[feed]]` blocks for `order-intent` on shard `{first_shard}` and on shard \
+     `{second_shard}` put the feed on two shards. The order-intent specification \
+     uses one `Source ID` per venue, and two shards need two: name `order-intent` \
+     on one shard only."
+)]
+OrderIntentOnTwoShards { first_shard: String, second_shard: String },
+```
+
+With `ShardSpecsDisagree`, a document that names order-intent has one shard. **The deployment is one order-intent process per venue**, under the venue's `Source ID`; a redundant host is another such process on its own ports (`spec.md:206`).
 
 Rejected: **any `channel_id`.** `spec.md:205` describes a sharded deployment, but `:69` and `:93` fix 0 for this version. Lifting the refusal later accepts documents and refuses none (open question 5).
+
+Rejected: **several shards with several `Source ID`s**, each on `Channel ID` 0 with ports of its own, as the runtime-model design's rules allow (its Part 1, Decision 3). The reasons above. The refusal stands until open questions 2 and 3 are answered, and lifting it then accepts documents and refuses none.
 
 #### Decision 4: the shard's order-intent slot
 
@@ -837,7 +855,7 @@ Rejected: **a third `DepthPipeline` variant.** Order-intent is not depth, and si
 | Event | Order-intent feed | Other feeds |
 |---|---|---|
 | An intent that names an instrument | `0x30` to `0x33` on mktdata, on that instrument's shard | none |
-| An account-wide intent | `0x34` on mktdata, on **every** shard's order-intent feed, each with that shard's `Source ID` | none |
+| An account-wide intent | `0x34` on mktdata, once, on the one order-intent shard, with that shard's `Source ID` | none |
 | `batch_boundary`, `desynchronised` | none | as today |
 | `book_lost` | the process exits | the process exits |
 
@@ -848,7 +866,7 @@ Rejected: **a third `DepthPipeline` variant.** Order-intent is not depth, and si
 3. Lower. On refusal, `Refusals::record` with the returned reason.
 4. Send on the shard's order-intent pipeline, record the arrival, and settle what left.
 
-**An account-wide intent** follows `batch_boundary`, the one existing path that names no instrument (`publisher.rs:2989-3000`): every shard's order-intent feed sends one copy, lowered with that shard's `ShardFeeds::source_id` (`:301-306`). With no order-intent feed in the process, it is counted unroutable. Why every shard is in "How the parts fit together".
+**An account-wide intent** names no instrument, as `batch_boundary` does (`publisher.rs:2989-3000`), and goes to the shard that carries order-intent, of which Decision 3 allows one. It is lowered once, with that shard's `ShardFeeds::source_id` (`:301-306`), and sent on its order-intent feed. With no order-intent feed in the process, it is counted unroutable. Why one shard is in "How the parts fit together".
 
 #### Decision 6: packing, heartbeats and the definition cycle
 
@@ -1007,7 +1025,7 @@ Refused at the connection, so the parse error counts against its payload (`dz-pu
 - **Per connection.** An `Outbox` queues a payload's items behind what it holds (`dz-publisher-runtime/src/threaded.rs:140-154`), the queue is first in, first out, and `apply` takes a batch in order (`:598`). Intents and events from one decoder share one `Outbox`, so their order across kinds holds.
 - **On the publisher.** Each intent is packed into its shard's open mktdata datagram in the order applied, and packing never reorders.
 - **Across connections**, the order is arrival at the publisher, which is how "emit in arrival order" (`spec.md:399`) holds, as the threaded design states (`docs/superpowers/specs/2026-10-20-threaded-input-model-design.md:201-205`).
-- **Across shards**, nothing orders two channels (open question 4).
+- **Across shards**, nothing would order two channels (open question 4). A document carries order-intent on one shard (Decision 3), so a process has one order-intent channel.
 
 #### Decision 14: one decoder per connection; a pool lives inside it
 
@@ -1097,19 +1115,19 @@ Dedupe is the adapter's, so the suite does not grade it on the runtime; the harn
 
 - `BRINGING-UP-A-FEED.md`:
   - "1. Implement the adapter" (`:78`): where order events never cross the queue (`:160-162`), add that an intent does, owned, through `push_intent`; its dedupe is the adapter's, claimed in the decoder before signer recovery; a pool inside the decoder pushes in order (#269).
-  - "5. Configuration" (`:559`): the order-intent block (two ports, `channel_id = 0`, no snapshot keys); that it runs in its own process, and why; for its file tail, `start = "end"` and a `jump_after` (#268).
+  - "5. Configuration" (`:559`): the order-intent block (two ports, `channel_id = 0`, no snapshot keys); that it runs alone, on one shard, in one process per venue, and why; for its file tail, `start = "end"` and a `jump_after` (#268).
   - "Checklists" (`:1436`): an order-intent row, and that it has no Go parser yet (#268).
 - `dz-adapter-core/src/threaded.rs`: the "Only quotes and trades" section (`:41-55`) and the inline section (`:57-63`); `push` (`:262-267`); `Order::None` (`:294-295`); `carried` (`:331-350`). `lib.rs`: "What breaks an implementor" names `push_intent`.
 - `dz-publisher-runtime/src/threaded.rs`: the module note (`:1-46`).
 - `dz-publisher-runtime/src/publisher.rs`: the routing table (`:20-42`); `ShardFeeds`'s doc (`:156-185`); `shut_down` (`:1886-1912`) and `TeardownStep::EndOfSessionSent` (`:866`).
 - `dz-publisher-runtime/src/pipeline.rs:32-46`: order-intent packs live.
 - `dz-venue-composition/src/config.rs:288-312`: `FeedSpec`'s docs.
-- `rust/publisher/README.md`: the feed list, the one-shard consequence of Decision 3, and that the runtime does not dedupe intents.
+- `rust/publisher/README.md`: the feed list, Decision 3's one order-intent shard and why, and that the runtime does not dedupe intents.
 - `rust/publisher/dz-publisher-metrics/README.md`: the five message types, `order-intent` as a `feed` value, the four bounds, the `event_kind` mapping.
 
 ### Breaks
 
-The rows for #268 and #269 in the consolidated table: `FeedSpec`, `ShardFeeds::new`, `StartupError` and `EgressMessageType` break at compile or signature outside the workspace; `send_end_of_session` changes behavior for no feed in the workspace; `DecodedSink::push_intent` is the one break a threaded venue meets; the queue grows by about 4.7 MB at full depth.
+The rows for #268 and #269 in the consolidated table: `FeedSpec`, `ShardFeeds::new`, `StartupError` (two variants) and `EgressMessageType` break at compile or signature outside the workspace; `send_end_of_session` changes behavior for no feed in the workspace; `DecodedSink::push_intent` is the one break a threaded venue meets; the queue grows by about 4.7 MB at full depth.
 
 ## Part 3. Perp-stats
 
@@ -1570,7 +1588,7 @@ Every break in one table. All fit one minor release; each is named in its tag me
 | `dz-publisher-refdata` | a symbol whose derived ID is `u32::MAX` is declined as `IdUnavailable` | behavior | #267 |
 | `FeedSpec` | `OrderIntent` on a closed enum | compile, outside the workspace | #268 |
 | `ShardFeeds::new` | takes `Option<FeedPipeline<OrderIntent>>` | signature | #268 |
-| `StartupError` | `OrderIntentChannelNotZero` | compile, outside the workspace | #268 |
+| `StartupError` | `OrderIntentChannelNotZero`, `OrderIntentOnTwoShards` | compile, outside the workspace | #268 |
 | `EgressMessageType` | five variants | compile, outside the workspace | #268 |
 | Operators | five `message_type` values pre-created at 0 on mktdata; four new bounds on `dz_publisher_egress_messages_per_datagram` | exposition | #268 |
 | `FeedPipeline::send_end_of_session` | sends nothing on a feed that does not carry `0x06` | behavior; no feed in the workspace changes | #268 |
