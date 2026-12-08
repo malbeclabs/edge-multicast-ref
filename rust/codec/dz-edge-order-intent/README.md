@@ -75,7 +75,8 @@ refusing, not by masking:
   every conditional field as it arrived, and ignores the reserved byte. The
   recorder must see what a publisher sent.
 - **The reader accessors apply the receiver's rule.** `signer()` is `None` when
-  bit 3 (signer unverified) is set, whatever the bytes say; `vault()` is `None`
+  bit 3 (signer unverified) is set, whatever the bytes say, and for an
+  all-zero `Signer` whatever bit 3 says; `vault()` is `None`
   when bit 4 is clear; `client_order_id()` and `new_client_order_id()` are
   `None` when bit 7 is clear; `target()` reads the target bit 6 selects;
   `trigger_price_raw()` is `None` unless the order type is a trigger type;

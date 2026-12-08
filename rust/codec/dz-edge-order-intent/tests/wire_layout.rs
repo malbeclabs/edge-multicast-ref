@@ -788,17 +788,30 @@ fn every_unused_field_rule_is_a_defect_the_push_refuses() {
         "Vault is not zero",
     );
 
-    // The four per-instrument messages: the reserved instrument.
-    let mut bytes = modify();
-    bytes[4..8].copy_from_slice(&NO_INSTRUMENT.to_le_bytes());
+    // The four per-instrument messages: the reserved instrument. Each calls
+    // the shared check on its own, so each is pushed with it.
+    let reserved = "reserved for an account-wide message";
+    let no_instrument = NO_INSTRUMENT.to_le_bytes();
+    let mut bytes = new();
+    bytes[4..8].copy_from_slice(&no_instrument);
+    a_defect_the_push_refuses(&bytes, OrderNew::decode, OrderNew::defect, reserved);
+    let mut bytes = cancel();
+    bytes[4..8].copy_from_slice(&no_instrument);
+    a_defect_the_push_refuses(&bytes, OrderCancel::decode, OrderCancel::defect, reserved);
+    let mut bytes = by_client_id();
+    bytes[4..8].copy_from_slice(&no_instrument);
     a_defect_the_push_refuses(
         &bytes,
-        OrderModify::decode,
-        OrderModify::defect,
-        "reserved for an account-wide message",
+        OrderCancelByClientId::decode,
+        OrderCancelByClientId::defect,
+        reserved,
     );
+    let mut bytes = modify();
+    bytes[4..8].copy_from_slice(&no_instrument);
+    a_defect_the_push_refuses(&bytes, OrderModify::decode, OrderModify::defect, reserved);
 
-    // The four per-instrument messages: a batch position no action has.
+    // The four per-instrument messages: a batch position no action has. Each
+    // gets one, and the two defects are each pushed twice.
     let mut bytes = new();
     bytes[16..18].copy_from_slice(&0u16.to_le_bytes());
     bytes[14..16].copy_from_slice(&0u16.to_le_bytes());
@@ -814,6 +827,22 @@ fn every_unused_field_rule_is_a_defect_the_push_refuses() {
         &bytes,
         OrderCancel::decode,
         OrderCancel::defect,
+        "Batch Index is not below Batch Count",
+    );
+    let mut bytes = by_client_id();
+    bytes[14..16].copy_from_slice(&0u16.to_le_bytes());
+    a_defect_the_push_refuses(
+        &bytes,
+        OrderCancelByClientId::decode,
+        OrderCancelByClientId::defect,
+        "Batch Count is 0",
+    );
+    let mut bytes = modify();
+    bytes[14..16].copy_from_slice(&5u16.to_le_bytes());
+    a_defect_the_push_refuses(
+        &bytes,
+        OrderModify::decode,
+        OrderModify::defect,
         "Batch Index is not below Batch Count",
     );
 
@@ -975,9 +1004,33 @@ fn the_accessors_read_as_a_receiver_must() {
     assert!(OrderModify::decode(&bytes).unwrap().signer().is_some());
     bytes[108..128].fill(0);
     assert_eq!(OrderModify::decode(&bytes).unwrap().signer(), None);
+    // The three cancel types each have their own signer() too.
+    let mut bytes = encoded(&order_cancel());
+    assert!(OrderCancel::decode(&bytes).unwrap().signer().is_some());
+    bytes[48..68].fill(0);
+    assert_eq!(OrderCancel::decode(&bytes).unwrap().signer(), None);
+    let mut bytes = encoded(&order_cancel_by_client_id());
+    assert!(OrderCancelByClientId::decode(&bytes)
+        .unwrap()
+        .signer()
+        .is_some());
+    bytes[56..76].fill(0);
+    assert_eq!(
+        OrderCancelByClientId::decode(&bytes).unwrap().signer(),
+        None
+    );
+    let mut bytes = encoded(&schedule_cancel());
+    assert!(ScheduleCancel::decode(&bytes).unwrap().signer().is_some());
+    bytes[48..68].fill(0);
+    assert_eq!(ScheduleCancel::decode(&bytes).unwrap().signer(), None);
 
     // vault() follows bit 4.
     assert_eq!(schedule_cancel().vault(), Some(seq(0x41)));
+    // With bit 4 set, an all-zero Vault is present, not absent: bit 4 is
+    // what tells the two apart.
+    let mut bytes = encoded(&order_new());
+    bytes[104..124].fill(0);
+    assert_eq!(OrderNew::decode(&bytes).unwrap().vault(), Some([0; 20]));
     let mut bytes = encoded(&schedule_cancel());
     bytes[10] &= !(1 << 4);
     assert_eq!(ScheduleCancel::decode(&bytes).unwrap().vault(), None);
