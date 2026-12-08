@@ -9,7 +9,7 @@
 //! | `PS.FRAMING` | magic `0x4450` and Schema Version 3; each port's `Sequence Number` dense from 0; one `Reset Count` per run |
 //! | `PS.MEMBERSHIP` | mktdata holds only `0x01`, `0x06`, `0x30`; refdata only `0x02`, `0x07`; each at its table size |
 //! | `PS.SCOPE` | every definition has `Asset Class` 5; every `PerpStats` names an instrument defined on refdata, under the same `Source ID` |
-//! | `PS.FULL_PASS` | grouped by `Source Timestamp`, a pass holds no instrument twice, and as many messages as the latest `Instrument Count` |
+//! | `PS.FULL_PASS` | grouped by `Source Timestamp`, a pass holds no instrument twice, as many messages as the latest `Instrument Count`, every instrument defined on refdata up to that manifest, and none refdata never defines |
 //! | `PS.CADENCE` | consecutive passes one poll interval apart, each pass's datagrams before the next pass's first |
 //! | `PS.RELAY` | each field is what the venue stated, at the instrument's exponents or the fixed ones; a `None` or a value the wire cannot carry is `0`; byte 11 is `0` |
 //!
@@ -484,8 +484,16 @@ fn scope(wire: &[OwnedDatagram]) -> Judgement {
 /// `PS.FULL_PASS`.
 ///
 /// The latest `Instrument Count` is the last manifest on refdata before the
-/// pass's first datagram. A short pass names the instruments other passes
-/// hold that it does not.
+/// pass's first datagram. The pass holds as many instruments as that count,
+/// each once, and it holds the published set as far as the wire shows it:
+/// every instrument defined on refdata up to that manifest, and none that
+/// refdata never defines. A short pass names what it lacks; a pass that swaps
+/// one perpetual for an instrument never defined names both.
+///
+/// Not an exact comparison with the set defined up to the manifest. A
+/// listing sends its manifest at once and its definition on the cycle, so the
+/// pass after a listing holds an instrument refdata defines only later. This
+/// run delists nothing, so every definition sent stays in the set.
 fn full_pass(wire: &[OwnedDatagram]) -> Judgement {
     let mut judgement = Judgement::new("PS.FULL_PASS");
     let manifests: Vec<(usize, u32)> = messages(wire)
@@ -500,19 +508,24 @@ fn full_pass(wire: &[OwnedDatagram]) -> Judgement {
             )
         })
         .collect();
-    let passes = passes(wire);
-    let every: BTreeSet<u32> = passes
-        .iter()
-        .flat_map(|(_, pass)| pass.iter().map(|(_, message)| message.instrument_id))
+    // Each definition's datagram, in archive order.
+    let defined_at: Vec<(usize, u32)> = messages(wire)
+        .into_iter()
+        .filter(|(_, role, type_id, _)| *role == PortRole::Refdata && *type_id == TYPE_DEFINITION)
+        .map(|(index, _, _, bytes)| {
+            (
+                index,
+                InstrumentDefinition::decode(&bytes, SCHEMA_VERSION)
+                    .expect("decodes")
+                    .instrument_id,
+            )
+        })
         .collect();
-    for (fetched, pass) in &passes {
+    let ever: BTreeSet<u32> = defined_at.iter().map(|(_, id)| *id).collect();
+    for (fetched, pass) in &passes(wire) {
         judgement.judged += 1;
         let first = pass.iter().map(|(index, _)| *index).min().unwrap_or(0);
-        let count = manifests
-            .iter()
-            .filter(|(index, _)| *index < first)
-            .map(|(_, count)| *count)
-            .next_back();
+        let latest = manifests.iter().rfind(|(index, _)| *index < first);
         let mut held = BTreeSet::new();
         for (_, message) in pass {
             if !held.insert(message.instrument_id) {
@@ -522,15 +535,24 @@ fn full_pass(wire: &[OwnedDatagram]) -> Judgement {
                 ));
             }
         }
-        match count {
-            Some(count) if count as usize == pass.len() => {}
-            Some(count) => {
-                let missing: Vec<u32> = every.difference(&held).copied().collect();
-                judgement.findings.push(format!(
-                    "pass {fetched}: {} messages where the Instrument Count is {count}; \
-                     missing {missing:?}",
-                    pass.len()
-                ));
+        match latest {
+            Some(&(manifest, count)) => {
+                // What refdata had defined by that manifest is in the pass,
+                // and what the pass holds is defined on refdata.
+                let defined: BTreeSet<u32> = defined_at
+                    .iter()
+                    .filter(|(index, _)| *index <= manifest)
+                    .map(|(_, instrument_id)| *instrument_id)
+                    .collect();
+                let missing: Vec<u32> = defined.difference(&held).copied().collect();
+                let undefined: Vec<u32> = held.difference(&ever).copied().collect();
+                if count as usize != pass.len() || !missing.is_empty() || !undefined.is_empty() {
+                    judgement.findings.push(format!(
+                        "pass {fetched}: {} messages where the Instrument Count is {count}; \
+                         missing {missing:?}; not defined {undefined:?}",
+                        pass.len()
+                    ));
+                }
             }
             None => judgement
                 .findings
@@ -808,6 +830,23 @@ fn datagram_of(wire: &[OwnedDatagram], fetched: u64, instrument_id: u32) -> usiz
         .expect("the pass holds the instrument")
 }
 
+/// Restate one `PerpStats`'s `Instrument ID`, at 4 of the message, as `to`.
+fn restate_instrument(dg: &mut OwnedDatagram, instrument_id: u32, to: u32) {
+    let mut at = 24;
+    while at < dg.payload.len() {
+        let length = usize::from(dg.payload[at + 1]);
+        if dg.payload[at] == TYPE_PERP_STATS
+            && u32::from_le_bytes(dg.payload[at + 4..at + 8].try_into().expect("four bytes"))
+                == instrument_id
+        {
+            dg.payload[at + 4..at + 8].copy_from_slice(&to.to_le_bytes());
+            return;
+        }
+        at += length;
+    }
+    panic!("instrument {instrument_id} is not in this datagram");
+}
+
 /// Remove one `PerpStats` from its datagram, rewriting `Msg Count` at 20 and
 /// `Datagram Length` at 22.
 fn remove_message(dg: &mut OwnedDatagram, instrument_id: u32) {
@@ -924,6 +963,39 @@ fn a_dropped_datagram_renumbered_down_still_fails_the_full_pass_rule() {
         "{}",
         found[0]
     );
+}
+
+/// One perpetual of one pass swapped for an instrument refdata never
+/// defines keeps the pass's count, and still fails `PS.FULL_PASS`. Swapped
+/// in the last pass, the finding names the perpetual the pass lacks and the
+/// instrument it should not hold. Swapped in the pass after the listing, for
+/// the perpetual whose definition is still to come, nothing defined by the
+/// manifest is missing, and the finding names the undefined one alone.
+///
+/// **The revert:** judge the pass by its count and its duplicates alone. Both
+/// swapped passes pass. Dropping only the check against what refdata never
+/// defines passes the second.
+#[test]
+fn a_pass_that_swaps_a_perpetual_for_an_undefined_instrument_fails_the_full_pass_rule() {
+    let recording = one_run();
+    for (pass, swapped, missing) in [(2, 4, "missing [4]"), (1, 13, "missing []")] {
+        let mut wire = recording.read_back();
+        let (fetched, _) = passes(&wire)[pass].clone();
+        let index = datagram_of(&wire, fetched, swapped);
+        restate_instrument(&mut wire[index], swapped, 99);
+        assert!(!definitions(&wire).contains_key(&99));
+
+        let judgements = judge(&wire, &recording.polls);
+        let found = findings_of(&judgements, "PS.FULL_PASS");
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert!(
+            found[0].contains(&format!("pass {fetched}: 13 messages")),
+            "{}",
+            found[0]
+        );
+        assert!(found[0].contains(missing), "{}", found[0]);
+        assert!(found[0].contains("not defined [99]"), "{}", found[0]);
+    }
 }
 
 /// A definition planted with `Asset Class` 1, spot, fails `PS.SCOPE`: a
