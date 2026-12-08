@@ -1457,6 +1457,24 @@ fn two_connections_delivering_one_action_publish_it_once_and_count_the_copy() {
     assert_eq!(recoveries.load(Ordering::SeqCst), 4);
 }
 
+#[test]
+fn a_refused_intent_is_a_parse_error_and_its_neighbors_still_publish() {
+    // A text price, refused at the connection's sink, between two actions in
+    // its payload and before one in the next. The payload is counted as one
+    // schema parse error, and every other action's intents are published.
+    let bench = Bench::over(claimed_actions::Actions::new());
+    let (script, progress) = Script::new(
+        "a",
+        &["a:1:1000:0:2 x:2:1500:0 a:3:2000:0:1", "a:4:2500:1:1"],
+    );
+    let out = run_to_the_end(&bench, vec![script], vec![progress]);
+    assert_eq!(out.intents, [1, 1, 3, 4]);
+    assert_eq!(
+        bench.rendered("dz_publisher_ingress_parse_errors_total{reason=\"schema\""),
+        1.0
+    );
+}
+
 /// One connection's recording for the model parity test: a copy of an
 /// action the adapter drops, an action whose price is left as text, and an
 /// action of forty entries, more than one batch.
