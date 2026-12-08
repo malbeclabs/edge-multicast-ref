@@ -198,15 +198,16 @@ impl Adapter for SlowCapture {
     }
 }
 
-/// A capture that takes 100 ms of the clock still sends at most one tick's
-/// worth in its tick: the pacer is read after the capture, so the tick's
-/// paced send finds it spent at the same reading.
+/// A capture that takes 100 ms of the clock still sends at most two ticks'
+/// worth in its tick, the most a pacer holds after a stall: the pacer is
+/// read after the capture, so the tick's paced send finds it spent at the
+/// same reading. The ticks after it send one tick's worth each.
 ///
-/// **The revert:** read the clock before the capture. The capture sends 8
-/// at the old reading, the tick's paced send finds 100 ms credited and sends
-/// 8 more, and the tick sends 16.
+/// **The revert:** read the clock before the capture. The capture sends 16
+/// at the old reading, the pacer having idled, the tick's paced send finds
+/// 100 ms credited and sends 16 more, and the tick sends 32.
 #[test]
-fn a_slow_capture_sends_no_more_than_one_tick_s_worth_in_its_tick() {
+fn a_slow_capture_sends_no_more_than_two_ticks_worth_in_its_tick() {
     let h = harness(order_feed_with_rotation(Duration::from_secs(1)));
     let clock = h.clock.clone();
     let snapshot = h.snapshot().clone();
@@ -234,7 +235,17 @@ fn a_slow_capture_sends_no_more_than_one_tick_s_worth_in_its_tick() {
 
     assert!(per_tick.iter().any(|n| *n > 0), "no capture");
     let most = per_tick.iter().copied().max().unwrap_or(0);
-    assert!(most <= PER_TICK, "a tick sent {most}: {per_tick:?}");
+    assert!(most <= 2 * PER_TICK, "a tick sent {most}: {per_tick:?}");
+    let after: Vec<usize> = per_tick
+        .iter()
+        .copied()
+        .skip_while(|n| *n == 0)
+        .skip(1)
+        .collect();
+    assert!(
+        after.iter().all(|n| *n <= PER_TICK),
+        "a later tick sent more than one tick's worth: {per_tick:?}"
+    );
 }
 
 /// A level snapshot of three datagrams is under one tick's worth, so it

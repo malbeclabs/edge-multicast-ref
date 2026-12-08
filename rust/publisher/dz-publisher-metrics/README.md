@@ -33,7 +33,7 @@ Every field names a set whose series are created at 0 up front, so an `== 0` ale
 
 `channels` is the set that can get long, and it should be sized rather than discovered. It holds one `ChannelLabels` per `[[feed]]` block: the block's `Source ID`, its feed (the codec's `Feed::NAME`: `top-of-book`, `market-by-price` or `market-by-order`) and its `Channel ID`. A shard's two feeds may share a `Channel ID`, and so may two shards publishing two matching engines; each is still a channel instance of its own, so the entry and not the ID is the unit. The sequence gauge pre-creates a series per entry and port role, the heartbeat and last-published gauges once per entry, and the manifest and instrument-count gauges once per distinct `(Source ID, Channel ID)`, because the published set behind one is one shard's whichever feed carries it — all before a single datagram is sent. Nothing else grows with them: the port-role and message-type families carry no `channel_id`, and a label value costs nothing, since the decimal string for every `Channel ID` is interned at first use and every configured `Source ID` at construction, rather than formatted per call.
 
-`source_ids` is every distinct `Source ID` the process stamps. With one, `source_id` is a constant label on every series and the exposition is what it was before a process could hold several. With more than one, `source_id` labels the seven per-channel families per series (the sequence, heartbeat and last-published gauges, the manifest sequence, manifest validity and instrument-count gauges, and the snapshot pass gauge) and no other family carries it. A per-connection, per-port-role or per-process count is the sum of every engine's traffic over one upstream stream and one set of sockets, and no single `Source ID` describes it. A per-channel panel selecting `{source_id="7"}` shows engine 7's channels either way. A process panel selecting `{source_id="7"}` matches nothing for a process with several; select by `venue` and the scrape target.
+`source_ids` is every distinct `Source ID` the process stamps. With one, `source_id` is a constant label on every series and the exposition is what it was before a process could hold several. With more than one, `source_id` labels the nine per-channel families per series (the sequence, heartbeat and last-published gauges, the manifest sequence, manifest validity and instrument-count gauges, and the snapshot pass, cycle and last-pass gauges) and no other family carries it. A per-connection, per-port-role or per-process count is the sum of every engine's traffic over one upstream stream and one set of sockets, and no single `Source ID` describes it. A per-channel panel selecting `{source_id="7"}` shows engine 7's channels either way. A process panel selecting `{source_id="7"}` matches nothing for a process with several; select by `venue` and the scrape target.
 
 **A new `dz_publisher_*` family follows the same rule.** One that is per channel declares `source_id` as a variable label and is set with its channel's `Source ID`. Every other family takes the process's constant labels, which carry `source_id` only when the process stamps one. A `dz_ingress_*` family registered through `venue_registry` takes that registry's constant labels, which are the process's.
 
@@ -41,14 +41,14 @@ Every field names a set whose series are created at 0 up front, so an `== 0` ale
 
 - No method accepts an `instrument_id`.
 - Every `reason`, `kind` and `outcome` is an enum, not a string.
-- `venue` is a constant label on every series. `source_id` is one too in a process that stamps one `Source ID`; in a process with several it labels the seven per-channel families per series and nothing else.
+- `venue` is a constant label on every series. `source_id` is one too in a process that stamps one `Source ID`; in a process with several it labels the nine per-channel families per series and nothing else.
 - [`venue_registry`](src/venue_registry.rs) takes venue-specific series but refuses the `dz_publisher_` prefix and the two label names `venue` and `source_id`, whether or not the process applies `source_id` as a constant; `render` re-checks what collectors gather, since a duplicate label or unencodable family would make Prometheus reject the whole scrape.
 
 ## Metrics
 
 Thirty-six names across `ingress_*`, `book_*`, `refdata_*`, `egress_*`, latency histograms and process metrics; the source is the authority. Declared normative in the Feed Publisher Playbook, Phase 6.5.
 
-Fourteen further families, two label values, one label and one form of `source_id` are **proposals the playbook does not yet carry**. Each exists because work in this workspace produced a number with nowhere to go and refused to invent a series for it. They say so in their own `HELP` text and are listed separately from the normative set in `tests/normative_names.rs`:
+Sixteen further families, two label values, one label and one form of `source_id` are **proposals the playbook does not yet carry**. Each exists because work in this workspace produced a number with nowhere to go and refused to invent a series for it. They say so in their own `HELP` text and are listed separately from the normative set in `tests/normative_names.rs`:
 
 | Proposal | Counts what no existing family could |
 | --- | --- |
@@ -65,8 +65,10 @@ Fourteen further families, two label values, one label and one form of `source_i
 | `dz_publisher_snapshot_schedule_overruns_total` | Ticks that spent the process's periodic snapshot budget (`[egress] snapshot_budget`) with a snapshot still due on a channel that could have sent it: the configured cycles, over the books they carry, want more bytes than the budget. It was a count the runtime printed and named in its exit report, with no series to alert on. |
 | `dz_publisher_snapshot_laps_late_total` | Periodic snapshot laps a channel's own `[[feed]] snapshot_rate` held back. The same: a count and a journal line until now. Process-wide, because which channel is what the pass gauge says. |
 | `dz_publisher_snapshot_pass_seconds{feed, channel_id}` | How long each depth channel's last full snapshot pass took, which the market-by-price specification bounds by the configured cycle. The snapshot port's datagram counts say snapshots leave, not whether the set is covered in time. Pre-created at 0 per depth channel, meaning no pass has completed. |
+| `dz_publisher_snapshot_cycle_seconds{feed, channel_id}` | Each depth channel's configured snapshot cycle, so one alert rule compares every channel's pass with its own cycle rather than having the cycle written into the rule per channel. 0 on a depth channel with no cycle. |
+| `dz_publisher_snapshot_last_pass_timestamp_seconds{feed, channel_id}` | When each depth channel's last snapshot pass closed, and when its rotation was composed until one has. The pass gauge only moves when a pass closes, so a rotation that stops keeps its last value; this one's age grows instead. 0 on a depth channel with no cycle. |
 | `not_carried_by_feed`, `malformed_message` on `dz_publisher_egress_errors_total` | The two codec refusals that had no reason. Values rather than families, because both are per-message send failures on the same `port_role` as the other five. |
-| `source_id` per series on the seven per-channel families, and on no other, in a process with several `Source ID`s | Which matching engine a channel's series is, when one process publishes several and two of them share a `Channel ID`. The playbook states `source_id` constant on every series; a constant cannot name two engines, and the process-wide families sum both. A one-ID process renders as before. |
+| `source_id` per series on the nine per-channel families, and on no other, in a process with several `Source ID`s | Which matching engine a channel's series is, when one process publishes several and two of them share a `Channel ID`. The playbook states `source_id` constant on every series; a constant cannot name two engines, and the process-wide families sum both. A one-ID process renders as before. |
 
 Only the upstream's own activity sets the last-published gauge: a quote, a trade, a level update, a book clear or an instrument reset. Heartbeats, definitions, manifests and snapshots do not — all four are paced here, so all four go on being sent by a channel whose upstream has died.
 
@@ -126,10 +128,20 @@ It reads *more than one tick in a hundred started over five milliseconds late*. 
 
 Use `LATENCY_BUCKETS` and `REFDATA_LOAD_DURATION_BUCKETS` rather than local buckets, or two venues' percentiles will not compare.
 
-`dz_publisher_snapshot_pass_seconds` is how long each depth channel's last snapshot pass took, which a subscriber that lost sync on it waits for its book. A pass lands within a 10 ms tick of the channel's `[[feed]] snapshot_cycle` when the budget and the channel's rate carry it. With a 10 s cycle:
+`dz_publisher_snapshot_pass_seconds` is how long each depth channel's last snapshot pass took, which a subscriber that lost sync on it waits for its book. A pass lands within a 10 ms tick of the channel's `[[feed]] snapshot_cycle` when the budget and the channel's rate carry it, and `dz_publisher_snapshot_cycle_seconds` carries that cycle, so one rule covers every channel:
 
 ```promql
-dz_publisher_snapshot_pass_seconds > 1.1 * 10
+dz_publisher_snapshot_pass_seconds > 1.1 * dz_publisher_snapshot_cycle_seconds
+  and dz_publisher_snapshot_cycle_seconds > 0
 ```
 
-Write the cycle into the rule per channel, since the series does not carry it. `rate(dz_publisher_snapshot_schedule_overruns_total[5m]) > 0` says why the whole process is behind: its `[egress] snapshot_budget`. `rate(dz_publisher_snapshot_laps_late_total[5m]) > 0` says a channel's own `[[feed]] snapshot_rate` is.
+The pass gauge only moves when a pass closes, so a rotation that has stopped, with a slot that never frees or a snapshot step that no longer runs, keeps its last value and the rule above never fires. `dz_publisher_snapshot_last_pass_timestamp_seconds` is when the last pass closed, and a healthy rotation closes one every cycle, so its age is the second rule:
+
+```promql
+timestamp(dz_publisher_snapshot_last_pass_timestamp_seconds)
+  - dz_publisher_snapshot_last_pass_timestamp_seconds
+  > 1.1 * dz_publisher_snapshot_cycle_seconds
+  and dz_publisher_snapshot_cycle_seconds > 0
+```
+
+`timestamp()` is the time the sample was scraped, so the age is the publisher's own and no scrape interval is added to it, as `time() - ...` would. Until the first pass closes the gauge holds when the rotation was composed, so a rotation that never completes one is caught as well; a channel that publishes nothing for longer than its cycle reads as stopped, which it is. `rate(dz_publisher_snapshot_schedule_overruns_total[5m]) > 0` says why the whole process is behind: its `[egress] snapshot_budget`. `rate(dz_publisher_snapshot_laps_late_total[5m]) > 0` says a channel's own `[[feed]] snapshot_rate` is.

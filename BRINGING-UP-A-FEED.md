@@ -856,14 +856,25 @@ kind = "a-venue-tob"
   serves as many due snapshots as `[egress] snapshot_budget` carries, 4,000,000
   bytes a second when absent: about 30,000 small books on 10 s cycles three
   times over. Each channel is still held to its own `snapshot_rate` beneath
-  it, and a small book is one datagram, so a channel of 15,000 instruments on
-  a 10 s cycle needs a rate above 1,500. The publisher states the budget at
-  startup. A tick that runs out of budget with a snapshot still due is
-  counted (`dz_publisher_snapshot_schedule_overruns_total`), a lap a channel's
-  own rate held back is counted separately
-  (`dz_publisher_snapshot_laps_late_total`), and each depth channel's last
-  pass is `dz_publisher_snapshot_pass_seconds`: alert on it staying above
-  the cycle.
+  it, and a small book is one datagram, so a channel needs a rate of at
+  least its published count over its cycle: 1,580 for 15,800 instruments on
+  10 s. Set it a few percent above that. At 1,600, that channel laps in
+  10.0 s on the 11 to 13 ms ticks a loaded loop runs, because the rate and
+  the budget are credited for the time a tick actually took, up to two
+  ticks; headroom beyond that only repays sooner the backlog a stall of more
+  than 20 ms leaves. At the default 800 the same channel laps in 19.75 s.
+  This is on by default: a process that upgrades goes from a hundred
+  periodic snapshots a second to up to 4,000,000 bytes a second of them, as
+  many as its cycles ask for. The publisher states the budget at startup. A
+  tick that runs out of budget with a snapshot still due is counted
+  (`dz_publisher_snapshot_schedule_overruns_total`), and a lap a channel's
+  own rate held back past its cycle is counted separately
+  (`dz_publisher_snapshot_laps_late_total`). Each depth channel's last pass
+  is `dz_publisher_snapshot_pass_seconds`, its cycle
+  `dz_publisher_snapshot_cycle_seconds`, and when its last pass closed
+  `dz_publisher_snapshot_last_pass_timestamp_seconds`: alert on the pass
+  above `1.1 x` the cycle, and on the last pass older than that, which is a
+  rotation that has stopped. The metrics crate's README has both rules.
 - **Addresses in examples are documentation ranges** (RFC 5737 and
   MCAST-TEST-NET). `scripts/check-public-repo-rules.sh` enforces that for code
   in this repository, and it is the same habit worth keeping in a config

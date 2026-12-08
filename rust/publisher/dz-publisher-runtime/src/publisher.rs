@@ -1152,6 +1152,19 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
                     .map(SnapshotRotation::new)
             })
             .collect();
+        // Each rotation's cycle, for one alert rule over every channel, and
+        // when it was composed, which stands for its last pass until one
+        // closes: a rotation that never completes one is then seen to age.
+        let composed_at = clock.unix_ns() as f64 / 1e9;
+        for depth in feeds.shards().filter_map(ShardFeeds::depth) {
+            if let Some(cycle) = depth.snapshot_cycle() {
+                let channel = metrics.channel();
+                let (source_id, feed, channel_id) =
+                    (depth.source_id().get(), depth.feed(), depth.channel_id());
+                channel.set_snapshot_cycle(source_id, feed, channel_id, cycle.as_secs_f64());
+                channel.set_snapshot_last_pass(source_id, feed, channel_id, composed_at);
+            }
+        }
         Self {
             metrics,
             refdata,
@@ -1976,10 +1989,14 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     }
 
     /// Whether a rotation the budget could serve still has an instrument
-    /// due: one with a published set, whose channel is not busy. A busy
-    /// channel is held back by its own `[[feed]] snapshot_rate`, which is
+    /// due: one with a published set, whose channel is not busy, with an
+    /// instrument the rotation would take. A busy channel is held back by
+    /// its own `[[feed]] snapshot_rate`, which is
     /// [`snapshot_laps_late`](Self::snapshot_laps_late)'s to count and not
-    /// the budget's.
+    /// the budget's. A shard whose every published instrument is held for
+    /// its recovery has nothing the rotation would take, as
+    /// [`due_snapshot`](Self::due_snapshot) skips a held instrument, so the
+    /// budget held nothing back there either.
     fn any_snapshot_due(&mut self, now_ns: u64) -> bool {
         for shard in 0..self.snapshots.len() {
             let Some(rotation) = self.snapshots[shard].as_ref() else {
@@ -2000,11 +2017,27 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
                 .feeds
                 .depth_on_mut(shard)
                 .is_some_and(|depth| depth.snapshot_in_flight() || depth.snapshot_spent(now_ns));
-            if !busy {
+            if !busy && published > self.held_on(shard) {
                 return true;
             }
         }
         false
+    }
+
+    /// How many of a shard's instruments are held for their recovery. Only a
+    /// market-by-order reset holds one, and few at a time, so this is a walk
+    /// over the hold flags and nothing more is kept.
+    fn held_on(&self, shard: usize) -> usize {
+        self.held
+            .iter()
+            .enumerate()
+            .filter(|(index, held)| {
+                **held
+                    && u32::try_from(*index).is_ok_and(|index| {
+                        self.refdata.shard_of(InstrumentRef::from_admission(index)) == Some(shard)
+                    })
+            })
+            .count()
     }
 
     /// Carry what the rotations measured to the metrics: each channel's last
@@ -2018,11 +2051,15 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
                 continue;
             };
             if let Some(depth) = self.feeds.depth_on(shard) {
-                self.metrics.channel().set_snapshot_pass(
-                    depth.source_id().get(),
-                    depth.feed(),
-                    depth.channel_id(),
-                    pass.as_secs_f64(),
+                let channel = self.metrics.channel();
+                let (source_id, feed, channel_id) =
+                    (depth.source_id().get(), depth.feed(), depth.channel_id());
+                channel.set_snapshot_pass(source_id, feed, channel_id, pass.as_secs_f64());
+                channel.set_snapshot_last_pass(
+                    source_id,
+                    feed,
+                    channel_id,
+                    self.clock.unix_ns() as f64 / 1e9,
                 );
             }
         }

@@ -774,7 +774,9 @@ dz_publisher_refdata_manifest_seq{channel_id="1",source_id="7",venue="test-venue
 dz_publisher_refdata_manifest_valid{channel_id="0",source_id="7",venue="test-venue"} 0
 dz_publisher_refdata_manifest_valid{channel_id="1",source_id="7",venue="test-venue"} 1
 dz_publisher_refdata_new_listings_total{source_id="7",venue="test-venue"} 0
+dz_publisher_snapshot_cycle_seconds{channel_id="0",feed="market-by-price",source_id="7",venue="test-venue"} 0
 dz_publisher_snapshot_laps_late_total{source_id="7",venue="test-venue"} 0
+dz_publisher_snapshot_last_pass_timestamp_seconds{channel_id="0",feed="market-by-price",source_id="7",venue="test-venue"} 0
 dz_publisher_snapshot_pass_seconds{channel_id="0",feed="market-by-price",source_id="7",venue="test-venue"} 0
 dz_publisher_snapshot_schedule_overruns_total{source_id="7",venue="test-venue"} 0
 dz_publisher_tick_lateness_seconds_bucket{source_id="7",venue="test-venue",le="0.0001"} 0

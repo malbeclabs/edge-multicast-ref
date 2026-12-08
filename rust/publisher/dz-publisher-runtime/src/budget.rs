@@ -21,13 +21,20 @@
 //! the budget allows, and a process of many small books serves many of them
 //! per tick while a process of a few deep ones serves few.
 //!
-//! # A debt on the clock, capped at one tick, as the pacer is
+//! # A debt on the clock, capped as the pacer is
 //!
 //! [`SnapshotBudget`] is the shape of [`SnapshotPacer`](crate::SnapshotPacer)
-//! one level up. It accrues `rate x elapsed` and holds at most one tick's
-//! worth, `B = ceil(rate x TICK)`. A capture is allowed while anything is
+//! one level up. It accrues `rate x elapsed`, and holds at most what the time
+//! since its last reading earned: at least one tick's worth,
+//! `B = ceil(rate x TICK)`, and at most two, [`CREDIT_WINDOW`]. A live tick
+//! runs past [`TICK`] by its body and the timer's slop, and a cap of one
+//! tick's worth would make the process's real budget `B` per real tick, a
+//! sixth short on 12 ms ticks; see [`crate::pacing`]. A capture is allowed while anything is
 //! held, and every periodic snapshot datagram that leaves is charged its
-//! bytes, header included. So the group that crosses the tick's share is
+//! bytes, header included. One the fan-out took and lost, to a full send
+//! buffer or a route that is down, is not: it never reached the wire, and an
+//! unroutable channel would otherwise hold every healthy one back. Its
+//! channel's pacer is still charged for it, so that channel stays paced. So the group that crosses the tick's share is
 //! still captured whole and still sent as its channel's pacer allows, and
 //! what it overran is a debt the next ticks repay before another capture is
 //! allowed. That is the carry: a group is never cut to fit a tick, and its
@@ -39,7 +46,7 @@
 //! group already in flight is charged as it leaves and never refused, since
 //! a subscriber is already assembling it; its cost holds back the next
 //! captures instead. So over any window `W`, the periodic snapshot bytes sent
-//! are at most `B + rate x W`, plus what one tick sends past its share: the
+//! are at most `2B + rate x W`, plus what one tick sends past its share: the
 //! first datagrams of the capture that crossed it, and one pacer burst for
 //! each channel with a group still in flight. A small book is one datagram
 //! and leaves in the tick that captured it, so for a set of small books that
@@ -79,6 +86,9 @@
 
 use std::num::NonZeroU64;
 
+use crate::pacing::window_ns;
+#[cfg(doc)]
+use crate::pacing::CREDIT_WINDOW;
 use crate::run::TICK;
 
 /// `[egress] snapshot_budget` when the key is absent: periodic snapshot bytes
@@ -106,7 +116,8 @@ const NANOS_PER_SECOND: u64 = 1_000_000_000;
 #[derive(Debug, Clone)]
 pub struct SnapshotBudget {
     rate_per_s: u64,
-    /// One tick's worth in bytes, and the most the budget ever holds.
+    /// One tick's worth in bytes: what the budget starts with, and the least
+    /// its cap ever is.
     per_tick: u64,
     /// What is held, in byte-nanoseconds per second: bytes scaled by
     /// `NANOS_PER_SECOND`, so `rate x elapsed_ns` accrues without rounding
@@ -119,7 +130,7 @@ pub struct SnapshotBudget {
 }
 
 impl SnapshotBudget {
-    /// A budget of `rate` bytes per second, holding one tick's worth.
+    /// A budget of `rate` bytes per second, starting with one tick's worth.
     #[must_use]
     pub fn new(rate: NonZeroU64) -> Self {
         let rate_per_s = rate.get();
@@ -141,7 +152,9 @@ impl SnapshotBudget {
         self.rate_per_s
     }
 
-    /// The most this budget holds at once: one tick's worth of bytes.
+    /// One tick's worth of bytes: what the budget starts with, and the most it
+    /// holds on ticks of [`TICK`] exactly. A reading after a longer interval
+    /// may hold up to [`CREDIT_WINDOW`]'s worth.
     #[must_use]
     pub const fn per_tick(&self) -> u64 {
         self.per_tick
@@ -173,8 +186,14 @@ impl SnapshotBudget {
         let elapsed = now_ns.saturating_sub(last);
         self.last_ns = Some(last.max(now_ns));
         let accrued = i128::from(elapsed) * i128::from(self.rate_per_s);
-        // Full: time beyond the cap is not owed to anyone.
-        self.held = self.held.saturating_add(accrued).min(scaled(self.per_tick));
+        // What this reading's interval earned, up to two ticks, and never
+        // less than one tick's worth. Time beyond the cap is not owed to
+        // anyone.
+        let window = i128::from(elapsed.min(window_ns())) * i128::from(self.rate_per_s);
+        let cap = window.max(scaled(self.per_tick));
+        if self.held < cap {
+            self.held = self.held.saturating_add(accrued).min(cap);
+        }
     }
 }
 
@@ -213,7 +232,7 @@ mod tests {
 
     /// Over every window `W` of 10,000 readings at random steps of 0 to
     /// 30 ms, capturing groups of 100 to 5,000 bytes while the budget allows,
-    /// the bytes captured are at most `B + rate x W + G`, the largest group.
+    /// the bytes captured are at most `2B + rate x W + G`, the largest group.
     ///
     /// **The revert:** forgive the debt, as a spend at zero would. After a
     /// group that overran, the next reading allows a full tick again, and a
@@ -254,10 +273,39 @@ mod tests {
             before += i128::from(*bytes);
             let window = before * scale - rate * i128::from(*t) + best_start;
             assert!(
-                window <= i128::from(per_tick + LARGEST) * scale,
-                "a window ending at {t} ns captured more than B + rate x W + G"
+                window <= i128::from(2 * per_tick + LARGEST) * scale,
+                "a window ending at {t} ns captured more than 2B + rate x W + G"
             );
         }
+    }
+
+    /// On ticks of 12 ms, the budget takes its rate, not one tick's worth per
+    /// tick; after a 100 ms stall it holds two ticks' worth.
+    ///
+    /// **The revert:** cap what is held at one tick's worth. Each 12 ms tick
+    /// takes 10,000 bytes, and the process's budget is a sixth short.
+    #[test]
+    fn a_long_tick_loses_none_of_the_rate() {
+        let mut late = budget(1_000_000);
+        let mut taken = 0u64;
+        let mut now_ns = 0;
+        assert!(late.available(now_ns));
+        late.charge(10_000);
+        for _ in 0..1_000 {
+            now_ns += 12 * MS;
+            while late.available(now_ns) {
+                late.charge(100);
+                taken += 100;
+            }
+        }
+        // 12 s at 1,000,000 a second; the start's 10,000 were taken first.
+        assert!(taken.abs_diff(12_000_000) <= 100, "{taken} bytes in 12 s");
+
+        let mut stalled = budget(1_000_000);
+        assert!(stalled.available(0));
+        stalled.charge(10_000);
+        assert!(stalled.available(100 * MS));
+        assert_eq!(stalled.held, scaled(20_000), "a stall earns two ticks");
     }
 
     /// A group larger than a tick's share is taken whole, and nothing more is

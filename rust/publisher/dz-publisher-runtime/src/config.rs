@@ -473,7 +473,8 @@ pub struct FeedSection {
     /// An order snapshot of a deep book is hundreds of datagrams, and sent in
     /// the tick that captured it, it is a line-rate burst a buffer on the path
     /// drops part of. So it is captured once and sent over ticks at this rate,
-    /// one tick's worth at most per tick. See [`crate::pacing`].
+    /// one tick's worth per 10 ms tick, credited for the time a tick actually
+    /// took up to two ticks' worth. See [`crate::pacing`].
     ///
     /// Per channel, because each channel's snapshot role is its own port, and
     /// the wire separates that port so it can be rate-limited per port. A

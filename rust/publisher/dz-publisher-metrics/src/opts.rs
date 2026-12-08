@@ -1,6 +1,6 @@
 //! Internal helpers for building `prometheus::Opts` / `HistogramOpts` that
 //! always carry the `venue` constant label, and `source_id` either as a
-//! constant label or, on the seven per-channel families, as a variable one.
+//! constant label or, on the nine per-channel families, as a variable one.
 //! Nothing outside this crate builds an `Opts` directly, which is what makes
 //! it impossible for a publisher to emit a series that skips them.
 
@@ -24,7 +24,7 @@ pub(crate) fn process_labels(venue: &str, source_ids: &[u16]) -> HashMap<String,
     labels
 }
 
-/// The constant labels of the seven per-channel families: `venue` alone.
+/// The constant labels of the nine per-channel families: `venue` alone.
 ///
 /// They declare `source_id` as a variable label instead, set per series. The
 /// prometheus crate merges constant and variable labels and sorts them before

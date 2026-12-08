@@ -84,7 +84,7 @@
 //! |---|---|---|---|
 //! | 1 shard, 1,000 instruments, 5 s cycle | 200 snapshots a second | 100: a 10 s lap | 5 s, at about 100 KB a second |
 //! | 31 shards, 100 instruments each, 5 s cycle | 620 a second | 100: every channel laps in 31 s | 5 s, at about 300 KB a second |
-//! | 6 shards, 29,000 instruments, 10 s cycles | 2,900 a second | 100: laps of 72 s to 17 min | 10 s, at about 1.3 MB a second, once the largest channel's `snapshot_rate` carries its 1,580 a second |
+//! | 6 shards, 29,000 instruments, 10 s cycles | 2,900 a second | 100: laps of 72 s to 17 min | 10 s, at about 1.3 MB a second, once the largest channel's `snapshot_rate` carries its 1,580 a second: 1,600 laps it in 10.0 s on 11 to 13 ms ticks |
 //!
 //! The last row's footnote is the per-channel term. A channel's snapshot
 //! datagrams are still held to its own `[[feed]] snapshot_rate`, 800 a
@@ -125,7 +125,11 @@
 //! [`Publisher::snapshot_laps_late`](crate::publisher::Publisher::snapshot_laps_late).
 //! A lap is late when the rotation had an instrument due and could not take
 //! it because its channel's slot still held a paced snapshot, or its pacer
-//! still owed for one a reset finished whole, and only then. The debt is the
+//! still owed for one a reset finished whole or had spent the tick's worth,
+//! and the lap then took longer than its cycle and [`CATCH_UP`]. A wait the
+//! catch-up absorbs is not the rate's: after a loop gap, the backlog can want
+//! more than the pacer holds, the slot waits a tick or two, and the lap still
+//! closes on its cycle. The debt is the
 //! time the rate needs for what that snapshot sent, so it holds the lap back
 //! as the snapshot would have.
 //! The lap's wall length is not the measure of lateness. The loop finds an
@@ -230,7 +234,13 @@ impl SnapshotRotation {
 
     /// Laps a busy slot held back: the rotation had an instrument due, and
     /// its channel's slot still held a paced snapshot, or its pacer still
-    /// owed for one.
+    /// owed for one or had spent the tick's worth, and the lap took longer
+    /// than its cycle and [`CATCH_UP`].
+    ///
+    /// Both, because neither alone is the rate's fault. A wait the catch-up
+    /// absorbs is a backlog after a loop gap that wanted more than a tick's
+    /// worth at once: the slot waits a tick or two and the lap still closes
+    /// on its cycle. A long lap with no wait is the loop's delay.
     ///
     /// A lap runs from the instrument it took first to the first instrument
     /// of the next, and the wait before that one is the lap's it closes. On a
@@ -258,14 +268,21 @@ impl SnapshotRotation {
 
     /// The instrument just taken begins a lap if the cursor has wrapped
     /// since the last began, and closes that one, which is late if it waited
-    /// on a busy slot.
+    /// on a busy slot and took longer than its cycle and [`CATCH_UP`].
     fn took(&mut self, now_ns: u64) {
         if self.lap_started && self.wrapped {
-            if self.lap_waited_ns > 0 {
+            let pass = self
+                .lap_began_ns
+                .map(|began| Duration::from_nanos(now_ns.saturating_sub(began)));
+            // A wait the catch-up absorbed is not the rate's: after a loop
+            // gap a backlog can want more than one tick's worth, the slot
+            // waits a tick or two, and the lap still closes on its cycle.
+            let slipped = pass.is_some_and(|pass| pass > self.cycle() + CATCH_UP);
+            if self.lap_waited_ns > 0 && slipped {
                 self.laps_late = self.laps_late.saturating_add(1);
             }
-            if let Some(began) = self.lap_began_ns {
-                self.pass = Some(Duration::from_nanos(now_ns.saturating_sub(began)));
+            if pass.is_some() {
+                self.pass = pass;
             }
             self.lap_began_ns = Some(now_ns);
             self.lap_waited_ns = 0;
@@ -701,6 +718,57 @@ mod tests {
         assert_eq!(taken.len(), 8, "{taken:?}");
         // Laps begin at the first, fourth and seventh capture.
         assert_eq!(rotation.laps_late(), 2);
+    }
+
+    /// A sufficient rate and a loop gap: 100 instruments on a 1 s cycle, a 10 ms derived
+    /// tick, and a channel that sends two a tick, twice what the cycle asks.
+    /// A 30 ms loop gap leaves three due at once; the first tick after it
+    /// takes two and waits on the spent channel; the next takes the rest.
+    /// Every lap still closes within a tick of 1 s, so none is late. Then
+    /// the same channel at one a tick behind a 1 s cycle that wants more:
+    /// its laps do stretch, and they are counted.
+    ///
+    /// **The revert:** count every lap that waited. The gap's lap is late.
+    #[test]
+    fn a_wait_the_catch_up_absorbs_is_not_a_late_lap() {
+        let tick = PROCESS_TICK.as_nanos() as u64;
+        let run = |per_tick: usize, instruments: usize, gap_at: u64| {
+            let table = table(instruments);
+            let mut rotation = SnapshotRotation::new(Duration::from_secs(1));
+            let mut taken = Vec::new();
+            let mut at = 0;
+            for n in 0..500u64 {
+                at += if n == gap_at { 3 * tick } else { tick };
+                let mut sent = 0;
+                loop {
+                    if sent == per_tick {
+                        rotation.slot_busy(at);
+                        break;
+                    }
+                    if due(&mut rotation, at, &table).is_none() {
+                        break;
+                    }
+                    taken.push(at);
+                    sent += 1;
+                }
+                if let Some(pass) = rotation.take_pass() {
+                    assert!(
+                        per_tick == 1
+                            || pass.as_nanos().abs_diff(1_000_000_000) <= u128::from(tick),
+                        "a lap of {pass:?}"
+                    );
+                }
+            }
+            (rotation.laps_late(), taken.len())
+        };
+
+        let (late, taken) = run(2, 100, 150);
+        assert!(taken >= 450, "{taken}");
+        assert_eq!(late, 0, "a gap the catch-up absorbed");
+
+        // 150 instruments on 1 s want 1.5 a tick; one a tick laps in 1.5 s.
+        let (late, _) = run(1, 150, 150);
+        assert!(late >= 2, "a rate short of the cycle: {late}");
     }
 
     #[test]

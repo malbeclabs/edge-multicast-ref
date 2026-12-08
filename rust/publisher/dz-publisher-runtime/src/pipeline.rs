@@ -47,7 +47,8 @@
 //!   one level per datagram would cost a sequence number per level for
 //!   nothing.
 //! - **A snapshot is paced.** It is captured once into the channel's slot and
-//!   sent at `[[feed]] snapshot_rate`, one tick's worth at most per tick: each
+//!   sent at `[[feed]] snapshot_rate`, credited for the time each tick took
+//!   and at most two ticks' worth at once: each
 //!   send stops before the message that would open one datagram more than the
 //!   pacer allows, so every datagram but the last leaves full. A snapshot of
 //!   at most that many datagrams, 8 at the default, still leaves in the tick
@@ -293,8 +294,11 @@ enum InFlight {
 pub struct Progress {
     /// Datagrams this call sent on the snapshot port role.
     pub datagrams: usize,
-    /// The bytes those datagrams carried, their headers included: what the
-    /// process's snapshot budget is charged for a paced send. See
+    /// The bytes of those datagrams that left, headers included: what the
+    /// process's snapshot budget is charged for a paced send. A datagram the
+    /// fan-out took and lost, to a full send buffer or a route that is down,
+    /// is in `datagrams`, which the channel's pacer is charged, and not here:
+    /// what never reached the wire spends none of the process's budget. See
     /// [`crate::budget`].
     pub bytes: usize,
     /// Whether the snapshot's end left, which frees the channel's slot.
@@ -325,9 +329,6 @@ struct Room {
     datagrams: usize,
     bytes: usize,
     messages: usize,
-    /// The bytes of every message admitted so far, for
-    /// [`Progress::bytes`].
-    admitted: usize,
 }
 
 impl Room {
@@ -339,7 +340,6 @@ impl Room {
             datagrams,
             bytes: 0,
             messages: 0,
-            admitted: 0,
         }
     }
 
@@ -349,14 +349,12 @@ impl Room {
         if size <= self.bytes && self.messages > 0 {
             self.bytes -= size;
             self.messages -= 1;
-            self.admitted += size;
             return true;
         }
         if self.datagrams == 0 {
             return false;
         }
         self.datagrams -= 1;
-        self.admitted += size;
         self.bytes = Self::PAYLOAD.saturating_sub(size);
         // `Message Count` is a `u8`, and this message is the first.
         self.messages = usize::from(u8::MAX) - 1;
@@ -853,6 +851,7 @@ impl<F: EmittedFeed> FeedPipeline<F> {
                 .map_or(0, |sequence| sequence.sequence_number())
         };
         let before = sequence(egress);
+        let delivered_before = egress.delivered_bytes();
         let mut room = Room::new(allowance);
         let pushed = match in_flight {
             InFlight::Levels { snapshot, next } => push_group(
@@ -884,7 +883,8 @@ impl<F: EmittedFeed> FeedPipeline<F> {
         }
         let sent = Progress {
             datagrams,
-            bytes: room.admitted + datagrams * DATAGRAM_HEADER_SIZE,
+            bytes: usize::try_from(egress.delivered_bytes().saturating_sub(delivered_before))
+                .unwrap_or(usize::MAX),
             complete: false,
         };
         (sent, outcome)

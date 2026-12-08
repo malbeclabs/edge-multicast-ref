@@ -72,6 +72,8 @@ const PROPOSED_NAMES: &[&str] = &[
     "dz_publisher_snapshot_schedule_overruns_total",
     "dz_publisher_snapshot_laps_late_total",
     "dz_publisher_snapshot_pass_seconds",
+    "dz_publisher_snapshot_cycle_seconds",
+    "dz_publisher_snapshot_last_pass_timestamp_seconds",
 ];
 
 /// The `feed` label this crate proposes on three families keyed on `Channel
@@ -112,7 +114,7 @@ fn the_proposed_feed_label_is_on_exactly_its_three_families() {
 }
 
 /// The families that carry `source_id` per series in a process that stamps
-/// several `Source ID`s: the seven per-channel ones. The playbook states
+/// several `Source ID`s: the nine per-channel ones. The playbook states
 /// `source_id` constant on every series, so this form is a proposal until it
 /// carries it. In a one-ID process `source_id` is constant on every series, as
 /// the playbook states.
@@ -124,6 +126,8 @@ const PROPOSED_SOURCE_ID_LABEL_ON: &[&str] = &[
     "dz_publisher_refdata_manifest_valid",
     "dz_publisher_refdata_instruments_current",
     "dz_publisher_snapshot_pass_seconds",
+    "dz_publisher_snapshot_cycle_seconds",
+    "dz_publisher_snapshot_last_pass_timestamp_seconds",
 ];
 
 #[test]
@@ -204,6 +208,10 @@ fn touch_every_family(m: &PublisherMetrics) {
 
     m.channel().set_last_published(7, "top-of-book", 1, 1.0);
     m.channel().set_snapshot_pass(7, "market-by-price", 2, 10.0);
+    m.channel()
+        .set_snapshot_cycle(7, "market-by-price", 2, 10.0);
+    m.channel()
+        .set_snapshot_last_pass(7, "market-by-price", 2, 1.0);
 
     m.latency()
         .observe_venue_to_recv(TimestampKind::ExchangeRecv, 0.001);
@@ -276,8 +284,8 @@ fn every_proposed_family_says_in_its_help_that_it_is_a_proposal() {
     // because a registry renders no family that has no series, and
     // `dz_publisher_channel_last_published_timestamp_seconds` is keyed on the
     // declared set the way the manifest gauges are. A depth channel is declared
-    // too, because `dz_publisher_snapshot_pass_seconds` is pre-created only for
-    // a feed with a snapshot rotation.
+    // too, because the snapshot pass, cycle and last-pass gauges are
+    // pre-created only for a feed with a snapshot rotation.
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
         source_ids: &[7],

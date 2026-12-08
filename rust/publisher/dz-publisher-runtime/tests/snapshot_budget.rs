@@ -15,7 +15,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use dz_adapter_core::{Adapter, Side};
+use dz_adapter_core::{Adapter, Desync, EventSink, Side};
 use dz_edge_mbp::SnapshotBegin;
 use dz_publisher_runtime::budget::{SnapshotBudget, DEFAULT_SNAPSHOT_BUDGET};
 use dz_publisher_runtime::run::{Listings, Snapshots, Tick, Ticker, TICK};
@@ -95,10 +95,16 @@ fn snapshot_port(h: &Harness, shard: usize) -> &Recorder {
 /// then every channel's pacer, as the loop does. Returns, per tick, how many
 /// snapshot datagrams each shard's port held after it.
 fn run(h: &mut Harness, adapter: &FakeAdapter, ticks: usize) -> Vec<Vec<usize>> {
+    run_stepping(h, adapter, &vec![TICK; ticks])
+}
+
+/// [`run`], with the clock advanced by each of `steps` in turn rather than
+/// by [`TICK`]: a live tick is `TICK` plus its body and the timer's slop.
+fn run_stepping(h: &mut Harness, adapter: &FakeAdapter, steps: &[Duration]) -> Vec<Vec<usize>> {
     let shards = h.shards.len();
-    let mut held = Vec::with_capacity(ticks);
-    for _ in 0..ticks {
-        h.clock.advance(TICK);
+    let mut held = Vec::with_capacity(steps.len());
+    for step in steps {
+        h.clock.advance(*step);
         let refused = h.publisher.periodic_snapshots(adapter);
         assert!(refused.is_empty(), "{refused:?}");
         let refused = h.publisher.pace_snapshots();
@@ -213,6 +219,181 @@ fn six_channels_of_twenty_nine_thousand_instruments_lap_within_their_ten_second_
         );
     }
     assert_eq!(h.publisher.snapshot_schedule_overruns(), 0);
+    assert_eq!(h.publisher.snapshot_laps_late(), 0);
+}
+
+/// Every depth channel states its cycle, and when its last pass closed. A
+/// healthy rotation's last pass is never older than its cycle; one that
+/// stops, here because the snapshot step no longer runs, keeps the pass
+/// gauge at its last value while the last pass ages past `1.1 x cycle`,
+/// which is what the alert on it reads.
+///
+/// **The reverts:** set the last pass only when the rotation is composed,
+/// and a healthy rotation reads stopped once its first cycle is up; or set
+/// it only when a pass closes, and before the first one closes it is 0, a
+/// rotation that never completes a pass the whole epoch old from startup.
+#[test]
+fn each_channel_states_its_cycle_and_a_stopped_rotation_ages() {
+    let cycle = Duration::from_secs(1);
+    let sizes = [100, 50];
+    let (mut h, adapter) = composed(&sizes, cycle, None);
+    let now = |h: &Harness| h.publisher.unix_ns() as f64 / 1e9;
+    let channel = |shard: usize| (10 + shard).to_string();
+    for shard in 0..sizes.len() {
+        let labels = [("channel_id", channel(shard))];
+        let labels: Vec<(&str, &str)> = labels.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        assert_eq!(
+            gauge(&h, "dz_publisher_snapshot_cycle_seconds", &labels),
+            1.0
+        );
+        let composed_at = gauge(
+            &h,
+            "dz_publisher_snapshot_last_pass_timestamp_seconds",
+            &labels,
+        );
+        assert!((composed_at - now(&h)).abs() < 1e-6, "{composed_at}");
+    }
+
+    for _ in 0..250 {
+        let _ = run(&mut h, &adapter, 1);
+        for shard in 0..sizes.len() {
+            let labels = [("channel_id", channel(shard))];
+            let labels: Vec<(&str, &str)> = labels.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let age = now(&h)
+                - gauge(
+                    &h,
+                    "dz_publisher_snapshot_last_pass_timestamp_seconds",
+                    &labels,
+                );
+            assert!(age <= 1.1, "shard {shard}: a healthy rotation aged {age} s");
+        }
+    }
+
+    // The snapshot step stops: the clock goes on, and nothing is captured.
+    h.clock.advance(Duration::from_secs(2));
+    let labels = [("channel_id", "10")];
+    let pass = gauge(&h, "dz_publisher_snapshot_pass_seconds", &labels);
+    assert!(
+        (pass - 1.0).abs() <= 0.011,
+        "the pass gauge still reads {pass}"
+    );
+    let age = now(&h)
+        - gauge(
+            &h,
+            "dz_publisher_snapshot_last_pass_timestamp_seconds",
+            &labels,
+        );
+    assert!(age > 1.1 * 1.0, "a stopped rotation aged only {age} s");
+}
+
+/// The measured set on a live loop's ticks: each one 11, 12 or 13 ms, as a
+/// tick is `TICK` plus its body and the timer's slop, and on a mix of the
+/// three. Every channel's rate is 1,600, just above the 1,580 a second the
+/// largest channel's cycle asks for. Every channel still laps within its
+/// cycle, every instrument is snapshotted again within a cycle and a tick of
+/// the last time, and nothing is counted late.
+///
+/// **The revert:** cap the pacer and the budget at one tick's worth. A
+/// channel then sends `B` per real tick, not its rate, and the largest laps
+/// in 10.86 s on 11 ms ticks, 11.84 s on 12 ms and 12.83 s on 13 ms: the
+/// last two past the `1.1 x cycle` a conformance check allows.
+#[test]
+fn a_channel_laps_within_its_cycle_on_ticks_longer_than_ten_milliseconds() {
+    let cycle = Duration::from_secs(10);
+    // Each run is 21 s: two passes and a tick or two. A step of 0 stands
+    // for a mix of 11, 12 and 13 ms, drawn from a fixed generator.
+    let mut mixed = 0x9E37_79B9_7F4A_7C15u64;
+    let cases: Vec<(String, Vec<Duration>)> = [11, 13, 12, 0]
+        .into_iter()
+        .map(|ms| {
+            let mut steps = Vec::new();
+            let mut now = Duration::ZERO;
+            while now < Duration::from_secs(21) {
+                let next = if ms == 0 {
+                    mixed ^= mixed << 13;
+                    mixed ^= mixed >> 7;
+                    mixed ^= mixed << 17;
+                    Duration::from_millis(11 + mixed % 3)
+                } else {
+                    Duration::from_millis(ms)
+                };
+                now += next;
+                steps.push(next);
+            }
+            let name = if ms == 0 {
+                "11 to 13 ms".to_owned()
+            } else {
+                format!("{ms} ms")
+            };
+            (name, steps)
+        })
+        .collect();
+    for (name, steps) in cases {
+        let (mut h, adapter) = composed(&MEASURED, cycle, Some(1_600));
+        let held = run_stepping(&mut h, &adapter, &steps);
+        let at: Vec<Duration> = steps
+            .iter()
+            .scan(Duration::ZERO, |now, step| {
+                *now += *step;
+                Some(*now)
+            })
+            .collect();
+        let longest = steps.iter().max().copied().unwrap_or(TICK);
+        for (shard, size) in MEASURED.iter().enumerate() {
+            let on = snapshotted_on(snapshot_port(&h, shard), &held, shard);
+            assert_eq!(on.len(), *size, "{name}, shard {shard}: every instrument");
+            for (instrument, ticks) in &on {
+                // The first pass starts on the first tick.
+                assert!(
+                    at[ticks[0]] <= at[0] + cycle + longest,
+                    "{name}, shard {shard}: {instrument} first at {:?}",
+                    at[ticks[0]]
+                );
+                assert!(ticks.len() >= 2, "{name}, shard {shard}: {instrument}");
+                for pair in ticks.windows(2) {
+                    let interval = at[pair[1]] - at[pair[0]];
+                    assert!(
+                        interval <= cycle + longest,
+                        "{name}, shard {shard}: {instrument} again after {interval:?}"
+                    );
+                }
+            }
+            let pass = gauge(
+                &h,
+                "dz_publisher_snapshot_pass_seconds",
+                &[("channel_id", &(10 + shard).to_string())],
+            );
+            assert!(
+                pass > 0.0 && pass <= cycle.as_secs_f64() + longest.as_secs_f64(),
+                "{name}, shard {shard}: a pass of {pass} s"
+            );
+        }
+        assert_eq!(h.publisher.snapshot_laps_late(), 0, "{name}");
+        assert_eq!(h.publisher.snapshot_schedule_overruns(), 0, "{name}");
+    }
+}
+
+/// One channel of 100 instruments on a 1 s cycle at `snapshot_rate` 200,
+/// twice what the cycle asks, and a 60 ms loop gap mid-lap. The backlog the
+/// gap leaves, six instruments, wants more than the channel holds after it,
+/// two ticks' worth or four, so the slot waits a tick; the catch-up absorbs
+/// it, every lap still closes on its second, and none is counted late. (A
+/// 30 ms gap leaves three, which two ticks' worth now carries at once.)
+///
+/// **The revert:** count every lap that waited on its slot. The gap's lap is
+/// late, and the operator is told to raise a rate that is not short.
+#[test]
+fn a_loop_gap_the_catch_up_absorbs_is_not_a_late_lap() {
+    let (mut h, adapter) = composed(&[100], Duration::from_secs(1), Some(200));
+    let mut steps = vec![TICK; 350];
+    steps[150] = Duration::from_millis(60);
+    let _ = run_stepping(&mut h, &adapter, &steps);
+    let pass = gauge(
+        &h,
+        "dz_publisher_snapshot_pass_seconds",
+        &[("channel_id", "10")],
+    );
+    assert!((pass - 1.0).abs() <= 0.011, "a pass of {pass} s");
     assert_eq!(h.publisher.snapshot_laps_late(), 0);
 }
 
@@ -451,4 +632,251 @@ fn a_deep_book_is_still_paced_while_small_books_share_its_ticks() {
         in_flight.iter().all(|small| (4..=6).contains(small)),
         "five hundred small books a second are five a tick, deep book or not: {in_flight:?}"
     );
+}
+
+/// A deep book whose snapshot port loses every datagram to a full send
+/// buffer, beside a shard of small books, under a budget of 100,000 bytes a
+/// second. The fan-out absorbs the loss and the deep book's group still
+/// advances, paced by its channel's rate, but nothing reached the wire, so
+/// none of it is charged to the process's budget: the small books lap in
+/// their second and no overrun is counted.
+///
+/// **The revert:** charge the bytes the paced send composed. The lost deep
+/// book costs about 9,600 bytes a tick against a share of 1,000, the small
+/// books are starved, and the overruns are counted against a budget nothing
+/// used.
+#[test]
+fn a_snapshot_lost_before_the_wire_costs_the_budget_nothing() {
+    let feeds = [
+        Feed {
+            shard: ShardName::new("deep").expect("a lowercase name"),
+            snapshot_cycle: Some(Duration::from_secs(1)),
+            ..order_feed()
+        },
+        Feed {
+            spec: FeedSpec::MarketByPrice,
+            shard: ShardName::new("small").expect("a lowercase name"),
+            channel_id: 20,
+            mktdata_port: 40_100,
+            refdata_port: 40_101,
+            snapshot_port: Some(40_102),
+            snapshot_cycle: Some(Duration::from_secs(1)),
+            ..depth_feed()
+        },
+    ];
+    let mut h = harness_publishing(&feeds, 101);
+    h.publisher
+        .set_snapshot_budget(NonZeroU64::new(100_000).expect("not zero"));
+    let orders: Vec<(u64, Side, &str, &str)> = (1..=10_000)
+        .map(|id| (id, Side::Bid, "100.25", "2.500"))
+        .collect();
+    let mut listings = vec![("DEEP-1", "deep")];
+    let small: Vec<String> = (0..100).map(|n| format!("S-{n}")).collect();
+    listings.extend(small.iter().map(|symbol| (symbol.as_str(), "small")));
+    let mut adapter = FakeAdapter::on_shards(&listings)
+        .with_book(&[(Side::Bid, "100.00", "5.000")])
+        .with_orders(&orders);
+    assert!(h.publisher.poll_listings(&mut adapter));
+    let deep = h.shards[0].mbo.clone().expect("an order feed");
+    deep.snapshot_would_block
+        .as_ref()
+        .expect("a snapshot port")
+        .set(true);
+
+    for _ in 0..350 {
+        h.clock.advance(TICK);
+        let refused = h.publisher.periodic_snapshots(&adapter);
+        assert!(refused.is_empty(), "{refused:?}");
+        let refused = h.publisher.pace_snapshots();
+        assert!(refused.is_empty(), "{refused:?}");
+    }
+    assert_eq!(
+        deep.snapshot.as_ref().expect("a snapshot port").len(),
+        0,
+        "the deep book's port lost everything"
+    );
+    let pass = gauge(
+        &h,
+        "dz_publisher_snapshot_pass_seconds",
+        &[("channel_id", "20")],
+    );
+    assert!((pass - 1.0).abs() <= 0.011, "a pass of {pass} s");
+    assert_eq!(h.publisher.snapshot_schedule_overruns(), 0);
+}
+
+/// A shard whose one instrument is held for its recovery has nothing the
+/// rotation would take, so a tick the budget runs out on is not an overrun
+/// on its account. A deep book on another shard puts the budget in debt for
+/// some seconds after its capture, with its own next capture still nine
+/// seconds off; the held shard's rotation reads due all the while.
+///
+/// **The revert:** count a rotation as due whatever it would take. Every
+/// tick of that debt, some 450, is an overrun, and the operator is told to
+/// raise a budget that held nothing back.
+#[test]
+fn a_rotation_whose_instruments_are_all_held_is_not_an_overrun() {
+    let feeds = [
+        Feed {
+            shard: ShardName::new("deep").expect("a lowercase name"),
+            snapshot_cycle: Some(Duration::from_secs(10)),
+            ..order_feed()
+        },
+        Feed {
+            shard: ShardName::new("held").expect("a lowercase name"),
+            channel_id: 20,
+            mktdata_port: 40_100,
+            refdata_port: 40_101,
+            snapshot_port: Some(40_102),
+            snapshot_cycle: Some(Duration::from_secs(1)),
+            ..order_feed()
+        },
+    ];
+    let mut h = harness_publishing(&feeds, 2);
+    h.publisher
+        .set_snapshot_budget(NonZeroU64::new(100_000).expect("not zero"));
+    let orders: Vec<(u64, Side, &str, &str)> = (1..=10_000)
+        .map(|id| (id, Side::Bid, "100.25", "2.500"))
+        .collect();
+    let mut adapter =
+        FakeAdapter::on_shards(&[("DEEP-1", "deep"), ("HELD-1", "held")]).with_orders(&orders);
+    assert!(h.publisher.poll_listings(&mut adapter));
+    let held = adapter.handles()[1];
+    h.publisher.desynchronised(held, Desync::UpstreamGap);
+    assert!(h.publisher.is_held(held));
+
+    let deep = h.shards[0].mbo.clone().expect("an order feed");
+    let deep = deep.snapshot.as_ref().expect("a snapshot port");
+    for _ in 0..1_600 {
+        h.clock.advance(TICK);
+        let refused = h.publisher.periodic_snapshots(&adapter);
+        assert!(refused.is_empty(), "{refused:?}");
+        let refused = h.publisher.pace_snapshots();
+        assert!(refused.is_empty(), "{refused:?}");
+    }
+    assert!(deep.len() > 300, "the deep book was captured once");
+    assert!(h.publisher.is_held(held), "nothing released the hold");
+    assert_eq!(h.publisher.snapshot_schedule_overruns(), 0);
+}
+
+/// A catalog refresh mid-lap: a channel of 500 instruments on a 1 s cycle
+/// has 50 withdrawn and 100 listed while its lap is under way, so its
+/// published count, and with it the derived tick, changes from 2 ms to
+/// 1.82 ms between two instruments.
+///
+/// - The cursor keeps its place: every instrument that stayed is
+///   snapshotted again within a tenth past its cycle, the limit a
+///   conformance check allows, and no sooner than four fifths of it, so the
+///   lap the refresh fell in neither restarted nor skipped ahead. (Shorter
+///   than the cycle is expected across the refresh: the withdrawn
+///   instruments ahead of the cursor are no longer walked, and the rest are
+///   walked at the new count's shorter tick.)
+/// - A withdrawn instrument is never snapshotted after it left, and a listed
+///   one within a cycle of the refresh.
+/// - From the first full lap after the refresh, every instrument's interval
+///   is its cycle within a tick, and the pass gauge reads the cycle.
+///
+/// **The reverts:** restart the cursor on a refresh, and the instruments
+/// the lap had already passed are snapshotted again about 0.4 s later; or
+/// keep the derived tick of the old count, and every lap after the refresh
+/// takes 1.1 s.
+#[test]
+fn a_catalog_refresh_mid_lap_keeps_the_cursor_and_the_intervals() {
+    let cycle = Duration::from_secs(1);
+    let mut h = harness_publishing(&depth_shards(&[500], cycle, None), 600);
+    let mut before = listed(&[500]);
+    assert!(h.publisher.poll_listings(&mut before));
+    let first_handles = before.handles().to_vec();
+    let id_of = |h: &Harness, handle| {
+        h.publisher
+            .refdata()
+            .instruments()
+            .get(handle)
+            .expect("admitted")
+            .instrument_id
+    };
+    let withdrawn: Vec<u32> = first_handles
+        .iter()
+        .enumerate()
+        .filter(|(n, _)| n % 10 == 5)
+        .map(|(_, handle)| id_of(&h, *handle))
+        .collect();
+
+    // 1.4 s: one full lap and most of a second.
+    let mut held = run(&mut h, &before, 140);
+    let refresh_tick = held.len();
+
+    let mut symbols: Vec<(String, String)> = (0..500)
+        .filter(|n| n % 10 != 5)
+        .map(|n| (format!("I0-{n}"), shard_name(0)))
+        .collect();
+    symbols.extend((0..100).map(|n| (format!("N-{n}"), shard_name(0))));
+    let listings: Vec<(&str, &str)> = symbols
+        .iter()
+        .map(|(symbol, shard)| (symbol.as_str(), shard.as_str()))
+        .collect();
+    let mut after = FakeAdapter::on_shards(&listings).with_book(&[(Side::Bid, "100.00", "5.000")]);
+    for (n, handle) in first_handles.iter().enumerate() {
+        if n % 10 == 5 {
+            after.withdraw(*handle);
+        }
+    }
+    assert!(h.publisher.poll_listings(&mut after));
+    assert_eq!(h.publisher.refdata().instruments().len(), 550);
+    let listed_ids: Vec<u32> = after.handles()[450..]
+        .iter()
+        .map(|handle| id_of(&h, *handle))
+        .collect();
+
+    held.extend(run(&mut h, &after, 360));
+    let on = snapshotted_on(snapshot_port(&h, 0), &held, 0);
+    let tick_ms = 10;
+    let cycle_ticks = 100;
+    for id in &withdrawn {
+        let ticks = on.get(id).map(Vec::as_slice).unwrap_or_default();
+        assert!(
+            ticks.iter().all(|tick| *tick < refresh_tick),
+            "withdrawn {id} snapshotted on {ticks:?}, refreshed at {refresh_tick}"
+        );
+    }
+    for id in &listed_ids {
+        let ticks = on.get(id).expect("a listed instrument is snapshotted");
+        assert!(
+            ticks[0] <= refresh_tick + cycle_ticks + 1,
+            "listed {id} first on {}",
+            ticks[0]
+        );
+    }
+    let settled = refresh_tick + 2 * cycle_ticks;
+    let mut checked = 0;
+    for (id, ticks) in &on {
+        if withdrawn.contains(id) {
+            continue;
+        }
+        for pair in ticks.windows(2) {
+            let interval = pair[1] - pair[0];
+            assert!(
+                (80..=110).contains(&interval),
+                "{id}: snapshotted on {ticks:?}, an interval of {} ms",
+                interval * tick_ms
+            );
+            if pair[0] >= settled {
+                assert!(
+                    interval.abs_diff(cycle_ticks) <= 1,
+                    "{id}: after the refresh settled, {ticks:?}"
+                );
+                checked += 1;
+            }
+            if pair[0] < refresh_tick && pair[1] >= refresh_tick {
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 500, "{checked} intervals checked");
+    let pass = gauge(
+        &h,
+        "dz_publisher_snapshot_pass_seconds",
+        &[("channel_id", "10")],
+    );
+    assert!((pass - 1.0).abs() <= 0.011, "a pass of {pass} s");
+    assert_eq!(h.publisher.snapshot_laps_late(), 0);
 }
