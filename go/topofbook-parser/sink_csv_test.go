@@ -99,6 +99,9 @@ func TestCSVFileSink_QuotesAndTrades(t *testing.T) {
 	if allRows[1][0] != "quote" {
 		t.Errorf("expected 'quote', got %q", allRows[1][0])
 	}
+	if allRows[1][4] != "42" {
+		t.Errorf("expected instrument_id 42, got %q", allRows[1][4])
+	}
 	if allRows[1][5] != "BTC-USDT" {
 		t.Errorf("expected symbol BTC-USDT, got %q", allRows[1][5])
 	}
@@ -118,8 +121,22 @@ func TestCSVFileSink_QuotesAndTrades(t *testing.T) {
 	if allRows[3][0] != "trade" {
 		t.Errorf("expected 'trade', got %q", allRows[3][0])
 	}
+	if allRows[3][4] != "42" {
+		t.Errorf("expected instrument_id 42, got %q", allRows[3][4])
+	}
 	if allRows[3][9] != "buy" {
 		t.Errorf("expected aggressor_side 'buy', got %q", allRows[3][9])
+	}
+}
+
+// A record naming no instrument writes an empty instrument_id field, never
+// 0, which names a real instrument.
+func TestFmtInstrumentIDLeavesNoInstrumentEmpty(t *testing.T) {
+	if got := fmtInstrumentID(nil); got != "" {
+		t.Errorf("no instrument: got %q, want an empty field", got)
+	}
+	if got := fmtInstrumentID(instrumentID(0)); got != "0" {
+		t.Errorf("instrument 0: got %q, want 0", got)
 	}
 }
 
