@@ -19,15 +19,15 @@ func genRecords(instruments int, deltasPer int, seed int64) []Record {
 	var recs []Record
 	seq := uint64(1)
 	for id := uint32(1); id <= uint32(instruments); id++ {
-		recs = append(recs, Record{Type: "instrument_definition", ChannelID: 0, InstrumentID: id, ResetCount: 1,
+		recs = append(recs, Record{Type: "instrument_definition", ChannelID: 0, InstrumentID: instrumentID(id), ResetCount: 1,
 			SequenceNumber: seq, Timestamp: time.Unix(1700000000, 0),
 			Fields: map[string]any{"symbol": fmt.Sprintf("S%d", id), "price_exponent": float64(-2), "qty_exponent": float64(-8)}})
 		seq++
-		recs = append(recs, Record{Type: "snapshot_begin", ChannelID: 0, InstrumentID: id, ResetCount: 1,
+		recs = append(recs, Record{Type: "snapshot_begin", ChannelID: 0, InstrumentID: instrumentID(id), ResetCount: 1,
 			SequenceNumber: seq, Timestamp: time.Unix(1700000000, 0),
 			Fields: map[string]any{"anchor_seq": float64(0), "total_orders": float64(0), "snapshot_id": float64(id), "last_instrument_seq": float64(0)}})
 		seq++
-		recs = append(recs, Record{Type: "snapshot_end", ChannelID: 0, InstrumentID: id, ResetCount: 1,
+		recs = append(recs, Record{Type: "snapshot_end", ChannelID: 0, InstrumentID: instrumentID(id), ResetCount: 1,
 			SequenceNumber: seq, Timestamp: time.Unix(1700000000, 0),
 			Fields: map[string]any{"anchor_seq": float64(0), "snapshot_id": float64(id)}})
 		seq++
@@ -43,7 +43,7 @@ func genRecords(instruments int, deltasPer int, seed int64) []Record {
 	oid := uint64(1)
 	for _, id := range order {
 		piSeq[id]++
-		recs = append(recs, Record{Type: "order_add", ChannelID: 0, InstrumentID: id, ResetCount: 1,
+		recs = append(recs, Record{Type: "order_add", ChannelID: 0, InstrumentID: instrumentID(id), ResetCount: 1,
 			SequenceNumber: seq, Timestamp: time.Unix(1700000000, 0),
 			Fields: map[string]any{"side": "bid", "order_flags": float64(0),
 				"per_instrument_seq": float64(piSeq[id]), "order_id": float64(oid),

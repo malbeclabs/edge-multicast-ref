@@ -25,7 +25,7 @@ func TestJSONFileSink_Write(t *testing.T) {
 			Timestamp:      ts,
 			ChannelID:      1,
 			SequenceNumber: 100,
-			InstrumentID:   42,
+			InstrumentID:   instrumentID(42),
 			Fields: map[string]any{
 				"source_id":          uint16(1),
 				"side":               "bid",
@@ -45,7 +45,7 @@ func TestJSONFileSink_Write(t *testing.T) {
 			Timestamp:      ts,
 			ChannelID:      1,
 			SequenceNumber: 101,
-			InstrumentID:   42,
+			InstrumentID:   instrumentID(42),
 			Fields: map[string]any{
 				"source_id":          uint16(1),
 				"clear_side":         "bid",
@@ -88,8 +88,8 @@ func TestJSONFileSink_Write(t *testing.T) {
 	if decoded[0].Type != "level_update" {
 		t.Errorf("expected first record type level_update, got %s", decoded[0].Type)
 	}
-	if decoded[0].InstrumentID != 42 {
-		t.Errorf("expected instrument_id 42, got %d", decoded[0].InstrumentID)
+	if !namesInstrument(decoded[0].InstrumentID, 42) {
+		t.Errorf("expected instrument_id 42, got %s", idString(decoded[0].InstrumentID))
 	}
 	if decoded[1].Type != "book_clear" {
 		t.Errorf("expected second record type book_clear, got %s", decoded[1].Type)

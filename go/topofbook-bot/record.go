@@ -4,6 +4,10 @@ import "time"
 
 // Record mirrors the topofbook-parser's JSON Lines output format.
 // We decode just the fields the book-builder uses — unknown fields are ignored.
+//
+// InstrumentID is nil for a message type that carries no Instrument ID on
+// the wire, whose parser record has no instrument_id key. 0 names a real
+// instrument: a publisher keeping its venue's own IDs may publish one.
 type Record struct {
 	Type           string         `json:"type"`
 	Timestamp      time.Time      `json:"ts"`
@@ -13,10 +17,23 @@ type Record struct {
 	RecvTSKind     string         `json:"recv_ts_kind,omitempty"`
 	ChannelID      uint8          `json:"channel_id"`
 	SequenceNumber uint64         `json:"seq"`
-	InstrumentID   uint32         `json:"instrument_id"`
+	InstrumentID   *uint32        `json:"instrument_id,omitempty"`
 	Symbol         string         `json:"symbol,omitempty"`
 	Fields         map[string]any `json:"fields,omitempty"`
 }
+
+// instrument returns the Instrument ID the record names, or 0 for a record
+// that names none. The book-builder dispatches on Type, and only a type that
+// carries an Instrument ID reads the result as one.
+func (r Record) instrument() uint32 {
+	if r.InstrumentID == nil {
+		return 0
+	}
+	return *r.InstrumentID
+}
+
+// instrumentID points at id, for a Record that names an instrument.
+func instrumentID(id uint32) *uint32 { return &id }
 
 // recvTime returns the kernel NIC receive time; falls back when absent.
 func (r *Record) recvTime(fallback time.Time) time.Time {
@@ -46,8 +63,8 @@ func (r *Record) askPrice() (float64, bool) { return floatField(r, "ask_price") 
 func (r *Record) bidQty() (float64, bool)   { return floatField(r, "bid_qty") }
 func (r *Record) askQty() (float64, bool)   { return floatField(r, "ask_qty") }
 
-func (r *Record) tradePrice() (float64, bool)      { return floatField(r, "trade_price") }
-func (r *Record) tradeQty() (float64, bool)        { return floatField(r, "trade_qty") }
+func (r *Record) tradePrice() (float64, bool)       { return floatField(r, "trade_price") }
+func (r *Record) tradeQty() (float64, bool)         { return floatField(r, "trade_qty") }
 func (r *Record) cumulativeVolume() (float64, bool) { return floatField(r, "cumulative_volume") }
 
 func (r *Record) aggressorSide() (string, bool) { return stringField(r, "aggressor_side") }

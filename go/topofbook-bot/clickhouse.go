@@ -93,7 +93,7 @@ func buildQuoteRow(rec *Record) map[string]any {
 		"recv_ts_kind":      rec.RecvTSKind,
 		"channel_id":        rec.ChannelID,
 		"seq":               rec.SequenceNumber,
-		"instrument_id":     rec.InstrumentID,
+		"instrument_id":     rec.instrument(),
 		"symbol":            rec.Symbol,
 		"bid_price":         floatOrZero(rec, "bid_price"),
 		"bid_qty":           floatOrZero(rec, "bid_qty"),
@@ -116,7 +116,7 @@ func buildTradeRow(rec *Record) map[string]any {
 		"recv_ts_kind":      rec.RecvTSKind,
 		"channel_id":        rec.ChannelID,
 		"seq":               rec.SequenceNumber,
-		"instrument_id":     rec.InstrumentID,
+		"instrument_id":     rec.instrument(),
 		"symbol":            rec.Symbol,
 		"price":             floatOrZero(rec, "trade_price"),
 		"qty":               floatOrZero(rec, "trade_qty"),
@@ -149,7 +149,7 @@ func (w *chWriter) EnqueueInstrument(rec *Record, recvTime time.Time) {
 func buildInstrumentRow(rec *Record, recvTime time.Time) map[string]any {
 	return map[string]any{
 		"recv_ts":       chTime(recvTime),
-		"instrument_id": rec.InstrumentID,
+		"instrument_id": rec.instrument(),
 		// uintOrZero, not intOrZero: intOrZero returns int64 and serves the
 		// signed exponents below, and an unsigned venue ID must not be able to
 		// arrive sign-extended. Both read through floatField, because records

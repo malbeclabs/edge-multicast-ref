@@ -27,7 +27,7 @@ func (w *EventsWriter) Write(ev ChannelEvent, channelID uint8, instSymbol string
 		w.ch.Enqueue("instruments", map[string]any{
 			"recv_ts":        chTime(now),
 			"channel_id":     channelID,
-			"instrument_id":  rec.InstrumentID,
+			"instrument_id":  rec.instrument(),
 			"source_id":      getUint16(rec.Fields, "source_id"),
 			"symbol":         getString(rec.Fields, "symbol"),
 			"leg1":           getString(rec.Fields, "leg1"),
@@ -62,7 +62,7 @@ func (w *EventsWriter) Write(ev ChannelEvent, channelID uint8, instSymbol string
 
 	case "batch_boundary":
 		// A boundary is a consistency point for the whole channel. The wire
-		// carries no Instrument ID, so rec.InstrumentID is 0 and there is no
+		// carries no Instrument ID, so rec.InstrumentID is nil and there is no
 		// symbol to resolve — hence buildChannelScopedEventRow, which stamps
 		// neither column. Through buildEventRow the row would instead assert
 		// instrument 0 and whatever symbol the caller supplied for it.
@@ -117,7 +117,7 @@ func (w *EventsWriter) Write(ev ChannelEvent, channelID uint8, instSymbol string
 func buildEventRow(rec Record, channelID uint8, instSymbol string, now time.Time) map[string]any {
 	row := buildChannelScopedEventRow(rec, channelID, now)
 	row["scope"] = "instrument"
-	row["instrument_id"] = rec.InstrumentID
+	row["instrument_id"] = rec.instrument()
 	row["symbol"] = instSymbol
 	return row
 }
@@ -125,7 +125,7 @@ func buildEventRow(rec Record, channelID uint8, instSymbol string, now time.Time
 // buildChannelScopedEventRow constructs the timestamp, sequence and kind
 // columns every `events` row carries, and no instrument identity.
 //
-// A channel-scoped kind has none to carry: its InstrumentID is 0 because the
+// A channel-scoped kind has none to carry: its InstrumentID is nil because the
 // wire never supplied one, and no symbol answers to it.
 //
 // `events.instrument_id` and `events.symbol` are not Nullable, so ClickHouse

@@ -25,7 +25,7 @@ func TestJSONFileSink_Write(t *testing.T) {
 			Timestamp:      ts,
 			ChannelID:      1,
 			SequenceNumber: 100,
-			InstrumentID:   42,
+			InstrumentID:   instrumentID(42),
 			Symbol:         "BTC-USDT",
 			Fields: map[string]any{
 				"bid_price": 67432.50,
@@ -37,7 +37,7 @@ func TestJSONFileSink_Write(t *testing.T) {
 			Timestamp:      ts,
 			ChannelID:      1,
 			SequenceNumber: 101,
-			InstrumentID:   42,
+			InstrumentID:   instrumentID(42),
 			Symbol:         "BTC-USDT",
 			Fields: map[string]any{
 				"trade_price":    67432.75,

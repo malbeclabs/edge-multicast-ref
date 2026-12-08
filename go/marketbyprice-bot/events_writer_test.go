@@ -255,7 +255,7 @@ func TestEventsWriter_WireLevelOmittedOrderCountIsNull(t *testing.T) {
 }
 
 // A batch_boundary belongs to the channel, not to an instrument: the wire
-// carries no Instrument ID, so rec.InstrumentID is 0 and no symbol answers to
+// carries no Instrument ID, so rec.InstrumentID is nil and no symbol answers to
 // it. The row must therefore carry NEITHER column, whatever the caller passes
 // for symbol — stamping them makes every boundary row claim instrument 0 and
 // whichever symbol the refdata map holds at key 0.

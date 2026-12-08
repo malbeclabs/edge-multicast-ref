@@ -79,7 +79,7 @@ func (p *marketByOrderParser) decodeMessage(port string, hdr DatagramHeader, mh 
 			return Record{}, false, err
 		}
 		base.Type = "instrument_definition"
-		base.InstrumentID = b.InstrumentID
+		base.InstrumentID = instrumentID(b.InstrumentID)
 		base.Fields = map[string]any{
 			"symbol":         b.Symbol,
 			"source_id":      b.SourceID,
@@ -105,7 +105,7 @@ func (p *marketByOrderParser) decodeMessage(port string, hdr DatagramHeader, mh 
 			return Record{}, false, err
 		}
 		base.Type = "trade"
-		base.InstrumentID = b.InstrumentID
+		base.InstrumentID = instrumentID(b.InstrumentID)
 		base.SourceTSNS = tsNS(b.SourceTimestamp)
 		base.Fields = map[string]any{
 			"source_id":             b.SourceID,
@@ -148,7 +148,7 @@ func (p *marketByOrderParser) decodeMessage(port string, hdr DatagramHeader, mh 
 			return Record{}, false, err
 		}
 		base.Type = "order_add"
-		base.InstrumentID = b.InstrumentID
+		base.InstrumentID = instrumentID(b.InstrumentID)
 		base.SourceTSNS = tsNS(b.EnterTimestamp)
 		base.Fields = map[string]any{
 			"source_id":          b.SourceID,
@@ -168,7 +168,7 @@ func (p *marketByOrderParser) decodeMessage(port string, hdr DatagramHeader, mh 
 			return Record{}, false, err
 		}
 		base.Type = "order_cancel"
-		base.InstrumentID = b.InstrumentID
+		base.InstrumentID = instrumentID(b.InstrumentID)
 		base.SourceTSNS = tsNS(b.Timestamp)
 		base.Fields = map[string]any{
 			"source_id":          b.SourceID,
@@ -185,7 +185,7 @@ func (p *marketByOrderParser) decodeMessage(port string, hdr DatagramHeader, mh 
 			return Record{}, false, err
 		}
 		base.Type = "order_execute"
-		base.InstrumentID = b.InstrumentID
+		base.InstrumentID = instrumentID(b.InstrumentID)
 		base.SourceTSNS = tsNS(b.Timestamp)
 		base.Fields = map[string]any{
 			"source_id":          b.SourceID,
@@ -220,7 +220,7 @@ func (p *marketByOrderParser) decodeMessage(port string, hdr DatagramHeader, mh 
 			return Record{}, false, err
 		}
 		base.Type = "instrument_reset"
-		base.InstrumentID = b.InstrumentID
+		base.InstrumentID = instrumentID(b.InstrumentID)
 		base.SourceTSNS = tsNS(b.Timestamp)
 		base.Fields = map[string]any{
 			"reason":         resetReasonString(b.Reason),
@@ -235,7 +235,7 @@ func (p *marketByOrderParser) decodeMessage(port string, hdr DatagramHeader, mh 
 			return Record{}, false, err
 		}
 		base.Type = "snapshot_begin"
-		base.InstrumentID = b.InstrumentID
+		base.InstrumentID = instrumentID(b.InstrumentID)
 		base.Fields = map[string]any{
 			"anchor_seq":          b.AnchorSeq,
 			"total_orders":        b.TotalOrders,
@@ -271,7 +271,7 @@ func (p *marketByOrderParser) decodeMessage(port string, hdr DatagramHeader, mh 
 			return Record{}, false, err
 		}
 		base.Type = "snapshot_end"
-		base.InstrumentID = b.InstrumentID
+		base.InstrumentID = instrumentID(b.InstrumentID)
 		base.Fields = map[string]any{
 			"anchor_seq":  b.AnchorSeq,
 			"snapshot_id": b.SnapshotID,

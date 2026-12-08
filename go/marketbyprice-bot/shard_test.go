@@ -20,7 +20,7 @@ func levelUpdateRec(instID uint32, mktSeq uint64, piSeq uint32, side string, pri
 		Type:           "level_update",
 		Port:           "mktdata",
 		SequenceNumber: mktSeq,
-		InstrumentID:   instID,
+		InstrumentID:   instrumentID(instID),
 		Fields: map[string]any{
 			"side":               side,
 			"action":             "new",
@@ -269,7 +269,7 @@ func TestApplyOne_MalformedBookClearDoesNotAdvanceTrackers(t *testing.T) {
 		Type:           "book_clear",
 		Port:           "mktdata",
 		SequenceNumber: 900,
-		InstrumentID:   11,
+		InstrumentID:   instrumentID(11),
 		Fields: map[string]any{
 			"clear_side":         "both",
 			"scope":              "from_price", // malformed with clear_side=both
@@ -562,7 +562,7 @@ func bookClearRec(instID uint32, mktSeq uint64, piSeq uint32, clearSide, scope s
 		Type:           "book_clear",
 		Port:           "mktdata",
 		SequenceNumber: mktSeq,
-		InstrumentID:   instID,
+		InstrumentID:   instrumentID(instID),
 		Fields: map[string]any{
 			"clear_side":         clearSide,
 			"scope":              scope,
@@ -922,7 +922,7 @@ func TestSymbolFilter_FailsClosedBeforeRefdataArrives(t *testing.T) {
 	// 1. instrument_reset before the definition. applyInstrumentReset creates the
 	//    instrument through instrumentFor precisely so the required anchor is not
 	//    lost, so refdataFor still returns a zero InstrumentDef.
-	s.handle(Record{Type: "instrument_reset", Port: "mktdata", InstrumentID: 11, Fields: map[string]any{
+	s.handle(Record{Type: "instrument_reset", Port: "mktdata", InstrumentID: instrumentID(11), Fields: map[string]any{
 		"reason": "venue_resync", "new_anchor_seq": float64(0),
 	}})
 	if got := len(st.rows["events"]); got != 0 {

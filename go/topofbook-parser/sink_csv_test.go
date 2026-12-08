@@ -28,7 +28,7 @@ func TestCSVFileSink_QuotesAndTrades(t *testing.T) {
 			Timestamp:      ts,
 			ChannelID:      1,
 			SequenceNumber: 100,
-			InstrumentID:   42,
+			InstrumentID:   instrumentID(42),
 			Symbol:         "BTC-USDT",
 			Fields: map[string]any{
 				"source_id":        uint16(1),
@@ -47,7 +47,7 @@ func TestCSVFileSink_QuotesAndTrades(t *testing.T) {
 			Timestamp:      ts,
 			ChannelID:      1,
 			SequenceNumber: 101,
-			InstrumentID:   42,
+			InstrumentID:   instrumentID(42),
 			Symbol:         "BTC-USDT",
 			Fields: map[string]any{
 				"source_id":         uint16(1),
@@ -163,7 +163,7 @@ func TestCSVFileSink_HeaderWrittenOnce(t *testing.T) {
 	ts := time.Date(2026, 4, 10, 12, 0, 0, 0, time.UTC)
 	quote := Record{
 		Type: "quote", Timestamp: ts, ChannelID: 1, SequenceNumber: 100,
-		InstrumentID: 1, Symbol: "SOL-USDT",
+		InstrumentID: instrumentID(1), Symbol: "SOL-USDT",
 		Fields: map[string]any{
 			"source_id": uint16(1), "bid_price": 185.0, "bid_qty": 10.0,
 			"ask_price": 186.0, "ask_qty": 5.0, "bid_source_count": uint16(1),
@@ -210,7 +210,7 @@ func shortTempSock(t *testing.T) string {
 func quoteRecord(ts time.Time) Record {
 	return Record{
 		Type: "quote", Timestamp: ts, ChannelID: 1, SequenceNumber: 100,
-		InstrumentID: 42, Symbol: "BTC-USDT",
+		InstrumentID: instrumentID(42), Symbol: "BTC-USDT",
 		Fields: map[string]any{
 			"source_id": uint16(1), "bid_price": 67432.5, "bid_qty": 1.25,
 			"ask_price": 67433.0, "ask_qty": 0.8, "bid_source_count": uint16(5),
@@ -359,3 +359,6 @@ func TestNewSink_UnknownFormat(t *testing.T) {
 		t.Fatal("expected an error for an unknown format, got nil")
 	}
 }
+
+// instrumentID points at id, for a record whose message names an instrument.
+func instrumentID(id uint32) *uint32 { return &id }

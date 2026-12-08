@@ -52,7 +52,7 @@ func TestEnqueuerFor_NilClientWritersDoNothing(t *testing.T) {
 		InstrumentID: 1,
 		Record: Record{
 			Type:         "order_add",
-			InstrumentID: 1,
+			InstrumentID: instrumentID(1),
 			Fields: map[string]any{
 				"source_id": float64(1),
 				"order_id":  float64(1),

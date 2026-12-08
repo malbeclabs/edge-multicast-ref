@@ -107,7 +107,7 @@ func TestRun_FatalReadFlushesTheSinkBeforeReportingIt(t *testing.T) {
 		Timestamp:      ts,
 		ChannelID:      1,
 		SequenceNumber: 100,
-		InstrumentID:   42,
+		InstrumentID:   instrumentID(42),
 	}}
 
 	fatal := errors.New("read snapshot: use of closed network connection")
@@ -152,9 +152,9 @@ func TestRun_FatalReadFlushesTheSinkBeforeReportingIt(t *testing.T) {
 	if err := json.Unmarshal(scanner.Bytes(), &got); err != nil {
 		t.Fatalf("decoding what the client received: %v", err)
 	}
-	if got.InstrumentID != records[0].InstrumentID || got.SequenceNumber != records[0].SequenceNumber {
-		t.Errorf("the client received instrument %d seq %d, want instrument %d seq %d",
-			got.InstrumentID, got.SequenceNumber, records[0].InstrumentID, records[0].SequenceNumber)
+	if idString(got.InstrumentID) != idString(records[0].InstrumentID) || got.SequenceNumber != records[0].SequenceNumber {
+		t.Errorf("the client received instrument %s seq %d, want instrument %s seq %d",
+			idString(got.InstrumentID), got.SequenceNumber, idString(records[0].InstrumentID), records[0].SequenceNumber)
 	}
 	if scanner.Scan() {
 		t.Errorf("the client read %q after the queued records, want EOF: Close leaves no connection open behind it", scanner.Bytes())

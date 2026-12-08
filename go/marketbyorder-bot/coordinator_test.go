@@ -22,13 +22,13 @@ func newCoordWithCapture(n int) (*Coordinator, []chan shardMsg) {
 
 func TestCoordinator_RoutesInstrumentRecordByMod(t *testing.T) {
 	c, inboxes := newCoordWithCapture(4)
-	rec := Record{Type: "order_add", ChannelID: 0, InstrumentID: 6, ResetCount: 1,
+	rec := Record{Type: "order_add", ChannelID: 0, InstrumentID: instrumentID(6), ResetCount: 1,
 		Timestamp: time.Unix(1700000000, 0), Fields: map[string]any{}}
 	c.Dispatch(rec)
 	// 6 % 4 == 2
 	select {
 	case m := <-inboxes[2]:
-		if m.kind != msgRecord || m.rec.InstrumentID != 6 {
+		if m.kind != msgRecord || m.rec.instrument() != 6 {
 			t.Fatalf("wrong msg on shard 2: %+v", m)
 		}
 	case <-time.After(time.Second):
@@ -48,7 +48,7 @@ func TestCoordinator_RoutesInstrumentRecordByMod(t *testing.T) {
 
 func TestCoordinator_SnapshotOrderFollowsBeginRoute(t *testing.T) {
 	c, inboxes := newCoordWithCapture(4)
-	begin := Record{Type: "snapshot_begin", ChannelID: 0, InstrumentID: 9, ResetCount: 1,
+	begin := Record{Type: "snapshot_begin", ChannelID: 0, InstrumentID: instrumentID(9), ResetCount: 1,
 		Timestamp: time.Unix(1700000000, 0), Fields: map[string]any{"snapshot_id": float64(42)}}
 	c.Dispatch(begin) // 9 % 4 == 1
 	order := Record{Type: "snapshot_order", ChannelID: 0, ResetCount: 1,
@@ -98,13 +98,13 @@ func TestCoordinator_ResetBarrierWipesShardsThenRoutesHeldRecord(t *testing.T) {
 	}
 
 	// Era 1: define instrument 3 (3 % 3 == 0).
-	c.Dispatch(Record{Type: "instrument_definition", ChannelID: 0, InstrumentID: 3, ResetCount: 1,
+	c.Dispatch(Record{Type: "instrument_definition", ChannelID: 0, InstrumentID: instrumentID(3), ResetCount: 1,
 		Timestamp: time.Unix(1700000000, 0), Fields: map[string]any{
 			"symbol": "A", "price_exponent": float64(-2), "qty_exponent": float64(-8)}})
 	time.Sleep(50 * time.Millisecond)
 
 	// Era 2: reset_count bump on a new instrument_definition (the held first new-era datagram).
-	c.Dispatch(Record{Type: "instrument_definition", ChannelID: 0, InstrumentID: 5, ResetCount: 2,
+	c.Dispatch(Record{Type: "instrument_definition", ChannelID: 0, InstrumentID: instrumentID(5), ResetCount: 2,
 		Timestamp: time.Unix(1700000000, 0), Fields: map[string]any{
 			"symbol": "B", "price_exponent": float64(-2), "qty_exponent": float64(-8)}})
 	time.Sleep(50 * time.Millisecond)
@@ -157,7 +157,7 @@ func TestCoordinator_FenceBlocksUntilShardsDrain(t *testing.T) {
 
 	// Pre-load instrument records into shard inboxes (buffered, won't block).
 	for id := uint32(1); id <= 9; id++ {
-		c.Dispatch(Record{Type: "instrument_definition", ChannelID: 0, InstrumentID: id, ResetCount: 1,
+		c.Dispatch(Record{Type: "instrument_definition", ChannelID: 0, InstrumentID: instrumentID(id), ResetCount: 1,
 			Timestamp: time.Unix(1700000000, 0), Fields: map[string]any{
 				"symbol": "S", "price_exponent": float64(-2), "qty_exponent": float64(-8)}})
 	}
@@ -365,9 +365,9 @@ func TestDispatch_InterleavedChannelsWithDistinctResetCountsRunNoBarrier(t *test
 
 	var recs []Record
 	for i := 0; i < 8; i++ {
-		a := Record{Type: "trade", Port: "mktdata", ChannelID: 10, InstrumentID: 2,
+		a := Record{Type: "trade", Port: "mktdata", ChannelID: 10, InstrumentID: instrumentID(2),
 			ResetCount: 200, Fields: map[string]any{}}
-		b := Record{Type: "trade", Port: "mktdata", ChannelID: 110, InstrumentID: 2,
+		b := Record{Type: "trade", Port: "mktdata", ChannelID: 110, InstrumentID: instrumentID(2),
 			ResetCount: 194, Fields: map[string]any{}}
 		recs = append(recs, a, b)
 	}
@@ -394,9 +394,9 @@ func TestDispatch_ResetOnOneChannelSparesTheOther(t *testing.T) {
 	s.open[110] = openGroup{inst: keep, snapID: 1}
 	s.open[10] = openGroup{inst: wipe, snapID: 1}
 
-	steady := Record{Type: "trade", Port: "mktdata", ChannelID: 10, InstrumentID: 2,
+	steady := Record{Type: "trade", Port: "mktdata", ChannelID: 10, InstrumentID: instrumentID(2),
 		ResetCount: 200, Fields: map[string]any{}}
-	bumped := Record{Type: "trade", Port: "mktdata", ChannelID: 10, InstrumentID: 2,
+	bumped := Record{Type: "trade", Port: "mktdata", ChannelID: 10, InstrumentID: instrumentID(2),
 		ResetCount: 201, Fields: map[string]any{}}
 
 	if got := countResetBarriers(t, c, shards, []Record{steady, bumped}); got != 1 {
@@ -588,7 +588,7 @@ func drainShards(shards []*Shard) {
 // the reset barrier.
 func snapInstDefRec(ch uint8, instID uint32, symbol string) Record {
 	return Record{
-		Type: "instrument_definition", ChannelID: ch, InstrumentID: instID,
+		Type: "instrument_definition", ChannelID: ch, InstrumentID: instrumentID(instID),
 		Fields: map[string]any{
 			"symbol": symbol, "price_exponent": float64(-2), "qty_exponent": float64(-8),
 		},

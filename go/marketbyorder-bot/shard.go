@@ -167,7 +167,7 @@ func (s *Shard) clearShadows() {
 func (s *Shard) apply(rec Record) []ChannelEvent {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	k := instKey{rec.ChannelID, rec.InstrumentID}
+	k := instKey{rec.ChannelID, rec.instrument()}
 
 	switch rec.Type {
 	case "instrument_definition":
@@ -189,7 +189,7 @@ func (s *Shard) apply(rec Record) []ChannelEvent {
 		// Leaving InstrumentID at 0 instead would resolve instrument 0's
 		// definition for every trade, once a publisher keeping its venue's
 		// own IDs defines instrument 0.
-		return []ChannelEvent{{Kind: "applied_delta", InstrumentID: rec.InstrumentID, Record: rec}}
+		return []ChannelEvent{{Kind: "applied_delta", InstrumentID: rec.instrument(), Record: rec}}
 	}
 	return nil
 }
@@ -549,14 +549,14 @@ func sideFromString(s string) uint8 {
 func (s *Shard) handle(rec Record) {
 	evs := s.apply(rec)
 
-	k := instKey{rec.ChannelID, rec.InstrumentID}
+	k := instKey{rec.ChannelID, rec.instrument()}
 
 	switch rec.Type {
 	case "snapshot_begin":
 		s.mu.Lock()
 		def := s.refdata[k]
 		s.snapCtx[k] = SnapshotContext{
-			InstrumentID:      rec.InstrumentID,
+			InstrumentID:      rec.instrument(),
 			Symbol:            def.Symbol,
 			SnapshotID:        getUint32(rec.Fields, "snapshot_id"),
 			AnchorSeq:         getUint64(rec.Fields, "anchor_seq"),

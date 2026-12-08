@@ -61,7 +61,7 @@ func TestEventsWriter_InstrumentDefinitionCarriesSourceID(t *testing.T) {
 		InstrumentID: 4242,
 		Record: Record{
 			Type:         "instrument_definition",
-			InstrumentID: 4242,
+			InstrumentID: instrumentID(4242),
 			Fields: map[string]any{
 				"symbol": "BTC-USDT",
 				// float64, not uint16: records reach the book-builder as decoded JSON.
@@ -117,7 +117,7 @@ func (s *tableStub) only(t *testing.T, table string) map[string]any {
 }
 
 // A batch_boundary belongs to the channel, not to an instrument: the wire
-// carries no Instrument ID, so rec.InstrumentID is 0 and no symbol answers to
+// carries no Instrument ID, so rec.InstrumentID is nil and no symbol answers to
 // it. The row must therefore carry NEITHER column, whatever the caller passes
 // for symbol — stamping them makes every boundary row claim instrument 0 and
 // whichever symbol the refdata map holds at key 0.
@@ -180,7 +180,7 @@ func TestEventsWriter_InstrumentTiedKindKeepsIdentity(t *testing.T) {
 		Kind:         "applied_delta",
 		InstrumentID: 11,
 		Record: Record{
-			Type: "order_add", Port: "mktdata", InstrumentID: 11,
+			Type: "order_add", Port: "mktdata", InstrumentID: instrumentID(11),
 			Fields: map[string]any{
 				"order_id": float64(5), "side": "bid",
 				"price_raw": float64(1000), "qty_raw": float64(5),

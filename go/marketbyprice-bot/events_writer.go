@@ -37,7 +37,7 @@ func (w *EventsWriter) Write(ev ChannelEvent, channelID uint8, symbol string, pr
 		w.ch.Enqueue("instruments", map[string]any{
 			"recv_ts":       clickhouse.ChTime(now),
 			"channel_id":    channelID,
-			"instrument_id": rec.InstrumentID,
+			"instrument_id": rec.instrument(),
 			"source_id":     getUint16(rec.Fields, "source_id"),
 			"symbol":        getString(rec.Fields, "symbol"),
 			"leg1":          getString(rec.Fields, "leg1"),
@@ -79,7 +79,7 @@ func (w *EventsWriter) Write(ev ChannelEvent, channelID uint8, symbol string, pr
 
 	case "batch_boundary":
 		// A boundary is a consistency point for the whole channel. The wire
-		// carries no Instrument ID, so rec.InstrumentID is 0 and there is no
+		// carries no Instrument ID, so rec.InstrumentID is nil and there is no
 		// symbol to resolve — hence buildChannelScopedEventRow, which stamps
 		// neither column. Through buildEventRow the row would instead assert
 		// instrument 0 and whatever symbol the caller supplied for it.
@@ -144,7 +144,7 @@ func (w *EventsWriter) WriteWireLevel(rec Record, channelID uint8, g SnapshotGro
 		"recv_ts":             clickhouse.ChTime(rec.recvTime(time.Now().UTC())),
 		"publisher_send_ts":   clickhouse.ChTime(rec.sendTime()),
 		"channel_id":          channelID,
-		"instrument_id":       rec.InstrumentID,
+		"instrument_id":       rec.instrument(),
 		"symbol":              symbol,
 		"snapshot_id":         g.SnapshotID,
 		"anchor_seq":          g.AnchorSeq,
@@ -164,7 +164,7 @@ func (w *EventsWriter) WriteWireLevel(rec Record, channelID uint8, g SnapshotGro
 func buildEventRow(rec Record, channelID uint8, symbol string, now time.Time) map[string]any {
 	row := buildChannelScopedEventRow(rec, channelID, now)
 	row["scope"] = "instrument"
-	row["instrument_id"] = rec.InstrumentID
+	row["instrument_id"] = rec.instrument()
 	row["symbol"] = symbol
 	return row
 }
@@ -172,7 +172,7 @@ func buildEventRow(rec Record, channelID uint8, symbol string, now time.Time) ma
 // buildChannelScopedEventRow fills the timestamp, sequence and kind columns
 // every `events` row carries, and no instrument identity.
 //
-// A channel-scoped kind has none to carry: its InstrumentID is 0 because the
+// A channel-scoped kind has none to carry: its InstrumentID is nil because the
 // wire never supplied one, and no symbol answers to it.
 //
 // `events.instrument_id` and `events.symbol` are not Nullable, so ClickHouse

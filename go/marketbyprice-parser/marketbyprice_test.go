@@ -69,8 +69,8 @@ func TestParseDatagram_MultipleMessages(t *testing.T) {
 		if r.ChannelID != 3 || r.SequenceNumber != 500 || r.ResetCount != 2 || r.Port != "mktdata" {
 			t.Errorf("rec %d envelope: %+v", i, r)
 		}
-		if r.InstrumentID != 11 {
-			t.Errorf("rec %d instrument: %d", i, r.InstrumentID)
+		if !namesInstrument(r.InstrumentID, 11) {
+			t.Errorf("rec %d instrument: %s", i, idString(r.InstrumentID))
 		}
 	}
 	if recs[0].Fields["side"] != "bid" || recs[1].Fields["side"] != "ask" {
@@ -292,8 +292,8 @@ func TestParseDatagram_SnapshotGroupDecodes(t *testing.T) {
 		t.Errorf("total_levels: %v", recs[0].Fields["total_levels"])
 	}
 	// SnapshotLevel carries no Instrument ID; it is implied by the group.
-	if recs[1].InstrumentID != 0 {
-		t.Errorf("snapshot_level must not invent an instrument id: %d", recs[1].InstrumentID)
+	if recs[1].InstrumentID != nil {
+		t.Errorf("snapshot_level must not invent an instrument id: %s", idString(recs[1].InstrumentID))
 	}
 	if recs[1].Fields["side"] != "ask" {
 		t.Errorf("side: %v", recs[1].Fields["side"])
