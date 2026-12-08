@@ -13,9 +13,11 @@
 //! Decision 15). It must report no violation and no suspicion of any rule,
 //! and a pass for each rule of its scenario that reports one. A rule that
 //! passed over no opportunity says nothing, so the pass is asserted and not
-//! only the silence. Several rules report only what they find wrong; for
-//! those the evidence that the rule looked is the gate it shares with a rule
-//! that does pass, and the negative control that makes it fire.
+//! only the silence. Several rules report only what they find wrong, so
+//! their silence alone shows nothing. Two of them have a negative control
+//! that makes them fire: `DELTA.PERINSTR_DENSITY` and `BATCH.ID_MONOTONIC`.
+//! The others have none here. Where the pinned checker reports nothing for
+//! a rule the design names, the scenario's test says so.
 //!
 //! The reset scenario is the one the pinned checker cannot judge yet; its
 //! test says why and is ignored until the checker can.
@@ -968,7 +970,10 @@ mod by_the_rule_set {
             ));
         }
         if report["capture_drops"] != 0 {
-            return Err("nothing was lost on the way to the tool".to_owned());
+            return Err(format!(
+                "the tool counted {} capture drops",
+                report["capture_drops"]
+            ));
         }
         let flagged = flagged(&report);
         if !flagged.is_empty() {
@@ -1020,6 +1025,11 @@ mod by_the_rule_set {
         );
     }
 
+    /// The batched scenario. `BATCH.ID_MONOTONIC` reports only violations,
+    /// so its silence here counts only beside its control,
+    /// `a_falling_batch_id_fails_the_suite`. The pinned checker reports
+    /// `BATCH.ATOMICITY_CONSISTENCY` only for an order left at zero remaining
+    /// at a boundary, and reports nothing for it on this recording.
     #[test]
     fn batch_boundaries_pass_the_checker() {
         let recording = batched();
@@ -1075,6 +1085,10 @@ mod by_the_rule_set {
         );
     }
 
+    /// `FRAME.MKTDATA_SEQ_START` and `DELTA.PERINSTR_NO_SNAPSHOT_RESET`
+    /// report only violations, and the pinned checker reports neither on this
+    /// recording. The restart is held by the tool-free
+    /// `a_restart_starts_every_series_again`, not by this test.
     #[test]
     fn the_rule_set_passes_a_restart_into_a_new_era() {
         let (recording, _) = restart();
@@ -1136,6 +1150,63 @@ mod by_the_rule_set {
             judged
                 .as_ref()
                 .is_err_and(|why| why.contains("DELTA.PERINSTR_DENSITY")),
+            "{judged:?}"
+        );
+    }
+
+    /// The offset of `Batch ID` in a `BatchBoundary`: the specification's
+    /// field table.
+    const BATCH_ID_AT: usize = 4;
+
+    /// Where each `BatchBoundary` stands in what was sent: the datagram's
+    /// index and the message's offset in its payload.
+    fn batch_boundaries(recording: &Recording) -> Vec<(usize, usize)> {
+        let mut found = Vec::new();
+        for (index, dg) in recording.sent.iter().enumerate() {
+            if dg.role != PortRole::Mktdata {
+                continue;
+            }
+            let decoded =
+                Datagram::decode(&dg.payload, MAGIC_MBO).expect("a datagram of this feed");
+            let mut at = dz_edge_core::DATAGRAM_HEADER_SIZE;
+            for message in decoded.messages() {
+                if message.type_id == TYPE_BATCH_BOUNDARY {
+                    found.push((index, at));
+                }
+                at += message.bytes.len();
+            }
+        }
+        found
+    }
+
+    /// The negative control for `BATCH.ID_MONOTONIC`, which states only what
+    /// it finds wrong: the sixth boundary's `Batch ID` is rewritten from 6 to
+    /// 2, so the IDs fall while every datagram stays in place. The checker
+    /// must name the rule, and the suite's judgment must fail. The rule is
+    /// `should`, so the tool still exits 0, and only the suite's reading of
+    /// the report catches it.
+    ///
+    /// **The revert:** leave the `Batch ID` as sent. No violation is named.
+    #[test]
+    fn a_falling_batch_id_fails_the_suite() {
+        let mut recording = batched();
+        let (index, at) = batch_boundaries(&recording)[5];
+        let batch_id = &mut recording.sent[index].payload[at + BATCH_ID_AT..at + BATCH_ID_AT + 4];
+        assert_eq!(batch_id, 6u32.to_le_bytes());
+        batch_id.copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(recording.batch_ids()[4..7], [5, 2, 7]);
+
+        let (verdict, report) = reported(&recording);
+        assert!(
+            count(&report, "BATCH.ID_MONOTONIC", "violation") > 0,
+            "the checker did not name the falling Batch ID: {report}"
+        );
+        assert_eq!(verdict.code, 0, "{}", verdict.stderr);
+        let judged = judgment(&recording, &[]);
+        assert!(
+            judged
+                .as_ref()
+                .is_err_and(|why| why.contains("BATCH.ID_MONOTONIC")),
             "{judged:?}"
         );
     }
