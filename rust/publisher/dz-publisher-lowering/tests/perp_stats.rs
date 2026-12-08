@@ -88,6 +88,54 @@ fn a_notional_finer_than_a_cent_is_published_unavailable_and_named() {
 }
 
 #[test]
+fn a_mid_between_two_ticks_is_published_unavailable_and_named() {
+    // A price refuses at the instrument's exponent, as every price does, but
+    // here the message is still sent: the mid alone is unavailable.
+    let mut stats = stated();
+    stats.mid_px = Some(Scalar::text("1000.00005"));
+    let instruments = table_at(-4, -2);
+
+    let lowered = lower_perp_stats(&instruments, handle(), &stats)
+        .expect("a field that does not convert does not refuse the message");
+    let whole = lower_perp_stats(&instruments, handle(), &stated()).expect("held");
+
+    let mut expected = whole.message;
+    expected.mid_price_raw = 0;
+    assert_eq!(lowered.message, expected);
+    assert_eq!(
+        lowered.refused.iter().collect::<Vec<_>>(),
+        vec![LoweringError::Scale {
+            field: "mid_price",
+            source: ScaleError::TooPrecise { beyond: 1 },
+        }]
+    );
+}
+
+#[test]
+fn an_open_interest_finer_than_the_quantity_exponent_is_published_unavailable_and_named() {
+    // A quantity refuses at the instrument's quantity exponent, and only the
+    // open interest goes unavailable.
+    let mut stats = stated();
+    stats.open_interest = Some(Scalar::text("12345.678"));
+    let instruments = table_at(-4, -2);
+
+    let lowered = lower_perp_stats(&instruments, handle(), &stats)
+        .expect("a field that does not convert does not refuse the message");
+    let whole = lower_perp_stats(&instruments, handle(), &stated()).expect("held");
+
+    let mut expected = whole.message;
+    expected.open_interest_raw = 0;
+    assert_eq!(lowered.message, expected);
+    assert_eq!(
+        lowered.refused.iter().collect::<Vec<_>>(),
+        vec![LoweringError::Scale {
+            field: "open_interest",
+            source: ScaleError::TooPrecise { beyond: 1 },
+        }]
+    );
+}
+
+#[test]
 fn two_refused_fields_are_two_refusals() {
     // The runtime counts each refusal, so two refused fields count two, in
     // wire order: the notional at offset 84 before the funding rate at 92.
