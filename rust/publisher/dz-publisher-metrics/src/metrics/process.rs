@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 
-use prometheus::{Gauge, Histogram, IntCounterVec, IntGaugeVec, Registry};
+use prometheus::{Gauge, Histogram, IntCounter, IntCounterVec, IntGaugeVec, Registry};
 
 use crate::buckets::TICK_LATENESS_BUCKETS;
 use crate::labels::ExitReason;
 use crate::opts::{histogram_opts, opts};
 
-/// Process-level metrics: build identity, liveness, shutdown reason, and how
-/// late the tick runs.
+/// Process-level metrics: build identity, liveness, shutdown reason, how
+/// late the tick runs, and whether the periodic snapshots keep their cycles.
 pub struct ProcessMetrics {
     started: std::time::Instant,
     build_info: IntGaugeVec,
@@ -15,6 +15,8 @@ pub struct ProcessMetrics {
     idle_guard_last_update_timestamp_seconds: Gauge,
     exit_reason_total: IntCounterVec,
     tick_lateness_seconds: Histogram,
+    snapshot_schedule_overruns_total: IntCounter,
+    snapshot_laps_late_total: IntCounter,
 }
 
 impl ProcessMetrics {
@@ -94,6 +96,40 @@ impl ProcessMetrics {
             .register(Box::new(tick_lateness_seconds.clone()))
             .expect("static metric registration");
 
+        // Two process families for the periodic snapshot rotation, each a
+        // count the runtime kept and printed before it had a series. Process
+        // and not per channel: the budget the first measures is the whole
+        // process's, and which channel a late lap was on is what the
+        // per-channel pass gauge says.
+        let snapshot_schedule_overruns_total = IntCounter::with_opts(opts(
+            "dz_publisher_snapshot_schedule_overruns_total",
+            "Ticks that spent the publisher's periodic snapshot budget with a snapshot still due \
+             on a channel that could have sent it. A proposed addition to the normative set, not \
+             yet in the governing playbook: the configured snapshot cycles, over the books they \
+             carry, want more snapshot bytes per second than the budget allows, so channels lap \
+             more slowly than their cycle states. Any steady rate is a shortfall; raise the \
+             budget or lengthen a cycle.",
+            labels,
+        ))
+        .expect("static metric definition");
+        registry
+            .register(Box::new(snapshot_schedule_overruns_total.clone()))
+            .expect("static metric registration");
+
+        let snapshot_laps_late_total = IntCounter::with_opts(opts(
+            "dz_publisher_snapshot_laps_late_total",
+            "Periodic snapshot laps a channel's own snapshot rate held back: an instrument fell \
+             due while the channel was still sending or repaying an earlier snapshot, or had \
+             already sent its rate's worth for the tick. A proposed addition to the normative set, not yet in the governing playbook: the \
+             channel's snapshot rate cannot carry its books in its cycle. Raise that feed's rate \
+             or lengthen its cycle.",
+            labels,
+        ))
+        .expect("static metric definition");
+        registry
+            .register(Box::new(snapshot_laps_late_total.clone()))
+            .expect("static metric registration");
+
         Self {
             started: std::time::Instant::now(),
             build_info,
@@ -101,6 +137,8 @@ impl ProcessMetrics {
             idle_guard_last_update_timestamp_seconds,
             exit_reason_total,
             tick_lateness_seconds,
+            snapshot_schedule_overruns_total,
+            snapshot_laps_late_total,
         }
     }
 
@@ -132,6 +170,20 @@ impl ProcessMetrics {
     /// crate proposes rather than one the playbook carries.
     pub fn observe_tick_lateness(&self, seconds: f64) {
         self.tick_lateness_seconds.observe(seconds);
+    }
+
+    /// Records one tick that spent the periodic snapshot budget with a
+    /// snapshot still due. Counts a family this crate proposes rather than
+    /// one the playbook carries.
+    pub fn snapshot_schedule_overrun(&self) {
+        self.snapshot_schedule_overruns_total.inc();
+    }
+
+    /// Records `laps` periodic snapshot laps a channel's own snapshot rate
+    /// held back. Counts a family this crate proposes rather than one the
+    /// playbook carries.
+    pub fn snapshot_laps_late(&self, laps: u64) {
+        self.snapshot_laps_late_total.inc_by(laps);
     }
 
     /// Records one process exit.

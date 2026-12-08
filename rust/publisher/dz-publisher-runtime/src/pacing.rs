@@ -2,8 +2,10 @@
 //!
 //! # Why a snapshot is paced at all
 //!
-//! The rotation paces *between* instruments, one capture per tick at most
-//! (see [`crate::rotation`]). It says nothing about the size of one capture.
+//! The rotation paces *between* instruments, one capture per derived tick
+//! (see [`crate::rotation`]), as many in a runtime tick as the process's
+//! snapshot budget carries (see [`crate::budget`]). It says nothing about
+//! the size of one capture.
 //! A level snapshot is a few datagrams, and an order snapshot of a deep book
 //! is hundreds: 10,000 orders are 371 datagrams, about 450 KB. Sent back to
 //! back they are a line-rate burst from one sender, a buffer on the path
@@ -46,6 +48,16 @@
 //! repeated resets cannot stall it for longer than one snapshot takes at the
 //! rate. The rotation keeps its place: the instrument due is taken on the
 //! first tick the debt is repaid.
+//!
+//! # A spent channel waits for the next tick
+//!
+//! A tick may take several instruments from one channel now, so the pacer is
+//! read before each capture as well as after. A channel whose pacer has
+//! spent the tick's worth captures nothing more until the next tick (see
+//! [`FeedPipeline::snapshot_spent`](crate::FeedPipeline::snapshot_spent)): a
+//! capture then would send nothing, hold the slot, and cost the channel the
+//! next tick too. So a channel of small books sends its rate, `B` of them a
+//! tick, and a cycle that wants more than its rate laps late and is counted.
 //!
 //! # Per channel, and never for a recovery
 //!

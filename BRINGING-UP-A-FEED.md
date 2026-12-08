@@ -570,6 +570,7 @@ venue = "a-venue"
 [egress]
 pin = "192.0.2.10"      # the source address to send from, not discovered
 ttl = 1                 # required; no default. 1 is the attached segment only
+# snapshot_budget = 4000000 # periodic snapshot bytes per second, whole process
 
 [[feed]]
 spec = "top-of-book"
@@ -851,6 +852,18 @@ kind = "a-venue-tob"
   owes at most one snapshot: a reset while it is paying finds nothing to
   finish, and a storm of resets stalls the channel no longer than one deep
   snapshot takes at the rate. A recovery does not wait for the debt.
+- **Every channel's periodic snapshots share one budget, in bytes.** A tick
+  serves as many due snapshots as `[egress] snapshot_budget` carries, 4,000,000
+  bytes a second when absent: about 30,000 small books on 10 s cycles three
+  times over. Each channel is still held to its own `snapshot_rate` beneath
+  it, and a small book is one datagram, so a channel of 15,000 instruments on
+  a 10 s cycle needs a rate above 1,500. The publisher states the budget at
+  startup. A tick that runs out of budget with a snapshot still due is
+  counted (`dz_publisher_snapshot_schedule_overruns_total`), a lap a channel's
+  own rate held back is counted separately
+  (`dz_publisher_snapshot_laps_late_total`), and each depth channel's last
+  pass is `dz_publisher_snapshot_pass_seconds`: alert on it staying above
+  the cycle.
 - **Addresses in examples are documentation ranges** (RFC 5737 and
   MCAST-TEST-NET). `scripts/check-public-repo-rules.sh` enforces that for code
   in this repository, and it is the same habit worth keeping in a config

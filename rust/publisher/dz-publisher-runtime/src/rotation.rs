@@ -12,12 +12,33 @@
 //! this is the same rule for the same hazard, and it is also the shape the one
 //! shipped depth publisher runs.
 //!
-//! # One instrument per tick
+//! # One instrument per derived tick, as many as are due per runtime tick
 //!
 //! A snapshot is one book state a subscriber applies whole, so the unit of
-//! progress is an instrument and never a level. One per tick keeps a tick's cost
-//! O(1) in the size of the published set, and it means a stall degrades into a
-//! slower lap rather than a spike.
+//! progress is an instrument and never a level. Each call to
+//! [`SnapshotRotation::due`] returns at most one, and a rotation owes one per
+//! *derived* tick, `cycle / published`. That is the pacing: a channel's set
+//! leaves spread across its cycle and never as one burst.
+//!
+//! The runtime's own tick is a different clock, and it is no longer a
+//! ceiling. A shard of 15,800 instruments on a 10 s cycle derives a 0.63 ms
+//! tick, so about sixteen of its instruments fall due in every 10 ms runtime
+//! tick, and the tick body asks the rotation again until none is: the next
+//! instrument is due a derived tick after **the last was due**, not after the
+//! call that took it. Scheduled from the call, a derived tick below the
+//! runtime's would quietly become the runtime's, one instrument per 10 ms,
+//! and the channel would lap sixteen times slower than its key states. How
+//! many a tick may take across every shard is the process's snapshot budget,
+//! stated in bytes; see [`crate::budget`].
+//!
+//! **A backlog is bounded, so a stall slows a lap rather than bursting one.**
+//! Read off the clock, a rotation that was not asked for a second would owe a
+//! second's worth of its set at once. It owes at most what its schedule
+//! accrues in [`CATCH_UP`], 100 ms: enough to absorb a late tick, a scheduler
+//! delay or a tick whose budget ran out, and little enough that what a stall
+//! leaves due is a tenth of a second of the channel's set and not the set.
+//! Beyond that the lap is pushed out. The budget bounds what the catch-up
+//! costs on the wire in any case.
 //!
 //! **O(1) is a claim about two calls, and both had to be made true for it.**
 //! [`InstrumentTable::holds`] is a bounds check, and the published count
@@ -42,44 +63,54 @@
 //! arithmetic worked through. A shard count is sized against both of them or
 //! against neither.
 //!
-//! # The ceiling is a sum over shards, not a comparison per shard
+//! # The ceiling is a sum over shards, and it is stated in bytes
 //!
 //! Stated at length because the per-shard form of it was wrong the moment there
 //! was more than one rotation, and wrong in the direction that reads as fine.
 //!
 //! Each rotation divides *its own* cycle by *its own* published count, which is
 //! what makes each channel's `[[feed]] snapshot_cycle` mean what it says. The
-//! **serving** rate is not per shard: the tick body calls
-//! [`Publisher::periodic_snapshot`](crate::publisher::Publisher::periodic_snapshot)
-//! once and it returns at most one instrument, because a snapshot is a group of
-//! datagrams and the unit of progress is an instrument. So N shards draw on one
-//! budget of one snapshot per runtime tick. The demand adds up and the supply
-//! does not.
+//! **serving** capacity is not per shard: every shard's rotation draws on the
+//! one process's [`SnapshotBudget`](crate::budget::SnapshotBudget), so the
+//! demand adds up across shards and the supply does not.
 //!
-//! The old statement of the ceiling was *a set so large that
-//! `cycle / instruments` falls below the runtime's own tick*. That was the whole
-//! of it with one rotation. With N it misses the case shards introduce:
+//! The ceiling used to be one snapshot per runtime tick for the whole
+//! process, because the tick body captured at most one. That was a hundred a
+//! second whatever the books were, shared by every channel, and it is what
+//! made six channels of 29,000 instruments on 10 s cycles lap in 72 s to 17
+//! minutes. At about 430 bytes a group, that set's measured average:
 //!
-//! | | Derived tick | Reads as | Is |
+//! | | Wanted | One per tick gave | The budget gives |
 //! |---|---|---|---|
-//! | 1 shard, 1,000 instruments, 5 s cycle | 5 ms | breached, below the 10 ms tick | breached |
-//! | 31 shards, 100 instruments each, 5 s cycle | 50 ms | comfortable, five times the tick | 620 snapshots a second wanted, 100 available: every channel laps in 31 s |
+//! | 1 shard, 1,000 instruments, 5 s cycle | 200 snapshots a second | 100: a 10 s lap | 5 s, at about 100 KB a second |
+//! | 31 shards, 100 instruments each, 5 s cycle | 620 a second | 100: every channel laps in 31 s | 5 s, at about 300 KB a second |
+//! | 6 shards, 29,000 instruments, 10 s cycles | 2,900 a second | 100: laps of 72 s to 17 min | 10 s, at about 1.3 MB a second, once the largest channel's `snapshot_rate` carries its 1,580 a second |
 //!
-//! Every shard in the second row is comfortable and the process is not. The
-//! true condition is over the sum — `Σ (published_i / cycle_i) ≤ 1 / tick`, or
-//! equivalently `Σ (tick / tick_i) ≤ 1` — and [`schedule_share`] is that term
-//! for one shard, in integer arithmetic against [`WHOLE_SNAPSHOT_CAPACITY`], so
-//! that the sum can be asserted directly the way [`tick`] is.
+//! The last row's footnote is the per-channel term. A channel's snapshot
+//! datagrams are still held to its own `[[feed]] snapshot_rate`, 800 a
+//! second when absent, and a small book is one datagram, so a channel whose
+//! cycle wants more than its rate laps late however much budget the process
+//! has. That is [`SnapshotRotation::laps_late`], counted separately.
+//!
+//! The true condition is now over the sum of what the books cost:
+//! `Σ (published_i x bytes per group_i / cycle_i) ≤ [egress] snapshot_budget`,
+//! with each channel's own share also within its `[[feed]] snapshot_rate`.
+//! Neither term is known at load — the divisor is the published counts and
+//! the books' sizes — so it is **measured rather than computed**: a tick that
+//! spends the budget with an instrument still due on some rotation is a tick
+//! the cycles asked for more than the budget carries.
 //!
 //! It is **counted rather than refused**, and that is a decision rather than an
-//! omission: the divisor is the published count, so at load there is nothing to
-//! divide, and a refusal on the first tick that could compute it would darken a
-//! publisher that is already sending — over a shortfall that degrades into a
-//! slower lap and never into a wrong answer, and whose remedy is a
-//! configuration edit an operator has to be told about rather than one the
-//! process can make. So
+//! omission: there is nothing to check at load, and a refusal on the first
+//! tick that could measure it would darken a publisher that is already
+//! sending — over a shortfall that degrades into a slower lap and never into
+//! a wrong answer, and whose remedy is a configuration edit an operator has to
+//! be told about rather than one the process can make. So
 //! [`Publisher::snapshot_schedule_overruns`](crate::publisher::Publisher::snapshot_schedule_overruns)
-//! counts the ticks and the exit report names them.
+//! counts the ticks, `dz_publisher_snapshot_schedule_overruns_total` carries
+//! them, and the exit report names them. What each channel's laps actually
+//! took is `dz_publisher_snapshot_pass_seconds`, per channel; see
+//! [`SnapshotRotation::take_pass`].
 //!
 //! # A deep book is paced, and a lap it slows is counted
 //!
@@ -97,12 +128,14 @@
 //! still owed for one a reset finished whole, and only then. The debt is the
 //! time the rate needs for what that snapshot sent, so it holds the lap back
 //! as the snapshot would have.
-//! The lap's wall length is not the measure. The loop finds an instrument due
-//! on the first tick at or after its time, and a live loop schedules each
-//! tick from the end of the last body, so every lap runs a little long on a
-//! healthy feed: a 100 us body makes a 1 s cycle's laps 1.01 s. That is
+//! The lap's wall length is not the measure of lateness. The loop finds an
+//! instrument due on the first tick at or after its time, so a lap's length
+//! moves by up to a tick either way on a healthy feed, and a stall the
+//! catch-up cannot absorb lengthens it. That is the loop's granularity and
 //! scheduler delay, which no `[[feed]] snapshot_rate` can fix, and counting
-//! it would tell an operator to raise a rate that is not the cause.
+//! it would tell an operator to raise a rate that is not the cause. The
+//! length is still worth having, as a number rather than a verdict: it is
+//! what a subscriber that lost sync waits, and it is the metric.
 
 use std::time::Duration;
 
@@ -112,12 +145,28 @@ use dz_publisher_lowering::InstrumentTable;
 /// The floor under a derived tick.
 ///
 /// A cycle divided by a large published set rounds towards zero, and a tick of
-/// zero is not a cycle at all — it is *every tick*, which would put the whole
-/// set on the wire as fast as the loop runs and turn the anti-burst pacing into
-/// the burst it exists to prevent. One millisecond is below the runtime's own
-/// tick, so the clamp never slows a schedule that was achievable; it only stops
-/// an unachievable one from collapsing.
-const MIN_TICK: Duration = Duration::from_millis(1);
+/// zero is not a cycle at all — it is *every call*, which would put the whole
+/// set on the wire as fast as the loop asks and turn the anti-burst pacing
+/// into the burst it exists to prevent. One microsecond is far below any
+/// derived tick a real set and cycle produce — 30,000 instruments on a 1 s
+/// cycle are 33 us — so the clamp never slows a schedule that was
+/// achievable; it only stops an unachievable one from collapsing.
+///
+/// It was a millisecond while the runtime served one snapshot per 10 ms tick,
+/// when nothing below that could be served anyway. Now that a tick serves as
+/// many as are due, a millisecond floor would itself cap a shard at a
+/// thousand a second.
+const MIN_TICK: Duration = Duration::from_micros(1);
+
+/// The most a rotation owes at once, in its own schedule's time.
+///
+/// A late tick finds its instruments due immediately rather than a tick
+/// later, which is what keeps a lap on its cycle, but a stall of seconds
+/// would otherwise leave seconds of the channel's set due at once. Ten
+/// runtime ticks absorbs a late tick, scheduler delay and a tick or two whose
+/// budget ran out without losing pace, and bounds what is left due after a
+/// stall to a tenth of a second's worth. See this module's note.
+pub const CATCH_UP: Duration = Duration::from_millis(100);
 
 /// Where the rotation is, and when the next instrument falls due.
 #[derive(Debug)]
@@ -144,6 +193,11 @@ pub struct SnapshotRotation {
     wrapped: bool,
     /// Laps a busy slot held back. See [`laps_late`](Self::laps_late).
     laps_late: u64,
+    /// Monotonic. When the lap in progress took its first instrument.
+    lap_began_ns: Option<u64>,
+    /// The length of the last lap to close, until it is
+    /// [taken](Self::take_pass).
+    pass: Option<Duration>,
 }
 
 /// The interval between per-instrument snapshots, from the cycle and the count.
@@ -154,46 +208,6 @@ pub struct SnapshotRotation {
 pub fn tick(cycle: Duration, instruments: usize) -> Duration {
     let instruments = u32::try_from(instruments.max(1)).unwrap_or(u32::MAX);
     (cycle / instruments).max(MIN_TICK)
-}
-
-/// One process's whole snapshot-serving capacity, as a share.
-///
-/// A scale rather than a unit, chosen so that [`schedule_share`] is integer
-/// arithmetic: a rational comparison of rates in floating point would have the
-/// answer depend on rounding at exactly the boundary this is asked about.
-pub const WHOLE_SNAPSHOT_CAPACITY: u64 = 1_000_000;
-
-/// The share of one process's snapshot capacity one rotation's schedule asks
-/// for.
-///
-/// `process_tick` is how often the runtime's loop serves one snapshot, and
-/// serving one is all it does per tick — see this module's note. So a shard
-/// wanting one snapshot every `tick_i` asks for `process_tick / tick_i` of the
-/// whole, and a configuration is achievable exactly when the shares of every
-/// shard sum to no more than [`WHOLE_SNAPSHOT_CAPACITY`].
-///
-/// Separate from the type for the same reason [`tick`] is: the sum is the whole
-/// of the claim, and a claim that cannot be asserted on its own is one that
-/// gets asserted through six other things or not at all.
-///
-/// **A shard with nothing published asks for nothing**, rather than for the
-/// share of a set of one that [`tick`]'s own clamp would imply. There is no
-/// pass to make over an empty published set and [`SnapshotRotation::due`] makes
-/// none; charging it for one would have a document's worth of empty channels
-/// add up to a shortfall nobody is experiencing.
-#[must_use]
-pub fn schedule_share(process_tick: Duration, cycle: Duration, instruments: usize) -> u64 {
-    if instruments == 0 {
-        return 0;
-    }
-    // `tick` clamps at `MIN_TICK`, so this divisor is never zero however the
-    // cycle and the count are arranged.
-    let per_instrument = tick(cycle, instruments).as_nanos();
-    let wanted = process_tick
-        .as_nanos()
-        .saturating_mul(u128::from(WHOLE_SNAPSHOT_CAPACITY))
-        / per_instrument;
-    u64::try_from(wanted).unwrap_or(u64::MAX)
 }
 
 impl SnapshotRotation {
@@ -209,6 +223,8 @@ impl SnapshotRotation {
             lap_waited_ns: 0,
             wrapped: false,
             laps_late: 0,
+            lap_began_ns: None,
+            pass: None,
         }
     }
 
@@ -243,15 +259,44 @@ impl SnapshotRotation {
     /// The instrument just taken begins a lap if the cursor has wrapped
     /// since the last began, and closes that one, which is late if it waited
     /// on a busy slot.
-    fn took(&mut self) {
+    fn took(&mut self, now_ns: u64) {
         if self.lap_started && self.wrapped {
             if self.lap_waited_ns > 0 {
                 self.laps_late = self.laps_late.saturating_add(1);
             }
+            if let Some(began) = self.lap_began_ns {
+                self.pass = Some(Duration::from_nanos(now_ns.saturating_sub(began)));
+            }
+            self.lap_began_ns = Some(now_ns);
             self.lap_waited_ns = 0;
             self.wrapped = false;
         }
+        if !self.lap_started {
+            self.lap_began_ns = Some(now_ns);
+        }
         self.lap_started = true;
+    }
+
+    /// How long the last lap took, from the first instrument it took to the
+    /// first of the next, if one has closed since the last call.
+    ///
+    /// Taken rather than read, so a caller setting a gauge from it sets it
+    /// once per lap. It is a length and not a verdict: the loop's granularity
+    /// moves it by a tick either way, and only a lap a busy slot held back is
+    /// [late](Self::laps_late). Against `[[feed]] snapshot_cycle` it is how
+    /// long a subscriber that lost sync on this channel waits for its book.
+    pub fn take_pass(&mut self) -> Option<Duration> {
+        self.pass.take()
+    }
+
+    /// Whether an instrument is due at `now_ns`, without taking it.
+    ///
+    /// For the caller that stopped asking because the process's budget ran
+    /// out and has to know whether that held anything back. Before the first
+    /// [`due`](Self::due) nothing is scheduled, so nothing is due.
+    #[must_use]
+    pub fn is_due(&self, now_ns: u64) -> bool {
+        self.next_due_ns.is_some_and(|due| now_ns >= due)
     }
 
     /// The cycle this rotation was configured with.
@@ -303,10 +348,16 @@ impl SnapshotRotation {
             Some(due) if now_ns < due => return None,
             Some(_) => {}
         }
-        // Read off the clock as a debt, not counted in ticks: a tick the process
-        // was too busy to serve leaves the next one due immediately rather than
-        // pushing the whole lap out by a tick.
-        self.next_due_ns = Some(now_ns.saturating_add(tick.as_nanos() as u64));
+        // Read off the clock as a debt, not counted in ticks, and from when
+        // this instrument **was due**, not from now: a tick the process was
+        // too busy to serve leaves the next one due immediately rather than
+        // pushing the whole lap out by a tick, and a derived tick shorter than
+        // the runtime's makes several due in one runtime tick instead of
+        // being rounded up to it. The backlog is bounded by `CATCH_UP`; see
+        // this module's note.
+        let due = self.next_due_ns.unwrap_or(now_ns);
+        let floor = now_ns.saturating_sub(CATCH_UP.as_nanos() as u64);
+        self.next_due_ns = Some(due.max(floor).saturating_add(tick.as_nanos() as u64));
         // The slot is free again. What it held back counts against the lap
         // in progress, which the instrument taken below may close.
         if let Some(since) = self.waiting_since_ns.take() {
@@ -323,7 +374,7 @@ impl SnapshotRotation {
             self.cursor = (self.cursor + 1) % slots;
             let taken = instruments.holds(candidate) && on_shard(candidate);
             if taken {
-                self.took();
+                self.took(now_ns);
             }
             // After the lap check: passing the last slot ends the lap the
             // candidate belonged to, and the next instrument taken begins one.
@@ -410,65 +461,69 @@ mod tests {
         assert!(b.due(4_000_000_000, &table, 1, shard_b).is_some());
     }
 
-    /// The process tick every share below is measured against, and the one the
-    /// runtime actually runs.
+    /// The runtime's own tick, which the loop in these tests calls at.
     const PROCESS_TICK: Duration = crate::run::TICK;
 
     #[test]
-    fn a_share_is_the_process_tick_over_the_shards_own_derived_tick() {
-        // The whole of the ceiling arithmetic, asserted as arithmetic. A shard
-        // wanting one snapshot every 50ms out of a process serving one every
-        // 10ms asks for a fifth of the process.
-        assert_eq!(
-            schedule_share(PROCESS_TICK, Duration::from_secs(5), 100),
-            WHOLE_SNAPSHOT_CAPACITY / 5
+    fn a_derived_tick_below_the_runtimes_makes_several_due_in_one_runtime_tick() {
+        // 15,800 instruments on a 10 s cycle derive a 633 us tick, so a
+        // 10 ms runtime tick owes fifteen or sixteen of them. Scheduled from
+        // the call rather than from when each was due, every runtime tick
+        // would take one and the lap would be 158 s.
+        //
+        // The revert: schedule the next from `now`. One per runtime tick.
+        let table = table(15_800);
+        let mut rotation = SnapshotRotation::new(Duration::from_secs(10));
+        let tick_ns = PROCESS_TICK.as_nanos() as u64;
+        assert_eq!(due(&mut rotation, 0, &table), None);
+        let mut per_tick = Vec::new();
+        for n in 1..=1_000u64 {
+            let mut taken = 0;
+            while due(&mut rotation, n * tick_ns, &table).is_some() {
+                taken += 1;
+            }
+            per_tick.push(taken);
+        }
+        assert!(
+            per_tick.iter().all(|taken| (15..=16).contains(taken)),
+            "{per_tick:?}"
         );
-        // And one wanting one every 10ms asks for the whole of it: achievable,
-        // and achievable only if it is the only shard.
-        assert_eq!(
-            schedule_share(PROCESS_TICK, Duration::from_secs(1), 100),
-            WHOLE_SNAPSHOT_CAPACITY
-        );
+        // A full lap in the cycle, give or take the loop's granularity.
+        let total: u64 = per_tick.iter().sum();
+        assert!((15_790..=15_800).contains(&total), "{total}");
     }
 
     #[test]
-    fn a_shard_with_nothing_published_asks_for_nothing() {
-        // `tick` clamps an empty count to one, which would charge every empty
-        // channel in a long document for a pass it never makes. There is no
-        // pass to make over an empty published set and `due` makes none.
-        assert_eq!(schedule_share(PROCESS_TICK, Duration::from_secs(5), 0), 0);
+    fn a_stall_leaves_at_most_the_catch_up_due() {
+        // A 2 s stall on the same shard would leave 3,160 instruments due,
+        // a fifth of the set at once. The rotation owes at most what its
+        // schedule accrues in `CATCH_UP`: 158, and one for the call.
+        //
+        // The revert: no floor under the backlog. 3,160 are taken.
+        let table = table(15_800);
+        let mut rotation = SnapshotRotation::new(Duration::from_secs(10));
+        assert_eq!(due(&mut rotation, 0, &table), None);
+        let mut taken = 0;
+        while due(&mut rotation, 2_000_000_000, &table).is_some() {
+            taken += 1;
+        }
+        assert!((158..=159).contains(&taken), "{taken}");
     }
 
     #[test]
-    fn every_shards_derived_tick_can_be_comfortable_while_the_process_is_not() {
-        // The case the per-shard statement of the ceiling misses, and the whole
-        // reason this function exists. Each of these derives a 50ms tick, five
-        // times the process tick, and every one of them reads as comfortable.
-        let shards = 31;
-        let per_shard = schedule_share(PROCESS_TICK, Duration::from_secs(5), 100);
-        assert!(
-            tick(Duration::from_secs(5), 100) > PROCESS_TICK,
-            "the fixture must be one the per-shard reading calls comfortable"
-        );
-        let total = per_shard * shards;
-        assert!(
-            total > WHOLE_SNAPSHOT_CAPACITY,
-            "31 shards each asking for a fifth of the process is not achievable: {total}"
-        );
-        // 6.2 processes' worth, which is the 31-second lap of a five-second
-        // cycle stated as a share.
-        assert_eq!(total, WHOLE_SNAPSHOT_CAPACITY * 62 / 10);
-    }
-
-    #[test]
-    fn one_shard_below_the_process_tick_is_still_caught() {
-        // The case the old per-shard statement did catch, which the sum must
-        // not stop catching: a set so large that its derived tick falls below
-        // the process tick is one shard already over the whole budget.
-        assert!(tick(Duration::from_secs(5), 1_000) < PROCESS_TICK);
-        assert!(
-            schedule_share(PROCESS_TICK, Duration::from_secs(5), 1_000) > WHOLE_SNAPSHOT_CAPACITY
-        );
+    fn a_lap_is_measured_from_its_first_instrument_to_the_next_laps_first() {
+        // Three instruments on a 3 s cycle, asked every 10 ms: each lap is
+        // three seconds, and is handed over once.
+        let table = table(3);
+        let mut rotation = SnapshotRotation::new(Duration::from_secs(3));
+        let tick_ns = PROCESS_TICK.as_nanos() as u64;
+        let mut passes = Vec::new();
+        for n in 0..1_000u64 {
+            let _ = due(&mut rotation, n * tick_ns, &table);
+            passes.extend(rotation.take_pass());
+        }
+        assert_eq!(passes, [Duration::from_secs(3); 2], "{passes:?}");
+        assert_eq!(rotation.take_pass(), None, "a pass is taken once");
     }
 
     #[test]
@@ -503,10 +558,12 @@ mod tests {
 
     #[test]
     fn a_set_too_large_for_the_cycle_is_clamped_rather_than_collapsed() {
-        // `5s / 10_000_000` rounds to zero, and a tick of zero is not a slower
-        // cycle - it is every tick, which is the burst the pacing exists to
-        // prevent.
-        assert_eq!(tick(Duration::from_secs(5), 10_000_000), MIN_TICK);
+        // `5ms / 10_000_000` rounds to zero, and a tick of zero is not a
+        // slower cycle - it is every call, which is the burst the pacing
+        // exists to prevent.
+        assert_eq!(tick(Duration::from_millis(5), 10_000_000), MIN_TICK);
+        // A real set's derived tick is well above the floor.
+        assert!(tick(Duration::from_secs(1), 30_000) > MIN_TICK);
     }
 
     #[test]
@@ -613,17 +670,21 @@ mod tests {
     #[test]
     fn a_lap_on_its_own_schedule_is_not_late() {
         // Five seconds over three instruments is 1.667 s each, which the
-        // loop finds due on the next 10 ms tick: a lap of 5.01 s. That is
-        // the loop's granularity, not a shortfall, and no slot was busy, so
-        // no lap is late.
+        // loop finds due on the next 10 ms tick: a lap within a tick of 5 s
+        // either way. That is the loop's granularity, not a shortfall, and
+        // no slot was busy, so no lap is late.
         //
-        // The revert: count a lap whose wall length passes the cycle. Every
-        // lap is late.
+        // The revert: count a lap whose wall length passes the cycle. A lap
+        // that starts on a rounded-down tick is late.
         let table = table(3);
         let mut rotation = SnapshotRotation::new(Duration::from_secs(5));
         let taken = taken_at(&mut rotation, &table, 1_600, 0);
         assert!(taken.len() >= 9, "{taken:?}");
-        assert!(taken[3] - taken[0] > 5_000_000_000, "{taken:?}");
+        let tick_ns = PROCESS_TICK.as_nanos() as u64;
+        for lap in taken.windows(4) {
+            let length = lap[3] - lap[0];
+            assert!(length.abs_diff(5_000_000_000) <= tick_ns, "{taken:?}");
+        }
         assert_eq!(rotation.laps_late(), 0);
     }
 

@@ -25,7 +25,7 @@
 //!
 //! # Proposed additions the playbook does not yet carry
 //!
-//! Eleven families and two label values here are **not** normative. Each exists
+//! Fourteen families and two label values here are **not** normative. Each exists
 //! because a piece of work in this workspace produced a number with nowhere to
 //! go and refused to invent a series for it, leaving the count exposed on a
 //! struct or in a log line instead. They are marked as proposals in their own
@@ -53,10 +53,16 @@
 //!   [`IngressMetrics::claim_lost_to_newer_generation`].
 //! - `dz_publisher_tick_lateness_seconds` - see
 //!   [`ProcessMetrics::observe_tick_lateness`].
+//! - `dz_publisher_snapshot_schedule_overruns_total` and
+//!   `dz_publisher_snapshot_laps_late_total` - see
+//!   [`ProcessMetrics::snapshot_schedule_overrun`] and
+//!   [`ProcessMetrics::snapshot_laps_late`].
+//! - `dz_publisher_snapshot_pass_seconds{feed, channel_id}` - see
+//!   [`ChannelMetrics::set_snapshot_pass`].
 //! - `not_carried_by_feed` and `malformed_message` on the normative
 //!   `dz_publisher_egress_errors_total{port_role,reason}` - see
 //!   [`EgressErrorReason`].
-//! - `source_id` per series on the six per-channel families, and on no other,
+//! - `source_id` per series on the seven per-channel families, and on no other,
 //!   in a process that stamps more than one `Source ID`. The playbook states
 //!   `source_id` constant on every series, which a process publishing two
 //!   matching engines cannot honor; see [`PublisherMetricsConfig::source_ids`].
@@ -137,9 +143,9 @@ pub struct PublisherMetricsConfig<'a> {
     /// is a constant label on every series, as before. More than one: it
     /// labels the per-channel families per series and nothing else.
     ///
-    /// The six per-channel families are the sequence, heartbeat and
-    /// last-published gauges and the three reference-data gauges keyed by
-    /// `Channel ID`. Every other family counts one upstream stream and one set
+    /// The seven per-channel families are the sequence, heartbeat and
+    /// last-published gauges, the three reference-data gauges keyed by
+    /// `Channel ID`, and the snapshot pass gauge. Every other family counts one upstream stream and one set
     /// of sockets for every engine at once, so in a process with several IDs
     /// no single `Source ID` describes it, and it carries none. A dashboard
     /// selecting `{source_id="7"}` there matches nothing for this process;
@@ -182,7 +188,7 @@ pub struct PublisherMetricsConfig<'a> {
 ///
 /// Every series this type exposes carries `venue` as a constant label, and
 /// `source_id` either as a constant label (one `Source ID` in the process) or
-/// per series on the six per-channel families (several), applied once here
+/// per series on the seven per-channel families (several), applied once here
 /// rather than threaded through every call site - there is no path to a
 /// metric that omits them.
 pub struct PublisherMetrics {

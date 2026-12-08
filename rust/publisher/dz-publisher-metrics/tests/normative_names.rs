@@ -69,6 +69,9 @@ const PROPOSED_NAMES: &[&str] = &[
     "dz_publisher_ingress_late_identities_total",
     "dz_publisher_ingress_claims_lost_to_newer_generation_total",
     "dz_publisher_tick_lateness_seconds",
+    "dz_publisher_snapshot_schedule_overruns_total",
+    "dz_publisher_snapshot_laps_late_total",
+    "dz_publisher_snapshot_pass_seconds",
 ];
 
 /// The `feed` label this crate proposes on three families keyed on `Channel
@@ -109,7 +112,7 @@ fn the_proposed_feed_label_is_on_exactly_its_three_families() {
 }
 
 /// The families that carry `source_id` per series in a process that stamps
-/// several `Source ID`s: the six per-channel ones. The playbook states
+/// several `Source ID`s: the seven per-channel ones. The playbook states
 /// `source_id` constant on every series, so this form is a proposal until it
 /// carries it. In a one-ID process `source_id` is constant on every series, as
 /// the playbook states.
@@ -120,6 +123,7 @@ const PROPOSED_SOURCE_ID_LABEL_ON: &[&str] = &[
     "dz_publisher_refdata_manifest_seq",
     "dz_publisher_refdata_manifest_valid",
     "dz_publisher_refdata_instruments_current",
+    "dz_publisher_snapshot_pass_seconds",
 ];
 
 #[test]
@@ -199,6 +203,7 @@ fn touch_every_family(m: &PublisherMetrics) {
         .set_heartbeat_last_sent(7, PortRole::Mktdata, "top-of-book", 1, 1.0);
 
     m.channel().set_last_published(7, "top-of-book", 1, 1.0);
+    m.channel().set_snapshot_pass(7, "market-by-price", 2, 10.0);
 
     m.latency()
         .observe_venue_to_recv(TimestampKind::ExchangeRecv, 0.001);
@@ -214,6 +219,8 @@ fn touch_every_family(m: &PublisherMetrics) {
     m.process().set_idle_guard_last_update(1.0);
     m.process().exit(ExitReason::Signal);
     m.process().observe_tick_lateness(0.000_5);
+    m.process().snapshot_schedule_overrun();
+    m.process().snapshot_laps_late(1);
 }
 
 #[test]
@@ -268,17 +275,26 @@ fn every_proposed_family_says_in_its_help_that_it_is_a_proposal() {
     // when an operator first reads the exposition. One Channel ID is declared
     // because a registry renders no family that has no series, and
     // `dz_publisher_channel_last_published_timestamp_seconds` is keyed on the
-    // declared set the way the manifest gauges are.
+    // declared set the way the manifest gauges are. A depth channel is declared
+    // too, because `dz_publisher_snapshot_pass_seconds` is pre-created only for
+    // a feed with a snapshot rotation.
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
         source_ids: &[7],
         port_roles: &[PortRole::Mktdata],
         connections: &[],
-        channels: &[dz_publisher_metrics::ChannelLabels {
-            source_id: 7,
-            feed: "top-of-book",
-            channel_id: 1,
-        }],
+        channels: &[
+            dz_publisher_metrics::ChannelLabels {
+                source_id: 7,
+                feed: "top-of-book",
+                channel_id: 1,
+            },
+            dz_publisher_metrics::ChannelLabels {
+                source_id: 7,
+                feed: "market-by-price",
+                channel_id: 2,
+            },
+        ],
         ingress_message_types: &[],
     });
     let rendered = metrics.render();

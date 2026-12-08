@@ -117,7 +117,8 @@
 //! evidence from the shipped publishers rather than by a decision here.
 //!
 //! - **A snapshot now has a cadence**, `[[feed]] snapshot_cycle`: one full pass
-//!   over the published set, one instrument per derived tick. It was left out
+//!   over the published set, one instrument per derived tick, as many per
+//!   runtime tick as the process's `[egress] snapshot_budget` carries. It was left out
 //!   because the design names no key for it and inventing keys is how a
 //!   configuration grows values nobody can set right — but both shipped
 //!   publishers carry a periodic snapshot, both at five seconds, one of them
@@ -151,6 +152,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod budget;
 pub mod clock;
 pub mod config;
 pub mod depth;
@@ -206,6 +208,7 @@ pub use dz_venue_composition::{builtin, AdapterContext, AdapterSection, Venue};
 /// A venue's `main` names this alias and never the parameter.
 pub type AdapterRegistry = dz_venue_composition::AdapterRegistry<StartupError>;
 
+pub use budget::{SnapshotBudget, DEFAULT_SNAPSHOT_BUDGET};
 pub use builtin::BUILTIN_KINDS;
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use config::{

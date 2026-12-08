@@ -189,6 +189,17 @@ pub enum StartupError {
     )]
     ZeroSnapshotRate,
 
+    /// An `[egress] snapshot_budget` of zero.
+    ///
+    /// Not a small budget but none: no periodic snapshot would ever be
+    /// captured, so no subscriber could join mid-session on any channel while
+    /// every `[[feed]] snapshot_cycle` still read as configured.
+    #[error(
+        "`[egress] snapshot_budget` is 0, which captures no periodic snapshot ever; state a \
+         budget in bytes per second for the whole process, or leave the key out for 4000000"
+    )]
+    ZeroSnapshotBudget,
+
     /// Two enabled feeds stating different values for a key the publisher holds
     /// once.
     ///

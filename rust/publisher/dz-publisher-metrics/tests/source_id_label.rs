@@ -2,7 +2,7 @@
 //! stamps several.
 //!
 //! One: a constant label on every series, and the exposition is what it was
-//! before a process could hold two. Several: a label per series on the six
+//! before a process could hold two. Several: a label per series on the seven
 //! per-channel families, so two engines on one `Channel ID` write two series,
 //! and on no other family, because a per-connection, per-port-role or
 //! per-process count sums every engine's traffic and no one `Source ID`

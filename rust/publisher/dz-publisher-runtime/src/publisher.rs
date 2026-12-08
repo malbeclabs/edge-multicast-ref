@@ -110,12 +110,13 @@ use dz_publisher_metrics::{
 };
 use dz_publisher_refdata::{Counts, PublishedDefinition, Registry, StateStore, UnavailableId};
 
+use crate::budget::{SnapshotBudget, DEFAULT_SNAPSHOT_BUDGET};
 use crate::clock::Clock;
 use crate::config::EmittedFeed;
 use crate::depth::{dispatch, DepthPipeline};
 use crate::guard::{ConsistencyGuard, Exit, IdleGuard, Inconsistency};
 use crate::pipeline::{Arrival, DroppedSink, FeedPipeline, RouteSink};
-use crate::rotation::{schedule_share, SnapshotRotation, WHOLE_SNAPSHOT_CAPACITY};
+use crate::rotation::SnapshotRotation;
 
 /// Why the runtime resets one instrument, which is what the reset's reason
 /// byte states.
@@ -1077,10 +1078,15 @@ pub struct Publisher<S: StateStore, K: Clock + Clone> {
     /// Which shard the search for a due snapshot starts at. See
     /// [`Publisher::due_snapshot`].
     snapshot_cursor: usize,
-    /// Ticks on which every shard's configured cycle together asked for more
-    /// snapshots than one process can send. See
+    /// The process's periodic snapshot budget, in bytes on the wire. Every
+    /// shard's rotation draws on it. See [`crate::budget`].
+    snapshot_budget: SnapshotBudget,
+    /// Ticks that spent the budget with a periodic snapshot still due. See
     /// [`Publisher::snapshot_schedule_overruns`].
     snapshot_schedule_overruns: u64,
+    /// [`Publisher::snapshot_laps_late`] as last carried to its counter, so
+    /// the counter moves by what changed and never twice for one lap.
+    laps_late_counted: u64,
     /// The threaded input model's sending rule: every packed live datagram
     /// leaves at the end of the batch it was packed in, and no hold timer
     /// runs. See [`Self::send_live_per_batch`].
@@ -1174,13 +1180,31 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             last_poll_ns: None,
             snapshots,
             snapshot_cursor: 0,
+            snapshot_budget: SnapshotBudget::new(DEFAULT_SNAPSHOT_BUDGET),
             snapshot_schedule_overruns: 0,
+            laps_late_counted: 0,
             live_per_batch: false,
             next_trade_token: 0,
             trade_outcomes: std::collections::HashMap::new(),
             deferred_fallbacks: Vec::new(),
             seeded: false,
         }
+    }
+
+    /// Set the process's periodic snapshot budget: `[egress]
+    /// snapshot_budget`, in bytes per second across every channel.
+    ///
+    /// Fixed at composition, before anything is sent, as
+    /// [`send_live_per_batch`](Self::send_live_per_batch) is. Absent, it is
+    /// [`DEFAULT_SNAPSHOT_BUDGET`]. See [`crate::budget`].
+    pub fn set_snapshot_budget(&mut self, bytes_per_second: std::num::NonZeroU64) {
+        self.snapshot_budget = SnapshotBudget::new(bytes_per_second);
+    }
+
+    /// The process's periodic snapshot budget, in bytes per second.
+    #[must_use]
+    pub const fn snapshot_budget(&self) -> u64 {
+        self.snapshot_budget.rate_per_s()
     }
 
     /// Send live messages per batch, as the threaded input model does.
@@ -1501,7 +1525,6 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             }
         }
 
-        self.count_snapshot_schedule();
         self.forward_counts();
         self.check_consistency();
 
@@ -1724,17 +1747,18 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             .and_then(|shard| self.feeds.depth_on_mut(shard))
             .expect("a snapshot was captured, so its shard has a depth feed");
         // A recovery is sent whole and charged to nothing: its exemption is
-        // its own, not a finish's debt.
-        match send {
+        // its own, not a finish's debt. A paced send is charged to the
+        // process's snapshot budget, by the bytes that left.
+        let paced = match send {
             SendRule::Whole => {
                 depth.send_recovery(now_unix)?;
+                None
             }
-            SendRule::PacedOnClock => {
-                depth.pace_snapshot(now_mono, now_unix)?;
-            }
-            SendRule::PacedAt(now_ns) => {
-                depth.pace_snapshot(now_ns, now_unix)?;
-            }
+            SendRule::PacedOnClock => depth.pace_snapshot(now_mono, now_unix)?,
+            SendRule::PacedAt(now_ns) => depth.pace_snapshot(now_ns, now_unix)?,
+        };
+        if let Some(progress) = paced {
+            self.snapshot_budget.charge(progress.bytes as u64);
         }
         Ok(captured)
     }
@@ -1744,8 +1768,13 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// counted, for the caller to report.
     ///
     /// The tick body's last snapshot step, after the recoveries and the
-    /// periodic capture: each channel's slot leaves at its own rate, in
-    /// parallel with every other's. See [`crate::pacing`].
+    /// periodic captures: each channel's slot leaves at its own rate, in
+    /// parallel with every other's. See [`crate::pacing`]. What leaves is
+    /// charged to the process's snapshot budget but not refused by it: the
+    /// group was admitted when it was captured, and holding its rest back
+    /// would stretch a group a subscriber is already assembling. A debt it
+    /// leaves holds back the next tick's captures instead. See
+    /// [`crate::budget`].
     pub fn pace_snapshots(&mut self) -> Vec<SnapshotError> {
         let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
         self.pace_snapshots_at(now_mono)
@@ -1792,10 +1821,14 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             let Some(depth) = self.feeds.depth_on_mut(shard) else {
                 continue;
             };
-            if let Err(error) = depth.pace_snapshot(now_ns, now_unix) {
-                let error = SnapshotError::Egress(error);
-                self.snapshot_refusals.record(&error);
-                refused.push(error);
+            match depth.pace_snapshot(now_ns, now_unix) {
+                Ok(Some(progress)) => self.snapshot_budget.charge(progress.bytes as u64),
+                Ok(None) => {}
+                Err(error) => {
+                    let error = SnapshotError::Egress(error);
+                    self.snapshot_refusals.record(&error);
+                    refused.push(error);
+                }
             }
         }
         refused
@@ -1851,13 +1884,155 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// documented contract of [`AdapterError::NotReady`](dz_adapter_core::AdapterError::NotReady)
     /// and the difference between one dormant instrument and a feed whose
     /// snapshots stop; a caller should log it at most quietly.
+    ///
+    /// # One instrument, and the tick body asks for more
+    ///
+    /// This takes at most one, the next any shard's rotation owes, and
+    /// charges what it sends to the process's snapshot budget without asking
+    /// it. The tick body calls
+    /// [`periodic_snapshots`](Self::periodic_snapshots), which takes as many
+    /// as are due while the budget allows.
     pub fn periodic_snapshot(
         &mut self,
         adapter: &dyn Adapter,
     ) -> Option<Result<Captured, SnapshotError>> {
         let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
-        let due = self.due_snapshot(now_mono)?;
-        Some(self.snapshot_paced(adapter, due, SendRule::PacedOnClock))
+        let outcome = self.one_periodic(adapter, now_mono, SendRule::PacedOnClock);
+        self.carry_snapshot_counts();
+        outcome
+    }
+
+    /// Every periodic snapshot the rotations owe now, as far as the process's
+    /// snapshot budget carries them. Returns the refusals, each already
+    /// counted, for the caller to report.
+    ///
+    /// The tick body's periodic step. It goes round the shards one instrument
+    /// at a time, taking from each rotation only what its own schedule has
+    /// made due, until none is or the budget is spent. Every paced send is
+    /// charged the bytes that left, so the group that crosses the tick's share
+    /// is still taken whole, the rest of it leaves at its channel's rate, and
+    /// the next ticks repay what it cost. A tick that spends the budget with
+    /// an instrument still due is [counted](Self::snapshot_schedule_overruns).
+    /// See [`crate::budget`].
+    ///
+    /// How many a tick can take is bounded twice, neither by a count: the
+    /// budget bounds the bytes, and each rotation's backlog is bounded by
+    /// [`CATCH_UP`](crate::rotation::CATCH_UP), which bounds the refusals a
+    /// tick can meet too, since a refused capture costs the budget nothing.
+    pub fn periodic_snapshots(&mut self, adapter: &dyn Adapter) -> Vec<SnapshotError> {
+        let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
+        self.serve_periodic(adapter, now_mono, SendRule::PacedOnClock)
+    }
+
+    /// [`periodic_snapshots`](Self::periodic_snapshots), due on `now_ns`
+    /// rather than on this publisher's own clock, for the reason
+    /// [`periodic_snapshot_at`](Self::periodic_snapshot_at) is. The budget
+    /// reads the same timeline, so where a replay's snapshots fall is a
+    /// property of the recording.
+    pub fn periodic_snapshots_at(
+        &mut self,
+        adapter: &dyn Adapter,
+        now_ns: u64,
+    ) -> Vec<SnapshotError> {
+        self.serve_periodic(adapter, now_ns, SendRule::PacedAt(now_ns))
+    }
+
+    fn serve_periodic(
+        &mut self,
+        adapter: &dyn Adapter,
+        now_ns: u64,
+        send: SendRule,
+    ) -> Vec<SnapshotError> {
+        let mut refused = Vec::new();
+        loop {
+            if !self.snapshot_budget.available(now_ns) {
+                if self.any_snapshot_due(now_ns) {
+                    self.snapshot_schedule_overruns =
+                        self.snapshot_schedule_overruns.saturating_add(1);
+                    self.metrics.process().snapshot_schedule_overrun();
+                }
+                break;
+            }
+            match self.one_periodic(adapter, now_ns, send) {
+                None => break,
+                Some(Ok(_)) => {}
+                Some(Err(error)) => refused.push(error),
+            }
+        }
+        self.carry_snapshot_counts();
+        refused
+    }
+
+    /// The next instrument any rotation owes, captured, and what its pacer
+    /// allows of it sent and charged to the budget. `None` when none is due.
+    fn one_periodic(
+        &mut self,
+        adapter: &dyn Adapter,
+        now_ns: u64,
+        send: SendRule,
+    ) -> Option<Result<Captured, SnapshotError>> {
+        let due = self.due_snapshot(now_ns)?;
+        Some(self.snapshot_paced(adapter, due, send))
+    }
+
+    /// Whether a rotation the budget could serve still has an instrument
+    /// due: one with a published set, whose channel is not busy. A busy
+    /// channel is held back by its own `[[feed]] snapshot_rate`, which is
+    /// [`snapshot_laps_late`](Self::snapshot_laps_late)'s to count and not
+    /// the budget's.
+    fn any_snapshot_due(&mut self, now_ns: u64) -> bool {
+        for shard in 0..self.snapshots.len() {
+            let Some(rotation) = self.snapshots[shard].as_ref() else {
+                continue;
+            };
+            if !rotation.is_due(now_ns) {
+                continue;
+            }
+            let published = self
+                .feeds
+                .shard_name(shard)
+                .and_then(|name| self.refdata.published_on(name))
+                .unwrap_or(0);
+            if published == 0 {
+                continue;
+            }
+            let busy = self
+                .feeds
+                .depth_on_mut(shard)
+                .is_some_and(|depth| depth.snapshot_in_flight() || depth.snapshot_spent(now_ns));
+            if !busy {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Carry what the rotations measured to the metrics: each channel's last
+    /// pass, once per lap, and the laps late since the last carry.
+    fn carry_snapshot_counts(&mut self) {
+        for shard in 0..self.snapshots.len() {
+            let Some(pass) = self.snapshots[shard]
+                .as_mut()
+                .and_then(SnapshotRotation::take_pass)
+            else {
+                continue;
+            };
+            if let Some(depth) = self.feeds.depth_on(shard) {
+                self.metrics.channel().set_snapshot_pass(
+                    depth.source_id().get(),
+                    depth.feed(),
+                    depth.channel_id(),
+                    pass.as_secs_f64(),
+                );
+            }
+        }
+        let late = self.snapshot_laps_late();
+        if late > self.laps_late_counted {
+            self.metrics
+                .process()
+                .snapshot_laps_late(late - self.laps_late_counted);
+            self.laps_late_counted = late;
+        }
     }
 
     /// [`periodic_snapshot`](Self::periodic_snapshot), due on `now_ns` rather
@@ -1876,68 +2051,35 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         adapter: &dyn Adapter,
         now_ns: u64,
     ) -> Option<Result<Captured, SnapshotError>> {
-        let due = self.due_snapshot(now_ns)?;
-        Some(self.snapshot_paced(adapter, due, SendRule::PacedAt(now_ns)))
+        let outcome = self.one_periodic(adapter, now_ns, SendRule::PacedAt(now_ns));
+        self.carry_snapshot_counts();
+        outcome
     }
 
-    /// Count this tick if the configured cycles ask for more than can be sent.
+    /// Ticks that spent the process's snapshot budget with a periodic
+    /// snapshot still due on a channel that could have sent it.
     ///
-    /// **The ceiling is a sum, and stating it per shard stopped detecting it.**
-    /// Each rotation divides its own cycle by its own published count, so each
-    /// one's arithmetic can be comfortable while the process is asked for
-    /// several times what it can serve: [`Self::periodic_snapshot`] returns at
-    /// most one instrument per call and the loop calls it once per
-    /// [`TICK`](crate::run::TICK), so N shards draw on one budget. Thirty-one
-    /// shards of a hundred instruments on a five-second cycle each derive a
-    /// fifty-millisecond tick — five times the process tick, and comfortable by
-    /// the per-shard reading — while together they want six hundred and twenty
-    /// snapshots a second out of a hundred available.
+    /// Non-zero means the configured `[[feed]] snapshot_cycle` values,
+    /// together and over the books they carry, want more snapshot bytes than
+    /// `[egress] snapshot_budget` allows, so the channels lap more slowly
+    /// than their keys state — with nothing else saying so, because each
+    /// rotation is honouring its own arithmetic and the datagram counters keep
+    /// moving. Raise the budget or lengthen a cycle.
     ///
-    /// **This is the one thing in the tick body that depends on the caller's
-    /// interval**, and it has to be: every *cadence* here is read off the clock
-    /// as a debt, which is what makes a slow loop lap at the same rate as a
-    /// fast one, but how many snapshots a process can *serve* is exactly its
-    /// loop interval. So the constant is read rather than passed, and it is
-    /// public for this.
+    /// **The ceiling is a sum, and stating it per shard stopped detecting
+    /// it.** Each rotation divides its own cycle by its own published count,
+    /// so each one's arithmetic can be comfortable while the process is asked
+    /// for more than its budget carries: every shard draws on one budget.
+    /// The demand is the published counts times the books' sizes, neither
+    /// known at load, so it is measured here, on the tick that runs out,
+    /// rather than computed. A tick the budget ran out on with nothing left
+    /// due is not counted: that is the budget being used, not exceeded.
     ///
     /// Counted rather than refused — see `crate::rotation`'s note. The count is
     /// per tick and not per shard: what an operator has to know is that the
-    /// process is behind, and which shards contribute is the arithmetic of
-    /// their own `[[feed]] snapshot_cycle` and `Instrument Count`, both of which
-    /// are already on the wire and in a gauge.
-    fn count_snapshot_schedule(&mut self) {
-        let mut share: u64 = 0;
-        for (index, rotation) in self.snapshots.iter().enumerate() {
-            let Some(rotation) = rotation else {
-                continue;
-            };
-            let Some(name) = self.feeds.shard_name(index) else {
-                continue;
-            };
-            // This shard's own count, as everywhere else: the process's would
-            // make every shard's demand look like every other's.
-            let Some(published) = self.refdata.published_on(name) else {
-                continue;
-            };
-            share = share.saturating_add(schedule_share(
-                crate::run::TICK,
-                rotation.cycle(),
-                published,
-            ));
-        }
-        if share > WHOLE_SNAPSHOT_CAPACITY {
-            self.snapshot_schedule_overruns = self.snapshot_schedule_overruns.saturating_add(1);
-        }
-    }
-
-    /// Ticks on which the configured snapshot cycles asked for more snapshots
-    /// than one process can send.
-    ///
-    /// Non-zero means every channel is lapping more slowly than its
-    /// `[[feed]] snapshot_cycle` states, by roughly the factor the demand
-    /// exceeds the supply — with nothing else saying so, because each shard's
-    /// rotation is honouring its own arithmetic and the datagram counters keep
-    /// moving. See [`Self::count_snapshot_schedule`].
+    /// process is behind, and how far each channel is behind is
+    /// `dz_publisher_snapshot_pass_seconds`. Carried on
+    /// `dz_publisher_snapshot_schedule_overruns_total`.
     #[must_use]
     pub const fn snapshot_schedule_overruns(&self) -> u64 {
         self.snapshot_schedule_overruns
@@ -1954,7 +2096,8 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// every snapshot is whole. A lap the loop's own timing stretches is not
     /// counted, because no rate fixes it. Counted rather than refused, for
     /// the reason the schedule overrun is: the books' sizes are not known at
-    /// load. See [`SnapshotRotation::laps_late`].
+    /// load. See [`SnapshotRotation::laps_late`]. Carried on
+    /// `dz_publisher_snapshot_laps_late_total`.
     #[must_use]
     pub fn snapshot_laps_late(&self) -> u64 {
         self.snapshots
@@ -1969,9 +2112,11 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// The shards are searched from where the last due instrument was found
     /// rather than from the first every time. One call serves one instrument —
     /// a snapshot is a group of datagrams, so that is the unit of progress —
-    /// and a search that always started at the first shard would let it take
-    /// every call it is due for while the last shard's rotation waited behind
-    /// it.
+    /// and a tick calls it until nothing is due or the budget is spent, so the
+    /// search is round-robin across shards within a tick as well as across
+    /// ticks. One that always started at the first shard would let it spend
+    /// the budget on every instrument it is due for while the last shard's
+    /// rotation waited behind it.
     ///
     /// A shard whose channel still has a snapshot in flight, or whose pacer
     /// still owes for one finished whole, is passed over without reading its
@@ -2003,8 +2148,12 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             // owed, the next snapshot would send nothing until it was paid,
             // so a reset in that time would finish it whole and charge it
             // again, and repeated resets would pile up a debt with no bound.
+            //
+            // And a channel whose pacer has spent this tick's worth waits for
+            // the next: see `FeedPipeline::snapshot_spent`. A debt is one way
+            // to be spent, so this reads both.
             let busy = self.feeds.depth_on_mut(shard).is_some_and(|depth| {
-                depth.snapshot_in_flight() || depth.snapshot_in_debt(now_mono_ns)
+                depth.snapshot_in_flight() || depth.snapshot_spent(now_mono_ns)
             });
             let Some(rotation) = self.snapshots[shard].as_mut() else {
                 continue;

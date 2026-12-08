@@ -458,6 +458,7 @@ const CHANNEL_KEYED_FAMILIES: &[&str] = &[
     "dz_publisher_refdata_manifest_seq",
     "dz_publisher_refdata_manifest_valid",
     "dz_publisher_refdata_instruments_current",
+    "dz_publisher_snapshot_pass_seconds",
 ];
 
 #[test]
@@ -483,8 +484,10 @@ fn seven_channel_keyed_series_and_one_instrument_count_are_precreated_per_channe
             ("dz_publisher_refdata_manifest_seq", 2),
             ("dz_publisher_refdata_manifest_valid", 2),
             ("dz_publisher_refdata_instruments_current", 2),
+            ("dz_publisher_snapshot_pass_seconds", 1),
         ]),
-        "14 channel-keyed series plus 2 for the instrument count"
+        "14 channel-keyed series plus 2 for the instrument count and 1 snapshot pass for the \
+         one depth channel"
     );
 
     let sixty_two: Vec<(&str, u8)> = (0..62)
@@ -510,18 +513,23 @@ fn seven_channel_keyed_series_and_one_instrument_count_are_precreated_per_channe
             ("dz_publisher_refdata_manifest_seq", 62),
             ("dz_publisher_refdata_manifest_valid", 62),
             ("dz_publisher_refdata_instruments_current", 62),
+            ("dz_publisher_snapshot_pass_seconds", 31),
         ]),
-        "434 channel-keyed series plus 62 for the instrument count"
+        "434 channel-keyed series plus 62 for the instrument count and 31 snapshot passes"
     );
 
     // Stated as the two totals as well: the tables above are what a reader
     // checks line by line, and the totals are what an operator sizes a scrape
     // on.
+    //
+    // The snapshot pass is per depth channel only, so it is counted apart:
+    // a top-of-book channel has no snapshot rotation to time.
     const INSTRUMENT_COUNT: &str = "dz_publisher_refdata_instruments_current";
+    const SNAPSHOT_PASS: &str = "dz_publisher_snapshot_pass_seconds";
     let five_families = |counts: &BTreeMap<&str, usize>| {
         counts
             .iter()
-            .filter(|(family, _)| **family != INSTRUMENT_COUNT)
+            .filter(|(family, _)| **family != INSTRUMENT_COUNT && **family != SNAPSHOT_PASS)
             .map(|(_, count)| *count)
             .sum::<usize>()
     };
@@ -529,6 +537,8 @@ fn seven_channel_keyed_series_and_one_instrument_count_are_precreated_per_channe
     assert_eq!(at_two[INSTRUMENT_COUNT], 2);
     assert_eq!(five_families(&at_sixty_two), 434);
     assert_eq!(at_sixty_two[INSTRUMENT_COUNT], 62);
+    assert_eq!(at_two[SNAPSHOT_PASS], 1);
+    assert_eq!(at_sixty_two[SNAPSHOT_PASS], 31);
 }
 
 #[test]

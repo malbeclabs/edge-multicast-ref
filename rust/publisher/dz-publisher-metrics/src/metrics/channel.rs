@@ -55,10 +55,28 @@ use crate::ChannelLabels;
 /// distance between it and a real timestamp is the whole Unix epoch rather than
 /// a function of uptime, so a staleness rule has to **exclude** the 0 series
 /// and alert on them separately. The crate `README` carries both rules.
+///
+/// # How long each channel's snapshot pass took
+///
+/// `dz_publisher_snapshot_pass_seconds` is the second family here, also a
+/// proposal: how long the last full pass of a depth channel's periodic
+/// snapshot rotation took, from the first instrument it snapshotted to the
+/// first of the next pass. Against the channel's configured snapshot cycle it
+/// is how long a subscriber that lost sync on that channel waits for its book,
+/// which the market-by-price specification bounds (Snapshot Stream, item 4:
+/// one full pass within the cycle). No existing family could hold it: the
+/// snapshot port's datagram counts say snapshots are leaving and nothing about
+/// whether the set is covered in time. Pre-created at 0 for every depth
+/// channel, which reads as *no pass has completed*: a top-of-book channel has
+/// no snapshot role, so it gets no series.
 pub struct ChannelMetrics {
     last_published_timestamp_seconds: GaugeVec,
+    snapshot_pass_seconds: GaugeVec,
     source_ids: SourceIdLabels,
 }
+
+/// The feeds that carry a snapshot rotation, as the codec names them.
+const DEPTH_FEEDS: [&str; 2] = ["market-by-price", "market-by-order"];
 
 impl ChannelMetrics {
     /// `channels` is every `[[feed]]` block's channel this publisher sends on,
@@ -104,8 +122,37 @@ impl ChannelMetrics {
             ]);
         }
 
+        let snapshot_pass_seconds = GaugeVec::new(
+            opts(
+                "dz_publisher_snapshot_pass_seconds",
+                "A proposed addition to the normative set. Seconds the last full pass of this \
+                 depth channel's periodic snapshot rotation took, from the first instrument it \
+                 snapshotted to the first of the next pass: how long a subscriber that lost sync \
+                 on the channel waits for its book. A pass is due within the channel's configured \
+                 snapshot cycle, give or take one 10 ms tick; alert on this staying above the \
+                 cycle. 0 until a pass has completed, and on a depth channel with no cycle.",
+                labels,
+            ),
+            &["source_id", "feed", "channel_id"],
+        )
+        .expect("static metric definition");
+        registry
+            .register(Box::new(snapshot_pass_seconds.clone()))
+            .expect("static metric registration");
+        for channel in channels
+            .iter()
+            .filter(|channel| DEPTH_FEEDS.contains(&channel.feed))
+        {
+            snapshot_pass_seconds.with_label_values(&[
+                &*source_ids.get(channel.source_id),
+                channel.feed,
+                channel_id_label(channel.channel_id),
+            ]);
+        }
+
         Self {
             last_published_timestamp_seconds,
+            snapshot_pass_seconds,
             source_ids,
         }
     }
@@ -127,5 +174,19 @@ impl ChannelMetrics {
                 channel_id_label(channel_id),
             ])
             .set(unix_seconds);
+    }
+
+    /// Sets how long the last full snapshot pass of `feed`'s channel
+    /// `channel_id` took, in seconds, under the `Source ID` that channel
+    /// stamps. Sets a family this crate proposes rather than one the
+    /// playbook carries.
+    pub fn set_snapshot_pass(&self, source_id: u16, feed: &str, channel_id: u8, seconds: f64) {
+        self.snapshot_pass_seconds
+            .with_label_values(&[
+                &*self.source_ids.get(source_id),
+                feed,
+                channel_id_label(channel_id),
+            ])
+            .set(seconds);
     }
 }
