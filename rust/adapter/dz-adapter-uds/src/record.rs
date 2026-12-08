@@ -93,9 +93,7 @@
 //! [`Record::PerpStats`], holding the struct by value, and the caller lends it
 //! to `Event::PerpStats`, as for an intent. Its layout is on its constant.
 
-use core::num::NonZeroU64;
-
-use core::num::NonZeroU8;
+use core::num::{NonZeroU64, NonZeroU8};
 
 use dz_adapter_core::{
     ActionEntry, ActionTag, Aggressor, CancelReason, CancelSchedule, ClearScope, Event, ExecFlags,
