@@ -1203,6 +1203,21 @@ impl Document {
                     shard: feed.shard.as_str().to_owned(),
                 });
             }
+            // Order-intent has one `Source ID` per venue, so one shard per
+            // process. Checked before the `Source ID` and `Channel ID` rules,
+            // which a second order-intent shard also breaks under one
+            // `Source ID`, because this refusal says what to do instead.
+            if feed.spec == FeedSpec::OrderIntent {
+                if let Some(first) = feeds
+                    .iter()
+                    .find(|earlier| earlier.spec == FeedSpec::OrderIntent)
+                {
+                    return Err(StartupError::OrderIntentOnTwoShards {
+                        first_shard: first.shard.as_str().to_owned(),
+                        second_shard: feed.shard.as_str().to_owned(),
+                    });
+                }
+            }
             // A shard publishes one matching engine, so every block of it
             // states one `Source ID`. Checked before the `Channel ID` claim, so
             // a block with a wrong `source_id` is told about that and not

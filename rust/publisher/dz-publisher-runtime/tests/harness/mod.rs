@@ -1209,10 +1209,12 @@ fn harness_built(
             (None, None) => None,
             (Some(_), Some(_)) => panic!("a shard carries at most one depth feed"),
         };
-        feeds.push(
-            ShardFeeds::new(top_of_book, depth, order_intent)
-                .expect("a shard in the list has at least one block"),
-        );
+        feeds
+            .push(
+                ShardFeeds::new(top_of_book, depth, order_intent)
+                    .expect("a shard in the list has at least one block"),
+            )
+            .expect("the stated blocks compose");
         recorded.push(ShardRecorders {
             tob,
             mbp,
@@ -2404,31 +2406,6 @@ impl Adapter for IntentAdapter {
         }
         Ok(())
     }
-}
-
-/// Two shards each carrying order-intent alone, on `Channel ID` 0 under two
-/// `Source ID`s, 32768 on [`SHARD_A`] and 32769 on [`SHARD_B`], each with its
-/// own group and ports: what a process carrying the feed on several shards
-/// must state.
-#[must_use]
-pub fn two_intent_shard_feeds() -> Vec<Feed> {
-    vec![
-        Feed {
-            shard: ShardName::new(SHARD_A).expect("one path component"),
-            source_id: SourceId::new(ENGINE_A_SOURCE_ID).expect("in the private range"),
-            mktdata_port: ENGINE_A_MKTDATA_PORT,
-            refdata_port: ENGINE_A_REFDATA_PORT,
-            ..order_intent_feed()
-        },
-        Feed {
-            shard: ShardName::new(SHARD_B).expect("one path component"),
-            source_id: SourceId::new(ENGINE_B_SOURCE_ID).expect("in the private range"),
-            group: ENGINE_B_GROUP,
-            mktdata_port: ENGINE_B_MKTDATA_PORT,
-            refdata_port: ENGINE_B_REFDATA_PORT,
-            ..order_intent_feed()
-        },
-    ]
 }
 
 /// An [`Input`](dz_ingress_core::Input) that refuses everything, named.

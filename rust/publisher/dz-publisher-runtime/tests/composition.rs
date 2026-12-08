@@ -547,3 +547,50 @@ fn an_order_intent_block_composes_two_ports_and_its_own_era() {
         .collect();
     assert_eq!(written, ["order-intent.era"]);
 }
+
+/// Order-intent on a second shard does not compose, whatever reaches
+/// `compose_feeds`: the refusal names both shards, and it comes before the
+/// second shard's order-intent ports open, as a second depth block's does.
+/// A document stating it is refused at load; this holds a composition that
+/// does not come from one.
+///
+/// **The revert:** drop the order-intent check from `compose_feeds`.
+/// `Feeds::push` still refuses the second shard, but only after its ports
+/// were opened.
+#[test]
+fn a_second_order_intent_shard_does_not_compose() {
+    let feeds = vec![
+        Feed {
+            shard: ShardName::new(harness::SHARD_A).expect("one path component"),
+            ..harness::order_intent_feed()
+        },
+        Feed {
+            shard: ShardName::new(harness::SHARD_B).expect("one path component"),
+            mktdata_port: harness::SHARD_B_MKTDATA_PORT,
+            refdata_port: harness::SHARD_B_REFDATA_PORT,
+            ..harness::order_intent_feed()
+        },
+    ];
+    let shards = shards_of(&feeds);
+    let metrics = metrics_for(&feeds);
+    let dir = TempStateDir::new("two-order-intent");
+    let eras = EraStore::open(dir.path()).expect("an era store");
+    let ports = RecordingPorts::new(Arc::clone(&metrics));
+
+    let Err(error) = compose_feeds(&shards, &feeds, &eras, &metrics, &ports) else {
+        panic!("order-intent composed on two shards");
+    };
+    assert!(
+        matches!(
+            &error,
+            StartupError::OrderIntentOnTwoShards { first_shard, second_shard }
+                if first_shard == harness::SHARD_A && second_shard == harness::SHARD_B
+        ),
+        "{error}"
+    );
+    assert_eq!(
+        ports.asked(),
+        [harness::INTENT_CHANNEL_ID],
+        "the second shard's ports opened"
+    );
+}

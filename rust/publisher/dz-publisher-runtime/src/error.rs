@@ -205,14 +205,34 @@ pub enum StartupError {
     /// The order-intent specification uses one channel, ID 0, in this version,
     /// and tells a subscriber that the channel component of an instrument's
     /// key is constant. A non-zero ID is something such a subscriber may not
-    /// handle. A process with several shards of the feed gives each its own
-    /// `Source ID`, each on `Channel ID` 0 with ports of its own.
+    /// handle.
     #[error(
         "the `[[feed]]` block for `order-intent` on shard `{shard}` states \
          `channel_id = {channel_id}`. This version of the order-intent \
          specification uses one channel, ID 0: state `channel_id = 0`."
     )]
     OrderIntentChannelNotZero { shard: String, channel_id: u8 },
+
+    /// Two shards that both carry `order-intent`.
+    ///
+    /// The order-intent specification makes `Source ID` the venue: one per
+    /// venue, part of the subscriber's dedupe key, and the scope account ids are
+    /// compared in. Two shards need two, which would split one signer's actions
+    /// and send one account-wide cancel as two events.
+    ///
+    /// Refused at load, before [`Self::ShardSpecsDisagree`], and by
+    /// [`crate::compose_feeds`] and [`crate::Feeds::push`] for a composition
+    /// that does not come from a document, so no process carries two.
+    #[error(
+        "the `[[feed]]` blocks for `order-intent` on shard `{first_shard}` and on shard \
+         `{second_shard}` put the feed on two shards. The order-intent specification \
+         uses one `Source ID` per venue, and two shards need two: name `order-intent` \
+         on one shard only."
+    )]
+    OrderIntentOnTwoShards {
+        first_shard: String,
+        second_shard: String,
+    },
 
     /// Two enabled feeds stating different values for a key the publisher holds
     /// once.

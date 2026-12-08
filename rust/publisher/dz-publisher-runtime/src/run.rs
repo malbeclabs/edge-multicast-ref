@@ -1107,6 +1107,10 @@ pub fn shard_configs(config: &Config) -> Vec<ShardConfig> {
 /// refactor can, and skipping the shard would shift every later shard's index
 /// one off the registry's.
 ///
+/// [`StartupError::OrderIntentOnTwoShards`] for order-intent on a second
+/// shard, which the load refuses too, before that shard's order-intent ports
+/// open.
+///
 /// Everything else the era store or the port opener refuses.
 pub fn compose_feeds(
     shards: &[ShardName],
@@ -1116,6 +1120,9 @@ pub fn compose_feeds(
     ports: &dyn PortOpener,
 ) -> Result<Feeds, StartupError> {
     let mut composed = Feeds::default();
+    // The first shard to carry order-intent. A second is refused before its
+    // ports open, as a second depth block is, for the same reason.
+    let mut order_intent_shard: Option<&ShardName> = None;
     for shard in shards {
         let mut top_of_book = None;
         let mut depth: Option<DepthPipeline> = None;
@@ -1133,6 +1140,17 @@ pub fn compose_feeds(
                         first: first.spec().as_str(),
                         second: feed.spec.as_str(),
                     });
+                }
+            }
+            if feed.spec == FeedSpec::OrderIntent {
+                match order_intent_shard {
+                    Some(first) if first != shard => {
+                        return Err(StartupError::OrderIntentOnTwoShards {
+                            first_shard: first.as_str().to_owned(),
+                            second_shard: shard.as_str().to_owned(),
+                        });
+                    }
+                    _ => order_intent_shard = Some(shard),
                 }
             }
             let opened = ports.open(feed)?;
@@ -1185,7 +1203,7 @@ pub fn compose_feeds(
                 shard: shard.as_str().to_owned(),
             });
         };
-        composed.push(shard_feeds);
+        composed.push(shard_feeds)?;
     }
     Ok(composed)
 }

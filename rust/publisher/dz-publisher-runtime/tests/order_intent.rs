@@ -158,32 +158,28 @@ fn a_packed_intent_is_measured_when_its_datagram_leaves() {
 // Routing, refusals and `event_kind`
 // ---------------------------------------------------------------------------
 
-/// One account-wide `ScheduleCancel` leaves on every shard's order-intent
-/// feed, each copy stating its own shard's `Source ID` and `Instrument ID`
-/// `0xFFFFFFFF`. Its scope is the account, so each channel's subscribers must
-/// see the switch set, and each copy is one engine's observation.
+/// One account-wide `ScheduleCancel` leaves once, on the order-intent
+/// channel, with the feed's `Source ID` and `Instrument ID` `0xFFFFFFFF`. A
+/// process carries the feed on one shard, so this copy is every
+/// subscriber's.
 ///
-/// **The revert:** lower the account-wide intent once, with the first shard's
-/// `Source ID`, and send that value on every shard. The second shard's copy
-/// carries 32768.
+/// **The revert:** count an intent that names no instrument as unroutable.
+/// Nothing leaves, and the count is 1.
 #[test]
-fn an_account_wide_intent_leaves_on_every_shard_with_that_shards_source_id() {
-    let mut h = harness::harness_of(&harness::two_intent_shard_feeds());
+fn an_account_wide_intent_leaves_once_on_the_order_intent_channel() {
+    let (mut h, _) = intent_only();
 
     let intent = harness::schedule_cancel(1_000, 1_700_000_060_000);
     h.publisher.event(Event::Intent(&intent));
     h.publisher.drained();
 
-    let copies: Vec<(u16, u32, u16, u16)> = h
-        .shards
+    let copies: Vec<(u8, u16, u32, u16, u16)> = intent_mktdata(&h)
+        .messages()
         .iter()
-        .map(|shard| {
-            let messages = shard.intent.as_ref().expect("intent").mktdata.messages();
-            assert_eq!(messages.len(), 1, "one copy per shard");
-            let (type_id, bytes) = &messages[0];
-            assert_eq!(*type_id, 0x34);
+        .map(|(type_id, bytes)| {
             let message = ScheduleCancel::decode(bytes).expect("decodes");
             (
+                *type_id,
                 message.source_id,
                 message.instrument_id,
                 message.batch_index,
@@ -191,42 +187,36 @@ fn an_account_wide_intent_leaves_on_every_shard_with_that_shards_source_id() {
             )
         })
         .collect();
-    assert_eq!(
-        copies,
-        [
-            (harness::ENGINE_A_SOURCE_ID, NO_INSTRUMENT, 0, 1),
-            (harness::ENGINE_B_SOURCE_ID, NO_INSTRUMENT, 0, 1),
-        ]
-    );
+    assert_eq!(copies, [(0x34, harness::SOURCE_ID, NO_INSTRUMENT, 0, 1)]);
     assert_eq!(h.publisher.unroutable(), 0);
 }
 
-/// An intent that names an instrument leaves on that instrument's shard and
-/// no other, as a quote does.
+/// An intent naming an instrument the published set no longer holds is
+/// refused as an unknown instrument, counted by reason, and sends nothing.
+/// It is not unroutable: the process carries order-intent, and the handle
+/// names no shard to route by.
 ///
-/// **The revert:** send it on every shard. The other shard's channel carries
-/// it too.
+/// **The revert:** count an intent whose handle names no shard as
+/// unroutable, before the lowering. The refusal count is 0.
 #[test]
-fn an_instruments_intent_leaves_only_on_its_own_shard() {
-    let mut h = harness::harness_of(&harness::two_intent_shard_feeds());
-    let mut adapter =
-        FakeAdapter::on_shards(&[("A-B", harness::SHARD_A), ("C-D", harness::SHARD_B)]);
+fn an_intent_naming_a_withdrawn_instrument_is_refused_as_unknown() {
+    let mut h = harness::harness(harness::order_intent_feed());
+    let mut adapter = FakeAdapter::new(&["A-B", "C-D"]);
     h.publisher.poll_listings(&mut adapter);
-    let on_b = adapter.handles()[1];
+    let withdrawn = adapter.handles()[0];
+    let mut shorter = FakeAdapter::new(&["C-D"]);
+    shorter.withdraw(withdrawn);
+    h.clock.advance(dz_publisher_runtime::LISTING_POLL);
+    h.publisher.poll_listings(&mut shorter);
+    assert_eq!(h.publisher.refdata().published(), 1);
 
-    let intent = harness::order_new(on_b, 1_000, 7);
-    h.publisher.event(Event::Intent(&intent));
+    h.publisher
+        .event(Event::Intent(&harness::order_new(withdrawn, 1_000, 7)));
     h.publisher.drained();
 
-    let shard_a = &h.shards[0].intent.as_ref().expect("intent").mktdata;
-    let shard_b = &h.shards[1].intent.as_ref().expect("intent").mktdata;
-    assert_eq!(order_new_tags(shard_a), Vec::<u64>::new());
-    assert_eq!(order_new_tags(shard_b), [7]);
-    let bytes = &shard_b.messages()[0].1;
-    assert_eq!(
-        OrderNew::decode(bytes).expect("decodes").source_id,
-        harness::ENGINE_B_SOURCE_ID
-    );
+    assert_eq!(h.publisher.refusals().unknown_instrument, 1);
+    assert_eq!(h.publisher.unroutable(), 0);
+    assert_eq!(order_new_tags(intent_mktdata(&h)), Vec::<u64>::new());
 }
 
 /// An intent on a publisher with no order-intent feed is counted unroutable
@@ -735,3 +725,4 @@ fn the_loopback_document_publishes_every_canonical_intent() {
     }
     assert!(h.tob.is_none() && h.mbo.is_none());
 }
+

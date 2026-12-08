@@ -547,76 +547,102 @@ fn an_order_intent_block_off_channel_zero_is_refused_by_name() {
     );
 }
 
-/// Two shards each carrying order-intent on `Channel ID` 0 need two `Source
-/// ID`s: under one, the second shard's claim on the ID is refused; under two,
-/// with ports of their own, they resolve. So a process with one `Source ID`
-/// carries order-intent on one shard.
+/// One `[[feed]]` block for `order-intent` on a named shard.
+fn intent_block_on(shard: &str, source_id: u16, mktdata: u16, refdata: u16) -> String {
+    format!(
+        "[[feed]]\n\
+         spec = \"order-intent\"\n\
+         enabled = true\n\
+         shard = \"{shard}\"\n\
+         channel_id = 0\n\
+         source_id = {source_id}\n\
+         multicast_group = \"{GROUP}\"\n\
+         mktdata_port = {mktdata}\n\
+         refdata_port = {refdata}\n"
+    )
+}
+
+/// Order-intent on two shards is refused, naming both, whatever their
+/// `Source ID`s. The specification uses one `Source ID` per venue, so a
+/// second shard would split a signer's actions across two and send an
+/// account-wide cancel as two events. The message says why and what to do.
 ///
-/// The refusal is `DuplicateChannelId`, rule 1 of `check_channel_claim`, and
-/// not rule 2's `ChannelIdOnTwoShards`: the two claims are one specification
-/// under one `Source ID`, and rule 1 is checked first. Both name the two
-/// shards.
+/// Under one `Source ID` the second shard's claim on `Channel ID` 0 would be
+/// refused anyway, as `DuplicateChannelId`. This refusal comes first,
+/// because it names the remedy.
 ///
-/// **The revert:** drop the `source_id` comparison from `check_channel_claim`.
-/// The second document is refused too.
+/// **The revert:** drop the order-intent check from `Config::resolve`. The
+/// two shards under two `Source ID`s resolve, and the pair under one is
+/// refused as `DuplicateChannelId`.
 #[test]
-fn two_shards_carry_order_intent_only_under_two_source_ids() {
-    let block = |shard: &str, source_id: u16, mktdata: u16, refdata: u16| {
-        format!(
-            "[[feed]]\n\
-             spec = \"order-intent\"\n\
-             enabled = true\n\
-             shard = \"{shard}\"\n\
-             channel_id = 0\n\
-             source_id = {source_id}\n\
-             multicast_group = \"{GROUP}\"\n\
-             mktdata_port = {mktdata}\n\
-             refdata_port = {refdata}\n"
-        )
-    };
+fn a_second_order_intent_shard_is_refused_naming_both_shards() {
     let resolve = |blocks: String| {
         Document::parse(&Doc::valid().feed(blocks).render())
             .expect("parses")
             .resolve()
     };
 
-    let one_source_id = format!(
-        "{}\n{}",
-        block(harness::SHARD_A, SOURCE_ID, 30051, 30052),
-        block(harness::SHARD_B, SOURCE_ID, 30061, 30062)
+    for (a, b) in [
+        (harness::ENGINE_A_SOURCE_ID, harness::ENGINE_B_SOURCE_ID),
+        (SOURCE_ID, SOURCE_ID),
+    ] {
+        let blocks = format!(
+            "{}\n{}",
+            intent_block_on(harness::SHARD_A, a, 30051, 30052),
+            intent_block_on(harness::SHARD_B, b, 30061, 30062)
+        );
+        let error = resolve(blocks).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                StartupError::OrderIntentOnTwoShards { first_shard, second_shard }
+                    if first_shard == harness::SHARD_A && second_shard == harness::SHARD_B
+            ),
+            "{error}"
+        );
+        let message = error.to_string();
+        for named in [
+            harness::SHARD_A,
+            harness::SHARD_B,
+            "`order-intent`",
+            "one `Source ID` per venue",
+            "on one shard only",
+        ] {
+            assert!(message.contains(named), "{message}");
+        }
+    }
+}
+
+/// A document with order-intent on two shards, one of which lacks a block
+/// the other has, is told about the order-intent shards and not about the
+/// missing block. Adding the missing block would only lead to this refusal,
+/// so it is the one worth hearing first.
+///
+/// **The revert:** run the order-intent check after
+/// `check_shards_carry_the_same_specifications`. The document is refused as
+/// `ShardSpecsDisagree`, naming `beta` and `top-of-book`.
+#[test]
+fn order_intent_on_two_shards_is_named_before_a_shard_missing_a_feed() {
+    // The default shard carries top-of-book and order-intent; `beta` carries
+    // order-intent alone, under its own `Source ID` and ports, so no
+    // `Source ID` or `Channel ID` rule refuses it first.
+    let blocks = format!(
+        "{}\n{}\n{}",
+        Doc::valid().feed,
+        Doc::order_intent_block(),
+        intent_block_on(harness::SHARD_B, harness::ENGINE_B_SOURCE_ID, 30061, 30062)
     );
-    let error = resolve(one_source_id).unwrap_err();
+    let error = Document::parse(&Doc::valid().feed(blocks).render())
+        .expect("parses")
+        .resolve()
+        .unwrap_err();
     assert!(
         matches!(
             &error,
-            StartupError::DuplicateChannelId {
-                channel_id: 0,
-                source_id: SOURCE_ID,
-                first_shard,
-                second_shard,
-                ..
-            } if first_shard == harness::SHARD_A && second_shard == harness::SHARD_B
+            StartupError::OrderIntentOnTwoShards { first_shard, second_shard }
+                if first_shard == "default" && second_shard == harness::SHARD_B
         ),
         "{error}"
-    );
-
-    let two_source_ids = format!(
-        "{}\n{}",
-        block(harness::SHARD_A, harness::ENGINE_A_SOURCE_ID, 30051, 30052),
-        block(harness::SHARD_B, harness::ENGINE_B_SOURCE_ID, 30061, 30062)
-    );
-    let config = resolve(two_source_ids).expect("two engines, each on Channel ID 0");
-    let claims: Vec<(&str, u16, u8)> = config
-        .feeds
-        .iter()
-        .map(|feed| (feed.shard.as_str(), feed.source_id.get(), feed.channel_id))
-        .collect();
-    assert_eq!(
-        claims,
-        [
-            (harness::SHARD_A, harness::ENGINE_A_SOURCE_ID, 0),
-            (harness::SHARD_B, harness::ENGINE_B_SOURCE_ID, 0),
-        ]
     );
 }
 

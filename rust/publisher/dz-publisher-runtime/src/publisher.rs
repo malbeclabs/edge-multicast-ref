@@ -59,10 +59,11 @@
 //! boundary release adds — is counted and dropped **before** it is lowered.
 //! See [`Publisher::unroutable`].
 //!
-//! An intent is lowered per copy and never shared between feeds: it is on one
-//! feed only. An account-wide one is lowered once per order-intent shard,
-//! because each copy states its own shard's `Source ID`. The runtime holds no
-//! dedupe key for an intent; an adapter claims each action once.
+//! An intent is on one feed only, so it is lowered once. An account-wide one
+//! goes to the one shard that carries order-intent: a process carries the feed
+//! on at most one, because the specification gives a venue one `Source ID`.
+//! The runtime holds no dedupe key for an intent; an adapter claims each
+//! action once.
 //!
 //! # The hold, the batch boundary and the lost book
 //!
@@ -497,9 +498,10 @@ mod shard_feeds_tests {
     use dz_publisher_lowering::SourceId;
     use dz_publisher_metrics::{PublisherMetrics, PublisherMetricsConfig};
 
-    use super::ShardFeeds;
+    use super::{Feeds, ShardFeeds};
     use crate::config::{Feed, FeedSpec, ShardName};
     use crate::pipeline::{FeedPipeline, Port, Ports};
+    use crate::StartupError;
 
     /// The property the rest of this module is written against: after
     /// construction there is always a send path to read a name off, so
@@ -515,20 +517,13 @@ mod shard_feeds_tests {
         assert!(ShardFeeds::new(None, None, None).is_none());
     }
 
-    /// A shard whose only block is order-intent is a shard, and its name and
-    /// `Source ID` are read off the intent pipeline, as they are off whichever
-    /// send path a shard has. The documented deployment runs order-intent
-    /// alone, so this is the shape a real intent process composes.
-    ///
-    /// **The revert:** derive the name from top-of-book and depth only. `new`
-    /// returns `None`.
-    #[test]
-    fn a_shard_with_only_an_order_intent_feed_is_a_shard() {
-        let shard = ShardName::new("intents").expect("one path component");
-        let source_id = SourceId::new(32_768).expect("in the private range");
+    /// A shard named `shard` whose only block is order-intent, under
+    /// `source_id`.
+    fn intent_shard(shard: &str, source_id: u16) -> ShardFeeds {
+        let source_id = SourceId::new(source_id).expect("in the private range");
         let feed = Feed {
             spec: FeedSpec::OrderIntent,
-            shard: shard.clone(),
+            shard: ShardName::new(shard).expect("one path component"),
             channel_id: 0,
             source_id,
             group: Ipv4Addr::new(233, 252, 0, 12),
@@ -564,13 +559,51 @@ mod shard_feeds_tests {
                 snapshot: None,
             },
         );
+        ShardFeeds::new(None, None, Some(intent)).expect("an intent feed is a feed")
+    }
 
-        let feeds = ShardFeeds::new(None, None, Some(intent)).expect("an intent feed is a feed");
+    /// A shard whose only block is order-intent is a shard, and its name and
+    /// `Source ID` are read off the intent pipeline, as they are off whichever
+    /// send path a shard has. The documented deployment runs order-intent
+    /// alone, so this is the shape a real intent process composes.
+    ///
+    /// **The revert:** derive the name from top-of-book and depth only. `new`
+    /// returns `None`.
+    #[test]
+    fn a_shard_with_only_an_order_intent_feed_is_a_shard() {
+        let feeds = intent_shard("intents", 32_768);
         assert_eq!(feeds.name(), "intents");
-        assert_eq!(feeds.source_id(), source_id);
+        assert_eq!(feeds.source_id().get(), 32_768);
         assert_eq!(feeds.channel_ids().collect::<Vec<_>>(), [0]);
         assert!(feeds.order_intent().is_some());
         assert!(feeds.top_of_book().is_none() && feeds.depth().is_none());
+    }
+
+    /// A composition that does not come from a document cannot carry
+    /// order-intent on two shards either: the second push is refused, naming
+    /// both shards, and the shard is not appended.
+    ///
+    /// **The revert:** drop the check from `Feeds::push`. The second shard is
+    /// appended.
+    #[test]
+    fn feeds_hold_no_second_order_intent_shard() {
+        let mut feeds = Feeds::default();
+        feeds
+            .push(intent_shard("engine-a", 32_768))
+            .expect("the first order-intent shard");
+        let error = feeds
+            .push(intent_shard("engine-b", 32_769))
+            .expect_err("a second order-intent shard");
+        assert!(
+            matches!(
+                &error,
+                StartupError::OrderIntentOnTwoShards { first_shard, second_shard }
+                    if first_shard == "engine-a" && second_shard == "engine-b"
+            ),
+            "{error}"
+        );
+        assert_eq!(feeds.shard_count(), 1);
+        assert_eq!(feeds.order_intent_shard(), Some(0));
     }
 }
 
@@ -609,8 +642,37 @@ impl Feeds {
     ///
     /// Called once per shard, in the order the document states them, because
     /// that order is the index every event resolves against.
-    pub fn push(&mut self, shard: ShardFeeds) {
+    ///
+    /// # Errors
+    ///
+    /// [`crate::StartupError::OrderIntentOnTwoShards`] when this shard and an
+    /// earlier one both carry order-intent. A document with two is refused
+    /// at load, and this refuses a composition built some other way, so a
+    /// publisher holds at most one order-intent feed. The shard is not
+    /// appended.
+    pub fn push(&mut self, shard: ShardFeeds) -> Result<(), crate::StartupError> {
+        if shard.order_intent().is_some() {
+            if let Some(first) = self
+                .order_intent_shard()
+                .and_then(|first| self.shard(first))
+            {
+                return Err(crate::StartupError::OrderIntentOnTwoShards {
+                    first_shard: first.name().to_owned(),
+                    second_shard: shard.name().to_owned(),
+                });
+            }
+        }
         self.shards.push(shard);
+        Ok(())
+    }
+
+    /// The index of the one shard that carries order-intent, or `None` if no
+    /// shard does. At most one does; see [`push`](Self::push).
+    #[must_use]
+    pub fn order_intent_shard(&self) -> Option<usize> {
+        self.shards
+            .iter()
+            .position(|shard| shard.order_intent().is_some())
     }
 
     /// How many shards this publisher carries.
@@ -2891,90 +2953,56 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// handle on no shard reaches the lowering and is refused there as an
     /// unknown instrument.
     ///
-    /// **An account-wide intent** goes to every shard's order-intent feed,
-    /// one copy per shard, each lowered with that shard's `Source ID`: its
-    /// scope is the account, so a subscriber of each channel must see the
-    /// dead-man switch set or cleared, and each copy is one engine's
-    /// observation. The adapter does not route, because routing an adapter
-    /// could influence per event is routing an adapter decides. With no
-    /// order-intent feed in the process it is counted unroutable.
+    /// **An account-wide intent** goes to the one shard that carries
+    /// order-intent, lowered with that feed's `Source ID`. A process carries
+    /// the feed on at most one shard
+    /// ([`crate::StartupError::OrderIntentOnTwoShards`]), because the
+    /// specification gives a venue one `Source ID`, so one copy is every
+    /// subscriber's. With no order-intent feed in the process it is counted
+    /// unroutable.
     ///
-    /// A refusal is counted by reason and sends nothing. Its arrival is
-    /// recorded once, on the first copy packed, because the latency family
-    /// measures an upstream event and not each channel it reached.
+    /// A refusal is counted by reason and sends nothing.
     fn intent(&mut self, intent: &Intent<'_>, arrival: Option<Arrival>) {
         let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
         let now_unix = self.clock.unix_ns();
-        if let Some(instrument) = intent.instrument() {
-            let shard = self.shard_of(instrument);
-            if !self.order_intent_carries(shard) {
-                self.unroutable += 1;
-                return;
-            }
-            // Read only for an account-wide intent; an instrument's intent
-            // states its instrument's own. A handle on no shard has none and
-            // is refused as an unknown instrument before the value is read,
-            // so the first shard's stands in. A shard exists: one carries
-            // order-intent.
-            let Some(account_source_id) = self.feeds.source_id_on(shard.unwrap_or(0)) else {
-                self.unroutable += 1;
-                return;
-            };
-            let lowered = match lower_intent(self.refdata.instruments(), intent, account_source_id)
-            {
-                Ok(lowered) => lowered,
-                Err(error) => {
-                    self.refusals.record(error, &self.metrics);
-                    return;
-                }
-            };
-            let Some(pipeline) = shard.and_then(|shard| self.feeds.order_intent_on_mut(shard))
-            else {
-                self.unroutable += 1;
-                return;
-            };
-            let sent = timed(&self.metrics, intent_message_type(&lowered), || {
-                pipeline.send_intent(&lowered, now_mono, now_unix)
-            });
-            if let (Ok(()), Some(arrival)) = (sent, arrival) {
-                pipeline.packed_arrival(arrival);
-            }
-            self.settle_live(shard);
-            return;
-        }
-
-        if !self.feeds.carries_order_intent() {
+        let shard = match intent.instrument() {
+            Some(instrument) => self.shard_of(instrument),
+            None => self.feeds.order_intent_shard(),
+        };
+        if !self.order_intent_carries(shard) {
             self.unroutable += 1;
             return;
         }
-        let mut arrival = arrival;
-        for shard in 0..self.feeds.shard_count() {
-            let Some(source_id) = self
-                .feeds
-                .order_intent_on(shard)
-                .map(FeedPipeline::source_id)
-            else {
-                continue;
-            };
-            let lowered = match lower_intent(self.refdata.instruments(), intent, source_id) {
-                Ok(lowered) => lowered,
-                Err(error) => {
-                    self.refusals.record(error, &self.metrics);
-                    continue;
-                }
-            };
-            let Some(pipeline) = self.feeds.order_intent_on_mut(shard) else {
-                continue;
-            };
-            let sent = timed(&self.metrics, intent_message_type(&lowered), || {
-                pipeline.send_intent(&lowered, now_mono, now_unix)
-            });
-            if let (Ok(()), Some(first)) = (sent, arrival) {
-                pipeline.packed_arrival(first);
-                arrival = None;
+        // Read only for an account-wide intent; an instrument's intent
+        // states its instrument's own. A handle on no shard has none and is
+        // refused as an unknown instrument before the value is read, so the
+        // order-intent shard's stands in. One exists: the check above passed.
+        let Some(account_source_id) = shard
+            .or_else(|| self.feeds.order_intent_shard())
+            .and_then(|shard| self.feeds.order_intent_on(shard))
+            .map(FeedPipeline::source_id)
+        else {
+            self.unroutable += 1;
+            return;
+        };
+        let lowered = match lower_intent(self.refdata.instruments(), intent, account_source_id) {
+            Ok(lowered) => lowered,
+            Err(error) => {
+                self.refusals.record(error, &self.metrics);
+                return;
             }
-            self.settle_live(Some(shard));
+        };
+        let Some(pipeline) = shard.and_then(|shard| self.feeds.order_intent_on_mut(shard)) else {
+            self.unroutable += 1;
+            return;
+        };
+        let sent = timed(&self.metrics, intent_message_type(&lowered), || {
+            pipeline.send_intent(&lowered, now_mono, now_unix)
+        });
+        if let (Ok(()), Some(arrival)) = (sent, arrival) {
+            pipeline.packed_arrival(arrival);
         }
+        self.settle_live(shard);
     }
 
     /// The shard an order event leaves by, or `None` when it is counted and
