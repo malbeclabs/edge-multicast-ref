@@ -1209,3 +1209,215 @@ fn the_uds_adapter_emits_each_intent_record() {
         "every record reached the sink"
     );
 }
+
+/// One intent of each kind, beside its record as this encoding writes it.
+///
+/// The values are chosen so that each code table shows more than its zero:
+/// both action tag rules, ask and an unstated side, both trigger order types
+/// with both roles, IOC and ALO, both TP/SL groupings, and a target by client
+/// order ID.
+fn one_pinned_record_per_intent_kind() -> [(Intent<'static>, Vec<u8>); 5] {
+    let symbol: &[u8] = &[9, 0, 69, 88, 65, 77, 80, 76, 69, 45, 49];
+    let signer = Signer::new([0x21; 20]);
+    let new = Intent {
+        source_ts_ns: 2,
+        action_tag: ActionTag::Primary(0x0102_0304_0506_0708),
+        nonce: 3,
+        signer,
+        vault: None,
+        kind: IntentKind::New {
+            instrument: handle(),
+            entry: ActionEntry::new(1, 2).expect("1 of 2"),
+            terms: OrderTerms {
+                side: Some(Side::Ask),
+                order_type: OrderType::TriggerLimit {
+                    px: Scalar::fixed(4_100, PRICE_EXPONENT),
+                    trigger_px: Scalar::text("0.4110"),
+                    role: TriggerRole::StopLoss,
+                },
+                tif: TimeInForce::Ioc,
+                grouping: Grouping::NormalTpsl,
+                reduce_only: true,
+                qty: Scalar::fixed(500, QTY_EXPONENT),
+            },
+            client_order_id: Some([0x61; 16]),
+        },
+    };
+    #[rustfmt::skip]
+    let new_bytes = [
+        &[116, 0, 0, 0][..],                        // length
+        &[1, 11],                                   // version, KIND_INTENT_NEW
+        symbol,
+        &[2, 0, 0, 0, 0, 0, 0, 0],                  // source_ts_ns
+        &[0],                                       // tag rule: primary
+        &[8, 7, 6, 5, 4, 3, 2, 1],                  // action tag
+        &[3, 0, 0, 0, 0, 0, 0, 0],                  // nonce
+        &[1], &[0x21; 20],                          // signer
+        &[0],                                       // vault: absent
+        &[1, 0, 2, 0],                              // entry 1 of 2
+        &[1],                                       // side: ask
+        &[3],                                       // order type: trigger-limit
+        &[1, 4, 16, 0, 0, 0, 0, 0, 0, 252],         // price, fixed 4100e-4
+        &[0, 6, 0, 48, 46, 52, 49, 49, 48],         // trigger, text "0.4110"
+        &[2],                                       // role: stop-loss
+        &[2],                                       // TIF: IOC
+        &[1],                                       // grouping: normal TP/SL
+        &[1],                                       // reduce-only
+        &[1, 244, 1, 0, 0, 0, 0, 0, 0, 254],        // quantity, fixed 500e-2
+        &[1], &[0x61; 16],                          // client order ID
+    ]
+    .concat();
+
+    let cancel = Intent {
+        source_ts_ns: 4,
+        action_tag: ActionTag::Fallback(9),
+        nonce: 5,
+        signer: None,
+        vault: Some([0x41; 20]),
+        kind: IntentKind::Cancel {
+            instrument: handle(),
+            entry: ActionEntry::SINGLE,
+            order_id: 5_000_000_001,
+        },
+    };
+    #[rustfmt::skip]
+    let cancel_bytes = [
+        &[72, 0, 0, 0][..],                         // length
+        &[1, 12],                                   // version, KIND_INTENT_CANCEL
+        symbol,
+        &[4, 0, 0, 0, 0, 0, 0, 0],                  // source_ts_ns
+        &[1],                                       // tag rule: fallback
+        &[9, 0, 0, 0, 0, 0, 0, 0],                  // action tag
+        &[5, 0, 0, 0, 0, 0, 0, 0],                  // nonce
+        &[0],                                       // signer: absent
+        &[1], &[0x41; 20],                          // vault
+        &[0, 0, 1, 0],                              // entry 0 of 1
+        &[1, 242, 5, 42, 1, 0, 0, 0],               // order ID
+    ]
+    .concat();
+
+    let cancel_by_client_id = Intent {
+        source_ts_ns: 6,
+        action_tag: ActionTag::Primary(10),
+        nonce: 7,
+        signer,
+        vault: None,
+        kind: IntentKind::CancelByClientId {
+            instrument: handle(),
+            entry: ActionEntry::new(3, 4).expect("3 of 4"),
+            client_order_id: [0x62; 16],
+        },
+    };
+    #[rustfmt::skip]
+    let cancel_by_client_id_bytes = [
+        &[80, 0, 0, 0][..],                         // length
+        &[1, 13],                                   // version, KIND_INTENT_CANCEL_BY_CLIENT_ID
+        symbol,
+        &[6, 0, 0, 0, 0, 0, 0, 0],                  // source_ts_ns
+        &[0],                                       // tag rule: primary
+        &[10, 0, 0, 0, 0, 0, 0, 0],                 // action tag
+        &[7, 0, 0, 0, 0, 0, 0, 0],                  // nonce
+        &[1], &[0x21; 20],                          // signer
+        &[0],                                       // vault: absent
+        &[3, 0, 4, 0],                              // entry 3 of 4
+        &[0x62; 16],                                // client order ID
+    ]
+    .concat();
+
+    let modify = Intent {
+        source_ts_ns: 8,
+        action_tag: ActionTag::Fallback(11),
+        nonce: 9,
+        signer: None,
+        vault: None,
+        kind: IntentKind::Modify {
+            instrument: handle(),
+            entry: ActionEntry::SINGLE,
+            target: ModifyTarget::ClientOrderId([0x63; 16]),
+            terms: OrderTerms {
+                side: None,
+                order_type: OrderType::TriggerMarket {
+                    px: None,
+                    trigger_px: Scalar::fixed(4_110, PRICE_EXPONENT),
+                    role: TriggerRole::TakeProfit,
+                },
+                tif: TimeInForce::Alo,
+                grouping: Grouping::PositionTpsl,
+                reduce_only: false,
+                qty: Scalar::text("5.25"),
+            },
+            new_client_order_id: None,
+        },
+    };
+    #[rustfmt::skip]
+    let modify_bytes = [
+        &[86, 0, 0, 0][..],                         // length
+        &[1, 14],                                   // version, KIND_INTENT_MODIFY
+        symbol,
+        &[8, 0, 0, 0, 0, 0, 0, 0],                  // source_ts_ns
+        &[1],                                       // tag rule: fallback
+        &[11, 0, 0, 0, 0, 0, 0, 0],                 // action tag
+        &[9, 0, 0, 0, 0, 0, 0, 0],                  // nonce
+        &[0],                                       // signer: absent
+        &[0],                                       // vault: absent
+        &[0, 0, 1, 0],                              // entry 0 of 1
+        &[1], &[0x63; 16],                          // target: client order ID
+        &[2],                                       // side: not stated
+        &[2],                                       // order type: trigger-market
+        &[0],                                       // price: absent
+        &[1, 14, 16, 0, 0, 0, 0, 0, 0, 252],        // trigger, fixed 4110e-4
+        &[1],                                       // role: take-profit
+        &[3],                                       // TIF: ALO
+        &[2],                                       // grouping: position TP/SL
+        &[0],                                       // reduce-only: no
+        &[0, 4, 0, 53, 46, 50, 53],                 // quantity, text "5.25"
+        &[0],                                       // new client order ID: absent
+    ]
+    .concat();
+
+    let schedule_cancel = Intent {
+        source_ts_ns: 10,
+        action_tag: ActionTag::Primary(12),
+        nonce: 11,
+        signer,
+        vault: Some([0x41; 20]),
+        kind: IntentKind::ScheduleCancel {
+            schedule: CancelSchedule::Set {
+                fires_at_ms: NonZeroU64::new(1_700_000_060_000).expect("not zero"),
+            },
+        },
+    };
+    #[rustfmt::skip]
+    let schedule_cancel_bytes = [
+        &[79, 0, 0, 0][..],                         // length
+        &[1, 15],                                   // version, KIND_INTENT_SCHEDULE_CANCEL
+        &[0, 0],                                    // symbol: empty
+        &[10, 0, 0, 0, 0, 0, 0, 0],                 // source_ts_ns
+        &[0],                                       // tag rule: primary
+        &[12, 0, 0, 0, 0, 0, 0, 0],                 // action tag
+        &[11, 0, 0, 0, 0, 0, 0, 0],                 // nonce
+        &[1], &[0x21; 20],                          // signer
+        &[1], &[0x41; 20],                          // vault
+        &[96, 82, 230, 207, 139, 1, 0, 0],          // fires at, 1700000060000 ms
+    ]
+    .concat();
+
+    [
+        (new, new_bytes),
+        (cancel, cancel_bytes),
+        (cancel_by_client_id, cancel_by_client_id_bytes),
+        (modify, modify_bytes),
+        (schedule_cancel, schedule_cancel_bytes),
+    ]
+}
+
+/// The intent codes are this encoding's own, so a writer in another
+/// language emits them as written here. A round trip cannot hold them: a
+/// code moved in both the writer and the reader still round-trips.
+#[test]
+fn each_intent_kind_keeps_its_bytes() {
+    for (intent, pinned) in one_pinned_record_per_intent_kind() {
+        assert_eq!(written(&Event::Intent(&intent)), pinned, "{intent:?}");
+        assert_eq!(read_back(&pinned), Ok(Some(Record::Intent(intent))));
+    }
+}
