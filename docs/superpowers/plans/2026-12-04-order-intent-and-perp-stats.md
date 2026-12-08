@@ -312,11 +312,11 @@ Further tests:
 
 ### 1. The egress labels and buckets
 
-- [ ] `dz-publisher-metrics/src/labels.rs`: `OrderNew`, `OrderCancelByOrderId`, `OrderCancelByClientId`, `OrderModify`, `ScheduleCancel`, with the tokens of Part 2, Decision 15, each on mktdata only. `ALL` at 24.
-- [ ] `port_roles_match_the_codec`: one `check` per new value against `dz_edge_order_intent`'s types; the count at 24.
-- [ ] `buckets.rs`: `ORDER_NEWS_PER_DATAGRAM`, `ORDER_MODIFIES_PER_DATAGRAM`, `CANCELS_BY_CLIENT_ID_PER_DATAGRAM`, `INTENT_CANCELS_PER_DATAGRAM`, derived from the codec sizes, joining `messages_per_datagram_buckets`. `metrics/egress.rs`: the help text names the order-intent capacities.
-- [ ] `Cargo.toml`: `dz-edge-order-intent` as a dependency, as `dz-edge-mbo` is.
-- [ ] `tests/normative_names.rs` and `tests/precreated_at_startup.rs`: the five new zero series and the four new bounds.
+- [x] `dz-publisher-metrics/src/labels.rs`: `OrderNew`, `OrderCancelByOrderId`, `OrderCancelByClientId`, `OrderModify`, `ScheduleCancel`, with the tokens of Part 2, Decision 15, each on mktdata only. `ALL` at 24.
+- [x] `port_roles_match_the_codec`: one `check` per new value against `dz_edge_order_intent`'s types; the count at 24.
+- [x] `buckets.rs`: `ORDER_NEWS_PER_DATAGRAM`, `ORDER_MODIFIES_PER_DATAGRAM`, `CANCELS_BY_CLIENT_ID_PER_DATAGRAM`, `INTENT_CANCELS_PER_DATAGRAM`, derived from the codec sizes, joining `messages_per_datagram_buckets`. `metrics/egress.rs`: the help text names the order-intent capacities.
+- [x] `Cargo.toml`: `dz-edge-order-intent` as a dependency, as `dz-edge-mbo` is.
+- [x] `tests/normative_names.rs` and `tests/precreated_at_startup.rs`: the five new zero series and the four new bounds.
 
 **Test** (`port_roles_match_the_codec`, extended).
 
@@ -331,9 +331,9 @@ Further tests:
 
 ### 2. The specification and the document
 
-- [ ] `dz-venue-composition/src/config.rs`: `FeedSpec::OrderIntent`; `ALL`, `SUPPORTED`, `as_str`, `port_roles` (mktdata and refdata), `has_snapshot_port` (`false`); its doc.
-- [ ] `dz-publisher-runtime/src/config.rs`: `impl EmittedFeed for OrderIntent`. `pacing.rs`: `capacity_line` returns `None` for it.
-- [ ] `tests/feed_specs.rs`: the token is the codec's `Feed::NAME`, and `SUPPORTED` lists four.
+- [x] `dz-venue-composition/src/config.rs`: `FeedSpec::OrderIntent`; `ALL`, `SUPPORTED`, `as_str`, `port_roles` (mktdata and refdata), `has_snapshot_port` (`false`); its doc.
+- [x] `dz-publisher-runtime/src/config.rs`: `impl EmittedFeed for OrderIntent`. `pacing.rs`: `capacity_line` returns `None` for it.
+- [x] `tests/feed_specs.rs`: the token is the codec's `Feed::NAME`, and `SUPPORTED` lists four.
 
 **Test** (`tests/config_document.rs`, `an_order_intent_block_resolves_with_two_ports_and_refuses_every_snapshot_key`): a block with `mktdata_port` and `refdata_port` resolves to `FeedSpec::OrderIntent`. With `snapshot_port` it is `SnapshotPortNotCarried { spec: "order-intent", .. }`; with `snapshot_cycle`, `SnapshotCycleWithoutPort`; with `snapshot_rate`, `SnapshotRateWithoutPort`.
 
@@ -347,8 +347,8 @@ Further tests:
 
 ### 3. `Channel ID` 0, on one shard
 
-- [ ] `config.rs`: in `FeedSection::resolve`, after the spec resolves, refuse `channel_id != 0` on order-intent. `error.rs`: `OrderIntentChannelNotZero { shard, channel_id }` and its message.
-- [ ] `config.rs`: in `check_shards_carry_the_same_specifications`, beside `TwoDepthFeedsOnOneShard` and before `ShardSpecsDisagree`, refuse a second shard that carries order-intent (Part 2, Decision 3). `error.rs`: `OrderIntentOnTwoShards { first_shard, second_shard }` and its message, as the design states it.
+- [x] `config.rs`: in `FeedSection::resolve`, after the spec resolves, refuse `channel_id != 0` on order-intent. `error.rs`: `OrderIntentChannelNotZero { shard, channel_id }` and its message.
+- [x] `config.rs`: in `check_shards_carry_the_same_specifications`, beside `TwoDepthFeedsOnOneShard` and before `ShardSpecsDisagree`, refuse a second shard that carries order-intent (Part 2, Decision 3). `error.rs`: `OrderIntentOnTwoShards { first_shard, second_shard }` and its message, as the design states it.
 
 **Test** (`tests/config_document.rs`, `an_order_intent_block_off_channel_zero_is_refused_by_name`): `channel_id = 1` is refused naming the shard and the ID. With `channel_id = 0` it resolves, and a top-of-book block on `channel_id = 1` beside it still resolves.
 
@@ -365,9 +365,9 @@ Further tests:
 
 ### 4. The shard's order-intent slot
 
-- [ ] `publisher.rs`: `ShardFeeds { .., order_intent }`; `new(top_of_book, depth, order_intent)`; `order_intent()`, `order_intent_mut()`. `source_id`, `channel_ids`, `dark_transmitter`, `dropped_sinks`, `route_states` and `tick` walk it. `Feeds::order_intent_on`, `order_intent_on_mut`, `carries_order_intent`.
-- [ ] `run.rs`: `compose_feeds`'s `FeedSpec::OrderIntent` branch, with `eras.begin_era::<OrderIntent>(..)`.
-- [ ] `tests/harness/mod.rs`: the new constructor shape, and a harness that composes an order-intent block.
+- [x] `publisher.rs`: `ShardFeeds { .., order_intent }`; `new(top_of_book, depth, order_intent)`; `order_intent()`, `order_intent_mut()`. `source_id`, `channel_ids`, `dark_transmitter`, `dropped_sinks`, `route_states` and `tick` walk it. `Feeds::order_intent_on`, `order_intent_on_mut`, `carries_order_intent`.
+- [x] `run.rs`: `compose_feeds`'s `FeedSpec::OrderIntent` branch, with `eras.begin_era::<OrderIntent>(..)`.
+- [x] `tests/harness/mod.rs`: the new constructor shape, and a harness that composes an order-intent block.
 
 **Test** (`publisher.rs` unit test, `a_shard_with_only_an_order_intent_feed_is_a_shard`): `ShardFeeds::new(None, None, Some(intent))` is `Some`, and its name and `Source ID` are the intent pipeline's.
 
@@ -381,8 +381,8 @@ Further tests:
 
 ### 5. The send path and live packing
 
-- [ ] `pipeline.rs`: `packs_live` true for `OrderIntent`; `send_intent(&IntentMessage, now_mono_ns, send_ts_ns)`, one `live_mktdata` call per message type with its label.
-- [ ] `publisher.rs`: `flush_live`, `flush_expired_live` and `settle_live` include each shard's order-intent pipeline.
+- [x] `pipeline.rs`: `packs_live` true for `OrderIntent`; `send_intent(&IntentMessage, now_mono_ns, send_ts_ns)`, one `live_mktdata` call per message type with its label.
+- [x] `publisher.rs`: `flush_live`, `flush_expired_live` and `settle_live` include each shard's order-intent pipeline.
 
 **Test** (`tests/order_intent.rs`, `intents_pack_up_to_the_mtu_and_leave_when_the_input_drains`): one payload yields 20 `OrderNew` intents. Before `drained`, mktdata holds 2 datagrams of 9 messages, sent when the tenth and the nineteenth did not fit (`pipeline.rs:1330-1339`), and the last 2 wait. After it, mktdata holds 3 datagrams of 9, 9 and 2 messages, in emission order.
 
@@ -396,9 +396,9 @@ Further tests:
 
 ### 6. Routing, refusals and `event_kind`
 
-- [ ] `publisher.rs`: the `Event::Intent` branch of `event` (Part 2, Decision 5): an instrument's intent to its shard after `order_intent_carries`; an account-wide one once, to the one shard that carries order-intent, lowered with that shard's `ShardFeeds::source_id`; unroutable with no order-intent feed. Refusals through `Refusals::record`.
-- [ ] `event_kind`: `Event::Intent` maps to `BookUpdate` by name, before the wildcard.
-- [ ] The routing table at `publisher.rs:20-42`.
+- [x] `publisher.rs`: the `Event::Intent` branch of `event` (Part 2, Decision 5): an instrument's intent to its shard after `order_intent_carries`; an account-wide one once, to the one shard that carries order-intent, lowered with that shard's `ShardFeeds::source_id`; unroutable with no order-intent feed. Refusals through `Refusals::record`.
+- [x] `event_kind`: `Event::Intent` maps to `BookUpdate` by name, before the wildcard.
+- [x] The routing table at `publisher.rs:20-42`.
 
 **Test** (`tests/order_intent.rs`, `an_account_wide_intent_leaves_once_with_its_shards_source_id`): one shard, `Source ID` 32769, with top-of-book and order-intent on `channel_id = 0`. One `ScheduleCancel` is emitted. Order-intent's mktdata holds one `0x34` with `Instrument ID` `0xFFFFFFFF` and `Source ID` 32769; top-of-book's mktdata holds nothing; `unroutable` is 0.
 
@@ -414,7 +414,7 @@ Further tests:
 
 ### 7. Heartbeats, the definition cycle and the manifest
 
-- [ ] No new code expected: `ShardFeeds::tick` from task 4 hands the shard's owed definitions and manifest to the intent pipeline. This task proves it.
+- [x] No new code expected: `ShardFeeds::tick` from task 4 hands the shard's owed definitions and manifest to the intent pipeline. This task proves it.
 
 **Test** (`tests/order_intent.rs`, `definitions_spread_over_the_cycle_and_none_is_offered_with_a_strike`): 300 instruments, two with strikes, `definition_cycle = "3s"`, on a `ManualClock` ticked every `TICK`. Every instrument is defined on refdata within 3 s; no tick's refdata holds more than one datagram of definitions; no `0x09` appears; refdata egress errors stay 0.
 
@@ -427,8 +427,8 @@ Further tests:
 
 ### 8. No `EndOfSession`
 
-- [ ] `pipeline.rs`: `send_end_of_session` returns `Ok(())` without sending when `F` does not carry `EndOfSession::TYPE_ID`.
-- [ ] `publisher.rs`: `shut_down` calls it on the order-intent pipeline; the docs of `shut_down` and `TeardownStep::EndOfSessionSent`.
+- [x] `pipeline.rs`: `send_end_of_session` returns `Ok(())` without sending when `F` does not carry `EndOfSession::TYPE_ID`.
+- [x] `publisher.rs`: `shut_down` calls it on the order-intent pipeline; the docs of `shut_down` and `TeardownStep::EndOfSessionSent`.
 
 **Test** (`tests/order_intent.rs`, `shutdown_sends_a_final_manifest_and_no_end_of_session`): after `shut_down(Exit::Signal)`, the last refdata message is a `ManifestSummary` with `Valid = 0`, no `0x06` is on any port, `dz_publisher_egress_errors_total{reason="not_carried_by_feed"}` is 0, and the steps are `TeardownStep::ORDER`.
 
@@ -449,8 +449,8 @@ Further tests:
 
 ### 10. The vectors on the wire and the self-check suite
 
-- [ ] `tests/harness/mod.rs`: an intent-emitting fake adapter, `order_intent_feed()`, stating Part 1's canonical intents and arbitrary ones, and a way to build the publisher in a stated era. Its shard's `Source ID` is 2, the vectors'.
-- [ ] `dz-recorder-e2e/tests/intent_feed.rs`: composes the runtime over the harness's recording sinks as `order_feed.rs` does, records both port roles into one archive, and holds the rules of Part 2, Decision 16, read with the suite's own offsets.
+- [x] `tests/harness/mod.rs`: an intent-emitting fake adapter, `order_intent_feed()`, stating Part 1's canonical intents and arbitrary ones, and a way to build the publisher in a stated era. Its shard's `Source ID` is 2, the vectors'.
+- [x] `dz-recorder-e2e/tests/intent_feed.rs`: composes the runtime over the harness's recording sinks as `order_feed.rs` does, records both port roles into one archive, and holds the rules of Part 2, Decision 16, read with the suite's own offsets.
 
 **Test** (`dz-publisher-runtime/tests/order_intent.rs`, `the_canonical_intents_reach_the_wire_as_the_golden_vectors`): the fake adapter emits each canonical intent. Each mktdata message, from its Type ID through its last byte, equals its vector file's bytes.
 
@@ -471,8 +471,8 @@ Further tests, in `intent_feed.rs`:
 
 ### 11. The loopback example
 
-- [ ] `examples/loopback_publisher.rs`: `--order-intent` composes a document with one order-intent block, alone, and publishes the canonical intents from a test adapter on `--intent-mktdata-port` and `--intent-refdata-port`. The document and adapter are in `loopback/`, and `tests/order_intent.rs` runs them over recording sinks.
-- [ ] `examples/loopback.sh`: says no Go reader exists for this feed.
+- [x] `examples/loopback_publisher.rs`: `--order-intent` composes a document with one order-intent block, alone, and publishes the canonical intents from a test adapter on `--intent-mktdata-port` and `--intent-refdata-port`. The document and adapter are in `loopback/`, and `tests/order_intent.rs` runs them over recording sinks.
+- [x] `examples/loopback.sh`: says no Go reader exists for this feed.
 
 **Test** (`tests/order_intent.rs`, `the_loopback_document_publishes_every_canonical_intent`).
 
@@ -482,7 +482,7 @@ Further tests, in `intent_feed.rs`:
 
 ### 12. Documents
 
-- [ ] Part 2's "Docs to update" for #268: `BRINGING-UP-A-FEED.md` "5. Configuration" and "Checklists"; `publisher.rs`, `pipeline.rs` and `config.rs` docs; `rust/publisher/README.md`; `rust/publisher/dz-publisher-metrics/README.md`.
+- [x] Part 2's "Docs to update" for #268: `BRINGING-UP-A-FEED.md` "5. Configuration" and "Checklists"; `publisher.rs`, `pipeline.rs` and `config.rs` docs; `rust/publisher/README.md`; `rust/publisher/dz-publisher-metrics/README.md`.
 
 ## Pull request 4: the threaded model carries order intents (#269)
 
