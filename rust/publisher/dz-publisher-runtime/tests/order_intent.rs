@@ -726,3 +726,129 @@ fn the_loopback_document_publishes_every_canonical_intent() {
     assert!(h.tob.is_none() && h.mbo.is_none());
 }
 
+// ---------------------------------------------------------------------------
+// Beside market-by-order on one shard
+// ---------------------------------------------------------------------------
+
+/// Market-by-order and order-intent on one shard, with one instrument
+/// listed. Two packed mktdata pipelines that share the flush paths.
+fn beside_orders() -> (Harness, dz_adapter_core::InstrumentRef) {
+    let mut h = harness::harness_of(&[harness::order_feed(), harness::order_intent_feed()]);
+    let mut adapter = FakeAdapter::new(&["A-B"]);
+    h.publisher.poll_listings(&mut adapter);
+    let instrument = adapter.handles()[0];
+    (h, instrument)
+}
+
+fn order_mktdata(h: &Harness) -> &Recorder {
+    &h.mbo.as_ref().expect("a market-by-order feed").mktdata
+}
+
+/// A payload's scope opening and closing at the clock's time, which is
+/// where an inline publisher checks the hold.
+fn next_payload(h: &mut Harness) {
+    h.publisher.payload_scope(Some(h.clock.unix_ns()));
+    h.publisher.payload_scope(None);
+}
+
+/// Each pipeline keeps its own `MAX_LIVE_HOLD`. An order add packed at 0 and
+/// an intent packed half a hold later: at one hold the order datagram
+/// leaves and the intent's does not, and the intent's leaves half a hold
+/// after that.
+///
+/// **The revert:** in `flush_expired_live`, flush both pipelines of a shard
+/// when either has waited the hold. The intent leaves with the order add.
+#[test]
+fn beside_market_by_order_each_pipeline_keeps_its_own_hold() {
+    let (mut h, instrument) = beside_orders();
+
+    h.publisher.event(harness::order_add(instrument, 101, 1));
+    h.clock.advance(MAX_LIVE_HOLD / 2);
+    h.publisher
+        .event(Event::Intent(&harness::order_new(instrument, 2, 7)));
+    assert_eq!(order_mktdata(&h).len(), 0, "the add is packed");
+    assert_eq!(intent_mktdata(&h).len(), 0, "the intent is packed");
+
+    h.clock.advance(MAX_LIVE_HOLD / 2);
+    next_payload(&mut h);
+    assert_eq!(order_mktdata(&h).len(), 1, "the add has waited the hold");
+    assert_eq!(intent_mktdata(&h).len(), 0, "the intent has waited half");
+
+    h.clock.advance(MAX_LIVE_HOLD / 2);
+    next_payload(&mut h);
+    assert_eq!(
+        counts(intent_mktdata(&h)),
+        [1],
+        "the intent has waited the hold"
+    );
+    assert_eq!(order_mktdata(&h).len(), 1);
+}
+
+/// A batch boundary closes the depth feed's datagram and not the intent
+/// feed's: the boundary is market-by-order's `0x13`, and order-intent does
+/// not carry it. The intent leaves when the input drains.
+///
+/// **The revert:** in `batch_boundary`, flush the shard's order-intent
+/// pipeline too. The intent leaves at the boundary.
+#[test]
+fn beside_market_by_order_a_batch_boundary_flushes_only_the_depth_feed() {
+    let (mut h, instrument) = beside_orders();
+
+    h.publisher
+        .event(Event::Intent(&harness::order_new(instrument, 1, 7)));
+    h.publisher.event(harness::order_add(instrument, 101, 1));
+    h.publisher.batch_boundary(Some(5), 1);
+
+    assert_eq!(
+        order_mktdata(&h).datagram_type_ids(),
+        [vec![0x10, 0x13]],
+        "the add and the boundary, sent"
+    );
+    assert_eq!(intent_mktdata(&h).len(), 0, "the intent is still packed");
+    assert!(!intent_mktdata(&h).type_ids().contains(&0x13));
+
+    h.publisher.drained();
+    assert_eq!(order_new_tags(intent_mktdata(&h)), [7]);
+}
+
+/// A depth desync resets and holds its instrument on market-by-order, and
+/// leaves order-intent alone. An intent packed before the reset stays
+/// packed: the reset sends the depth feed's datagram, not the intent
+/// feed's. An intent on the held instrument still leaves, while the
+/// instrument's order events are dropped, because the hold is the depth
+/// feed's recovery and the intent feed has no book to recover.
+///
+/// **The revert:** drop intents on a held instrument, as `order_route`
+/// does. The second intent is counted as held for recovery and never
+/// leaves.
+#[test]
+fn beside_market_by_order_a_depth_desync_leaves_intents_alone() {
+    let (mut h, instrument) = beside_orders();
+
+    h.publisher
+        .event(Event::Intent(&harness::order_new(instrument, 1, 7)));
+    h.publisher
+        .desynchronised(instrument, dz_adapter_core::Desync::UpstreamGap);
+    assert!(h.publisher.is_held(instrument));
+    assert!(
+        order_mktdata(&h).type_ids().contains(&0x14),
+        "the reset is on market-by-order"
+    );
+    assert_eq!(intent_mktdata(&h).len(), 0, "the intent is still packed");
+
+    h.publisher.event(harness::order_add(instrument, 101, 2));
+    h.publisher
+        .event(Event::Intent(&harness::order_new(instrument, 3, 8)));
+    h.publisher.drained();
+
+    assert_eq!(order_new_tags(intent_mktdata(&h)), [7, 8]);
+    assert_eq!(
+        h.publisher.held_for_recovery(),
+        1,
+        "the add, not the intent"
+    );
+    assert!(
+        !intent_mktdata(&h).type_ids().contains(&0x14),
+        "no reset on order-intent"
+    );
+}
