@@ -561,6 +561,29 @@ pub enum StartupError {
     )]
     PerpStatsNotAlone { shard: String, other: &'static str },
 
+    /// A polled input of a perp-stats process that does not state
+    /// `deliver_unchanged = true`.
+    ///
+    /// Each poll is a full pass, and the pass is the feed's recovery: there
+    /// is no snapshot port role. Without the key, a body identical to the
+    /// last one, and a `304`, count only as liveness and publish nothing, so
+    /// a subscriber who joins during a quiet stretch waits for a body that
+    /// changes. Refused rather than defaulted to `true` for this feed, so the
+    /// polled transport's table means one thing in every document (design,
+    /// Part 3, Decision 13).
+    ///
+    /// Every enabled polled input, whatever its role, since a role says
+    /// nothing about which feed its payloads reach. `table` names where the
+    /// key goes: one `[[source]]` block's `[source.upstream]`, or
+    /// `[adapter.upstream]` for a publisher with one input.
+    #[error(
+        "{table} does not state `deliver_unchanged = true`, and this process publishes \
+         `perp-stats`. Without it a poll whose body did not change, or a `304`, counts only as \
+         liveness and publishes no pass, so a subscriber who joins then waits for a body that \
+         changes. State `deliver_unchanged = true` there."
+    )]
+    PerpStatsPollSkipsUnchanged { table: String },
+
     /// A shard reached the composition with no send path of either
     /// specification.
     ///

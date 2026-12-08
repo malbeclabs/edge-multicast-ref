@@ -856,6 +856,69 @@ fn a_shard_naming_perp_stats_and_another_feed_is_refused_by_name() {
     );
 }
 
+/// A perp-stats process's polled input states `deliver_unchanged = true`,
+/// or the publisher refuses, naming where the key goes. A `[[source]]` block
+/// that omits it, one that states `false`, and `[adapter.upstream]` without
+/// it are each refused; stated `true`, each resolves. A top-of-book process
+/// polling without the key still resolves, since a catalogue's rule is the
+/// transport's default.
+///
+/// **The revert:** skip `check_perp_stats_polls`. Every document resolves.
+#[test]
+fn a_perp_stats_poll_without_deliver_unchanged_is_refused() {
+    let poll = |name: &str, keys: &str| {
+        format!(
+            "[[source]]\nname = \"{name}\"\ningress = \"poll\"\nrole = \"primary\"\n\
+             [source.upstream]\nendpoint = \"https://192.0.2.30/info\"\n\
+             poll_interval = \"1s\"\n{keys}\n"
+        )
+    };
+    let blocks = |keys: &str| {
+        with_blocks("connect_timeout = \"5s\"\n", &poll("stats", keys))
+            .feed(Doc::perp_stats_block())
+    };
+
+    for keys in ["", "deliver_unchanged = false\n"] {
+        let error = resolve(&blocks(keys)).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                StartupError::PerpStatsPollSkipsUnchanged { table }
+                    if table.contains("[source.upstream]") && table.contains("`stats`")
+            ),
+            "{keys:?}: {error}"
+        );
+        let message = error.to_string();
+        for named in ["deliver_unchanged = true", "perp-stats", "liveness"] {
+            assert!(message.contains(named), "{message}");
+        }
+    }
+    resolve(&blocks("deliver_unchanged = true\n")).expect("every poll a pass");
+
+    let one_input = |keys: &str| {
+        Doc::valid()
+            .feed(Doc::perp_stats_block())
+            .ingress("[ingress]\nkind = \"poll\"\n")
+            .adapter(format!(
+                "[adapter]\nkind = \"a-venue\"\n\n[adapter.upstream]\n\
+                 endpoint = \"https://192.0.2.30/info\"\npoll_interval = \"1s\"\n{keys}"
+            ))
+    };
+    let error = resolve(&one_input("")).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            StartupError::PerpStatsPollSkipsUnchanged { table } if table == "`[adapter.upstream]`"
+        ),
+        "{error}"
+    );
+    resolve(&one_input("deliver_unchanged = true\n")).expect("every poll a pass");
+
+    let catalogue =
+        with_blocks("connect_timeout = \"5s\"\n", &poll("catalogue", "")).feed(Doc::valid().feed);
+    resolve(&catalogue).expect("top-of-book keeps the transport's default");
+}
+
 #[test]
 fn a_depth_feed_with_no_snapshot_port_is_refused() {
     // Refused rather than run without one. A subscriber that lost a datagram

@@ -659,7 +659,8 @@ idle_guard = "30s"
 
 # Perp-stats: two ports and no snapshot key, alone on its shard and, in
 # practice, in a process of its own; see below. Its polled input states
-# deliver_unchanged = true under [source.upstream], so every poll is a pass.
+# deliver_unchanged = true under [source.upstream], so every poll is a pass;
+# a document without it is refused.
 # [[feed]]
 # spec = "perp-stats"
 # shard = "perps"
@@ -882,6 +883,9 @@ kind = "a-venue-tob"
 
   Without it a poll whose body did not change is liveness, publishes nothing,
   and leaves a subscriber who joined during it waiting for a poll that did.
+  So a perp-stats document whose polled input omits it, or states `false`, is
+  refused as `PerpStatsPollSkipsUnchanged`. That holds for every enabled
+  polled input, `[adapter.upstream]` for a publisher with one.
   A slower second request, where a venue splits its values, is a second
   `[[source]]` at its own `poll_interval` with `role = "upstream-partition"`,
   so a fatal error on it ends the process rather than leaving three fields
@@ -1705,7 +1709,7 @@ infrastructure repositories, and each of those owns its own review.
 - [ ] for a depth feed: the startup capacity line compared with the deepest books, and no late snapshot laps in the exit report of a trial run
 - [ ] for market-by-order: one depth feed per shard, beside top-of-book if the venue publishes it; `snapshot_orders` writes the book as emitted; `full_fill` is the venue's statement; a batching venue states `batch_boundary`; and the venue accepts that `book_lost` restarts every shard of the process
 - [ ] for order-intent: one block alone in its own process, `channel_id = 0`, no snapshot key; a file tail at `start = "end"` with a `jump_after`; the adapter dedupes each action in its decoder, since the runtime does not; and no Go parser reads the feed yet, so the offline check is the recording's self-check suite, not a subscriber
-- [ ] for perp-stats: one block alone on its shard in its own process; the adapter offers perpetuals only and emits one event per admitted perpetual per poll, every value unavailable where the response omits one, `fetched_ts_ns` from the payload, rates as text; the polled input has `deliver_unchanged = true`; a slower second request is `upstream-partition`, its values held and cleared on disconnect; each perpetual's price exponent is fine enough for a mid between two ticks; and no Go parser reads the feed yet, so the offline check is `perp_stats_feed.rs`, not a subscriber
+- [ ] for perp-stats: one block alone on its shard in its own process; the adapter offers perpetuals only and emits one event per admitted perpetual per poll, every value unavailable where the response omits one, `fetched_ts_ns` from the payload, rates as text; the polled input has `deliver_unchanged = true`, which the runtime refuses to start without; a slower second request is `upstream-partition`, its values held and cleared on disconnect; each perpetual's price exponent is fine enough for a mid between two ticks; and no Go parser reads the feed yet, so the offline check is `perp_stats_feed.rs`, not a subscriber
 - [ ] a recorder is configured for the feed before the publisher is pointed at production
 - [ ] the recorder's arrangement is a decision, and the configuration states it: the two `[archive]` directories for a feed being recorded for evidence, `--inline-config` only where nobody was going to keep the bytes. `--check` prints which one on its first line, and refuses if the configuration states both or neither. In inline mode, the alert on the age of the oldest unposted window exists, and nothing on this host expects `event`, `instrument` or `book_top` rows
 - [ ] metrics scraped, and the connection-state alert exists

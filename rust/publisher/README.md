@@ -59,6 +59,7 @@ Refused at load, each for a failure that is otherwise silent:
 | an `order-intent` block on a `channel_id` other than 0 (`OrderIntentChannelNotZero`) | a channel this version of the order-intent specification does not define, which a subscriber told the channel is constant may not handle |
 | `order-intent` on two shards (`OrderIntentOnTwoShards`), checked before a shard missing a block | two `Source ID`s for one venue, which splits one signer's actions across two dedupe keys and sends one account-wide cancel as two events |
 | a shard naming `perp-stats` beside any other feed (`PerpStatsNotAlone`) | admission is per shard and perp-stats admits perpetuals only, so the other feed would lose every other asset class, or perp-stats would be handed them |
+| a polled input of a perp-stats process without `deliver_unchanged = true` (`PerpStatsPollSkipsUnchanged`) | an unchanged body or a `304` read as liveness, so no pass is published and a subscriber who joins waits for a body that changes |
 | a shard with no block for a specification another shard has one for | an instrument admitted to it has quotes that reach no wire, which is the check that makes `list_on` total. It holds across engines: an engine published on fewer feeds runs as a second process with its own `state_dir` |
 | a shard name that is not one lowercase path component of at most sixty-four bytes | the name becomes a path component later, and one with a slash in it writes somewhere nobody configured |
 | a block spelling the default shard's own token | two spellings of one shard, and so two era files for one channel instance |
@@ -138,7 +139,7 @@ A shard carries top-of-book and at most one depth feed, market-by-price or marke
 | Definitions, heartbeats, the manifest | as on the other feeds; a listing between two polls sends its manifest at once, before the next pass |
 | The teardown | the final manifest, then `EndOfSession` on mktdata: the feed carries `0x06`. A restart is a new era on both ports, and the next poll is a full pass |
 
-The adapter emits the whole pass from one payload, an unavailable event for a perpetual the response omits, and the payload's `recv_ts_ns` as every event's fetch time. Its polled input sets `deliver_unchanged = true`, so an unchanged body is still a pass. The runtime keeps no state about a pass; `dz-recorder-e2e/tests/perp_stats_feed.rs` judges that each recorded pass is whole.
+The adapter emits the whole pass from one payload, an unavailable event for a perpetual the response omits, and the payload's `recv_ts_ns` as every event's fetch time. Its polled input sets `deliver_unchanged = true`, so an unchanged body is still a pass, and the document is refused without it. The runtime keeps no state about a pass; `dz-recorder-e2e/tests/perp_stats_feed.rs` judges that each recorded pass is whole.
 
 ## The tick under a backlog
 
