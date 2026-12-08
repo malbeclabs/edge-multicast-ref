@@ -601,16 +601,8 @@ idle_guard = "30s"
 # snapshot_cycle = "15s"
 # snapshot_rate = 800       # 12,000 datagrams per 15 s cycle, about 324,000 orders
 
-# Order-intent: two ports, channel_id = 0, and no snapshot key. It may sit
-# on a shard beside the blocks above, but its documented deployment is a
-# process of its own; see below.
-# [[feed]]
-# spec = "order-intent"
-# channel_id = 0
-# source_id = 32768
-# multicast_group = "233.252.0.12"
-# mktdata_port = 7100
-# refdata_port = 7101
+# Order-intent runs in a process of its own, with a document of its own;
+# see the order-intent note below for that document.
 
 # A second matching engine behind the same upstream: its own shard, its own
 # source_id, the same channel_id, and destination ports of its own.
@@ -727,16 +719,61 @@ kind = "a-venue-tob"
   renames no state a running deployment reads — a renamed era file reads as *no*
   era file, and a publisher that has been on era 7 for months would restart on
   era 1 and announce nothing.
-- **Order-intent runs in a process of its own.** Its block takes `mktdata_port`
-  and `refdata_port` and no snapshot key: a `snapshot_port`, `snapshot_cycle`
-  or `snapshot_rate` on it is refused at load. Its `channel_id` is 0, the one
-  channel this version of its specification defines, and any other is refused
-  as `OrderIntentChannelNotZero`. So a process with one `source_id` carries it
-  on one shard; several shards need several `source_id`s, each on
-  `channel_id = 0` with ports of its own. An account-wide `ScheduleCancel` is
-  sent once on every shard that carries the feed, under that shard's
-  `Source ID`. The runtime does not refuse the feed beside top-of-book and a
-  depth feed, but the documented deployment runs it alone, for four reasons.
+- **Order-intent runs in a process of its own, with a document of its own.**
+  One `[[feed]]` block, and the sections every document has around it:
+
+  ```toml
+  venue = "a-venue"
+
+  [egress]
+  pin = "192.0.2.10"
+  ttl = 1
+
+  [[feed]]
+  spec = "order-intent"
+  channel_id = 0
+  source_id = 32768
+  multicast_group = "233.252.0.12"
+  mktdata_port = 7100
+  refdata_port = 7101
+  heartbeat_interval = "1s"
+  definition_cycle = "30s"
+  manifest_cadence = "5s"
+  idle_guard = "30s"
+
+  [refdata]
+  state_dir = "/var/lib/a-venue-intent-publisher"   # not the book publisher's
+
+  [refdata.selection]
+  bootstrap_top_n = 64
+  max_published = 256
+  warn_published_above = 200
+
+  [[source]]
+  name    = "actions"
+  ingress = "filetail"
+  role    = "primary"
+
+  [source.upstream]
+  path = "/var/lib/venue-node/data/actions/hourly/{yyyy}{mm}{dd}/{H}"
+  start = "end"
+  jump_after = "10s"
+
+  [adapter]
+  kind = "a-venue-intents"
+  ```
+
+  Its block takes `mktdata_port` and `refdata_port` and no snapshot key: a
+  `snapshot_port`, `snapshot_cycle` or `snapshot_rate` on it is refused at
+  load. Its `channel_id` is 0, the one channel this version of its
+  specification defines, and any other is refused as
+  `OrderIntentChannelNotZero`. It goes on one shard. The order-intent
+  specification uses one `Source ID` per venue, which subscribers dedupe and
+  compare accounts on, and two shards would need two, so a document naming
+  the feed on two shards is refused as `OrderIntentOnTwoShards`. Run one
+  order-intent process per venue. The runtime does not refuse the feed beside
+  top-of-book and a depth feed on that one shard, but the documented
+  deployment runs it alone, for four reasons.
   A process ends whole: a lost book or a consistency-guard exit ends every
   shard and feed, and would restart the intent feed and change its
   `Reset Count`. The load: recovering each action's signer costs CPU that

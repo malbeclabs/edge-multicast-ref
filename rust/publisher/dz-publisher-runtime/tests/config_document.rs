@@ -646,6 +646,48 @@ fn order_intent_on_two_shards_is_named_before_a_shard_missing_a_feed() {
     );
 }
 
+/// The order-intent document `BRINGING-UP-A-FEED.md` shows loads as
+/// written: one order-intent block on the default shard and one file-tail
+/// input. The guide presents it as a process's whole document, so an
+/// operator copying it gets a document that resolves.
+///
+/// **The revert:** give the sample's block `channel_id = 1`, or add a second
+/// order-intent block on a named shard. The load refuses it.
+#[test]
+fn the_guides_order_intent_document_loads() {
+    let guide = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../BRINGING-UP-A-FEED.md"
+    ))
+    .expect("the guide at the repository root");
+    // The one TOML block in the guide that names the feed, with the list
+    // item's two-space indent taken off.
+    let sample: Vec<&str> = guide
+        .split("```toml\n")
+        .skip(1)
+        .filter_map(|after| after.split_once("```").map(|(block, _)| block))
+        .filter(|block| block.contains("spec = \"order-intent\""))
+        .collect();
+    assert_eq!(sample.len(), 1, "one order-intent document in the guide");
+    let document: String = sample[0]
+        .lines()
+        .map(|line| line.strip_prefix("  ").unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let config = Document::parse(&document)
+        .expect("parses")
+        .resolve()
+        .expect("resolves");
+    let feeds: Vec<(FeedSpec, &str, u8)> = config
+        .feeds
+        .iter()
+        .map(|feed| (feed.spec, feed.shard.as_str(), feed.channel_id))
+        .collect();
+    assert_eq!(feeds, [(FeedSpec::OrderIntent, "default", 0)]);
+    assert_eq!(config.sources.len(), 1);
+}
+
 /// Order-intent is not a depth feed: one shard with top-of-book,
 /// market-by-order and order-intent resolves, and the one-depth-feed rule does
 /// not count it.
@@ -1567,7 +1609,7 @@ fn a_transport_this_binary_was_not_built_with_is_a_different_error() {
     // build, which cargo's feature unification makes true of every
     // whole-workspace run — so a test asserting the unlinked case over
     // `websocket` or `fix` would pass alone and fail in CI. This crate's own
-    // harness turns on the marker for `uds` and nothing else.
+    // harness turns on the markers for `uds` and `filetail` and nothing else.
     let mut doc = Doc::valid();
     doc.ingress = "[ingress]\nkind = \"multicast\"\n".to_owned();
     let error = Document::parse(&doc.render())
