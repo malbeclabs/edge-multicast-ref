@@ -1053,3 +1053,170 @@ fn several_deep_groups_in_flight_stay_within_the_budget() {
         ports.iter().map(Recorder::len).collect::<Vec<_>>()
     );
 }
+
+/// Run `ticks` of the tick body's two snapshot steps, as [`run`] does, on
+/// shards of any depth feed, recording nothing.
+fn step(h: &mut Harness, adapter: &FakeAdapter, ticks: usize) {
+    for _ in 0..ticks {
+        h.clock.advance(TICK);
+        let refused = h.publisher.periodic_snapshots(adapter);
+        assert!(refused.is_empty(), "{refused:?}");
+        let refused = h.publisher.pace_snapshots();
+        assert!(refused.is_empty(), "{refused:?}");
+    }
+}
+
+/// `count` market-by-order shards, each its own `Channel ID` and ports,
+/// after `first` shards of other feeds, on `cycle` at the default
+/// `[[feed]] snapshot_rate`.
+fn order_shards(first: usize, count: usize, cycle: Duration) -> Vec<Feed> {
+    (first..first + count)
+        .map(|index| {
+            let offset = u16::try_from(index).expect("few") * 10;
+            Feed {
+                spec: FeedSpec::MarketByOrder,
+                shard: ShardName::new(&shard_name(index)).expect("a lowercase name"),
+                channel_id: 10 + u8::try_from(index).expect("few"),
+                mktdata_port: 40_000 + offset,
+                refdata_port: 40_001 + offset,
+                snapshot_port: Some(40_002 + offset),
+                snapshot_cycle: Some(cycle),
+                ..depth_feed()
+            }
+        })
+        .collect()
+}
+
+/// `per_shard[i]` instruments on shard `i`, each with `orders` resting
+/// orders on an order shard or one level on a level shard.
+fn mixed_adapter(per_shard: &[usize], orders: u64) -> FakeAdapter {
+    let symbols: Vec<(String, String)> = per_shard
+        .iter()
+        .enumerate()
+        .flat_map(|(index, size)| {
+            (0..*size).map(move |n| (format!("I{index}-{n}"), shard_name(index)))
+        })
+        .collect();
+    let listings: Vec<(&str, &str)> = symbols
+        .iter()
+        .map(|(symbol, shard)| (symbol.as_str(), shard.as_str()))
+        .collect();
+    let resting: Vec<(u64, Side, &str, &str)> = (1..=orders)
+        .map(|id| (id, Side::Bid, "100.25", "2.500"))
+        .collect();
+    FakeAdapter::on_shards(&listings)
+        .with_book(&[(Side::Bid, "100.00", "5.000")])
+        .with_orders(&resting)
+}
+
+/// The largest measured channel, 15,800 small books on 10 s at the
+/// documented 1,600, beside three order channels at the default 800 whose
+/// deep books stay in flight for about 460 ms each. Their rates and the
+/// small channel's come to about 4.9 MB a second, over the default budget,
+/// but the small books are one datagram each and never stay in flight, so
+/// they commit nothing beside the deep groups. The small channel laps in its
+/// cycle, and neither shortfall is counted.
+///
+/// **The revert:** commit the small channel's full rate on every capture.
+/// It waits on every deep group and laps in about 18 s, with overruns and
+/// late laps that tell the operator to raise a rate that is not short.
+#[test]
+fn a_channel_of_small_books_is_not_held_back_by_deep_groups_in_flight() {
+    let mut feeds = depth_shards(&[15_800], Duration::from_secs(10), Some(1_600));
+    feeds.extend(order_shards(1, 3, Duration::from_secs(1)));
+    let per_shard = [15_800, 1, 1, 1];
+    let mut h = harness_publishing(&feeds, per_shard.iter().sum());
+    let mut adapter = mixed_adapter(&per_shard, 10_000);
+    assert!(h.publisher.poll_listings(&mut adapter));
+
+    step(&mut h, &adapter, 2_100);
+    let pass = gauge(
+        &h,
+        "dz_publisher_snapshot_pass_seconds",
+        &[("channel_id", "10")],
+    );
+    assert!((pass - 10.0).abs() <= 0.011, "a pass of {pass} s");
+    assert_eq!(h.publisher.snapshot_schedule_overruns(), 0);
+    assert_eq!(h.publisher.snapshot_laps_late(), 0);
+}
+
+/// Five order channels at the defaults, twenty books of 1,000 orders each
+/// on 10 s cycles: a few percent of the budget. When all five have a group
+/// in flight at once, their rates pass the budget, so the fifth waits a
+/// few milliseconds for one to end. That hold delays no lap, so it is not
+/// an overrun: every channel laps in its cycle and nothing is counted.
+///
+/// **The revert:** count every tick a hold falls on. Healthy channels count
+/// overruns that tell the operator to raise a budget they barely use.
+#[test]
+fn a_hold_that_delays_no_lap_is_not_an_overrun() {
+    let feeds = order_shards(0, 5, Duration::from_secs(10));
+    let per_shard = [20; 5];
+    let mut h = harness_publishing(&feeds, per_shard.iter().sum());
+    let mut adapter = mixed_adapter(&per_shard, 1_000);
+    assert!(h.publisher.poll_listings(&mut adapter));
+
+    step(&mut h, &adapter, 2_600);
+    assert_eq!(h.publisher.snapshot_schedule_overruns(), 0);
+    assert_eq!(h.publisher.snapshot_laps_late(), 0);
+    for shard in 0..per_shard.len() {
+        let pass = gauge(
+            &h,
+            "dz_publisher_snapshot_pass_seconds",
+            &[("channel_id", &(10 + shard).to_string())],
+        );
+        assert!((pass - 10.0).abs() <= 0.011, "shard {shard}: {pass}");
+    }
+}
+
+/// The largest measured channel at the default `[[feed]] snapshot_rate`,
+/// half what its cycle asks, on a loop whose every tick is 21 ms: just past
+/// the two ticks the pacer credits, so it loses almost nothing on each. Its
+/// laps take about 20 s, and they are counted late, as on 20 ms ticks.
+///
+/// **The revert:** leave out each gap less one tick, not less what the
+/// pacer credits. Every 21 ms tick then counts as an 11 ms stall, half of
+/// each lap is left out, and no lap is counted late.
+#[test]
+fn a_short_rate_on_ticks_just_past_the_credit_window_is_still_late() {
+    let (mut h, adapter) = composed(&[15_800], Duration::from_secs(10), None);
+    let _ = run_stepping(&mut h, &adapter, &vec![Duration::from_millis(21); 2_400]);
+    let pass = gauge(
+        &h,
+        "dz_publisher_snapshot_pass_seconds",
+        &[("channel_id", "10")],
+    );
+    assert!(pass > 19.0, "a pass of {pass} s");
+    assert!(
+        h.publisher.snapshot_laps_late() > 0,
+        "a rate half short of the cycle"
+    );
+}
+
+/// Three order channels at the default 800, each a deep book on a 500 ms
+/// cycle that keeps its group in flight for about 460 ms, under a budget of
+/// 2,500,000 bytes a second: two channels' rates fit beside each other, not
+/// three. The third waits on the commitment until a group ends, its laps
+/// take longer than the cycle and the catch-up, and that is the budget's
+/// shortfall, counted as overruns.
+///
+/// **The revert:** never count a hold. The channels lap late with nothing
+/// counted against the budget.
+#[test]
+fn a_hold_that_delays_a_lap_is_an_overrun() {
+    let feeds = order_shards(0, 3, Duration::from_millis(500));
+    let per_shard = [1; 3];
+    let mut h = harness_publishing(&feeds, per_shard.iter().sum());
+    h.publisher
+        .set_snapshot_budget(NonZeroU64::new(2_500_000).expect("not zero"));
+    let mut adapter = mixed_adapter(&per_shard, 10_000);
+    assert!(h.publisher.poll_listings(&mut adapter));
+
+    step(&mut h, &adapter, 1_000);
+    let overruns = h.publisher.snapshot_schedule_overruns();
+    assert!(overruns > 0, "{overruns} overruns");
+    assert_eq!(
+        gauge(&h, "dz_publisher_snapshot_schedule_overruns_total", &[]),
+        overruns as f64
+    );
+}

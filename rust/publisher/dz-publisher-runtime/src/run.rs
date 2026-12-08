@@ -1651,10 +1651,10 @@ fn budget_line(budget: std::num::NonZeroU64) -> String {
     )
 }
 
-/// The line for ticks the snapshot budget could not carry.
+/// The line for ticks, and laps, the snapshot budget could not carry.
 fn overrun_line(overruns: u64, budget: u64) -> String {
     format!(
-        "dz-publisher-runtime: on {overruns} ticks so far the periodic snapshots due wanted more \
+        "dz-publisher-runtime: on {overruns} ticks or laps so far the periodic snapshots due wanted more \
          than `[egress] snapshot_budget` ({budget} bytes a second) carries, so the channels are \
          lapping more slowly than their `[[feed]] snapshot_cycle` states; raise the budget or \
          lengthen a cycle"

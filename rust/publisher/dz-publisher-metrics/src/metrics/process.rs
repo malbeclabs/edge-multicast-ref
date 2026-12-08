@@ -104,7 +104,8 @@ impl ProcessMetrics {
         let snapshot_schedule_overruns_total = IntCounter::with_opts(opts(
             "dz_publisher_snapshot_schedule_overruns_total",
             "Ticks that spent the publisher's periodic snapshot budget with a snapshot still due \
-             on a channel that could have sent it. A proposed addition to the normative set, not \
+             on a channel that could have sent it, and laps the budget held back past their \
+             cycle for the groups other channels had in flight. A proposed addition to the normative set, not \
              yet in the governing playbook: the configured snapshot cycles, over the books they \
              carry, want more snapshot bytes per second than the budget allows, so channels lap \
              more slowly than their cycle states. Any steady rate is a shortfall; raise the \

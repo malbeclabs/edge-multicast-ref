@@ -107,8 +107,11 @@
 //! a wrong answer, and whose remedy is a configuration edit an operator has to
 //! be told about rather than one the process can make. So
 //! [`Publisher::snapshot_schedule_overruns`](crate::publisher::Publisher::snapshot_schedule_overruns)
-//! counts the ticks, `dz_publisher_snapshot_schedule_overruns_total` carries
-//! them, and the exit report names them. What each channel's laps actually
+//! counts the ticks, and the laps the budget held back past their cycle for
+//! the groups other channels had in flight
+//! ([`SnapshotRotation::laps_held`]);
+//! `dz_publisher_snapshot_schedule_overruns_total` carries them, and the exit
+//! report names them. What each channel's laps actually
 //! took is `dz_publisher_snapshot_pass_seconds`, per channel; see
 //! [`SnapshotRotation::take_pass`].
 //!
@@ -204,6 +207,12 @@ pub struct SnapshotRotation {
     wrapped: bool,
     /// Laps a busy slot held back. See [`laps_late`](Self::laps_late).
     laps_late: u64,
+    /// The lap in progress had an instrument due that the process's budget
+    /// held back, for the groups other channels have in flight. See
+    /// [`commitment_held`](Self::commitment_held).
+    lap_commitment_held: bool,
+    /// Laps that hold delayed. See [`laps_held`](Self::laps_held).
+    laps_held: u64,
     /// Monotonic. When the lap in progress took its first instrument.
     lap_began_ns: Option<u64>,
     /// The length of the last lap to close, until it is
@@ -235,6 +244,8 @@ impl SnapshotRotation {
             lap_gaps_ns: 0,
             wrapped: false,
             laps_late: 0,
+            lap_commitment_held: false,
+            laps_held: 0,
             lap_began_ns: None,
             pass: None,
         }
@@ -260,6 +271,33 @@ impl SnapshotRotation {
     #[must_use]
     pub const fn laps_late(&self) -> u64 {
         self.laps_late
+    }
+
+    /// Laps the process's budget held back for the groups other channels had
+    /// in flight: the rotation had an instrument due that the budget could
+    /// not take on beside them, and the lap took longer than its cycle and
+    /// [`CATCH_UP`], less the time the loop [stalled](Self::loop_gap), as
+    /// [`laps_late`](Self::laps_late) judges a lap.
+    ///
+    /// A hold the lap absorbs is not counted: the next instrument is taken
+    /// once a group in flight ends, and the catch-up brings the lap back on
+    /// its cycle. Only a hold that delays the lap is the budget's shortfall.
+    #[must_use]
+    pub const fn laps_held(&self) -> u64 {
+        self.laps_held
+    }
+
+    /// The caller could not ask for an instrument at `now_ns`, because the
+    /// process's budget could not take on this channel's rate beside the
+    /// groups other channels have in flight.
+    ///
+    /// If an instrument is due, the lap in progress was held, and it counts
+    /// in [`laps_held`](Self::laps_held) if it closes late. If none is due
+    /// yet, the budget held nothing back.
+    pub fn commitment_held(&mut self, now_ns: u64) {
+        if self.is_due(now_ns) {
+            self.lap_commitment_held = true;
+        }
     }
 
     /// The caller could not ask for an instrument at `now_ns`, because its
@@ -295,11 +333,15 @@ impl SnapshotRotation {
             if self.lap_waited_ns > 0 && slipped {
                 self.laps_late = self.laps_late.saturating_add(1);
             }
+            if self.lap_commitment_held && slipped {
+                self.laps_held = self.laps_held.saturating_add(1);
+            }
             if pass.is_some() {
                 self.pass = pass;
             }
             self.lap_began_ns = Some(now_ns);
             self.lap_waited_ns = 0;
+            self.lap_commitment_held = false;
             self.lap_gaps_ns = 0;
             self.wrapped = false;
         }

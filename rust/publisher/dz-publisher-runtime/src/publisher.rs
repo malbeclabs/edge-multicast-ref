@@ -1093,10 +1093,13 @@ pub struct Publisher<S: StateStore, K: Clock + Clone> {
     /// stall of the loop is told to the rotations. See
     /// [`Publisher::note_loop_gap`].
     last_snapshot_step_ns: Option<u64>,
-    /// A rotation had an instrument due this tick on a channel the budget
-    /// could not take on beside the groups already in flight. See
-    /// [`Publisher::committed_beyond_budget`].
-    held_back_by_commitment: bool,
+    /// Per shard, whether the last periodic group captured on its channel
+    /// stayed in flight past the call that captured it. `true` until one
+    /// has not. See [`Publisher::committed_beyond_budget`].
+    group_stays: Vec<bool>,
+    /// The rotations' [`laps_held`](SnapshotRotation::laps_held) as last
+    /// added to the overruns, so each such lap is added once.
+    laps_held_counted: u64,
     /// The threaded input model's sending rule: every packed live datagram
     /// leaves at the end of the batch it was packed in, and no hold timer
     /// runs. See [`Self::send_live_per_batch`].
@@ -1153,6 +1156,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         // shard that carries no depth block, or one whose block states no
         // cycle, holds `None` rather than being left out: leaving it out would
         // shift every later shard's rotation onto another shard's instruments.
+        let shard_count = feeds.shard_count();
         let snapshots = feeds
             .shards()
             .map(|shard| {
@@ -1207,7 +1211,8 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             snapshot_schedule_overruns: 0,
             laps_late_counted: 0,
             last_snapshot_step_ns: None,
-            held_back_by_commitment: false,
+            group_stays: vec![true; shard_count],
+            laps_held_counted: 0,
             live_per_batch: false,
             next_trade_token: 0,
             trade_outcomes: std::collections::HashMap::new(),
@@ -1970,7 +1975,6 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         send: SendRule,
     ) -> Vec<SnapshotError> {
         self.note_loop_gap(now_ns);
-        self.held_back_by_commitment = false;
         let mut refused = Vec::new();
         let mut overrun = false;
         loop {
@@ -1984,7 +1988,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
                 Some(Err(error)) => refused.push(error),
             }
         }
-        if overrun || self.held_back_by_commitment {
+        if overrun {
             self.snapshot_schedule_overruns = self.snapshot_schedule_overruns.saturating_add(1);
             self.metrics.process().snapshot_schedule_overrun();
         }
@@ -1992,9 +1996,10 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         refused
     }
 
-    /// Whether a group captured on `shard` now could send at its channel's
-    /// rate beside the groups already in flight without their rates passing
-    /// the process's budget, in full datagrams a second.
+    /// Whether a group captured on `shard` now, if it stays in flight,
+    /// would send at its channel's rate beside the groups already in flight
+    /// with their rates passing the process's budget, in full datagrams a
+    /// second.
     ///
     /// The budget is charged for what leaves, and the rest of a group in
     /// flight is never refused, so the budget alone admits a capture while
@@ -2004,7 +2009,23 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// rates already committed, and always when nothing is in flight, so a
     /// channel whose own rate passes the budget is never starved. See
     /// [`crate::budget`].
+    ///
+    /// **Only a group that stays in flight commits its rate.** A small book
+    /// is one datagram and leaves in the call that captured it, so it never
+    /// sends at its channel's rate beside the others, and its full rate must
+    /// not hold it back: a channel of small books at 1,600 beside three deep
+    /// channels at 800 would wait on every one of their groups, and lap in
+    /// about 18 s instead of 10. Whether the next group stays is not known
+    /// before it is captured, so the channel's last periodic group answers
+    /// for it, and a channel answers `true` until one has not stayed. A
+    /// channel whose books change from small to deep can start one deep
+    /// group past the commitment; that group is still charged as it leaves,
+    /// as every group is, and the channel's next capture is weighed against
+    /// the commitment again.
     fn committed_beyond_budget(&self, shard: usize) -> bool {
+        if !self.group_stays.get(shard).copied().unwrap_or(true) {
+            return false;
+        }
         let per_datagram = dz_edge_core::MAX_DATAGRAM_SIZE as u64;
         let rate_bytes = |depth: &DepthPipeline| depth.snapshot_rate().saturating_mul(per_datagram);
         let committed: u64 = (0..self.snapshots.len())
@@ -2020,12 +2041,19 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     }
 
     /// Tell every rotation how long the loop stalled since the snapshot step
-    /// last ran, if it did: the time between two readings beyond one tick,
-    /// once that time is longer than [`CREDIT_WINDOW`](crate::pacing::CREDIT_WINDOW).
-    /// A gap within it is a loaded tick, which the pacer and the budget
-    /// credit in full and which costs a lap nothing; past it, the time is
-    /// the loop's, and a lap it lengthens is not the rate's to answer for.
-    /// See [`SnapshotRotation::loop_gap`].
+    /// last ran, if it did: the time between two readings beyond
+    /// [`CREDIT_WINDOW`](crate::pacing::CREDIT_WINDOW). A gap within it is
+    /// a loaded tick, which the pacer and the budget credit in full and
+    /// which costs a lap nothing; past it, the pacer and the budget drop
+    /// what the rest earned, and that time is the loop's, so a lap it
+    /// lengthens is not the rate's to answer for. See
+    /// [`SnapshotRotation::loop_gap`].
+    ///
+    /// **Only what the pacer lost.** Subtracting one tick instead would make
+    /// a tick just over two a stall of a tick or more, although the pacer
+    /// lost almost no credit on it: a loop whose every tick is 21 ms would
+    /// leave out half of each lap, and a rate half short of its cycle would
+    /// lap in 20.7 s and count no late lap.
     fn note_loop_gap(&mut self, now_ns: u64) {
         let last = self.last_snapshot_step_ns.replace(now_ns);
         let Some(gap) = last.map(|last| now_ns.saturating_sub(last)) else {
@@ -2035,8 +2063,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         if gap <= window {
             return;
         }
-        let tick = u64::try_from(crate::run::TICK.as_nanos()).unwrap_or(u64::MAX);
-        let stalled = std::time::Duration::from_nanos(gap - tick);
+        let stalled = std::time::Duration::from_nanos(gap - window);
         for rotation in self.snapshots.iter_mut().flatten() {
             rotation.loop_gap(stalled);
         }
@@ -2051,7 +2078,21 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         send: SendRule,
     ) -> Option<Result<Captured, SnapshotError>> {
         let due = self.due_snapshot(now_ns)?;
-        Some(self.snapshot_paced(adapter, due, send))
+        let outcome = self.snapshot_paced(adapter, due, send);
+        // Whether this channel's groups stay in flight, read off the group
+        // just captured: see `committed_beyond_budget`.
+        if outcome.is_ok() {
+            if let Some(shard) = self.shard_of(due) {
+                let stays = self
+                    .feeds
+                    .depth_on(shard)
+                    .is_some_and(DepthPipeline::snapshot_in_flight);
+                if let Some(slot) = self.group_stays.get_mut(shard) {
+                    *slot = stays;
+                }
+            }
+        }
+        Some(outcome)
     }
 
     /// Whether a rotation the budget could serve still has an instrument
@@ -2129,6 +2170,19 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
                 );
             }
         }
+        // A lap the commitment held back past its cycle is the budget's
+        // shortfall: an overrun, counted once when the lap closes.
+        let held = self
+            .snapshots
+            .iter()
+            .flatten()
+            .map(SnapshotRotation::laps_held)
+            .fold(0, u64::saturating_add);
+        for _ in self.laps_held_counted..held {
+            self.snapshot_schedule_overruns = self.snapshot_schedule_overruns.saturating_add(1);
+            self.metrics.process().snapshot_schedule_overrun();
+        }
+        self.laps_held_counted = self.laps_held_counted.max(held);
         let late = self.snapshot_laps_late();
         if late > self.laps_late_counted {
             self.metrics
@@ -2161,7 +2215,9 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     }
 
     /// Ticks that spent the process's snapshot budget with a periodic
-    /// snapshot still due on a channel that could have sent it.
+    /// snapshot still due on a channel that could have sent it, and laps
+    /// the budget held back past their cycle for the groups other channels
+    /// had in flight.
     ///
     /// Non-zero means the configured `[[feed]] snapshot_cycle` values,
     /// together and over the books they carry, want more snapshot bytes than
@@ -2178,6 +2234,13 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// known at load, so it is measured here, on the tick that runs out,
     /// rather than computed. A tick the budget ran out on with nothing left
     /// due is not counted: that is the budget being used, not exceeded.
+    ///
+    /// **And laps the commitment held back.** A channel the budget could not
+    /// take on beside the deep groups other channels had in flight waits for
+    /// one to end. That is counted once, when the lap closes, and only if it
+    /// took longer than its cycle and the catch-up: a hold the lap absorbs is
+    /// the budget doing its job. See
+    /// [`SnapshotRotation::laps_held`].
     ///
     /// Counted rather than refused — see `crate::rotation`'s note. The count is
     /// per tick and not per shard: what an operator has to know is that the
@@ -2260,14 +2323,11 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
                 depth.snapshot_in_flight() || depth.snapshot_spent(now_mono_ns)
             });
             // Not the channel's rate holding it back but the process's
-            // budget, already committed to the groups in flight: an overrun
-            // if anything is due, and not a wait on the slot.
+            // budget, already committed to the groups in flight: not a wait
+            // on the slot, and an overrun only if it delays the lap.
             if !busy && self.committed_beyond_budget(shard) {
-                if self.snapshots[shard]
-                    .as_ref()
-                    .is_some_and(|rotation| rotation.is_due(now_mono_ns))
-                {
-                    self.held_back_by_commitment = true;
+                if let Some(rotation) = self.snapshots[shard].as_mut() {
+                    rotation.commitment_held(now_mono_ns);
                 }
                 continue;
             }
