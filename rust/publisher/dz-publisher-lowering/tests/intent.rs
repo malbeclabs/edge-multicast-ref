@@ -558,6 +558,98 @@ fn every_lowered_message_passes_the_codecs_defect_check() {
     assert!(lowered > 1_000, "the matrix is {lowered} cases");
 }
 
+/// `Side`, `Order Type`, `TIF` and `Grouping` bytes of a lowered order or
+/// modify.
+fn qualifier_bytes(message: &IntentMessage) -> [u8; 4] {
+    match message {
+        IntentMessage::New(m) => [
+            m.side.get(),
+            m.order_type.get(),
+            m.tif.get(),
+            m.grouping.get(),
+        ],
+        IntentMessage::Modify(m) => [
+            m.side.get(),
+            m.order_type.get(),
+            m.tif.get(),
+            m.grouping.get(),
+        ],
+        other => panic!("{other:?} carries no terms"),
+    }
+}
+
+/// Each qualifier lowers to the byte the wire's table gives it, on both
+/// kinds that carry terms, in every combination.
+///
+/// The defect check above asks only that each byte is in its table, so a
+/// swap inside one table passes it. The bytes here are the spec's numbers,
+/// not the codec's constants, so a wrong constant fails too.
+#[test]
+fn each_qualifier_lowers_to_its_wire_byte() {
+    let px = Scalar::text("100.25");
+    let trigger_px = Scalar::fixed(10_050, -2);
+    let role = TriggerRole::Unspecified;
+    let sides = [(Some(Side::Bid), 0), (Some(Side::Ask), 1), (None, 2)];
+    let order_types = [
+        (OrderType::Unknown { px: None }, 0),
+        (OrderType::Limit { px }, 1),
+        (
+            OrderType::TriggerMarket {
+                px: None,
+                trigger_px,
+                role,
+            },
+            2,
+        ),
+        (
+            OrderType::TriggerLimit {
+                px,
+                trigger_px,
+                role,
+            },
+            3,
+        ),
+    ];
+    let tifs = [
+        (TimeInForce::Unknown, 0),
+        (TimeInForce::Gtc, 1),
+        (TimeInForce::Ioc, 2),
+        (TimeInForce::Alo, 3),
+    ];
+    let groupings = [
+        (Grouping::NotApplicable, 0),
+        (Grouping::NormalTpsl, 1),
+        (Grouping::PositionTpsl, 2),
+    ];
+
+    let mut cases = 0;
+    for (side, side_byte) in sides {
+        for (order_type, order_type_byte) in order_types {
+            for (tif, tif_byte) in tifs {
+                for (grouping, grouping_byte) in groupings {
+                    let terms = OrderTerms {
+                        side,
+                        order_type,
+                        tif,
+                        grouping,
+                        ..limit_terms()
+                    };
+                    let expected = [side_byte, order_type_byte, tif_byte, grouping_byte];
+                    for kind in [
+                        new_order(terms, None),
+                        modify(ModifyTarget::OrderId(9), terms, None),
+                    ] {
+                        let message = lower(&intent(kind));
+                        assert_eq!(qualifier_bytes(&message), expected, "{terms:?}");
+                        cases += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 2 * 3 * 4 * 4 * 3);
+}
+
 // ---------------------------------------------------------------------------
 // The golden vectors, from events
 // ---------------------------------------------------------------------------
