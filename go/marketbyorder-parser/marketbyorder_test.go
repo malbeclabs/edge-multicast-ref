@@ -392,7 +392,7 @@ func TestMarketByOrderParser_OrderAdd(t *testing.T) {
 		t.Fatalf("expected 1 record, got %d", len(recs))
 	}
 	r := recs[0]
-	if r.Type != "order_add" || r.Port != "mktdata" || r.InstrumentID != 100 || r.SequenceNumber != 100 {
+	if r.Type != "order_add" || r.Port != "mktdata" || !namesInstrument(r.InstrumentID, 100) || r.SequenceNumber != 100 {
 		t.Errorf("envelope: %+v", r)
 	}
 	if r.Fields["per_instrument_seq"].(uint32) != 42 || r.Fields["order_id"].(uint64) != 999 {

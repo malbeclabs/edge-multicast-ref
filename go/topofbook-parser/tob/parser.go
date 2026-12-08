@@ -3,6 +3,11 @@ package tob
 import "time"
 
 // Record represents a single decoded feed message ready for output.
+//
+// InstrumentID is set only for a message type that carries an Instrument ID
+// on the wire, and is nil for the rest, so the JSON has an instrument_id key
+// exactly when the message names an instrument. 0 names a real instrument: a
+// publisher keeping its venue's own IDs may publish one.
 type Record struct {
 	Type            string         `json:"type"`
 	Timestamp       time.Time      `json:"ts"`
@@ -18,10 +23,14 @@ type Record struct {
 	ChannelID       uint8          `json:"channel_id"`
 	SequenceNumber  uint64         `json:"seq"`
 	ResetCount      uint8          `json:"reset_count"`
-	InstrumentID    uint32         `json:"instrument_id,omitempty"`
+	InstrumentID    *uint32        `json:"instrument_id,omitempty"`
 	Symbol          string         `json:"symbol,omitempty"`
 	Fields          map[string]any `json:"fields,omitempty"`
 }
+
+// instrumentID points at id, for a Record whose wire message carries an
+// Instrument ID. A Record for any other type leaves InstrumentID nil.
+func instrumentID(id uint32) *uint32 { return &id }
 
 // PacketMeta carries transport receive metadata for the UDP datagram being parsed.
 type PacketMeta struct {

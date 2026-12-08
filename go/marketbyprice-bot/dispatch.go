@@ -10,7 +10,7 @@ import (
 func (s *Shard) apply(rec Record) []ChannelEvent {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	k := instKey{rec.ChannelID, rec.InstrumentID}
+	k := instKey{rec.ChannelID, rec.instrument()}
 
 	switch rec.Type {
 	case "instrument_definition":
@@ -35,7 +35,7 @@ func (s *Shard) apply(rec Record) []ChannelEvent {
 	case "trade", "liquidation":
 		// No book effect. Surfaced for the persistence layer only, so it must not
 		// claim a mutation.
-		return []ChannelEvent{{Kind: KindTrade, InstrumentID: rec.InstrumentID, Record: rec}}
+		return []ChannelEvent{{Kind: KindTrade, InstrumentID: rec.instrument(), Record: rec}}
 	}
 	return nil
 }
@@ -440,7 +440,7 @@ func (s *Shard) handle(rec Record) {
 	if len(evs) == 0 {
 		return
 	}
-	k := instKey{rec.ChannelID, rec.InstrumentID}
+	k := instKey{rec.ChannelID, rec.instrument()}
 	def := s.refdataFor(k)
 	persist := s.persists(def.Symbol)
 	for _, ev := range evs {

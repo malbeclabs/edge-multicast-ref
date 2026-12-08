@@ -160,7 +160,7 @@ func (p *marketByPriceParser) decodeMessage(port string, hdr DatagramHeader, mh 
 			return Record{}, err
 		}
 		base.Type = "instrument_definition"
-		base.InstrumentID = b.InstrumentID
+		base.InstrumentID = instrumentID(b.InstrumentID)
 		base.Fields = map[string]any{
 			"symbol":         b.Symbol,
 			"source_id":      b.SourceID,
@@ -186,7 +186,7 @@ func (p *marketByPriceParser) decodeMessage(port string, hdr DatagramHeader, mh 
 			return Record{}, err
 		}
 		base.Type = "trade"
-		base.InstrumentID = b.InstrumentID
+		base.InstrumentID = instrumentID(b.InstrumentID)
 		base.SourceTSNS = tsNS(b.SourceTimestamp)
 		base.Fields = map[string]any{
 			"source_id":             b.SourceID,
@@ -229,7 +229,7 @@ func (p *marketByPriceParser) decodeMessage(port string, hdr DatagramHeader, mh 
 			return Record{}, err
 		}
 		base.Type = "strike_interval"
-		base.InstrumentID = b.InstrumentID
+		base.InstrumentID = instrumentID(b.InstrumentID)
 		// No source_ts: Fixing Time is when the venue fixed the strike, once,
 		// and the message is retransmitted with its definition every cycle, so
 		// as a source timestamp it would read as a latency that grows for the
@@ -266,7 +266,7 @@ func (p *marketByPriceParser) decodeMessage(port string, hdr DatagramHeader, mh 
 			return Record{}, err
 		}
 		base.Type = "liquidation"
-		base.InstrumentID = b.InstrumentID
+		base.InstrumentID = instrumentID(b.InstrumentID)
 		base.Fields = map[string]any{
 			"source_id":         b.SourceID,
 			"liquidation_flags": b.Flags,
@@ -285,7 +285,7 @@ func (p *marketByPriceParser) decodeMessage(port string, hdr DatagramHeader, mh 
 			return Record{}, err
 		}
 		base.Type = "level_update"
-		base.InstrumentID = b.InstrumentID
+		base.InstrumentID = instrumentID(b.InstrumentID)
 		base.SourceTSNS = tsNS(b.Timestamp)
 		base.Fields = map[string]any{
 			"source_id":          b.SourceID,
@@ -317,7 +317,7 @@ func (p *marketByPriceParser) decodeMessage(port string, hdr DatagramHeader, mh 
 			return Record{}, err
 		}
 		base.Type = "book_clear"
-		base.InstrumentID = b.InstrumentID
+		base.InstrumentID = instrumentID(b.InstrumentID)
 		base.SourceTSNS = tsNS(b.Timestamp)
 		base.Fields = map[string]any{
 			"source_id":          b.SourceID,
@@ -353,7 +353,7 @@ func (p *marketByPriceParser) decodeMessage(port string, hdr DatagramHeader, mh 
 			return Record{}, err
 		}
 		base.Type = "instrument_reset"
-		base.InstrumentID = b.InstrumentID
+		base.InstrumentID = instrumentID(b.InstrumentID)
 		base.SourceTSNS = tsNS(b.Timestamp)
 		base.Fields = map[string]any{
 			"reason":         resetReasonString(b.Reason),
@@ -368,7 +368,7 @@ func (p *marketByPriceParser) decodeMessage(port string, hdr DatagramHeader, mh 
 			return Record{}, err
 		}
 		base.Type = "snapshot_begin"
-		base.InstrumentID = b.InstrumentID
+		base.InstrumentID = instrumentID(b.InstrumentID)
 		base.Fields = map[string]any{
 			"anchor_seq":          b.AnchorSeq,
 			"total_levels":        b.TotalLevels,
@@ -380,7 +380,7 @@ func (p *marketByPriceParser) decodeMessage(port string, hdr DatagramHeader, mh 
 		return base, nil
 
 	case msgTypeSnapshotLevel:
-		// No Instrument ID on the wire: InstrumentID stays 0. A consumer must
+		// No Instrument ID on the wire: InstrumentID stays nil. A consumer must
 		// attribute this record to the currently-open SnapshotBegin on the
 		// snapshot port; Snapshot ID is monotonic per (channel_id, instrument_id),
 		// not per channel, so it validates that association (discard on
@@ -410,7 +410,7 @@ func (p *marketByPriceParser) decodeMessage(port string, hdr DatagramHeader, mh 
 			return Record{}, err
 		}
 		base.Type = "snapshot_end"
-		base.InstrumentID = b.InstrumentID
+		base.InstrumentID = instrumentID(b.InstrumentID)
 		base.Fields = map[string]any{
 			"anchor_seq":  b.AnchorSeq,
 			"snapshot_id": b.SnapshotID,

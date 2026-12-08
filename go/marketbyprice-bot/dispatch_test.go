@@ -11,7 +11,7 @@ func instDefRec(instID uint32, symbol string, manifestSeq uint16) Record {
 	return Record{
 		Type:         "instrument_definition",
 		Port:         "refdata",
-		InstrumentID: instID,
+		InstrumentID: instrumentID(instID),
 		Fields: map[string]any{
 			"symbol": symbol,
 			// float64, not uint16: records reach the book-builder as decoded JSON, so
@@ -28,7 +28,7 @@ func snapBeginRec(instID, snapID, total, lastInstr, depth uint32, anchor uint64)
 	return Record{
 		Type:         "snapshot_begin",
 		Port:         "snapshot",
-		InstrumentID: instID,
+		InstrumentID: instrumentID(instID),
 		Fields: map[string]any{
 			"snapshot_id":         float64(snapID),
 			"anchor_seq":          float64(anchor),
@@ -46,7 +46,7 @@ func snapLevelRec(instID, snapID uint32, side string, priceRaw int64, qtyRaw uin
 	return Record{
 		Type:         "snapshot_level",
 		Port:         "snapshot",
-		InstrumentID: instID,
+		InstrumentID: instrumentID(instID),
 		Fields: map[string]any{
 			"snapshot_id": float64(snapID),
 			"side":        side,
@@ -62,7 +62,7 @@ func snapEndRec(instID, snapID uint32, anchor uint64) Record {
 	return Record{
 		Type:         "snapshot_end",
 		Port:         "snapshot",
-		InstrumentID: instID,
+		InstrumentID: instrumentID(instID),
 		Fields: map[string]any{
 			"snapshot_id": float64(snapID),
 			"anchor_seq":  float64(anchor),
@@ -226,7 +226,7 @@ func TestApply_InstrumentResetSetsAnchorAndTrimsBuffer(t *testing.T) {
 		t.Fatalf("setup bufferedN: %d", s.bufferedN)
 	}
 
-	s.apply(Record{Type: "instrument_reset", Port: "mktdata", InstrumentID: 11, Fields: map[string]any{
+	s.apply(Record{Type: "instrument_reset", Port: "mktdata", InstrumentID: instrumentID(11), Fields: map[string]any{
 		"reason": "upstream_gap", "new_anchor_seq": float64(250),
 	}})
 
@@ -254,7 +254,7 @@ func TestApply_StaleSnapshotAfterResetDiscarded(t *testing.T) {
 	s.apply(instDefRec(11, "SYM", 1))
 	inst := s.instruments[instKey{0, 11}]
 
-	s.apply(Record{Type: "instrument_reset", Port: "mktdata", InstrumentID: 11, Fields: map[string]any{
+	s.apply(Record{Type: "instrument_reset", Port: "mktdata", InstrumentID: instrumentID(11), Fields: map[string]any{
 		"reason": "venue_resync", "new_anchor_seq": float64(9000),
 	}})
 	s.apply(snapBeginRec(11, 7, 1, 0, 0, 8500)) // anchor older than required
@@ -281,7 +281,7 @@ func TestApply_InstrumentResetBeforeDefinitionStillDiscardsStaleSnapshot(t *test
 	s := NewShard(0, 1, NewEventsWriter(nil), m)
 
 	// Reset first, while the instrument is entirely unknown to the shard.
-	s.apply(Record{Type: "instrument_reset", Port: "mktdata", InstrumentID: 11, Fields: map[string]any{
+	s.apply(Record{Type: "instrument_reset", Port: "mktdata", InstrumentID: instrumentID(11), Fields: map[string]any{
 		"reason": "venue_resync", "new_anchor_seq": float64(9000),
 	}})
 	// Definition lands afterwards, as it does at cold start.
@@ -311,7 +311,7 @@ func TestApply_InstrumentResetBeforeDefinitionStillDiscardsStaleSnapshot(t *test
 // still populate symbol and exponents on the instrument the reset created.
 func TestApply_DefinitionAfterResetPopulatesRefdata(t *testing.T) {
 	s := NewShard(0, 1, NewEventsWriter(nil), NewMetrics("test", "test"))
-	s.apply(Record{Type: "instrument_reset", Port: "mktdata", InstrumentID: 11, Fields: map[string]any{
+	s.apply(Record{Type: "instrument_reset", Port: "mktdata", InstrumentID: instrumentID(11), Fields: map[string]any{
 		"reason": "venue_resync", "new_anchor_seq": float64(9000),
 	}})
 	s.apply(instDefRec(11, "SYM", 1))
@@ -337,9 +337,9 @@ func TestChannelEvent_NonMutatingPathsDoNotClaimBookChange(t *testing.T) {
 	}{
 		{"instrument_definition", instDefRec(11, "SYM", 1), KindInstrumentDefinition},
 		{"batch_boundary", Record{Type: "batch_boundary", Port: "mktdata"}, KindBatchBoundary},
-		{"trade", Record{Type: "trade", Port: "mktdata", InstrumentID: 11, Fields: map[string]any{}}, KindTrade},
-		{"liquidation", Record{Type: "liquidation", Port: "mktdata", InstrumentID: 11, Fields: map[string]any{}}, KindTrade},
-		{"instrument_reset", Record{Type: "instrument_reset", Port: "mktdata", InstrumentID: 11,
+		{"trade", Record{Type: "trade", Port: "mktdata", InstrumentID: instrumentID(11), Fields: map[string]any{}}, KindTrade},
+		{"liquidation", Record{Type: "liquidation", Port: "mktdata", InstrumentID: instrumentID(11), Fields: map[string]any{}}, KindTrade},
+		{"instrument_reset", Record{Type: "instrument_reset", Port: "mktdata", InstrumentID: instrumentID(11),
 			Fields: map[string]any{"reason": "venue_resync", "new_anchor_seq": float64(10)}}, KindInstrumentReset},
 	}
 

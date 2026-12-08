@@ -737,8 +737,8 @@ func TestParseDatagramDecodesTheStrikeIntervalVector(t *testing.T) {
 	// The pair is one instrument's, from one matching engine, in one datagram:
 	// the three things a book-builder compares before it holds the strike.
 	def, st := recs[0], recs[1]
-	if st.InstrumentID != def.InstrumentID {
-		t.Errorf("strike instrument_id = %d, definition's = %d", st.InstrumentID, def.InstrumentID)
+	if idString(st.InstrumentID) != idString(def.InstrumentID) {
+		t.Errorf("strike instrument_id = %s, definition's = %s", idString(st.InstrumentID), idString(def.InstrumentID))
 	}
 	if got, want := st.Fields["source_id"], def.Fields["source_id"]; got != want {
 		t.Errorf("strike source_id = %v, definition's = %v", got, want)

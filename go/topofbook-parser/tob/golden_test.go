@@ -336,8 +336,8 @@ func TestParseDecodesTheStrikeIntervalVector(t *testing.T) {
 		}
 	}
 	st := recs[1]
-	if st.InstrumentID != 1 || st.Symbol != "BTC-USDT" {
-		t.Errorf("strike record is for instrument %d %q, want 1 BTC-USDT", st.InstrumentID, st.Symbol)
+	if !namesInstrument(st.InstrumentID, 1) || st.Symbol != "BTC-USDT" {
+		t.Errorf("strike record is for instrument %s %q, want 1 BTC-USDT", idString(st.InstrumentID), st.Symbol)
 	}
 	if p.strikesIgnored != 0 {
 		t.Errorf("strikesIgnored = %d, want 0", p.strikesIgnored)

@@ -25,7 +25,7 @@ func TestJSONFileSink_Write(t *testing.T) {
 			Timestamp:      ts,
 			ChannelID:      1,
 			SequenceNumber: 100,
-			InstrumentID:   42,
+			InstrumentID:   instrumentID(42),
 			Fields: map[string]any{
 				"bid_price": 67432.50,
 				"ask_price": 67433.00,
@@ -36,7 +36,7 @@ func TestJSONFileSink_Write(t *testing.T) {
 			Timestamp:      ts,
 			ChannelID:      1,
 			SequenceNumber: 101,
-			InstrumentID:   42,
+			InstrumentID:   instrumentID(42),
 			Fields: map[string]any{
 				"trade_price":    67432.75,
 				"aggressor_side": "buy",
@@ -75,8 +75,8 @@ func TestJSONFileSink_Write(t *testing.T) {
 	if decoded[0].Type != "quote" {
 		t.Errorf("expected first record type quote, got %s", decoded[0].Type)
 	}
-	if decoded[0].InstrumentID != 42 {
-		t.Errorf("expected instrument_id 42, got %d", decoded[0].InstrumentID)
+	if !namesInstrument(decoded[0].InstrumentID, 42) {
+		t.Errorf("expected instrument_id 42, got %s", idString(decoded[0].InstrumentID))
 	}
 	if decoded[1].Type != "trade" {
 		t.Errorf("expected second record type trade, got %s", decoded[1].Type)

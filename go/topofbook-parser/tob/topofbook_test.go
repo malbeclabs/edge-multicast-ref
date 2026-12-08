@@ -197,8 +197,8 @@ func TestTopOfBookParser_InstrumentDefinition(t *testing.T) {
 	if r.Type != "instrument_definition" {
 		t.Errorf("expected type instrument_definition, got %s", r.Type)
 	}
-	if r.InstrumentID != 42 {
-		t.Errorf("expected instrument ID 42, got %d", r.InstrumentID)
+	if !namesInstrument(r.InstrumentID, 42) {
+		t.Errorf("expected instrument ID 42, got %s", idString(r.InstrumentID))
 	}
 	if r.Symbol != "BTC-USDT" {
 		t.Errorf("expected symbol BTC-USDT, got %q", r.Symbol)

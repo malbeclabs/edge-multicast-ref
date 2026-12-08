@@ -36,7 +36,7 @@ func snapBegin(ch uint8, instID, snapID uint32) Record {
 		Type:         "snapshot_begin",
 		Port:         "snapshot",
 		ChannelID:    ch,
-		InstrumentID: instID,
+		InstrumentID: instrumentID(instID),
 		Fields: map[string]any{
 			"snapshot_id":         float64(snapID),
 			"anchor_seq":          float64(5000),
@@ -68,7 +68,7 @@ func snapEnd(ch uint8, instID, snapID uint32) Record {
 		Type:         "snapshot_end",
 		Port:         "snapshot",
 		ChannelID:    ch,
-		InstrumentID: instID,
+		InstrumentID: instrumentID(instID),
 		Fields: map[string]any{
 			"snapshot_id": float64(snapID),
 			"anchor_seq":  float64(5000),
@@ -504,12 +504,12 @@ func TestDispatch_SnapshotLevelStampedWithOpenGroupInstrument(t *testing.T) {
 	if level.Type != "snapshot_level" {
 		t.Fatalf("second record: %s", level.Type)
 	}
-	if level.InstrumentID != 5 {
-		t.Errorf("level must be stamped with the open group's instrument: got %d want 5", level.InstrumentID)
+	if level.InstrumentID == nil || *level.InstrumentID != 5 {
+		t.Errorf("level must be stamped with the open group's instrument: got %d want 5", level.instrument())
 	}
 	// The incoming record genuinely carried no instrument id, so the stamp is
 	// the only carrier of that identity.
-	if snapLevel(0, 7, 1000).InstrumentID != 0 {
+	if snapLevel(0, 7, 1000).InstrumentID != nil {
 		t.Fatal("test fixture should model the wire: no instrument_id on snapshot_level")
 	}
 }

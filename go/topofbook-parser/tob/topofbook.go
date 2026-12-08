@@ -228,7 +228,7 @@ func (p *TopOfBookParser) handleInstrumentDef(channelID uint8, seq uint64, reset
 		ChannelID:      channelID,
 		SequenceNumber: seq,
 		ResetCount:     reset,
-		InstrumentID:   body.InstrumentID,
+		InstrumentID:   instrumentID(body.InstrumentID),
 		Symbol:         info.Symbol,
 		Fields: map[string]any{
 			"source_id":      body.SourceID,
@@ -343,7 +343,7 @@ func (p *TopOfBookParser) handleStrikeInterval(channelID uint8, seq uint64, rese
 		ChannelID:      channelID,
 		SequenceNumber: seq,
 		ResetCount:     reset,
-		InstrumentID:   body.InstrumentID,
+		InstrumentID:   instrumentID(body.InstrumentID),
 		Symbol:         trimNull(prevDef.Symbol),
 		Fields:         fields,
 	}}, meta)
@@ -377,7 +377,7 @@ func (p *TopOfBookParser) handleQuote(channelID uint8, seq uint64, reset uint8, 
 		ChannelID:      channelID,
 		SequenceNumber: seq,
 		ResetCount:     reset,
-		InstrumentID:   body.InstrumentID,
+		InstrumentID:   instrumentID(body.InstrumentID),
 		Symbol:         info.Symbol,
 		Fields: map[string]any{
 			"send_timestamp_ns": sendTS,
@@ -440,7 +440,7 @@ func (p *TopOfBookParser) handleTrade(channelID uint8, seq uint64, reset uint8, 
 		ChannelID:      channelID,
 		SequenceNumber: seq,
 		ResetCount:     reset,
-		InstrumentID:   body.InstrumentID,
+		InstrumentID:   instrumentID(body.InstrumentID),
 		Symbol:         info.Symbol,
 		Fields: map[string]any{
 			"source_id":         body.SourceID,
@@ -653,7 +653,7 @@ func (p *TopOfBookParser) processBufferedMessage(bm bufferedMsg) ([]Record, erro
 			ChannelID:      bm.channelID,
 			SequenceNumber: bm.seq,
 			ResetCount:     bm.reset,
-			InstrumentID:   body.InstrumentID,
+			InstrumentID:   instrumentID(body.InstrumentID),
 			Symbol:         info.Symbol,
 			Fields: map[string]any{
 				"send_timestamp_ns": bm.sendTS,
@@ -699,7 +699,7 @@ func (p *TopOfBookParser) processBufferedMessage(bm bufferedMsg) ([]Record, erro
 			ChannelID:      bm.channelID,
 			SequenceNumber: bm.seq,
 			ResetCount:     bm.reset,
-			InstrumentID:   body.InstrumentID,
+			InstrumentID:   instrumentID(body.InstrumentID),
 			Symbol:         info.Symbol,
 			Fields: map[string]any{
 				"source_id":         body.SourceID,

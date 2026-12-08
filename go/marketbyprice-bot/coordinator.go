@@ -56,7 +56,7 @@ func (d *definitionRef) pairs(rec Record) bool {
 	return d != nil &&
 		d.channelID == rec.ChannelID && d.port == rec.Port && d.seq == rec.SequenceNumber &&
 		int(rec.MessageIndex) == int(d.msgIndex)+1 &&
-		d.instrumentID == rec.InstrumentID
+		d.instrumentID == rec.instrument()
 }
 
 // Reasons a strike_interval is ignored, as the label of
@@ -147,7 +147,7 @@ func (c *Coordinator) Dispatch(rec Record) {
 			port:         rec.Port,
 			seq:          rec.SequenceNumber,
 			msgIndex:     rec.MessageIndex,
-			instrumentID: rec.InstrumentID,
+			instrumentID: rec.instrument(),
 			sourceID:     getUint16(rec.Fields, "source_id"),
 		}
 		c.routeInstrument(rec)
@@ -174,9 +174,9 @@ func (c *Coordinator) Dispatch(rec Record) {
 		}
 
 	case "snapshot_begin":
-		idx := c.shardFor(rec.InstrumentID)
+		idx := c.shardFor(rec.instrument())
 		c.open[rec.ChannelID] = openGroup{
-			instrumentID: rec.InstrumentID,
+			instrumentID: rec.instrument(),
 			snapshotID:   getUint32(rec.Fields, "snapshot_id"),
 			shard:        idx,
 		}
@@ -203,11 +203,11 @@ func (c *Coordinator) Dispatch(rec Record) {
 		// snapshot_id — picks arbitrarily when two instruments share an id, which
 		// is issue #30.
 		stamped := rec
-		stamped.InstrumentID = g.instrumentID
+		stamped.InstrumentID = instrumentID(g.instrumentID)
 		c.send(g.shard, stamped)
 
 	case "snapshot_end":
-		idx := c.shardFor(rec.InstrumentID)
+		idx := c.shardFor(rec.instrument())
 		c.send(idx, rec)
 		delete(c.open, rec.ChannelID)
 
@@ -276,7 +276,7 @@ func (c *Coordinator) ignoreStrike(reason string) {
 }
 
 func (c *Coordinator) routeInstrument(rec Record) {
-	c.send(c.shardFor(rec.InstrumentID), rec)
+	c.send(c.shardFor(rec.instrument()), rec)
 }
 
 func (c *Coordinator) send(idx int, rec Record) {

@@ -25,7 +25,7 @@ func sr(rt, port string, seq uint64, instID uint32, fields map[string]any) Recor
 	return Record{
 		Type: rt, Timestamp: time.Unix(1700000000, 0), ChannelID: 0,
 		Port: port, SequenceNumber: seq, ResetCount: 1,
-		InstrumentID: instID, Fields: fields,
+		InstrumentID: instrumentID(instID), Fields: fields,
 	}
 }
 
@@ -258,7 +258,7 @@ func TestShard_FenceAcksWithoutWipe(t *testing.T) {
 
 func snapshotBeginRec(ch uint8, instID, snapID, total uint32, anchor uint64, lastInstr uint32) Record {
 	return Record{
-		Type: "snapshot_begin", ChannelID: ch, InstrumentID: instID,
+		Type: "snapshot_begin", ChannelID: ch, InstrumentID: instrumentID(instID),
 		Fields: map[string]any{
 			"snapshot_id":         float64(snapID),
 			"total_orders":        float64(total),
@@ -289,7 +289,7 @@ func snapshotOrderRec(ch uint8, snapID uint32, orderID uint64, side uint8, price
 
 func snapshotEndRec(ch uint8, instID, snapID uint32, anchor uint64) Record {
 	return Record{
-		Type: "snapshot_end", ChannelID: ch, InstrumentID: instID,
+		Type: "snapshot_end", ChannelID: ch, InstrumentID: instrumentID(instID),
 		Fields: map[string]any{
 			"snapshot_id": float64(snapID),
 			"anchor_seq":  float64(anchor),
@@ -383,7 +383,7 @@ func TestShortSnapshotIncrementsDiscardedNotDemotion(t *testing.T) {
 
 func orderAddRec(ch uint8, instID uint32, piSeq uint32, mktSeq uint64, price int64, qty uint64) Record {
 	return Record{
-		Type: "order_add", ChannelID: ch, InstrumentID: instID,
+		Type: "order_add", ChannelID: ch, InstrumentID: instrumentID(instID),
 		SequenceNumber: mktSeq,
 		Fields: map[string]any{
 			"per_instrument_seq": float64(piSeq),

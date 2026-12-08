@@ -54,8 +54,8 @@ func TestChWriter_BatchAndPost(t *testing.T) {
 		body  string
 	}
 	var (
-		mu        sync.Mutex
-		gotPosts  []received
+		mu       sync.Mutex
+		gotPosts []received
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query().Get("query")
@@ -100,7 +100,7 @@ func TestChWriter_BatchAndPost(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		rec := &Record{
 			Type: "quote", Timestamp: sendTS, ChannelID: 0, SequenceNumber: uint64(i),
-			InstrumentID: 1, Symbol: "BTC",
+			InstrumentID: instrumentID(1), Symbol: "BTC",
 			Fields: map[string]any{
 				"bid_price": 67000.0, "bid_qty": 1.0,
 				"ask_price": 67001.0, "ask_qty": 0.5,
@@ -113,7 +113,7 @@ func TestChWriter_BatchAndPost(t *testing.T) {
 	// Enqueue 1 trade — should flush on interval.
 	rec := &Record{
 		Type: "trade", Timestamp: sendTS, ChannelID: 0, SequenceNumber: 42,
-		InstrumentID: 1, Symbol: "BTC",
+		InstrumentID: instrumentID(1), Symbol: "BTC",
 		Fields: map[string]any{
 			"trade_price":       67000.5,
 			"trade_qty":         0.25,
@@ -282,7 +282,7 @@ func countNewlines(s string) int {
 func TestBuildInstrumentRow_CarriesSourceID(t *testing.T) {
 	now := time.Unix(1700000000, 0).UTC()
 	rec := &Record{
-		InstrumentID: 4242,
+		InstrumentID: instrumentID(4242),
 		Symbol:       "BTC-USDT",
 		// float64, not uint16: records reach this book-builder as decoded JSON.
 		Fields: map[string]any{"source_id": float64(77)},
@@ -297,7 +297,7 @@ func TestBuildInstrumentRow_CarriesSourceID(t *testing.T) {
 // with the registry's Unknown value.
 func TestBuildInstrumentRow_WithoutSourceID(t *testing.T) {
 	now := time.Unix(1700000000, 0).UTC()
-	rec := &Record{InstrumentID: 4242, Symbol: "BTC-USDT", Fields: map[string]any{}}
+	rec := &Record{InstrumentID: instrumentID(4242), Symbol: "BTC-USDT", Fields: map[string]any{}}
 	row := buildInstrumentRow(rec, now)
 	if row["source_id"] != uint64(0) {
 		t.Errorf("source_id: got %v want uint64(0)", row["source_id"])

@@ -901,3 +901,24 @@ fn every_seed_that_is_accepted_writes_a_record_some_registry_opens() {
         "the matrix exercises accepted seeds, {accepted}"
     );
 }
+
+#[test]
+fn a_seed_into_a_stated_record_is_refused_and_writes_nothing() {
+    // A stated publisher takes no seed: its adapter states every ID, and a
+    // seed's IDs are another publisher's numbering.
+    let store = MemoryStore::new();
+    let mut registry = opened(
+        store.clone(),
+        config(Identity::VenueKey, VenueKeys::Symbol, IdAllocation::Stated),
+    );
+    registry
+        .list_stated(dz_adapter_core::DEFAULT_SHARD, &spec("FIRST", None), 0)
+        .expect("admitted under its stated ID");
+    drop(registry);
+    let before = store.record().expect("a version-6 record");
+    assert!(before.starts_with(b"dz-refdata-state 6 "));
+
+    let error = seed(store.clone(), &a_seed(10, &[("SECOND", 4)])).unwrap_err();
+    assert!(matches!(error, SeedError::RecordIsStated), "{error}");
+    assert_eq!(store.record(), Some(before), "the record is as it was");
+}

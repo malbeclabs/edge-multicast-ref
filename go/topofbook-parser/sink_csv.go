@@ -140,7 +140,7 @@ func quoteToCSVRow(r *Record) []string {
 		r.Timestamp.UTC().Format("2006-01-02T15:04:05.000000000Z"),
 		strconv.FormatUint(uint64(r.ChannelID), 10),
 		strconv.FormatUint(r.SequenceNumber, 10),
-		strconv.FormatUint(uint64(r.InstrumentID), 10),
+		fmtInstrumentID(r.InstrumentID),
 		r.Symbol,
 		fmtFieldUint16(r.Fields, "source_id"),
 		fmtFieldFloat(r.Fields, "bid_price"),
@@ -160,7 +160,7 @@ func tradeToCSVRow(r *Record) []string {
 		r.Timestamp.UTC().Format("2006-01-02T15:04:05.000000000Z"),
 		strconv.FormatUint(uint64(r.ChannelID), 10),
 		strconv.FormatUint(r.SequenceNumber, 10),
-		strconv.FormatUint(uint64(r.InstrumentID), 10),
+		fmtInstrumentID(r.InstrumentID),
 		r.Symbol,
 		fmtFieldUint16(r.Fields, "source_id"),
 		fmtFieldFloat(r.Fields, "trade_price"),
@@ -170,6 +170,15 @@ func tradeToCSVRow(r *Record) []string {
 		fmtFieldFloat(r.Fields, "cumulative_volume"),
 		fmtFieldBool(r.Fields, "snapshot"),
 	}
+}
+
+// fmtInstrumentID writes the record's Instrument ID, or an empty field for a
+// record whose message carries none.
+func fmtInstrumentID(id *uint32) string {
+	if id == nil {
+		return ""
+	}
+	return strconv.FormatUint(uint64(*id), 10)
 }
 
 func fmtFieldFloat(m map[string]any, key string) string {

@@ -31,7 +31,7 @@ func orderAddRecord(ts time.Time) Record {
 		Timestamp:      ts,
 		ChannelID:      1,
 		SequenceNumber: 100,
-		InstrumentID:   42,
+		InstrumentID:   instrumentID(42),
 		Fields: map[string]any{
 			"source_id": uint16(1),
 			"order_id":  uint64(7),

@@ -101,9 +101,9 @@ func (c *Coordinator) Dispatch(rec Record) {
 		c.routeInstrument(rec)
 
 	case "snapshot_begin":
-		idx := int(rec.InstrumentID) % c.n
+		idx := int(rec.instrument()) % c.n
 		c.open[rec.ChannelID] = openRoute{
-			inst:   rec.InstrumentID,
+			inst:   rec.instrument(),
 			snapID: getUint32(rec.Fields, "snapshot_id"),
 			shard:  idx,
 		}
@@ -123,12 +123,12 @@ func (c *Coordinator) Dispatch(rec Record) {
 		c.shards[g.shard].inbox <- shardMsg{kind: msgRecord, rec: recPtr(rec)}
 
 	case "snapshot_end":
-		idx := int(rec.InstrumentID) % c.n
+		idx := int(rec.instrument()) % c.n
 		c.shards[idx].inbox <- shardMsg{kind: msgRecord, rec: recPtr(rec)}
 		// Release the route only while it is still this group's. SnapshotEnd
 		// names its instrument, so an end delayed behind the next group's begin
 		// is recognisable here and leaves that live route alone.
-		if g, ok := c.open[rec.ChannelID]; ok && g.inst == rec.InstrumentID &&
+		if g, ok := c.open[rec.ChannelID]; ok && g.inst == rec.instrument() &&
 			g.snapID == getUint32(rec.Fields, "snapshot_id") {
 			delete(c.open, rec.ChannelID)
 		}
@@ -169,7 +169,7 @@ func (c *Coordinator) OnDisconnect() {
 }
 
 func (c *Coordinator) routeInstrument(rec Record) {
-	idx := int(rec.InstrumentID) % c.n
+	idx := int(rec.instrument()) % c.n
 	c.shards[idx].inbox <- shardMsg{kind: msgRecord, rec: recPtr(rec)}
 }
 

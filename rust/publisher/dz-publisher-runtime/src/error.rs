@@ -764,6 +764,24 @@ pub enum StartupError {
     #[error("`[refdata] id_allocation = \"derived_key\"` needs `identity = \"venue_key\"`")]
     DerivedKeyWithoutVenueKey,
 
+    /// `[refdata] id_allocation = "stated"` under `identity = "symbol"`.
+    ///
+    /// A moved ID is a rule per venue key. Under the symbol identity two keys
+    /// whose names agree on their first 64 bytes are one instrument, so the
+    /// second key's stated ID would read as a moved ID for the first.
+    #[error("`[refdata] id_allocation = \"stated\"` needs `identity = \"venue_key\"`")]
+    StatedWithoutVenueKey,
+
+    /// `[refdata] id_allocation = "stated"` together with
+    /// `forget_delisted_after`.
+    ///
+    /// Under `"stated"` the retired entry is the only thing that stops a
+    /// venue's re-use of a retired ID from reaching the wire: it makes the new
+    /// key a collision. A forgotten entry would let the venue re-point a
+    /// published ID.
+    #[error("`[refdata] id_allocation = \"stated\"` keeps every retired entry to refuse a re-used ID, so `[refdata] forget_delisted_after` cannot be set with it")]
+    ForgettingUnderStatedIds,
+
     /// `[refdata] venue_keys = "stated"` under `identity = "symbol"`.
     ///
     /// The symbol identity reads no venue key, so the declaration would be

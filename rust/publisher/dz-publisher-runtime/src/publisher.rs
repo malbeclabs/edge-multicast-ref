@@ -108,7 +108,9 @@ use dz_publisher_metrics::{
     EgressMessageType, EventKind, LoweringRefusalReason, PublisherMetrics, RecoveryOutcome,
     RefdataLoadErrorReason, TimestampKind,
 };
-use dz_publisher_refdata::{Counts, PublishedDefinition, Registry, StateStore, UnavailableId};
+use dz_publisher_refdata::{
+    Counts, IdAllocation, MovedId, PublishedDefinition, Registry, StateStore, UnavailableId,
+};
 
 use crate::budget::{SnapshotBudget, DEFAULT_SNAPSHOT_BUDGET};
 use crate::clock::Clock;
@@ -2605,6 +2607,14 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         self.refdata.take_unavailable_ids()
     }
 
+    /// The keys whose stated `Instrument ID` moved, since the last call.
+    /// Drained by [`run`](crate::run) beside
+    /// [`take_unavailable_ids`](Self::take_unavailable_ids): the count says how
+    /// many, and only the line can say which key and which two IDs.
+    pub fn take_moved_ids(&mut self) -> Vec<MovedId> {
+        self.refdata.take_moved_ids()
+    }
+
     /// The send paths, for a diagnostic and for a test.
     #[must_use]
     pub const fn feeds(&self) -> &Feeds {
@@ -3001,6 +3011,29 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             .saturating_sub(self.forwarded.declined_venue_key_undeclared)
         {
             refdata.load_error(RefdataLoadErrorReason::Config);
+        }
+        // An adapter and a configuration that disagree on whether IDs are
+        // stated: `config`, for the reason above.
+        for _ in 0..counts
+            .declined_stated_id_mismatch
+            .saturating_sub(self.forwarded.declined_stated_id_mismatch)
+        {
+            refdata.load_error(RefdataLoadErrorReason::Config);
+        }
+        // A moved stated ID, and under `"stated"` a stated ID another
+        // instrument holds: `schema`, because what failed is the venue's
+        // statement of the instrument. Under a derived allocation a collision
+        // is the hash's, and the derived design maps it to no family.
+        let mut schema = counts
+            .declined_id_moved
+            .saturating_sub(self.forwarded.declined_id_moved);
+        if self.refdata.id_allocation() == IdAllocation::Stated {
+            schema += counts
+                .declined_id_unavailable
+                .saturating_sub(self.forwarded.declined_id_unavailable);
+        }
+        for _ in 0..schema {
+            refdata.load_error(RefdataLoadErrorReason::Schema);
         }
         self.forwarded = counts;
 

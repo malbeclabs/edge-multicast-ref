@@ -76,8 +76,8 @@ func TestParse_StrikeIntervalRecord(t *testing.T) {
 		t.Fatalf("records: %v", got)
 	}
 	rec := recs[1]
-	if rec.InstrumentID != 42 || rec.Symbol != "BTC-ABOVE-92700" {
-		t.Errorf("instrument %d %q", rec.InstrumentID, rec.Symbol)
+	if !namesInstrument(rec.InstrumentID, 42) || rec.Symbol != "BTC-ABOVE-92700" {
+		t.Errorf("instrument %s %q", idString(rec.InstrumentID), rec.Symbol)
 	}
 	if rec.ChannelID != 1 || rec.SequenceNumber != 100 {
 		t.Errorf("channel %d seq %d", rec.ChannelID, rec.SequenceNumber)

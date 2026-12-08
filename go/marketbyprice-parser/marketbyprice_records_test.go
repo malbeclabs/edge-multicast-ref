@@ -198,8 +198,8 @@ func TestParseDatagram_AllTypesDecodeToRecords(t *testing.T) {
 			name: "instrument_definition", msgType: msgTypeInstrumentDefinition, port: "refdata",
 			body: instrumentDefinitionBody(11, "BTCUSD"), wantType: "instrument_definition",
 			check: func(t *testing.T, rec Record) {
-				if rec.InstrumentID != 11 {
-					t.Errorf("instrument id: got %d want 11", rec.InstrumentID)
+				if !namesInstrument(rec.InstrumentID, 11) {
+					t.Errorf("instrument id: got %s want 11", idString(rec.InstrumentID))
 				}
 				if got := field(t, rec, "symbol").(string); got != "BTCUSD" {
 					t.Errorf("symbol: got %q want BTCUSD", got)
@@ -219,8 +219,8 @@ func TestParseDatagram_AllTypesDecodeToRecords(t *testing.T) {
 			name: "trade", msgType: msgTypeTrade, port: "mktdata",
 			body: tradeBody(9, 1, 4242), wantType: "trade",
 			check: func(t *testing.T, rec Record) {
-				if rec.InstrumentID != 9 {
-					t.Errorf("instrument id: got %d want 9", rec.InstrumentID)
+				if !namesInstrument(rec.InstrumentID, 9) {
+					t.Errorf("instrument id: got %s want 9", idString(rec.InstrumentID))
 				}
 				if got := field(t, rec, "aggressor_side").(string); got != "buy" {
 					t.Errorf("aggressor_side: got %q want buy", got)
@@ -283,8 +283,8 @@ func TestParseDatagram_AllTypesDecodeToRecords(t *testing.T) {
 			name: "strike_interval", msgType: msgTypeStrikeInterval, port: "refdata",
 			body: strikeIntervalBody(9, 3, -2, 0x07, 9270000, 9279999, uint64(recordTestTS.UnixNano())), wantType: "strike_interval",
 			check: func(t *testing.T, rec Record) {
-				if rec.InstrumentID != 9 {
-					t.Errorf("instrument id: got %d want 9", rec.InstrumentID)
+				if !namesInstrument(rec.InstrumentID, 9) {
+					t.Errorf("instrument id: got %s want 9", idString(rec.InstrumentID))
 				}
 				if got := field(t, rec, "source_id").(uint16); got != 3 {
 					t.Errorf("source_id: got %d want 3", got)
@@ -338,8 +338,8 @@ func TestParseDatagram_AllTypesDecodeToRecords(t *testing.T) {
 			name: "instrument_reset", msgType: msgTypeInstrumentReset, port: "mktdata",
 			body: instrumentResetBody(11, 2, 9000), wantType: "instrument_reset",
 			check: func(t *testing.T, rec Record) {
-				if rec.InstrumentID != 11 {
-					t.Errorf("instrument id: got %d want 11", rec.InstrumentID)
+				if !namesInstrument(rec.InstrumentID, 11) {
+					t.Errorf("instrument id: got %s want 11", idString(rec.InstrumentID))
 				}
 				if got := field(t, rec, "reason").(string); got != "venue_resync" {
 					t.Errorf("reason: got %q want venue_resync", got)
@@ -353,8 +353,8 @@ func TestParseDatagram_AllTypesDecodeToRecords(t *testing.T) {
 			name: "snapshot_begin", msgType: msgTypeSnapshotBegin, port: "snapshot", flags: flagSnapshot,
 			body: snapshotBeginBody(42, 5, 25), wantType: "snapshot_begin",
 			check: func(t *testing.T, rec Record) {
-				if rec.InstrumentID != 42 {
-					t.Errorf("instrument id: got %d want 42", rec.InstrumentID)
+				if !namesInstrument(rec.InstrumentID, 42) {
+					t.Errorf("instrument id: got %s want 42", idString(rec.InstrumentID))
 				}
 				if got := field(t, rec, "snapshot_id").(uint32); got != 5 {
 					t.Errorf("snapshot_id: got %d want 5", got)
@@ -372,8 +372,8 @@ func TestParseDatagram_AllTypesDecodeToRecords(t *testing.T) {
 			body: snapshotLevelBody(5, 0, 3), wantType: "snapshot_level",
 			check: func(t *testing.T, rec Record) {
 				// No Instrument ID on the wire; it is implied by the open group.
-				if rec.InstrumentID != 0 {
-					t.Errorf("snapshot_level must not invent an instrument id: %d", rec.InstrumentID)
+				if rec.InstrumentID != nil {
+					t.Errorf("snapshot_level must not invent an instrument id: %s", idString(rec.InstrumentID))
 				}
 				if got := field(t, rec, "side").(string); got != "bid" {
 					t.Errorf("side: got %q want bid", got)
@@ -390,8 +390,8 @@ func TestParseDatagram_AllTypesDecodeToRecords(t *testing.T) {
 			name: "snapshot_end", msgType: msgTypeSnapshotEnd, port: "snapshot", flags: flagSnapshot,
 			body: snapshotEndBody(42, 5), wantType: "snapshot_end",
 			check: func(t *testing.T, rec Record) {
-				if rec.InstrumentID != 42 {
-					t.Errorf("instrument id: got %d want 42", rec.InstrumentID)
+				if !namesInstrument(rec.InstrumentID, 42) {
+					t.Errorf("instrument id: got %s want 42", idString(rec.InstrumentID))
 				}
 				if got := field(t, rec, "anchor_seq").(uint64); got != 7000 {
 					t.Errorf("anchor_seq: got %d want 7000", got)
@@ -422,8 +422,8 @@ func TestParseDatagram_AllTypesDecodeToRecords(t *testing.T) {
 			name: "book_clear_entire_side", msgType: msgTypeBookClear, port: "mktdata",
 			body: bookClearBody(11, 2, 0, 1, 7777), wantType: "book_clear",
 			check: func(t *testing.T, rec Record) {
-				if rec.InstrumentID != 11 {
-					t.Errorf("instrument id: got %d want 11", rec.InstrumentID)
+				if !namesInstrument(rec.InstrumentID, 11) {
+					t.Errorf("instrument id: got %s want 11", idString(rec.InstrumentID))
 				}
 				if got := field(t, rec, "clear_side").(string); got != "both" {
 					t.Errorf("clear_side: got %q want both", got)
