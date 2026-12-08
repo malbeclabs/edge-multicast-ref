@@ -16,7 +16,10 @@
 //!    fails loses that action on every connection.
 //! 5. The table forgets a claim by the venue's stated time, not by a count,
 //!    and keeps its storage, so it is retained state rather than an
-//!    allocation per payload.
+//!    allocation per payload. That time must be one the venue assigns,
+//!    such as block or exchange time, never one a user supplies. The
+//!    table's floor only moves forward, so one stated time far ahead
+//!    forgets every claim, and each redundant copy after it is published.
 //! 6. [`Inline`] builds its decoders from the same `decoder`, so a replay of
 //!    several connections dedupes as live does.
 //!
@@ -63,6 +66,11 @@ impl Claims {
     /// that one is: later than its time, never earlier. Neither collection
     /// gives its storage back, so the table grows to its busiest window and
     /// stays there.
+    ///
+    /// `source_ts_ns` must be venue-assigned, such as block or exchange
+    /// time, never a time or nonce the user chose. The newest stated time
+    /// never moves back, so a time far in the future sets the floor past
+    /// every later claim until the venue's clock reaches it.
     pub fn claim(&mut self, id: ActionId, source_ts_ns: u64) -> bool {
         self.newest_ns = self.newest_ns.max(source_ts_ns);
         let floor = self.newest_ns.saturating_sub(WINDOW_NS);
@@ -228,8 +236,13 @@ impl Decoder for ActionDecoder {
                 _ => return Err(ParseError::schema("kind")),
             };
             out.upstream_message("action");
-            // Everything that can fail to parse has, so a claim that wins is
-            // an action this decoder will push.
+            // Everything that can fail to parse has. An `x:` action still
+            // breaks rule 4 here, on purpose: its text price is refused by
+            // `push_intent`, after the claim and the recovery. So the action
+            // is lost on every connection: the copy that won fails its
+            // payload, and every other copy is counted as a duplicate. The
+            // fixture needs a refused intent to reach the sink. A real
+            // decoder checks that each price is fixed before it claims.
             let won = self
                 .claims
                 .lock()
