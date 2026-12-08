@@ -604,7 +604,7 @@ pub fn order_feed_with_rotation(cycle: Duration) -> Feed {
 /// Top-of-book and market-by-order from one adapter on one shard.
 #[must_use]
 pub fn harness_with_orders() -> Harness {
-    harness_inner(&[feed(), order_feed()], false)
+    harness_inner(&[feed(), order_feed()], false, 0)
 }
 
 /// Two shards: top-of-book and market-by-price on the first, top-of-book
@@ -617,20 +617,33 @@ pub fn harness_with_orders() -> Harness {
 pub fn harness_mixed_depth() -> Harness {
     let mut feeds = two_shard_feeds();
     feeds[3].spec = FeedSpec::MarketByOrder;
-    harness_inner(&feeds, false)
+    harness_inner(&feeds, false, 0)
 }
 
 /// A publisher composed from the stated blocks, as a document would state
 /// them: shards in first-appearance order, one depth feed per shard.
 #[must_use]
 pub fn harness_of(feeds: &[Feed]) -> Harness {
-    harness_inner(feeds, false)
+    harness_inner(feeds, false, 0)
+}
+
+/// The same as [`harness_of`], in the era a process begins after `restarts`
+/// restarts: every feed's `Reset Count` is its first era's plus `restarts`.
+///
+/// What the supervisor's restart does. `EraStore::begin_era` bumps every port
+/// of every feed together, and the process builds its lowerings, pipelines
+/// and batch counters again from nothing, which building a second harness
+/// does too. A test that records a run of each into one capture holds what a
+/// subscriber sees across a restart.
+#[must_use]
+pub fn harness_restarted(feeds: &[Feed], restarts: u8) -> Harness {
+    harness_inner(feeds, false, restarts)
 }
 
 /// A publisher emitting the stated feed and nothing else.
 #[must_use]
 pub fn harness(feed: Feed) -> Harness {
-    harness_inner(&[feed], false)
+    harness_inner(&[feed], false, 0)
 }
 
 /// A publisher emitting **both** feeds from one process.
@@ -640,7 +653,7 @@ pub fn harness(feed: Feed) -> Harness {
 /// two feeds, and the same bytes on both.
 #[must_use]
 pub fn harness_both() -> Harness {
-    harness_inner(&[feed(), depth_feed()], false)
+    harness_inner(&[feed(), depth_feed()], false, 0)
 }
 
 /// The same, with a snapshot rotation on the depth block.
@@ -651,7 +664,7 @@ pub fn harness_both() -> Harness {
 /// wants every kind of traffic this publisher paces itself, on both channels.
 #[must_use]
 pub fn harness_both_with_rotation(cycle: Duration) -> Harness {
-    harness_inner(&[feed(), depth_feed_with_rotation(cycle)], false)
+    harness_inner(&[feed(), depth_feed_with_rotation(cycle)], false, 0)
 }
 
 /// Both feeds on **one** `Channel ID`, the top-of-book block's, with a snapshot
@@ -663,7 +676,7 @@ pub fn harness_both_on_one_channel_with_rotation(cycle: Duration) -> Harness {
         channel_id: CHANNEL_ID,
         ..depth_feed_with_rotation(cycle)
     };
-    harness_inner(&[feed(), depth], false)
+    harness_inner(&[feed(), depth], false, 0)
 }
 
 /// The four `[[feed]]` blocks of a publisher carrying two shards of both
@@ -712,7 +725,7 @@ pub fn two_shard_feeds() -> Vec<Feed> {
 /// what it gates is exactly the routing these tests are about.
 #[must_use]
 pub fn harness_two_shards() -> Harness {
-    harness_inner(&two_shard_feeds(), false)
+    harness_inner(&two_shard_feeds(), false, 0)
 }
 
 /// The same, with a snapshot rotation on each shard's depth block.
@@ -728,7 +741,7 @@ pub fn harness_two_shards_with_rotation(cycle: Duration) -> Harness {
             FeedSpec::TopOfBook | FeedSpec::MarketByOrder => feed,
         })
         .collect();
-    harness_inner(&configured, false)
+    harness_inner(&configured, false, 0)
 }
 
 /// The four blocks of [`two_source_id_blocks`], as structs: two engines, each
@@ -783,7 +796,7 @@ pub fn two_source_id_feeds() -> Vec<Feed> {
 /// A publisher carrying two matching engines on `Channel ID` 0.
 #[must_use]
 pub fn harness_two_source_ids() -> Harness {
-    harness_inner(&two_source_id_feeds(), false)
+    harness_inner(&two_source_id_feeds(), false, 0)
 }
 
 /// The same as [`harness`], over a state directory whose writes fail.
@@ -793,7 +806,7 @@ pub fn harness_two_source_ids() -> Harness {
 /// one costs privileges a suite should not need.
 #[must_use]
 pub fn harness_with_broken_writes(feed: Feed) -> Harness {
-    harness_inner(&[feed], true)
+    harness_inner(&[feed], true, 0)
 }
 
 /// The same as [`harness`], with the registry under `id_allocation` and
@@ -922,12 +935,14 @@ fn split<F: EmittedFeed>(
     }
 }
 
-fn harness_inner(configured: &[Feed], break_writes: bool) -> Harness {
-    harness_inner_with(
+fn harness_inner(configured: &[Feed], break_writes: bool, restarts: u8) -> Harness {
+    harness_selecting_inner(
         configured,
         break_writes,
+        restarts,
         dz_publisher_refdata::IdAllocation::Sequential,
         dz_publisher_refdata::Identity::Symbol,
+        SelectionPolicy::new(8, 16, 8).expect("a coherent policy"),
     )
 }
 
@@ -940,6 +955,7 @@ fn harness_inner_with(
     harness_selecting_inner(
         configured,
         break_writes,
+        0,
         id_allocation,
         recalled_by,
         SelectionPolicy::new(8, 16, 8).expect("a coherent policy"),
@@ -955,6 +971,7 @@ pub fn harness_publishing(feeds: &[Feed], max_published: usize) -> Harness {
     harness_selecting_inner(
         feeds,
         false,
+        0,
         dz_publisher_refdata::IdAllocation::Sequential,
         dz_publisher_refdata::Identity::Symbol,
         SelectionPolicy::new(max_published, max_published, max_published - 1)
@@ -965,6 +982,7 @@ pub fn harness_publishing(feeds: &[Feed], max_published: usize) -> Harness {
 fn harness_selecting_inner(
     configured: &[Feed],
     break_writes: bool,
+    restarts: u8,
     id_allocation: dz_publisher_refdata::IdAllocation,
     recalled_by: dz_publisher_refdata::Identity,
     selection: SelectionPolicy,
@@ -1027,16 +1045,27 @@ fn harness_selecting_inner(
         for feed in configured.iter().filter(|feed| &feed.shard == shard) {
             match feed.spec {
                 FeedSpec::TopOfBook => {
-                    top_of_book = Some(pipeline::<TopOfBook>(feed, &metrics, TOB_ERA, MAGIC_TOB));
+                    top_of_book = Some(pipeline::<TopOfBook>(
+                        feed,
+                        &metrics,
+                        TOB_ERA + restarts,
+                        MAGIC_TOB,
+                    ));
                 }
                 FeedSpec::MarketByPrice => {
                     market_by_price = Some(pipeline::<MarketByPrice>(
-                        feed, &metrics, MBP_ERA, MAGIC_MBP,
+                        feed,
+                        &metrics,
+                        MBP_ERA + restarts,
+                        MAGIC_MBP,
                     ));
                 }
                 FeedSpec::MarketByOrder => {
                     market_by_order = Some(pipeline::<MarketByOrder>(
-                        feed, &metrics, MBO_ERA, MAGIC_MBO,
+                        feed,
+                        &metrics,
+                        MBO_ERA + restarts,
+                        MAGIC_MBO,
                     ));
                 }
             }
@@ -1176,6 +1205,9 @@ pub struct FakeAdapter {
     /// snapshot, as `(order_id, side, px, qty)`. `None` refuses as a book that
     /// has not bootstrapped; `Some` of nothing is an empty book.
     orders: Option<Vec<(u64, dz_adapter_core::Side, String, String)>>,
+    /// Books the order events a test emits move, read in place of `orders`
+    /// when set. See [`OrderBooks`].
+    live: Option<OrderBooks>,
 }
 
 impl FakeAdapter {
@@ -1190,6 +1222,7 @@ impl FakeAdapter {
             book: Vec::new(),
             depth: dz_adapter_core::DepthBound::Complete,
             orders: None,
+            live: None,
         }
     }
 
@@ -1235,6 +1268,17 @@ impl FakeAdapter {
                 })
                 .collect(),
         );
+        self
+    }
+
+    /// Answer order snapshots from books the test moves as it emits order
+    /// events, so each snapshot holds what the events before it built.
+    ///
+    /// Every instrument this adapter offers bootstraps empty: a snapshot of
+    /// one with no order yet is an empty group, not a refusal.
+    #[must_use]
+    pub fn with_order_books(mut self, books: &OrderBooks) -> Self {
+        self.live = Some(books.clone());
         self
     }
 
@@ -1292,11 +1336,22 @@ impl Adapter for FakeAdapter {
         }
     }
 
+    /// Nothing, unless this adapter keeps order books: then each line of the
+    /// payload is one statement of [`OrderBooks::apply`], timed at the
+    /// payload's receive stamp.
     fn on_payload(
         &mut self,
-        _payload: &Payload<'_>,
-        _out: &mut dyn EventSink,
+        payload: &Payload<'_>,
+        out: &mut dyn EventSink,
     ) -> Result<(), ParseError> {
+        let Some(books) = &self.live else {
+            return Ok(());
+        };
+        let text = std::str::from_utf8(payload.bytes)
+            .map_err(|_| ParseError::malformed("the payload is not text"))?;
+        for line in text.lines() {
+            books.apply(line, &self.symbols, &self.handles, payload.recv_ts_ns, out)?;
+        }
         Ok(())
     }
 
@@ -1320,9 +1375,13 @@ impl Adapter for FakeAdapter {
 
     fn snapshot_orders(
         &self,
-        _instrument: InstrumentRef,
+        instrument: InstrumentRef,
         out: &mut dyn dz_adapter_core::OrderSnapshotSink,
     ) -> Result<(), dz_adapter_core::AdapterError> {
+        if let Some(live) = &self.live {
+            live.write(instrument, out);
+            return Ok(());
+        }
         let Some(orders) = &self.orders else {
             return Err(dz_adapter_core::AdapterError::NotReady {
                 detail: "the order book has not bootstrapped",
@@ -1339,6 +1398,311 @@ impl Adapter for FakeAdapter {
             });
         }
         Ok(())
+    }
+}
+
+/// One order resting in [`OrderBooks`], at the harness instrument's
+/// exponents: `px` in hundredths and `qty` in thousandths, so an execute is a
+/// subtraction rather than a decimal parse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Resting {
+    pub order_id: u64,
+    pub side: dz_adapter_core::Side,
+    pub px: i64,
+    pub qty: u64,
+    /// The add's venue time, which a snapshot states as `Enter Timestamp`.
+    pub enter_ts_ns: u64,
+}
+
+/// The order books a venue keeps, one per instrument: moved by the order
+/// events a test emits through them, and read when the runtime pulls an order
+/// snapshot from a [`FakeAdapter`] built `with_order_books`.
+///
+/// A snapshot that holds what the deltas before it built is what the
+/// specification's checker reconstructs and compares, so a fixed book would
+/// either refuse every comparison or only pass one that states no deltas.
+///
+/// A shared handle rather than the adapter's own field, because the tick body
+/// holds the adapter behind a lock as `Box<dyn Adapter>`, where a test cannot
+/// reach its concrete type to move the book.
+#[derive(Clone, Default)]
+pub struct OrderBooks {
+    books: Arc<std::sync::Mutex<std::collections::BTreeMap<InstrumentRef, Vec<Resting>>>>,
+}
+
+impl OrderBooks {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn with<R>(
+        &self,
+        f: impl FnOnce(&mut std::collections::BTreeMap<InstrumentRef, Vec<Resting>>) -> R,
+    ) -> R {
+        f(&mut self.books.lock().unwrap_or_else(|held| held.into_inner()))
+    }
+
+    /// The orders resting on an instrument, in the order they were added.
+    #[must_use]
+    pub fn orders(&self, instrument: InstrumentRef) -> Vec<Resting> {
+        self.with(|books| books.get(&instrument).cloned().unwrap_or_default())
+    }
+
+    /// Rest an order and emit its add.
+    ///
+    /// # Panics
+    ///
+    /// When the order is already resting: a venue does not reuse a live ID.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add(
+        &self,
+        out: &mut dyn EventSink,
+        instrument: InstrumentRef,
+        order_id: u64,
+        side: dz_adapter_core::Side,
+        px: i64,
+        qty: u64,
+        source_ts_ns: u64,
+    ) {
+        self.with(|books| {
+            let book = books.entry(instrument).or_default();
+            assert!(
+                book.iter().all(|order| order.order_id != order_id),
+                "order {order_id} is already resting"
+            );
+            book.push(Resting {
+                order_id,
+                side,
+                px,
+                qty,
+                enter_ts_ns: source_ts_ns,
+            });
+        });
+        out.event(dz_adapter_core::Event::OrderAdd {
+            instrument,
+            source_ts_ns,
+            order_id,
+            side,
+            px: Scalar::fixed(px, -2),
+            qty: Scalar::fixed(i64::try_from(qty).expect("a test quantity"), -3),
+            flags: dz_adapter_core::OrderFlags::NONE,
+        });
+    }
+
+    /// Take a resting order off the book at its owner's request, and emit the
+    /// cancel.
+    ///
+    /// # Panics
+    ///
+    /// When the order is not resting.
+    pub fn cancel(
+        &self,
+        out: &mut dyn EventSink,
+        instrument: InstrumentRef,
+        order_id: u64,
+        source_ts_ns: u64,
+    ) {
+        self.with(|books| {
+            let book = books.entry(instrument).or_default();
+            let at = book
+                .iter()
+                .position(|order| order.order_id == order_id)
+                .unwrap_or_else(|| panic!("order {order_id} is not resting"));
+            book.remove(at);
+        });
+        out.event(dz_adapter_core::Event::OrderCancel {
+            instrument,
+            source_ts_ns,
+            order_id,
+            reason: dz_adapter_core::CancelReason::UserCancel,
+        });
+    }
+
+    /// Fill `qty` of a resting order at its own price, from the other side,
+    /// in trade `trade_id`, and emit the execute. An execute that consumes the
+    /// order states `full_fill` and takes the order off the book, as a venue
+    /// that knows its own book does.
+    ///
+    /// # Panics
+    ///
+    /// When the order is not resting, or rests less than `qty`.
+    pub fn execute(
+        &self,
+        out: &mut dyn EventSink,
+        instrument: InstrumentRef,
+        order_id: u64,
+        qty: u64,
+        trade_id: u64,
+        source_ts_ns: u64,
+    ) {
+        let (px, side, full_fill) = self.with(|books| {
+            let book = books.entry(instrument).or_default();
+            let at = book
+                .iter()
+                .position(|order| order.order_id == order_id)
+                .unwrap_or_else(|| panic!("order {order_id} is not resting"));
+            let order = &mut book[at];
+            assert!(order.qty >= qty, "order {order_id} rests less than {qty}");
+            order.qty -= qty;
+            let filled = (order.px, order.side, order.qty == 0);
+            if filled.2 {
+                book.remove(at);
+            }
+            filled
+        });
+        out.event(dz_adapter_core::Event::OrderExecute {
+            instrument,
+            source_ts_ns,
+            order_id,
+            px: Scalar::fixed(px, -2),
+            qty: Scalar::fixed(i64::try_from(qty).expect("a test quantity"), -3),
+            aggressor: match side {
+                dz_adapter_core::Side::Bid => dz_adapter_core::Aggressor::Sell,
+                dz_adapter_core::Side::Ask => dz_adapter_core::Aggressor::Buy,
+            },
+            trade_id: Some(trade_id),
+            flags: dz_adapter_core::ExecFlags {
+                full_fill,
+                self_match: false,
+            },
+        });
+    }
+
+    /// Close the batch: everything emitted since the last boundary applies
+    /// together, as a venue that runs in blocks states it. `None` leaves the
+    /// numbering to each channel.
+    pub fn end_batch(&self, out: &mut dyn EventSink, batch_id: Option<u64>, batch_ts_ns: u64) {
+        out.batch_boundary(batch_id, batch_ts_ns);
+    }
+
+    /// Apply one line of the venue's text, the statement a payload makes to a
+    /// [`FakeAdapter`] built `with_order_books`, and emit what it says:
+    ///
+    /// - `add <symbol> <order_id> <bid|ask> <px> <qty>`, `px` in hundredths and
+    ///   `qty` in thousandths;
+    /// - `cancel <symbol> <order_id>`;
+    /// - `exec <symbol> <order_id> <qty> <trade_id>`;
+    /// - `trade <symbol> <trade_id> <px> <qty>`, the summary of the executes in
+    ///   that trade, the aggressor the side that took the bid;
+    /// - `batch` or `batch <batch_id>`, the end of a batch;
+    /// - `reset <symbol>`, the venue resynchronised one instrument;
+    /// - `lost`, the whole book is untrustworthy.
+    ///
+    /// Text and not events, so a test can keep what it sent as the payloads a
+    /// recorder would have archived, and hand them to the recorder's own
+    /// re-lowering.
+    ///
+    /// # Errors
+    ///
+    /// A line this protocol does not state, or a symbol not offered.
+    ///
+    /// # Panics
+    ///
+    /// As [`add`](Self::add), [`cancel`](Self::cancel) and
+    /// [`execute`](Self::execute) do, on a statement the book cannot hold.
+    pub fn apply(
+        &self,
+        line: &str,
+        symbols: &[String],
+        handles: &[InstrumentRef],
+        source_ts_ns: u64,
+        out: &mut dyn EventSink,
+    ) -> Result<(), ParseError> {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let instrument = |at: usize| -> Result<InstrumentRef, ParseError> {
+            let symbol = fields
+                .get(at)
+                .ok_or(ParseError::Truncated { detail: "symbol" })?;
+            symbols
+                .iter()
+                .position(|offered| offered == symbol)
+                .and_then(|index| handles.get(index).copied())
+                .ok_or(ParseError::schema("a symbol this venue has not listed"))
+        };
+        let number = |at: usize| -> Result<u64, ParseError> {
+            fields
+                .get(at)
+                .ok_or(ParseError::Truncated { detail: "a number" })?
+                .parse()
+                .map_err(|_| ParseError::malformed("not a number"))
+        };
+        match fields.first().copied() {
+            Some("add") => {
+                let side = match fields.get(3).copied() {
+                    Some("bid") => dz_adapter_core::Side::Bid,
+                    Some("ask") => dz_adapter_core::Side::Ask,
+                    _ => return Err(ParseError::malformed("a side is bid or ask")),
+                };
+                let px = i64::try_from(number(4)?)
+                    .map_err(|_| ParseError::malformed("a price out of range"))?;
+                self.add(
+                    out,
+                    instrument(1)?,
+                    number(2)?,
+                    side,
+                    px,
+                    number(5)?,
+                    source_ts_ns,
+                );
+            }
+            Some("cancel") => self.cancel(out, instrument(1)?, number(2)?, source_ts_ns),
+            Some("exec") => self.execute(
+                out,
+                instrument(1)?,
+                number(2)?,
+                number(3)?,
+                number(4)?,
+                source_ts_ns,
+            ),
+            Some("trade") => {
+                let px = i64::try_from(number(3)?)
+                    .map_err(|_| ParseError::malformed("a price out of range"))?;
+                let qty = i64::try_from(number(4)?)
+                    .map_err(|_| ParseError::malformed("a quantity out of range"))?;
+                out.event(dz_adapter_core::Event::Trade {
+                    instrument: instrument(1)?,
+                    source_ts_ns,
+                    px: Scalar::fixed(px, -2),
+                    qty: Scalar::fixed(qty, -3),
+                    aggressor: dz_adapter_core::Aggressor::Sell,
+                    trade_id: Some(number(2)?),
+                    cumulative_volume: None,
+                    flags: dz_adapter_core::TradeFlags::NONE,
+                    liquidation: None,
+                });
+            }
+            Some("batch") => {
+                let batch_id = if fields.len() > 1 {
+                    Some(number(1)?)
+                } else {
+                    None
+                };
+                self.end_batch(out, batch_id, source_ts_ns);
+            }
+            Some("reset") => {
+                out.desynchronised(instrument(1)?, dz_adapter_core::Desync::VenueResync);
+            }
+            Some("lost") => out.book_lost(dz_adapter_core::Desync::VenueResync),
+            _ => return Err(ParseError::schema("a statement this venue does not make")),
+        }
+        Ok(())
+    }
+
+    /// Write one instrument's resting orders into an order snapshot.
+    fn write(&self, instrument: InstrumentRef, out: &mut dyn dz_adapter_core::OrderSnapshotSink) {
+        self.with(|books| {
+            for order in books.get(&instrument).into_iter().flatten() {
+                out.order(dz_adapter_core::RestingOrder {
+                    order_id: order.order_id,
+                    side: order.side,
+                    px: Scalar::fixed(order.px, -2),
+                    qty: Scalar::fixed(i64::try_from(order.qty).expect("a test quantity"), -3),
+                    flags: dz_adapter_core::OrderFlags::NONE,
+                    enter_ts_ns: order.enter_ts_ns,
+                });
+            }
+        });
     }
 }
 
