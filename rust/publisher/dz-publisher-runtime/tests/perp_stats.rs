@@ -15,7 +15,9 @@ mod loopback;
 use std::time::Duration;
 
 use dz_edge_perp_stats::MAGIC_PERP_STATS;
+use dz_publisher_egress::RouteState;
 use dz_publisher_refdata::Clock as _;
+use dz_publisher_runtime::{Exit, FeedSpec, Inconsistency, MAX_LIVE_HOLD};
 use harness::{Harness, PerpStatsAdapter, Recorder};
 
 /// The `ManifestSummary` messages on one recorder, in order.
@@ -240,6 +242,34 @@ fn a_pass_of_twenty_perpetuals_leaves_as_nine_nine_and_two_at_drain() {
     assert_perp_stats_magic(&mktdata);
 }
 
+/// A partial datagram leaves once its first message has waited
+/// `MAX_LIVE_HOLD`, at the next payload, though the input never reports
+/// drained and no tick runs. Three messages are packed and held inside the
+/// hold; at the hold the three leave in one datagram. The tick's own flush
+/// sends everything packed whatever its age, so only a payload or an event
+/// can show the hold.
+///
+/// **The revert:** leave the perp-stats slot out of the condition in
+/// `flush_expired_live`, `if depth || intent {`. Nothing leaves at the hold.
+#[test]
+fn a_partial_pass_leaves_at_the_hold_with_no_drain() {
+    let (mut h, mut adapter) = perp_stats_only(3);
+    let fetched = h.clock.unix_ns();
+    let mktdata = h.perp_stats.clone().expect("perp-stats").mktdata;
+
+    adapter.poll("", fetched, &mut h.publisher);
+    h.clock.advance(MAX_LIVE_HOLD / 2);
+    dz_adapter_core::EventSink::payload_scope(&mut h.publisher, Some(h.clock.unix_ns()));
+    dz_adapter_core::EventSink::payload_scope(&mut h.publisher, None);
+    assert_eq!(mktdata.len(), 0, "held inside the hold");
+
+    h.clock.advance(MAX_LIVE_HOLD / 2);
+    dz_adapter_core::EventSink::payload_scope(&mut h.publisher, Some(h.clock.unix_ns()));
+    dz_adapter_core::EventSink::payload_scope(&mut h.publisher, None);
+    assert_eq!(counts(&mktdata), [3], "sent at the hold");
+    assert_eq!(passes(&mktdata).len(), 3);
+}
+
 /// A day's notional with three decimals cannot be carried at the fixed
 /// exponent of `-2`. That one field leaves as `0`, the wire's marker for
 /// unavailable, the others leave as stated, and one `too_precise` refusal is
@@ -402,6 +432,104 @@ fn an_unknown_instrument_counts_one_refusal_and_sends_nothing() {
     assert_eq!(h.publisher.refusals().unknown_instrument, 1);
     assert_eq!(h.publisher.unroutable(), 0, "refused, not unroutable");
     assert!(passes(&h.perp_stats.as_ref().expect("perp-stats").mktdata).is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// The consistency guard and the fan-out readings
+// ---------------------------------------------------------------------------
+
+/// The perp-stats mktdata transmitter starts refusing non-transiently, as a
+/// socket whose route has gone does. The next tick's heartbeat finds it, and
+/// the tick ends the process on the consistency guard, naming `mktdata`.
+///
+/// **The revert:** leave the perp-stats slot out of
+/// `ShardFeeds::dark_transmitter`. The tick returns no exit.
+#[test]
+fn a_dark_perp_stats_transmitter_fires_the_consistency_guard() {
+    let (mut h, _adapter) = perp_stats_only(1);
+    assert!(h.publisher.tick().is_none(), "nothing is wrong yet");
+
+    h.perp_stats
+        .as_ref()
+        .expect("perp-stats")
+        .mktdata_refusal
+        .set(true);
+    h.clock.advance(Duration::from_secs(2));
+    let exit = h.publisher.tick().expect("the mktdata transmitter is gone");
+
+    match &exit {
+        Exit::ConsistencyGuard(Inconsistency::EgressDark { sink }) => {
+            assert_eq!(sink, "mktdata");
+        }
+        other => panic!("expected a dark transmitter, got {other:?}"),
+    }
+}
+
+/// A perp-stats reference path that fails non-transiently, on mktdata and on
+/// refdata, is dropped and named under `perp-stats`, and ends nothing.
+///
+/// **The revert:** leave the perp-stats slot out of
+/// `ShardFeeds::dropped_sinks`. Nothing is named.
+#[test]
+fn a_dropped_perp_stats_reference_path_is_named() {
+    let (mut h, _adapter) = perp_stats_only(1);
+    assert!(h.publisher.tick().is_none());
+    assert!(h.publisher.dropped_sinks().is_empty());
+
+    let recorders = h.perp_stats.clone().expect("perp-stats");
+    recorders.reference_refusal.set(true);
+    recorders.refdata_reference_refusal.set(true);
+    h.clock.advance(Duration::from_secs(2));
+    assert!(
+        h.publisher.tick().is_none(),
+        "a reference path ends nothing"
+    );
+
+    let dropped = h.publisher.dropped_sinks();
+    let named: Vec<(&str, &str, FeedSpec)> = dropped
+        .iter()
+        .map(|d| (d.name, d.port_role.as_str(), d.spec))
+        .collect();
+    assert_eq!(
+        named,
+        [
+            ("mktdata-reference", "mktdata", FeedSpec::PerpStats),
+            ("refdata-reference", "refdata", FeedSpec::PerpStats),
+        ],
+        "{dropped:?}"
+    );
+}
+
+/// The perp-stats mktdata transmitter finds its route down. The process
+/// holds on, and the route reading names that member as down.
+///
+/// **The revert:** leave the perp-stats slot out of
+/// `ShardFeeds::route_states`. No member reads as down.
+#[test]
+fn a_perp_stats_route_down_is_read_as_down() {
+    let (mut h, _adapter) = perp_stats_only(1);
+    assert!(h.publisher.tick().is_none());
+
+    h.perp_stats
+        .as_ref()
+        .expect("perp-stats")
+        .mktdata_route_down
+        .set(true);
+    h.clock.advance(Duration::from_secs(2));
+    assert!(h.publisher.tick().is_none(), "a route down ends nothing");
+
+    let down: Vec<String> = h
+        .publisher
+        .route_states()
+        .iter()
+        .filter(|sink| sink.state == RouteState::Down)
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(down.len(), 1, "{down:?}");
+    assert!(
+        down[0].starts_with("`mktdata` on the mktdata port role of `perp-stats`"),
+        "{down:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
