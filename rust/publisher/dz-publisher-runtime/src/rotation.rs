@@ -126,10 +126,14 @@
 //! A lap is late when the rotation had an instrument due and could not take
 //! it because its channel's slot still held a paced snapshot, or its pacer
 //! still owed for one a reset finished whole or had spent the tick's worth,
-//! and the lap then took longer than its cycle and [`CATCH_UP`]. A wait the
-//! catch-up absorbs is not the rate's: after a loop gap, the backlog can want
-//! more than the pacer holds, the slot waits a tick or two, and the lap still
-//! closes on its cycle. The debt is the
+//! and the lap then took longer than its cycle and [`CATCH_UP`], leaving out
+//! the time the loop stalled. A wait the catch-up absorbs is not the rate's:
+//! after a loop gap, the backlog can want more than the pacer holds, the slot
+//! waits a tick or two, and the lap still closes on its cycle. Nor is a stall
+//! longer than the catch-up: its excess is dropped from the schedule and
+//! lengthens the lap at any rate, so the caller reports it
+//! ([`SnapshotRotation::loop_gap`]) and it is subtracted before the lap is
+//! judged. The debt is the
 //! time the rate needs for what that snapshot sent, so it holds the lap back
 //! as the snapshot would have.
 //! The lap's wall length is not the measure of lateness. The loop finds an
@@ -192,6 +196,9 @@ pub struct SnapshotRotation {
     waiting_since_ns: Option<u64>,
     /// How long the lap in progress waited on a busy slot.
     lap_waited_ns: u64,
+    /// How much of the lap in progress the loop spent stalled, as the caller
+    /// [reports](Self::loop_gap) it.
+    lap_gaps_ns: u64,
     /// The cursor has passed the last slot since the lap in progress began,
     /// so the next instrument taken begins the next lap.
     wrapped: bool,
@@ -225,6 +232,7 @@ impl SnapshotRotation {
             lap_started: false,
             waiting_since_ns: None,
             lap_waited_ns: 0,
+            lap_gaps_ns: 0,
             wrapped: false,
             laps_late: 0,
             lap_began_ns: None,
@@ -235,7 +243,8 @@ impl SnapshotRotation {
     /// Laps a busy slot held back: the rotation had an instrument due, and
     /// its channel's slot still held a paced snapshot, or its pacer still
     /// owed for one or had spent the tick's worth, and the lap took longer
-    /// than its cycle and [`CATCH_UP`].
+    /// than its cycle and [`CATCH_UP`], less the time the loop
+    /// [stalled](Self::loop_gap) during it.
     ///
     /// Both, because neither alone is the rate's fault. A wait the catch-up
     /// absorbs is a backlog after a loop gap that wanted more than a tick's
@@ -276,8 +285,13 @@ impl SnapshotRotation {
                 .map(|began| Duration::from_nanos(now_ns.saturating_sub(began)));
             // A wait the catch-up absorbed is not the rate's: after a loop
             // gap a backlog can want more than one tick's worth, the slot
-            // waits a tick or two, and the lap still closes on its cycle.
-            let slipped = pass.is_some_and(|pass| pass > self.cycle() + CATCH_UP);
+            // waits a tick or two, and the lap still closes on its cycle. Nor
+            // is the time the loop itself stalled: past `CATCH_UP` it is
+            // dropped from the schedule and lengthens the lap whatever the
+            // rate, so it is left out before the lap is judged.
+            let gaps = Duration::from_nanos(self.lap_gaps_ns);
+            let slipped =
+                pass.is_some_and(|pass| pass.saturating_sub(gaps) > self.cycle() + CATCH_UP);
             if self.lap_waited_ns > 0 && slipped {
                 self.laps_late = self.laps_late.saturating_add(1);
             }
@@ -286,12 +300,26 @@ impl SnapshotRotation {
             }
             self.lap_began_ns = Some(now_ns);
             self.lap_waited_ns = 0;
+            self.lap_gaps_ns = 0;
             self.wrapped = false;
         }
         if !self.lap_started {
             self.lap_began_ns = Some(now_ns);
         }
         self.lap_started = true;
+    }
+
+    /// The loop stalled for `gap` beyond its own tick: the caller saw that
+    /// much more time pass between two of its ticks than a tick takes.
+    ///
+    /// Counted against the lap in progress and left out of its length when
+    /// the lap is judged [late](Self::laps_late): a stall lengthens a lap by
+    /// what `CATCH_UP` could not absorb whatever the channel's rate, so it
+    /// is the loop's and not the rate's. The [pass](Self::take_pass) is still
+    /// the wall length, which is what a subscriber waited.
+    pub fn loop_gap(&mut self, gap: Duration) {
+        let gap = u64::try_from(gap.as_nanos()).unwrap_or(u64::MAX);
+        self.lap_gaps_ns = self.lap_gaps_ns.saturating_add(gap);
     }
 
     /// How long the last lap took, from the first instrument it took to the

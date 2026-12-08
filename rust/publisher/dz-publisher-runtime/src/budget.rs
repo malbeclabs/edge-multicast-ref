@@ -29,13 +29,13 @@
 //! `B = ceil(rate x TICK)`, and at most two, [`CREDIT_WINDOW`]. A live tick
 //! runs past [`TICK`] by its body and the timer's slop, and a cap of one
 //! tick's worth would make the process's real budget `B` per real tick, a
-//! sixth short on 12 ms ticks; see [`crate::pacing`]. A capture is allowed while anything is
-//! held, and every periodic snapshot datagram that leaves is charged its
+//! sixth short on 12 ms ticks; see [`crate::pacing`]. A capture is allowed
+//! while anything is held, and every periodic snapshot datagram that leaves is charged its
 //! bytes, header included. One the fan-out took and lost, to a full send
 //! buffer or a route that is down, is not: it never reached the wire, and an
 //! unroutable channel would otherwise hold every healthy one back. Its
-//! channel's pacer is still charged for it, so that channel stays paced. So the group that crosses the tick's share is
-//! still captured whole and still sent as its channel's pacer allows, and
+//! channel's pacer is still charged for it, so that channel stays paced. So
+//! the group that crosses the tick's share is still captured whole and still sent as its channel's pacer allows, and
 //! what it overran is a debt the next ticks repay before another capture is
 //! allowed. That is the carry: a group is never cut to fit a tick, and its
 //! overrun is not forgiven.
@@ -45,12 +45,31 @@
 //! as a deep book's pacing has it (see [`crate::pacing`]). The rest of a
 //! group already in flight is charged as it leaves and never refused, since
 //! a subscriber is already assembling it; its cost holds back the next
-//! captures instead. So over any window `W`, the periodic snapshot bytes sent
-//! are at most `2B + rate x W`, plus what one tick sends past its share: the
-//! first datagrams of the capture that crossed it, and one pacer burst for
-//! each channel with a group still in flight. A small book is one datagram
-//! and leaves in the tick that captured it, so for a set of small books that
-//! excess is one group.
+//! captures instead.
+//!
+//! **What is in flight is committed, at its channel's rate.** Charging what
+//! leaves bounds the captures but not the groups already sending: several
+//! deep groups admitted on the same tick would each go on at its own rate,
+//! and seven channels at 800 full datagrams a second send about 6.9 MB a
+//! second against the default budget's 4. So a capture is also admitted only
+//! while its channel's rate, in full datagrams a second, fits beside the
+//! rates of the channels with a group in flight
+//! ([`Publisher::committed_beyond_budget`](crate::Publisher)), and always
+//! when nothing is in flight, so a channel whose own rate passes the budget
+//! is not starved; while its group is in flight it is the only one. A
+//! channel the commitment holds back is the budget's shortfall and is
+//! counted as an overrun, not as that channel's late lap.
+//!
+//! So over any window `W`, with every channel's rate within the budget, the
+//! periodic snapshot bytes sent are at most `2B + rate x W` plus one tick's
+//! excess: the first datagrams of the capture that crossed the share, and
+//! up to two ticks' worth of each channel with a group in flight. A small
+//! book is one datagram and leaves in the tick that captured it, so for a
+//! set of small books that excess is one group. A channel whose own rate
+//! passes the budget sends at that rate while its group is in flight, the
+//! one case the budget is not a ceiling over a short window; the debt it
+//! leaves holds every capture back until it is repaid, so over a window
+//! that ends with the debt repaid the bound holds again.
 //!
 //! The budget reads the clock rather than counting ticks, for the reason the
 //! rotation and the pacer do: a late tick does not shift the schedule, and the

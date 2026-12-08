@@ -397,6 +397,65 @@ fn a_loop_gap_the_catch_up_absorbs_is_not_a_late_lap() {
     assert_eq!(h.publisher.snapshot_laps_late(), 0);
 }
 
+/// A stall longer than the catch-up absorbs: one 300 ms loop gap. The
+/// schedule drops what is past `CATCH_UP`, so the lap it falls in is longer
+/// than its cycle whatever the rate, and the slot waits on the backlog. That
+/// time is the loop's, so the lap is not counted late, at a rate twice what
+/// the cycle asks and on the six measured channels at 1,600. The pass gauge
+/// still reads the wall length a subscriber waited. A channel whose rate is
+/// short is still counted with the same stall.
+///
+/// **The revert:** judge the lap on its wall length. The stall's lap is
+/// late at 200 and at 1,600 alike, and the operator is told to raise a rate
+/// that is not short.
+#[test]
+fn a_stall_past_the_catch_up_is_the_loops_and_not_a_late_lap() {
+    let stalled = |ticks: usize| {
+        let mut steps = vec![TICK; ticks];
+        steps[ticks / 2] = Duration::from_millis(300);
+        steps
+    };
+
+    let (mut h, adapter) = composed(&[100], Duration::from_secs(1), Some(200));
+    let _ = run_stepping(&mut h, &adapter, &stalled(350));
+    assert_eq!(h.publisher.snapshot_laps_late(), 0, "100 at 200");
+    let longest = gauge(
+        &h,
+        "dz_publisher_snapshot_pass_seconds",
+        &[("channel_id", "10")],
+    );
+    assert!(longest > 0.0, "a pass was measured");
+
+    let (mut h, adapter) = composed(&MEASURED, Duration::from_secs(10), Some(1_600));
+    let mut passes = Vec::new();
+    let steps = stalled(2_100);
+    for chunk in steps.chunks(10) {
+        let _ = run_stepping(&mut h, &adapter, chunk);
+        passes.push(gauge(
+            &h,
+            "dz_publisher_snapshot_pass_seconds",
+            &[("channel_id", "10")],
+        ));
+    }
+    assert!(
+        passes.iter().any(|pass| *pass > 10.1),
+        "the stall's lap is longer on the wall: {:?}",
+        passes.iter().copied().fold(0.0, f64::max)
+    );
+    assert_eq!(
+        h.publisher.snapshot_laps_late(),
+        0,
+        "the measured set at 1,600"
+    );
+
+    let (mut h, adapter) = composed(&MEASURED, Duration::from_secs(10), None);
+    let _ = run_stepping(&mut h, &adapter, &stalled(2_100));
+    assert!(
+        h.publisher.snapshot_laps_late() > 0,
+        "a rate that is short is still counted"
+    );
+}
+
 /// The same set at the default `[[feed]] snapshot_rate`: the process's
 /// budget carries it, the largest channel's own rate does not, and that is
 /// counted as that channel's late laps and not as the budget's overrun.
@@ -635,22 +694,25 @@ fn a_deep_book_is_still_paced_while_small_books_share_its_ticks() {
 }
 
 /// A deep book whose snapshot port loses every datagram to a full send
-/// buffer, beside a shard of small books, under a budget of 100,000 bytes a
-/// second. The fan-out absorbs the loss and the deep book's group still
+/// buffer, beside a shard of 100 small books on a 1 s cycle, under a budget
+/// of 100,000 bytes a second. The deep book's channel sends at 800 a
+/// second, more than the whole budget, so it is taken only with nothing
+/// else in flight and holds the small books back while its group is in
+/// flight, about 470 ms. The fan-out absorbs the loss and the group still
 /// advances, paced by its channel's rate, but nothing reached the wire, so
-/// none of it is charged to the process's budget: the small books lap in
-/// their second and no overrun is counted.
+/// none of it is charged to the process's budget: once the group ends, the
+/// small books go on at once.
 ///
-/// **The revert:** charge the bytes the paced send composed. The lost deep
-/// book costs about 9,600 bytes a tick against a share of 1,000, the small
-/// books are starved, and the overruns are counted against a budget nothing
-/// used.
+/// **The revert:** charge the bytes the paced send composed. The lost group
+/// leaves the budget some 400 KB in debt, about four seconds at its rate, and
+/// the small books are starved for all of it, counted as overruns against a
+/// budget nothing used.
 #[test]
 fn a_snapshot_lost_before_the_wire_costs_the_budget_nothing() {
     let feeds = [
         Feed {
             shard: ShardName::new("deep").expect("a lowercase name"),
-            snapshot_cycle: Some(Duration::from_secs(1)),
+            snapshot_cycle: Some(Duration::from_secs(10)),
             ..order_feed()
         },
         Feed {
@@ -682,8 +744,14 @@ fn a_snapshot_lost_before_the_wire_costs_the_budget_nothing() {
         .as_ref()
         .expect("a snapshot port")
         .set(true);
+    let levels = h.shards[1]
+        .mbp
+        .as_ref()
+        .and_then(|feed| feed.snapshot.clone())
+        .expect("a level feed with a snapshot port");
 
-    for _ in 0..350 {
+    // The deep book's first capture falls due at 10 s; run 6 s past it.
+    for _ in 0..1_600 {
         h.clock.advance(TICK);
         let refused = h.publisher.periodic_snapshots(&adapter);
         assert!(refused.is_empty(), "{refused:?}");
@@ -695,13 +763,11 @@ fn a_snapshot_lost_before_the_wire_costs_the_budget_nothing() {
         0,
         "the deep book's port lost everything"
     );
-    let pass = gauge(
-        &h,
-        "dz_publisher_snapshot_pass_seconds",
-        &[("channel_id", "20")],
-    );
-    assert!((pass - 1.0).abs() <= 0.011, "a pass of {pass} s");
-    assert_eq!(h.publisher.snapshot_schedule_overruns(), 0);
+    // 16 s at 100 a second, less the half second the group was in flight.
+    let sent = levels.len();
+    assert!(sent >= 1_500, "the small books sent {sent}");
+    let overruns = h.publisher.snapshot_schedule_overruns();
+    assert!(overruns <= 60, "{overruns} ticks counted");
 }
 
 /// A shard whose one instrument is held for its recovery has nothing the
@@ -879,4 +945,111 @@ fn a_catalog_refresh_mid_lap_keeps_the_cursor_and_the_intervals() {
     );
     assert!((pass - 1.0).abs() <= 0.011, "a pass of {pass} s");
     assert_eq!(h.publisher.snapshot_laps_late(), 0);
+}
+
+/// Seven market-by-order channels, each with one book of 10,000 orders on a
+/// 1 s cycle, under the default budget: each group is 371 datagrams, about
+/// 450 KB, sent at its channel's 800 a second, about 0.98 MB a second.
+/// Seven at once would be 6.9 MB a second against the budget's 4. A channel
+/// takes a group only while the process's budget can carry its rate beside
+/// the groups already in flight, so over every window of ticks the bytes
+/// sent stay within `2B + rate x W` and one tick of every channel in
+/// flight, the first datagrams of a capture included.
+///
+/// **The revert:** admit a capture whenever the budget holds anything. All
+/// seven start within a tick or two and send at their rates, about 1 MB
+/// over the bound in half a second.
+#[test]
+fn several_deep_groups_in_flight_stay_within_the_budget() {
+    let shards = 7;
+    let feeds: Vec<Feed> = (0..shards)
+        .map(|index| {
+            let offset = u16::try_from(index).expect("few") * 10;
+            Feed {
+                spec: FeedSpec::MarketByOrder,
+                shard: ShardName::new(&shard_name(index)).expect("a lowercase name"),
+                channel_id: 10 + u8::try_from(index).expect("few"),
+                mktdata_port: 40_000 + offset,
+                refdata_port: 40_001 + offset,
+                snapshot_port: Some(40_002 + offset),
+                snapshot_cycle: Some(Duration::from_secs(1)),
+                ..depth_feed()
+            }
+        })
+        .collect();
+    let mut h = harness_publishing(&feeds, shards);
+    let orders: Vec<(u64, Side, &str, &str)> = (1..=10_000)
+        .map(|id| (id, Side::Bid, "100.25", "2.500"))
+        .collect();
+    let symbols: Vec<(String, String)> = (0..shards)
+        .map(|index| (format!("DEEP-{index}"), shard_name(index)))
+        .collect();
+    let listings: Vec<(&str, &str)> = symbols
+        .iter()
+        .map(|(symbol, shard)| (symbol.as_str(), shard.as_str()))
+        .collect();
+    let mut adapter = FakeAdapter::on_shards(&listings).with_orders(&orders);
+    assert!(h.publisher.poll_listings(&mut adapter));
+    let ports: Vec<Recorder> = (0..shards)
+        .map(|shard| {
+            h.shards[shard]
+                .mbo
+                .as_ref()
+                .and_then(|feed| feed.snapshot.clone())
+                .expect("an order feed with a snapshot port")
+        })
+        .collect();
+
+    let ticks = 400;
+    let mut sent_before = vec![0usize; shards];
+    let mut per_tick_bytes = Vec::with_capacity(ticks);
+    let mut in_flight_most = 0;
+    for _ in 0..ticks {
+        h.clock.advance(TICK);
+        let refused = h.publisher.periodic_snapshots(&adapter);
+        assert!(refused.is_empty(), "{refused:?}");
+        let refused = h.publisher.pace_snapshots();
+        assert!(refused.is_empty(), "{refused:?}");
+        let mut bytes = 0u64;
+        let mut sending = 0;
+        for (shard, port) in ports.iter().enumerate() {
+            let datagrams = port.datagrams();
+            let new = &datagrams[sent_before[shard]..];
+            if !new.is_empty() {
+                sending += 1;
+            }
+            bytes += new.iter().map(|d| d.len() as u64).sum::<u64>();
+            sent_before[shard] = datagrams.len();
+        }
+        in_flight_most = in_flight_most.max(sending);
+        per_tick_bytes.push(bytes);
+    }
+
+    let rate = DEFAULT_SNAPSHOT_BUDGET.get();
+    let per_tick = SnapshotBudget::new(DEFAULT_SNAPSHOT_BUDGET).per_tick();
+    // One tick of every channel that can be in flight at once: two ticks'
+    // worth of full datagrams each, the most a pacer holds.
+    let channel_tick = 2 * 8 * 1_232;
+    let in_flight_at_most = 4;
+    let excess = in_flight_at_most * channel_tick;
+    let mut worst = 0i64;
+    for start in 0..ticks {
+        let mut sent = 0u64;
+        for (width, bytes) in per_tick_bytes[start..].iter().enumerate() {
+            sent += bytes;
+            let window = (width as u64 + 1) * TICK_NS * rate / 1_000_000_000;
+            let bound = 2 * per_tick + window + excess;
+            worst = worst.max(sent as i64 - bound as i64);
+        }
+    }
+    assert!(worst <= 0, "a window sent {worst} bytes over the bound");
+    assert!(
+        in_flight_most <= in_flight_at_most as usize,
+        "{in_flight_most} channels sent in one tick"
+    );
+    assert!(
+        ports.iter().all(|port| port.len() > 371),
+        "every channel was served: {:?}",
+        ports.iter().map(Recorder::len).collect::<Vec<_>>()
+    );
 }

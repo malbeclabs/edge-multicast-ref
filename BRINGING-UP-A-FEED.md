@@ -864,8 +864,14 @@ kind = "a-venue-tob"
   ticks; headroom beyond that only repays sooner the backlog a stall of more
   than 20 ms leaves. At the default 800 the same channel laps in 19.75 s.
   This is on by default: a process that upgrades goes from a hundred
-  periodic snapshots a second to up to 4,000,000 bytes a second of them, as
-  many as its cycles ask for. The publisher states the budget at startup. A
+  periodic snapshots a second to as many as its cycles ask for, within
+  4,000,000 bytes a second. Deep groups in flight count against it at their
+  channels' rates, so no more start together than the budget carries. The
+  one exception is a channel whose own `snapshot_rate`, in full datagrams
+  (about 1,232 bytes each), passes the budget: it sends at that rate while
+  its group is in flight, alone, and the debt it leaves holds the rest back
+  until repaid. Keep every channel's rate within the budget. The publisher
+  states the budget at startup. A
   tick that runs out of budget with a snapshot still due is counted
   (`dz_publisher_snapshot_schedule_overruns_total`), and a lap a channel's
   own rate held back past its cycle is counted separately
