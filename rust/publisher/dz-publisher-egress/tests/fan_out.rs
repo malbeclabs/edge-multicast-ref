@@ -376,10 +376,16 @@ fn a_datagram_lost_inside_a_push_is_counted_as_undelivered() {
     }
     assert_eq!(wire.accepted_count(), 0, "nothing left the host");
     assert_eq!(egress.undelivered(), 1);
+    assert_eq!(egress.delivered_bytes(), 0, "a lost datagram's bytes");
 
     egress.flush(7, 0).expect("sent");
     assert_eq!(wire.accepted_count(), 1);
     assert_eq!(egress.undelivered(), 1, "a delivered datagram was counted");
+    assert_eq!(
+        egress.delivered_bytes(),
+        wire.accepted()[0].len() as u64,
+        "the delivered datagram's bytes, header included"
+    );
 }
 
 #[test]

@@ -55,10 +55,44 @@ use crate::ChannelLabels;
 /// distance between it and a real timestamp is the whole Unix epoch rather than
 /// a function of uptime, so a staleness rule has to **exclude** the 0 series
 /// and alert on them separately. The crate `README` carries both rules.
+///
+/// # How long each channel's snapshot pass took
+///
+/// `dz_publisher_snapshot_pass_seconds` is the second family here, also a
+/// proposal: how long the last full pass of a depth channel's periodic
+/// snapshot rotation took, from the first instrument it snapshotted to the
+/// first of the next pass. Against the channel's configured snapshot cycle it
+/// is how long a subscriber that lost sync on that channel waits for its book,
+/// which the market-by-price specification bounds (Snapshot Stream, item 4:
+/// one full pass within the cycle). No existing family could hold it: the
+/// snapshot port's datagram counts say snapshots are leaving and nothing about
+/// whether the set is covered in time. Pre-created at 0 for every depth
+/// channel, which reads as *no pass has completed*: a top-of-book channel has
+/// no snapshot role, so it gets no series.
+///
+/// Two more proposals go with it, so that one rule covers every channel and a
+/// rotation that stops is seen:
+///
+/// - `dz_publisher_snapshot_cycle_seconds` is the channel's configured cycle,
+///   so an alert compares the pass with it, `pass > 1.1 x cycle`, without the
+///   cycle written into the rule by hand per channel.
+/// - `dz_publisher_snapshot_last_pass_timestamp_seconds` is when the last
+///   pass closed, and when the rotation was composed until one has. The pass
+///   gauge only moves when a lap closes, so a rotation that stops keeps its
+///   last value forever; the age of this one grows instead.
+///
+/// Both are pre-created at 0 for every depth channel, as the pass is: a cycle
+/// of 0 is a channel with no rotation, which no rule should alert on.
 pub struct ChannelMetrics {
     last_published_timestamp_seconds: GaugeVec,
+    snapshot_pass_seconds: GaugeVec,
+    snapshot_cycle_seconds: GaugeVec,
+    snapshot_last_pass_timestamp_seconds: GaugeVec,
     source_ids: SourceIdLabels,
 }
+
+/// The feeds that carry a snapshot rotation, as the codec names them.
+const DEPTH_FEEDS: [&str; 2] = ["market-by-price", "market-by-order"];
 
 impl ChannelMetrics {
     /// `channels` is every `[[feed]]` block's channel this publisher sends on,
@@ -104,8 +138,62 @@ impl ChannelMetrics {
             ]);
         }
 
+        let depth_gauge = |name: &str, help: &str| {
+            let gauge = GaugeVec::new(
+                opts(name, help, labels),
+                &["source_id", "feed", "channel_id"],
+            )
+            .expect("static metric definition");
+            registry
+                .register(Box::new(gauge.clone()))
+                .expect("static metric registration");
+            for channel in channels
+                .iter()
+                .filter(|channel| DEPTH_FEEDS.contains(&channel.feed))
+            {
+                gauge.with_label_values(&[
+                    &*source_ids.get(channel.source_id),
+                    channel.feed,
+                    channel_id_label(channel.channel_id),
+                ]);
+            }
+            gauge
+        };
+        let snapshot_pass_seconds = depth_gauge(
+            "dz_publisher_snapshot_pass_seconds",
+            "A proposed addition to the normative set. Seconds the last full pass of this depth \
+             channel's periodic snapshot rotation took, from the first instrument it snapshotted \
+             to the first of the next pass: how long a subscriber that lost sync on the channel \
+             waits for its book. A pass is due within the channel's configured snapshot cycle, \
+             give or take one 10 ms tick; alert on this above 1.1 x \
+             dz_publisher_snapshot_cycle_seconds. It only moves when a pass closes, so pair it \
+             with dz_publisher_snapshot_last_pass_timestamp_seconds to see a rotation that has \
+             stopped. 0 until a pass has completed, and on a depth channel with no cycle.",
+        );
+        let snapshot_cycle_seconds = depth_gauge(
+            "dz_publisher_snapshot_cycle_seconds",
+            "A proposed addition to the normative set. The snapshot cycle this depth channel is \
+             configured with, in seconds: the time one full pass of its periodic snapshot \
+             rotation is due within. Set at startup, so one rule compares every channel's \
+             dz_publisher_snapshot_pass_seconds with its own cycle. 0 on a depth channel with \
+             no cycle, which runs no rotation.",
+        );
+        let snapshot_last_pass_timestamp_seconds = depth_gauge(
+            "dz_publisher_snapshot_last_pass_timestamp_seconds",
+            "A proposed addition to the normative set. Unix timestamp the last full pass of this \
+             depth channel's periodic snapshot rotation closed, and the time the rotation was \
+             composed until one has. A healthy rotation closes a pass every cycle, so its age \
+             stays within dz_publisher_snapshot_cycle_seconds; a rotation that has stopped \
+             leaves it to grow. Read the age against the sample's own scrape time, \
+             timestamp(this) - this, rather than time() - this, which adds the scrape interval. \
+             0 on a depth channel with no cycle.",
+        );
+
         Self {
             last_published_timestamp_seconds,
+            snapshot_pass_seconds,
+            snapshot_cycle_seconds,
+            snapshot_last_pass_timestamp_seconds,
             source_ids,
         }
     }
@@ -121,6 +209,53 @@ impl ChannelMetrics {
         unix_seconds: f64,
     ) {
         self.last_published_timestamp_seconds
+            .with_label_values(&[
+                &*self.source_ids.get(source_id),
+                feed,
+                channel_id_label(channel_id),
+            ])
+            .set(unix_seconds);
+    }
+
+    /// Sets how long the last full snapshot pass of `feed`'s channel
+    /// `channel_id` took, in seconds, under the `Source ID` that channel
+    /// stamps. Sets a family this crate proposes rather than one the
+    /// playbook carries.
+    pub fn set_snapshot_pass(&self, source_id: u16, feed: &str, channel_id: u8, seconds: f64) {
+        self.snapshot_pass_seconds
+            .with_label_values(&[
+                &*self.source_ids.get(source_id),
+                feed,
+                channel_id_label(channel_id),
+            ])
+            .set(seconds);
+    }
+
+    /// Sets the snapshot cycle `feed`'s channel `channel_id` is configured
+    /// with, in seconds, under the `Source ID` that channel stamps. Sets a
+    /// family this crate proposes rather than one the playbook carries.
+    pub fn set_snapshot_cycle(&self, source_id: u16, feed: &str, channel_id: u8, seconds: f64) {
+        self.snapshot_cycle_seconds
+            .with_label_values(&[
+                &*self.source_ids.get(source_id),
+                feed,
+                channel_id_label(channel_id),
+            ])
+            .set(seconds);
+    }
+
+    /// Sets the Unix timestamp the last full snapshot pass of `feed`'s
+    /// channel `channel_id` closed, or its rotation was composed, under the
+    /// `Source ID` that channel stamps. Sets a family this crate proposes
+    /// rather than one the playbook carries.
+    pub fn set_snapshot_last_pass(
+        &self,
+        source_id: u16,
+        feed: &str,
+        channel_id: u8,
+        unix_seconds: f64,
+    ) {
+        self.snapshot_last_pass_timestamp_seconds
             .with_label_values(&[
                 &*self.source_ids.get(source_id),
                 feed,

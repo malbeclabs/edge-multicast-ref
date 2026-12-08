@@ -47,7 +47,8 @@
 //!   one level per datagram would cost a sequence number per level for
 //!   nothing.
 //! - **A snapshot is paced.** It is captured once into the channel's slot and
-//!   sent at `[[feed]] snapshot_rate`, one tick's worth at most per tick: each
+//!   sent at `[[feed]] snapshot_rate`, credited for the time each tick took
+//!   and at most two ticks' worth at once: each
 //!   send stops before the message that would open one datagram more than the
 //!   pacer allows, so every datagram but the last leaves full. A snapshot of
 //!   at most that many datagrams, 8 at the default, still leaves in the tick
@@ -293,6 +294,13 @@ enum InFlight {
 pub struct Progress {
     /// Datagrams this call sent on the snapshot port role.
     pub datagrams: usize,
+    /// The bytes of those datagrams that left, headers included: what the
+    /// process's snapshot budget is charged for a paced send. A datagram the
+    /// fan-out took and lost, to a full send buffer or a route that is down,
+    /// is in `datagrams`, which the channel's pacer is charged, and not here:
+    /// what never reached the wire spends none of the process's budget. See
+    /// [`crate::budget`].
+    pub bytes: usize,
     /// Whether the snapshot's end left, which frees the channel's slot.
     pub complete: bool,
 }
@@ -301,6 +309,7 @@ impl Progress {
     /// Nothing was in flight.
     const IDLE: Self = Self {
         datagrams: 0,
+        bytes: 0,
         complete: false,
     };
 }
@@ -778,6 +787,21 @@ impl<F: EmittedFeed> FeedPipeline<F> {
         self.pacer.in_debt(now_ns)
     }
 
+    /// Whether this channel's pacer allows nothing at `now_ns`, read as
+    /// [`snapshot_in_debt`](Self::snapshot_in_debt) reads it. True while in
+    /// debt, and also once a tick's worth has been spent.
+    ///
+    /// The rotation captures nothing on a spent channel. Now that a tick can
+    /// take several instruments from one channel, the capture after the
+    /// tick's last datagram would send nothing and sit in the slot, and the
+    /// next tick would find the slot busy and take nothing more: the channel
+    /// would send a tick's worth every other tick, half its rate. Waiting for
+    /// the next tick's allowance keeps it at its rate, and a lap that waits
+    /// is counted late, as one a busy slot holds back is.
+    pub fn snapshot_spent(&mut self, now_ns: u64) -> bool {
+        self.pacer.allowance(now_ns) == 0
+    }
+
     /// Send the snapshot in flight, as far as `allowance` datagrams carry it.
     ///
     /// Messages go in order, and the send stops before the one that would
@@ -801,24 +825,22 @@ impl<F: EmittedFeed> FeedPipeline<F> {
         allowance: usize,
         send_ts_ns: u64,
     ) -> Result<Progress, EgressError> {
-        let (datagrams, outcome) = self.send_in_flight(allowance, send_ts_ns);
-        outcome.map(|complete| Progress {
-            datagrams,
-            complete,
-        })
+        let (sent, outcome) = self.send_in_flight(allowance, send_ts_ns);
+        outcome.map(|complete| Progress { complete, ..sent })
     }
 
     /// [`send_snapshot_paced`](Self::send_snapshot_paced), returning the
     /// datagrams that left even when the send refused, so a finish can
-    /// charge what reached the wire before the refusal.
+    /// charge what reached the wire before the refusal. The `complete` of
+    /// the [`Progress`] is the outcome's to say.
     fn send_in_flight(
         &mut self,
         allowance: usize,
         send_ts_ns: u64,
-    ) -> (usize, Result<bool, EgressError>) {
+    ) -> (Progress, Result<bool, EgressError>) {
         let (Some(egress), Some(in_flight)) = (self.snapshot.as_mut(), self.in_flight.as_mut())
         else {
-            return (Progress::IDLE.datagrams, Ok(Progress::IDLE.complete));
+            return (Progress::IDLE, Ok(Progress::IDLE.complete));
         };
         let channel_id = self.channel_id;
         let instance = egress.endpoint().instance(channel_id);
@@ -829,6 +851,7 @@ impl<F: EmittedFeed> FeedPipeline<F> {
                 .map_or(0, |sequence| sequence.sequence_number())
         };
         let before = sequence(egress);
+        let delivered_before = egress.delivered_bytes();
         let mut room = Room::new(allowance);
         let pushed = match in_flight {
             InFlight::Levels { snapshot, next } => push_group(
@@ -858,7 +881,13 @@ impl<F: EmittedFeed> FeedPipeline<F> {
         if outcome.as_ref().map_or(true, |complete| *complete) {
             self.in_flight = None;
         }
-        (datagrams, outcome)
+        let sent = Progress {
+            datagrams,
+            bytes: usize::try_from(egress.delivered_bytes().saturating_sub(delivered_before))
+                .unwrap_or(usize::MAX),
+            complete: false,
+        };
+        (sent, outcome)
     }
 
     /// Send what this channel's pacer allows of the snapshot in flight, read
@@ -911,14 +940,9 @@ impl<F: EmittedFeed> FeedPipeline<F> {
         if self.in_flight.is_none() {
             return Ok(None);
         }
-        let (datagrams, outcome) = self.send_in_flight(usize::MAX, send_ts_ns);
-        self.pacer.charge(datagrams);
-        outcome.map(|complete| {
-            Some(Progress {
-                datagrams,
-                complete,
-            })
-        })
+        let (sent, outcome) = self.send_in_flight(usize::MAX, send_ts_ns);
+        self.pacer.charge(sent.datagrams);
+        outcome.map(|complete| Some(Progress { complete, ..sent }))
     }
 
     /// Send a recovery held in the slot whole, drawing nothing from the

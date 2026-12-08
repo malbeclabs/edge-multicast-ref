@@ -458,10 +458,13 @@ const CHANNEL_KEYED_FAMILIES: &[&str] = &[
     "dz_publisher_refdata_manifest_seq",
     "dz_publisher_refdata_manifest_valid",
     "dz_publisher_refdata_instruments_current",
+    "dz_publisher_snapshot_pass_seconds",
+    "dz_publisher_snapshot_cycle_seconds",
+    "dz_publisher_snapshot_last_pass_timestamp_seconds",
 ];
 
 #[test]
-fn seven_channel_keyed_series_and_one_instrument_count_are_precreated_per_channel_id() {
+fn nine_channel_keyed_series_and_one_instrument_count_are_precreated_per_channel_id() {
     // The pre-created surface is sized rather than discovered: it is entirely
     // built at startup, so a publisher that declares many channel instances
     // pays all of it before its first datagram. The two sizes below are a
@@ -483,8 +486,12 @@ fn seven_channel_keyed_series_and_one_instrument_count_are_precreated_per_channe
             ("dz_publisher_refdata_manifest_seq", 2),
             ("dz_publisher_refdata_manifest_valid", 2),
             ("dz_publisher_refdata_instruments_current", 2),
+            ("dz_publisher_snapshot_pass_seconds", 1),
+            ("dz_publisher_snapshot_cycle_seconds", 1),
+            ("dz_publisher_snapshot_last_pass_timestamp_seconds", 1),
         ]),
-        "14 channel-keyed series plus 2 for the instrument count"
+        "14 channel-keyed series plus 2 for the instrument count and 3 snapshot gauges for the \
+         one depth channel"
     );
 
     let sixty_two: Vec<(&str, u8)> = (0..62)
@@ -510,18 +517,30 @@ fn seven_channel_keyed_series_and_one_instrument_count_are_precreated_per_channe
             ("dz_publisher_refdata_manifest_seq", 62),
             ("dz_publisher_refdata_manifest_valid", 62),
             ("dz_publisher_refdata_instruments_current", 62),
+            ("dz_publisher_snapshot_pass_seconds", 31),
+            ("dz_publisher_snapshot_cycle_seconds", 31),
+            ("dz_publisher_snapshot_last_pass_timestamp_seconds", 31),
         ]),
-        "434 channel-keyed series plus 62 for the instrument count"
+        "434 channel-keyed series plus 62 for the instrument count and 93 snapshot gauges"
     );
 
     // Stated as the two totals as well: the tables above are what a reader
     // checks line by line, and the totals are what an operator sizes a scrape
     // on.
+    //
+    // The snapshot gauges are per depth channel only, so they are counted
+    // apart: a top-of-book channel has no snapshot rotation to time.
     const INSTRUMENT_COUNT: &str = "dz_publisher_refdata_instruments_current";
+    const SNAPSHOT_PASS: &str = "dz_publisher_snapshot_pass_seconds";
+    const SNAPSHOT: [&str; 3] = [
+        SNAPSHOT_PASS,
+        "dz_publisher_snapshot_cycle_seconds",
+        "dz_publisher_snapshot_last_pass_timestamp_seconds",
+    ];
     let five_families = |counts: &BTreeMap<&str, usize>| {
         counts
             .iter()
-            .filter(|(family, _)| **family != INSTRUMENT_COUNT)
+            .filter(|(family, _)| **family != INSTRUMENT_COUNT && !SNAPSHOT.contains(*family))
             .map(|(_, count)| *count)
             .sum::<usize>()
     };
@@ -529,6 +548,10 @@ fn seven_channel_keyed_series_and_one_instrument_count_are_precreated_per_channe
     assert_eq!(at_two[INSTRUMENT_COUNT], 2);
     assert_eq!(five_families(&at_sixty_two), 434);
     assert_eq!(at_sixty_two[INSTRUMENT_COUNT], 62);
+    for family in SNAPSHOT {
+        assert_eq!(at_two[family], 1, "{family}");
+        assert_eq!(at_sixty_two[family], 31, "{family}");
+    }
 }
 
 #[test]

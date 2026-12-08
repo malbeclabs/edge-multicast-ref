@@ -87,14 +87,11 @@ use crate::{AdapterContext, AdapterRegistry};
 /// a due thing happens and never how much of it happens. Ten milliseconds is
 /// well below the shortest cadence the design's own configuration states.
 ///
-/// **One thing the tick serves is not a debt, and that is why this is public.**
-/// The tick body takes at most one periodic snapshot, because a snapshot is a
-/// group of datagrams and the unit of progress is an instrument. So this value
-/// *is* the process's snapshot serving rate, every shard's rotation draws on
-/// that one budget, and
-/// [`rotation::schedule_share`](crate::rotation::schedule_share) needs it to say
-/// whether the configured cycles can all be met. See `crate::rotation`'s note on
-/// the ceiling.
+/// It is not the process's snapshot serving rate, which it once was: the tick
+/// body took at most one periodic snapshot, so a hundred a second was the
+/// ceiling for every channel together. A tick now takes as many as the
+/// rotations have due and the process's byte budget allows, and this value
+/// only sizes the budget's one-tick share. See [`crate::budget`].
 ///
 /// Defined from [`dz_adapter_core::TICK_INTERVAL`], because the tick is also
 /// when [`Adapter::on_tick`] is called and that rate is part of the adapter's
@@ -616,6 +613,9 @@ fn compose_and_run(
     if threaded.is_some() {
         publisher.borrow_mut().send_live_per_batch();
     }
+    publisher
+        .borrow_mut()
+        .set_snapshot_budget(config.snapshot_budget);
     // A depth feed with no cadence emits recovery snapshots and no others,
     // which is a feed a subscriber cannot join mid-session. It is a legitimate
     // configuration and it is not a default anybody should get by accident, so
@@ -635,6 +635,18 @@ fn compose_and_run(
     // the books, and a lap the rate cannot carry is counted at run time.
     for line in config.feeds.iter().filter_map(crate::pacing::capacity_line) {
         eprintln!("dz-publisher-runtime: {line}");
+    }
+    // And what the process's budget carries across them all, which is the
+    // sum the channels' cycles are measured against at run time.
+    if config
+        .feeds
+        .iter()
+        .any(|feed| feed.snapshot_cycle.is_some())
+    {
+        eprintln!(
+            "dz-publisher-runtime: {}",
+            budget_line(config.snapshot_budget)
+        );
     }
 
     // The same argument one section over. A `reconnect_backoff_max` equal to
@@ -1472,11 +1484,11 @@ fn report<S: StateStore, K: Clock + Clone>(
     }
     if publisher.snapshot_schedule_overruns() > 0 {
         eprintln!(
-            "dz-publisher-runtime: on {} ticks the configured `[[feed]] snapshot_cycle` values \
-             together asked for more snapshots than one process can send, so every channel \
-             lapped more slowly than its own key states. One process serves one periodic \
-             snapshot per {TICK:?}, and that budget is shared across every shard",
-            publisher.snapshot_schedule_overruns()
+            "{}",
+            overrun_line(
+                publisher.snapshot_schedule_overruns(),
+                publisher.snapshot_budget()
+            )
         );
     }
     if publisher.snapshot_laps_late() > 0 {
@@ -1566,6 +1578,26 @@ const fn worth_a_line(count: u64) -> bool {
 /// being 10 when it is read.
 const fn reached_a_new_decade(before: u64, now: u64) -> bool {
     now > before && (before == 0 || now.ilog10() > before.ilog10())
+}
+
+/// The startup line stating the process's periodic snapshot budget.
+fn budget_line(budget: std::num::NonZeroU64) -> String {
+    let per_tick = crate::budget::SnapshotBudget::new(budget).per_tick();
+    format!(
+        "`[egress] snapshot_budget` is {budget} bytes a second ({} Mbit/s), {per_tick} bytes \
+         per {TICK:?} tick, shared by every channel's periodic snapshots",
+        budget.get().saturating_mul(8) / 1_000_000
+    )
+}
+
+/// The line for ticks the snapshot budget could not carry.
+fn overrun_line(overruns: u64, budget: u64) -> String {
+    format!(
+        "dz-publisher-runtime: on {overruns} ticks so far the periodic snapshots due wanted more \
+         than `[egress] snapshot_budget` ({budget} bytes a second) carries, so the channels are \
+         lapping more slowly than their `[[feed]] snapshot_cycle` states; raise the budget or \
+         lengthen a cycle"
+    )
 }
 
 /// The line for snapshot laps longer than their schedule allowed.
@@ -1704,6 +1736,9 @@ pub struct Ticker {
     /// ends a few times a cycle, so a line per tick while the count holds
     /// would repeat one line a hundred times a second.
     laps_late: u64,
+    /// [`Publisher::snapshot_schedule_overruns`] as of the last tick, for
+    /// the reason [`laps_late`](Self::laps_late) is kept.
+    schedule_overruns: u64,
 }
 
 impl Ticker {
@@ -1716,6 +1751,7 @@ impl Ticker {
             undeclared_venue_keys: 0,
             last_tick_ns: 0,
             laps_late: 0,
+            schedule_overruns: 0,
         }
     }
 
@@ -1738,6 +1774,7 @@ impl Ticker {
             undeclared_venue_keys,
             last_tick_ns,
             laps_late,
+            schedule_overruns,
         } = self;
         // One synchronous critical section, and nothing awaited inside it. See
         // the module note: a borrow held across an await here is a panic rather
@@ -1854,11 +1891,15 @@ impl Ticker {
                 for error in publisher.recover_owed(&**held) {
                     report_snapshot_refusal("a recovery", &error, &publisher);
                 }
-                // The periodic rotation, which is what a subscriber joining
-                // mid-session bootstraps from. One instrument per tick, so this
-                // is O(1) in the published set; see `crate::rotation`. A shard
-                // whose channel still has a snapshot in flight, or whose pacer
-                // still owes for one finished whole, captures none.
+                // The periodic rotations, which are what a subscriber joining
+                // mid-session bootstraps from. Every instrument the rotations
+                // have due, one shard at a time, while the process's snapshot
+                // budget carries them; see `crate::budget`. Each rotation
+                // yields only what its own schedule made due, so the work is
+                // bounded by the schedules and the budget, not by the
+                // published set. A shard whose channel still has a snapshot
+                // in flight, or whose pacer still owes for one finished whole,
+                // captures none.
                 //
                 // A refusal is reported and the rotation has already stepped
                 // past the instrument, so a book that has not bootstrapped
@@ -1868,11 +1909,11 @@ impl Ticker {
                 // states recorded time, or skips the rotation on a tick the
                 // host timed: see `Snapshots`.
                 let periodic = match tick.snapshots {
-                    Snapshots::Clock => publisher.periodic_snapshot(&**held),
-                    Snapshots::At(now_ns) => publisher.periodic_snapshot_at(&**held, now_ns),
-                    Snapshots::Skip | Snapshots::Drain(_) => None,
+                    Snapshots::Clock => publisher.periodic_snapshots(&**held),
+                    Snapshots::At(now_ns) => publisher.periodic_snapshots_at(&**held, now_ns),
+                    Snapshots::Skip | Snapshots::Drain(_) => Vec::new(),
                 };
-                if let Some(Err(error)) = periodic {
+                for error in periodic {
                     report_snapshot_refusal("a periodic", &error, &publisher);
                 }
                 // Then every channel's snapshot in flight, as far as its pacer
@@ -1906,19 +1947,17 @@ impl Ticker {
                 eprintln!("dz-publisher-runtime: {line}");
             }
             let exit = publisher.tick();
-            // The tick that just ran counted whether the configured cycles can
-            // be met. On the decade schedule, because a document that asks for
-            // more than the process can send asks for it on every tick
-            // thereafter and one line per tick is a hundred a second. The exit
-            // report names the total.
-            if worth_a_line(publisher.snapshot_schedule_overruns()) {
-                eprintln!(
-                    "dz-publisher-runtime: the configured snapshot cycles want more snapshots \
-                     than one process can send ({} ticks so far), so every channel is lapping \
-                     more slowly than its `[[feed]] snapshot_cycle` states",
-                    publisher.snapshot_schedule_overruns()
-                );
+            // The periodic step counted whether the budget carried what the
+            // cycles made due. Printed when the count moves, on the decade
+            // schedule, because a document that asks for more than the budget
+            // carries asks for it on most ticks thereafter and one line per
+            // tick is a hundred a second. The exit report names the total, and
+            // `dz_publisher_snapshot_schedule_overruns_total` carries it.
+            let overruns = publisher.snapshot_schedule_overruns();
+            if overruns != *schedule_overruns && worth_a_line(overruns) {
+                eprintln!("{}", overrun_line(overruns, publisher.snapshot_budget()));
             }
+            *schedule_overruns = overruns;
             // A lap the snapshot rate could not carry. Counted when the lap
             // ends, so printed when the count moves, on the decade schedule.
             let late = publisher.snapshot_laps_late();
@@ -3891,6 +3930,28 @@ mod tests {
         let line = undeclared_venue_key_line(42);
         assert!(line.contains("42 offers"), "{line}");
         assert!(line.contains("venue_keys = \"symbol\""), "{line}");
+    }
+
+    #[test]
+    fn the_budget_line_states_the_budget_in_bytes_bits_and_a_ticks_share() {
+        let line = budget_line(crate::budget::DEFAULT_SNAPSHOT_BUDGET);
+        assert!(line.contains("4000000 bytes a second"), "{line}");
+        assert!(line.contains("32 Mbit/s"), "{line}");
+        assert!(line.contains("40000 bytes per 10ms tick"), "{line}");
+    }
+
+    #[test]
+    fn the_overrun_line_names_the_count_the_key_and_the_remedy() {
+        let line = overrun_line(1_000, 4_000_000);
+        assert!(line.contains("on 1000 ticks"), "{line}");
+        assert!(
+            line.contains("`[egress] snapshot_budget` (4000000"),
+            "{line}"
+        );
+        assert!(
+            line.contains("raise the budget or lengthen a cycle"),
+            "{line}"
+        );
     }
 
     #[test]

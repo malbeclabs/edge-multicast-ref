@@ -1459,6 +1459,37 @@ fn a_zero_rate_and_a_rate_without_a_snapshot_port_are_refused() {
     assert_eq!(config.feeds[0].snapshot_rate, None);
 }
 
+// ---------------------------------------------------------------------------
+// `[egress] snapshot_budget`: the process's periodic snapshot bytes a second.
+// ---------------------------------------------------------------------------
+
+/// A stated budget resolves, an absent one is the default, 4,000,000 bytes a
+/// second, and zero is refused: it would capture no periodic snapshot ever
+/// while every `snapshot_cycle` still read as configured.
+///
+/// **The revert:** accept 0 as the default. The last document resolves.
+#[test]
+fn a_snapshot_budget_defaults_and_zero_is_refused() {
+    let with = |budget: &str| {
+        let mut doc = Doc::valid().feed(Doc::depth_feed_block());
+        doc.egress = format!("[egress]\nttl = 1\n{budget}");
+        Document::parse(&doc.render()).expect("parses").resolve()
+    };
+
+    let config = with("").expect("resolvable");
+    assert_eq!(
+        config.snapshot_budget,
+        dz_publisher_runtime::DEFAULT_SNAPSHOT_BUDGET
+    );
+    assert_eq!(config.snapshot_budget.get(), 4_000_000);
+
+    let config = with("snapshot_budget = 12500000\n").expect("resolvable");
+    assert_eq!(config.snapshot_budget.get(), 12_500_000);
+
+    let error = with("snapshot_budget = 0\n").unwrap_err();
+    assert!(matches!(error, StartupError::ZeroSnapshotBudget), "{error}");
+}
+
 /// A document whose `[refdata]` section also states `forget_delisted_after`.
 fn with_forget_delisted_after(value: &str) -> String {
     let mut doc = Doc::valid();

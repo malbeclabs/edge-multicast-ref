@@ -56,6 +56,9 @@ pub struct ChannelEgress<F: Feed, S: DatagramSink> {
     /// Datagrams the sink took with `Ok` that did not leave. See
     /// [`undelivered`](Self::undelivered).
     undelivered: u64,
+    /// Bytes of the datagrams that left. See
+    /// [`delivered_bytes`](Self::delivered_bytes).
+    delivered_bytes: u64,
 }
 
 /// A datagram under construction, and what is in it.
@@ -143,6 +146,7 @@ impl<F: Feed, S: DatagramSink> ChannelEgress<F, S> {
             mtu,
             open: HashMap::new(),
             undelivered: 0,
+            delivered_bytes: 0,
         }
     }
 
@@ -188,6 +192,15 @@ impl<F: Feed, S: DatagramSink> ChannelEgress<F, S> {
     #[must_use]
     pub const fn undelivered(&self) -> u64 {
         self.undelivered
+    }
+
+    /// The bytes of every datagram that left, headers included: the ones
+    /// [`undelivered`](Self::undelivered) does not count. Read before and
+    /// after, as that count is, by a caller that charges a budget for what
+    /// reached the wire rather than for what it composed.
+    #[must_use]
+    pub const fn delivered_bytes(&self) -> u64 {
+        self.delivered_bytes
     }
 
     /// Pack a message into this `Channel ID`'s datagram, flushing first if it
@@ -392,6 +405,7 @@ impl<F: Feed, S: DatagramSink> ChannelEgress<F, S> {
         // should count.
         if self.sink.reached_wire() && self.sink.delivered() {
             egress.messages_in_datagram(port_role, tally.iter().map(|(_, count)| count).sum());
+            self.delivered_bytes += datagram.len() as u64;
         } else {
             self.undelivered += 1;
         }

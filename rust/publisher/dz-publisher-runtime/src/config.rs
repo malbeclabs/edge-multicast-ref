@@ -34,7 +34,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::num::{NonZeroU32, NonZeroU8};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroU8};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -354,6 +354,28 @@ pub struct EgressSection {
     /// operator has to write.
     #[serde(default)]
     pub ttl: Option<u8>,
+
+    /// Periodic snapshot bytes per second, for the whole process: every
+    /// channel's rotation draws on it. Optional: absent is
+    /// [`DEFAULT_SNAPSHOT_BUDGET`](crate::budget::DEFAULT_SNAPSHOT_BUDGET),
+    /// 4,000,000 (32 Mbit/s).
+    ///
+    /// # Why a process budget, and why in bytes
+    ///
+    /// A tick captures as many whole snapshot groups as this allows, so a
+    /// process of many small books meets cycles that one snapshot per tick
+    /// could not: tens of thousands of instruments on 10 s cycles want
+    /// thousands a second. What a snapshot costs is what it puts on the
+    /// wire, and books differ in size by orders of magnitude, so the budget is
+    /// bytes rather than snapshots. See [`crate::budget`].
+    ///
+    /// Here rather than on `[[feed]]`, because it is one process's and not a
+    /// channel's: each channel's own limit is its `[[feed]] snapshot_rate`. A
+    /// recovery snapshot draws nothing from it. Refused at 0, which would
+    /// capture no periodic snapshot ever: see
+    /// [`StartupError::ZeroSnapshotBudget`].
+    #[serde(default)]
+    pub snapshot_budget: Option<u64>,
 }
 
 /// One `[[feed]]` block.
@@ -427,7 +449,8 @@ pub struct FeedSection {
     /// cannot build a book without one. Both shipped publishers carry a periodic
     /// snapshot for that reason and both set it to five seconds — one of them
     /// under this exact name and this exact meaning, a full round-robin pass
-    /// with one instrument per tick.
+    /// with one instrument per derived tick. How many of those a runtime
+    /// tick can serve across every channel is `[egress] snapshot_budget`.
     ///
     /// A *cycle* and not an interval, for the reason `definition_cycle` is one:
     /// an interval per instrument has the whole published set falling due
@@ -450,7 +473,8 @@ pub struct FeedSection {
     /// An order snapshot of a deep book is hundreds of datagrams, and sent in
     /// the tick that captured it, it is a line-rate burst a buffer on the path
     /// drops part of. So it is captured once and sent over ticks at this rate,
-    /// one tick's worth at most per tick. See [`crate::pacing`].
+    /// one tick's worth per 10 ms tick, credited for the time a tick actually
+    /// took up to two ticks' worth. See [`crate::pacing`].
     ///
     /// Per channel, because each channel's snapshot role is its own port, and
     /// the wire separates that port so it can be rate-limited per port. A
@@ -1042,6 +1066,9 @@ pub struct Refdata {
 pub struct Config {
     pub venue: String,
     pub egress: EgressPolicy,
+    /// `[egress] snapshot_budget`, defaulted. See
+    /// [`EgressSection::snapshot_budget`].
+    pub snapshot_budget: NonZeroU64,
     pub feeds: Vec<Feed>,
     pub refdata: Refdata,
     pub metrics: MetricsSection,
@@ -1099,6 +1126,10 @@ impl Document {
     /// socket.
     pub fn resolve(self) -> Result<Config, StartupError> {
         let egress = self.egress.resolve()?;
+        let snapshot_budget = match self.egress.snapshot_budget {
+            None => crate::budget::DEFAULT_SNAPSHOT_BUDGET,
+            Some(budget) => NonZeroU64::new(budget).ok_or(StartupError::ZeroSnapshotBudget)?,
+        };
 
         // The feeds first and the adapter last, because the order decides which
         // failure an operator sees and a wrong `Channel ID` is worth hearing
@@ -1258,6 +1289,7 @@ impl Document {
         Ok(Config {
             venue: self.venue,
             egress,
+            snapshot_budget,
             feeds,
             refdata: Refdata {
                 state_dir: self.refdata.state_dir,

@@ -147,6 +147,11 @@ impl DepthPipeline {
         dispatch!(self, pipeline => pipeline.snapshot_in_debt(now_ns))
     }
 
+    /// See [`FeedPipeline::snapshot_spent`].
+    pub fn snapshot_spent(&mut self, now_ns: u64) -> bool {
+        dispatch!(self, pipeline => pipeline.snapshot_spent(now_ns))
+    }
+
     /// See [`FeedPipeline::pace_snapshot`].
     ///
     /// # Errors

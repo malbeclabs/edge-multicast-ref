@@ -2,8 +2,10 @@
 //!
 //! # Why a snapshot is paced at all
 //!
-//! The rotation paces *between* instruments, one capture per tick at most
-//! (see [`crate::rotation`]). It says nothing about the size of one capture.
+//! The rotation paces *between* instruments, one capture per derived tick
+//! (see [`crate::rotation`]), as many in a runtime tick as the process's
+//! snapshot budget carries (see [`crate::budget`]). It says nothing about
+//! the size of one capture.
 //! A level snapshot is a few datagrams, and an order snapshot of a deep book
 //! is hundreds: 10,000 orders are 371 datagrams, about 450 KB. Sent back to
 //! back they are a line-rate burst from one sender, a buffer on the path
@@ -12,14 +14,28 @@
 //! is held in its channel's slot and sent over as many ticks as its rate
 //! needs (design, Part 3, Decision 12).
 //!
-//! # A debt on the clock, capped at one tick
+//! # A debt on the clock, capped at what the last tick earned
 //!
-//! [`SnapshotPacer`] accrues `rate x elapsed` and caps what it holds at one
-//! tick's worth, `B = max(1, ceil(rate x TICK))`, which is 8 at the default
-//! rate. Over any window `W`, a channel then sends at most `B + rate x W`
-//! snapshot datagrams. It reads the clock rather than counting ticks, for the
-//! reason the rotation does: a late tick does not shift the schedule, and the
-//! cap stops it doubling up.
+//! [`SnapshotPacer`] accrues `rate x elapsed`. One tick's worth is
+//! `B = max(1, ceil(rate x TICK))`, which is 8 at the default rate. What the
+//! pacer holds is capped at what the time since its last reading earned, at
+//! least `B` and at most [`CREDIT_WINDOW`], two ticks' worth: `2B`, plus the
+//! fraction of a datagram it has not sent yet. It reads
+//! the clock rather than counting ticks, for the reason the rotation does: a
+//! late tick does not shift the schedule, and the cap stops it doubling up.
+//!
+//! The cap follows the reading's interval because a live tick is longer than
+//! [`TICK`]: each loop starts the next tick one `TICK` after the last body
+//! ended, so a tick is `TICK` plus the body plus the timer's slop, 11 to
+//! 13 ms on a loaded host. A cap of one `TICK`'s worth dropped the rest, and a
+//! channel spending all it held sent `B` per real tick: at 12 ms, five sixths
+//! of its rate, and a set its rate carried exactly lapped 20% late. Credited
+//! by the time that passed, a channel sends its rate whatever the tick's
+//! length, up to two ticks; a tick longer than that, a stall, loses what is
+//! beyond it, so the burst after one stays bounded. Over any window `W`, a
+//! channel sends at most `2B + 1 + rate x W` snapshot datagrams, and on ticks of
+//! `TICK` exactly it holds no more than `B`, as before. (The fraction it
+//! carries adds at most one datagram to the bound.)
 //!
 //! The pacer starts full, so a snapshot of at most `B` datagrams leaves in the
 //! tick that captured it, byte for byte as it did before pacing existed. At
@@ -35,7 +51,7 @@
 //! [charged](SnapshotPacer::charge) to the pacer as a debt, which later
 //! readings repay at the rate before the channel may send anything more. So
 //! over any window that ends with the debt repaid, the channel still sends
-//! at most `B + rate x W`, the finished datagrams included.
+//! at most `2B + 1 + rate x W`, the finished datagrams included.
 //!
 //! While the debt is owed, the rotation captures nothing on the channel, as
 //! while a snapshot is in flight (see
@@ -47,6 +63,16 @@
 //! rate. The rotation keeps its place: the instrument due is taken on the
 //! first tick the debt is repaid.
 //!
+//! # A spent channel waits for the next tick
+//!
+//! A tick may take several instruments from one channel now, so the pacer is
+//! read before each capture as well as after. A channel whose pacer has
+//! spent the tick's worth captures nothing more until the next tick (see
+//! [`FeedPipeline::snapshot_spent`](crate::FeedPipeline::snapshot_spent)): a
+//! capture then would send nothing, hold the slot, and cost the channel the
+//! next tick too. So a channel of small books sends its rate, `B` of them a
+//! tick, and a cycle that wants more than its rate laps late and is counted.
+//!
 //! # Per channel, and never for a recovery
 //!
 //! Each channel's snapshot role is its own port and socket, and the wire
@@ -57,6 +83,7 @@
 //! its end leaves (see [`Publisher::recover_owed`](crate::Publisher::recover_owed)).
 
 use std::num::NonZeroU32;
+use std::time::Duration;
 
 use dz_edge_core::{AppMessage, DATAGRAM_HEADER_SIZE, MAX_DATAGRAM_SIZE};
 
@@ -75,6 +102,14 @@ pub const DEFAULT_SNAPSHOT_RATE: NonZeroU32 = match NonZeroU32::new(800) {
     None => unreachable!(),
 };
 
+/// The longest interval between two readings that is credited in full: two
+/// ticks. A pacer, or the process's [budget](crate::budget), holds at most
+/// what the time since its last reading earned, at least one [`TICK`]'s worth
+/// and at most this. A live tick runs past `TICK` by its body and the timer's
+/// slop, and that time is owed; a stall beyond two ticks is not, so the burst
+/// after it stays bounded.
+pub const CREDIT_WINDOW: Duration = TICK.saturating_mul(2);
+
 /// Thousandths of a datagram, so a rate below one datagram per tick keeps
 /// the fraction it accrued instead of rounding it away each tick.
 const MILLI: u64 = 1_000;
@@ -85,7 +120,8 @@ const NANOS_PER_SECOND: u64 = 1_000_000_000;
 #[derive(Debug, Clone)]
 pub struct SnapshotPacer {
     rate_per_s: u64,
-    /// One tick's worth, and the most the pacer ever holds.
+    /// One tick's worth: what the pacer starts with, and the least its cap
+    /// ever is.
     burst: usize,
     /// What may be sent now, in thousandths of a datagram. Below zero it is
     /// a debt: datagrams [charged](Self::charge) after they left whole, which
@@ -97,7 +133,7 @@ pub struct SnapshotPacer {
 }
 
 impl SnapshotPacer {
-    /// A pacer for `rate` datagrams per second, holding one tick's worth.
+    /// A pacer for `rate` datagrams per second, starting with one tick's worth.
     #[must_use]
     pub fn new(rate: NonZeroU32) -> Self {
         let rate_per_s = u64::from(rate.get());
@@ -119,7 +155,9 @@ impl SnapshotPacer {
         self.rate_per_s
     }
 
-    /// The most this pacer allows at once: one tick's worth, at least one.
+    /// One tick's worth, at least one: what the pacer starts with, and what it
+    /// holds at most on ticks of [`TICK`] exactly. A reading after a longer
+    /// interval may hold up to [`CREDIT_WINDOW`]'s worth.
     #[must_use]
     pub const fn burst(&self) -> usize {
         self.burst
@@ -138,8 +176,11 @@ impl SnapshotPacer {
     ///
     /// A debt is repaid first, at the same rate: nothing is allowed until
     /// what was [charged](Self::charge) has accrued.
+    ///
+    /// What is held is capped at what the interval since the last reading
+    /// earned, at least one tick's worth and at most [`CREDIT_WINDOW`]'s: see
+    /// the module's cap.
     pub fn allowance(&mut self, now_ns: u64) -> usize {
-        let cap = milli(self.burst);
         let Some(last) = self.last_ns else {
             self.last_ns = Some(now_ns);
             return self.whole();
@@ -147,10 +188,20 @@ impl SnapshotPacer {
         let elapsed = now_ns.saturating_sub(last);
         let accrued = u128::from(elapsed) * u128::from(self.rate_per_s)
             / u128::from(NANOS_PER_SECOND / MILLI);
+        let window = u128::from(elapsed.min(window_ns())) * u128::from(self.rate_per_s)
+            / u128::from(NANOS_PER_SECOND / MILLI);
+        // A fraction of a datagram not yet sent is kept on top, so a tick that
+        // earns 8.8 and sends 8 does not lose the 0.8: the whole datagrams
+        // allowed are still at most the cap's.
+        let cap = milli(self.burst)
+            .max(i64::try_from(window).unwrap_or(i64::MAX))
+            .saturating_add(MILLI as i64 - 1);
         let held = i128::from(self.allowance_milli) + i128::try_from(accrued).unwrap_or(i128::MAX);
         if held >= i128::from(cap) {
-            // Full: time beyond the cap is not owed to anyone.
-            self.allowance_milli = cap;
+            // Full: time beyond the cap is not owed to anyone. A reading soon
+            // after a long one has a lower cap, and does not take back what
+            // the long one credited.
+            self.allowance_milli = self.allowance_milli.max(cap);
             self.last_ns = Some(last.max(now_ns));
         } else {
             // Between what was held and the cap, so it fits.
@@ -203,6 +254,11 @@ impl SnapshotPacer {
             usize::try_from(held / MILLI).unwrap_or(usize::MAX)
         })
     }
+}
+
+/// [`CREDIT_WINDOW`] in nanoseconds.
+pub(crate) fn window_ns() -> u64 {
+    u64::try_from(CREDIT_WINDOW.as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// `datagrams` in thousandths of a datagram, saturating.
@@ -266,12 +322,13 @@ mod tests {
 
     /// Over every window `W` of 10,000 readings at random steps of 0 to
     /// 50 ms, spending all it allows each time, a channel at 800 sends at most
-    /// `8 + 800 x W`.
+    /// `17 + 800 x W`: two ticks' worth, a fraction of a datagram carried, and
+    /// the rate.
     ///
-    /// **The revert:** drop the cap at `burst`. After a 50 ms step the pacer
-    /// allows 40, which no window of one reading permits.
+    /// **The revert:** drop the cap. After a 50 ms step the pacer allows 40,
+    /// which no window of one reading permits.
     #[test]
-    fn a_channel_never_sends_more_than_its_rate_plus_one_burst() {
+    fn a_channel_never_sends_more_than_its_rate_plus_two_ticks() {
         let mut pacer = pacer(800);
         assert_eq!(pacer.burst(), 8);
         let mut steps = XorShift(0x9E37_79B9_7F4A_7C15);
@@ -284,14 +341,14 @@ mod tests {
             sent.push((now_ns, allowed as u128));
         }
         assert!(
-            sent.iter().any(|(_, n)| *n == 8),
+            sent.iter().any(|(_, n)| *n == 16),
             "the fixture must reach the cap"
         );
 
         // For each window ending at `j`, the worst start `i` is the one that
         // maximises `800 x t_i - 1e9 x sent before i`, tracked as a running
         // maximum, so every window is checked in one pass. In nanoseconds and
-        // whole datagrams, scaled by 1e9: `1e9 x sent <= 8e9 + 800 x W_ns`.
+        // whole datagrams, scaled by 1e9: `1e9 x sent <= 17e9 + 800 x W_ns`.
         let scale = u128::from(NANOS_PER_SECOND);
         let mut before = 0u128;
         let mut best_start = i128::MIN;
@@ -301,8 +358,8 @@ mod tests {
             before += n;
             let window = (before * scale) as i128 - 800 * *t as i128 + best_start;
             assert!(
-                window <= (8 * scale) as i128,
-                "a window ending at {t} ns sent more than 8 + 800 x W"
+                window <= (17 * scale) as i128,
+                "a window ending at {t} ns sent more than 17 + 800 x W"
             );
         }
     }
@@ -310,7 +367,7 @@ mod tests {
     /// The same walk, with a snapshot finished whole now and then: up to 400
     /// datagrams charged after a reading. The burst itself passes the bound,
     /// which is the exemption. But every window that ends with the debt
-    /// repaid sends at most `8 + 800 x W`, the charged datagrams included,
+    /// repaid sends at most `17 + 800 x W`, the charged datagrams included,
     /// and while a debt is held nothing is allowed.
     ///
     /// **The revert:** let a charge stop at zero, as a spend does. The debt
@@ -357,13 +414,13 @@ mod tests {
             checked += 1;
             let window = (before * scale) as i128 - 800 * *t as i128 + best_start;
             assert!(
-                window <= (8 * scale) as i128,
-                "a window ending at {t} ns, out of debt, sent more than 8 + 800 x W"
+                window <= (17 * scale) as i128,
+                "a window ending at {t} ns, out of debt, sent more than 17 + 800 x W"
             );
         }
         assert!(checked > 1_000, "too few windows ended out of debt");
         assert!(
-            sent.iter().any(|(_, n, repaid)| *n > 8 && !*repaid),
+            sent.iter().any(|(_, n, repaid)| *n > 16 && !*repaid),
             "the fixture must hold a debt"
         );
     }
@@ -437,6 +494,54 @@ mod tests {
         assert_eq!(
             capacity_line(&feed(FeedSpec::MarketByOrder, None, None)),
             None
+        );
+    }
+
+    /// A live tick is longer than [`TICK`]: the next starts one `TICK` after
+    /// the last body ended. Spending all it holds at every reading, on ticks
+    /// of 11, 12 and 13 ms and on a mix of them, a channel at 800 sends its
+    /// rate, within a datagram; on ticks of 10 ms it never holds more than 8;
+    /// and after a 100 ms stall it holds two ticks' worth, not ten.
+    ///
+    /// **The revert:** cap what is held at one tick's worth. A channel on
+    /// 12 ms ticks sends 8 per tick, 667 a second, and a cycle its rate
+    /// carries exactly laps 20% late.
+    #[test]
+    fn a_long_tick_loses_no_rate_and_a_stall_earns_at_most_two_ticks() {
+        let mut steps = XorShift(0x5DEE_CE66_D1CE_4E5B);
+        for step in [Some(11), Some(12), Some(13), None] {
+            let mut pacer = pacer(800);
+            let mut now_ns = 0u64;
+            let mut sent = 0u64;
+            let _ = pacer.allowance(now_ns);
+            pacer.spend(8);
+            for _ in 0..10_000 {
+                now_ns += step.unwrap_or_else(|| 10 + steps.next() % 4) * MS;
+                let allowed = pacer.allowance(now_ns);
+                assert!(allowed <= 16, "{step:?}: allowed {allowed}");
+                pacer.spend(allowed);
+                sent += allowed as u64;
+            }
+            let owed = 800 * now_ns / NANOS_PER_SECOND;
+            assert!(
+                owed - sent <= 1,
+                "{step:?}: sent {sent} of {owed} over {now_ns} ns"
+            );
+        }
+
+        let mut on_time = pacer(800);
+        for tick in 0..100u64 {
+            let allowed = on_time.allowance(tick * 10 * MS);
+            assert!(allowed <= 8, "on 10 ms ticks: {allowed}");
+            on_time.spend(allowed.min(3));
+        }
+        let mut stalled = pacer(800);
+        let _ = stalled.allowance(0);
+        assert_eq!(stalled.allowance(100 * MS), 16, "a stall earns two ticks");
+        assert_eq!(
+            stalled.allowance(100 * MS),
+            16,
+            "a second reading in the same tick keeps it"
         );
     }
 

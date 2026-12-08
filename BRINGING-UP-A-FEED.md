@@ -570,6 +570,7 @@ venue = "a-venue"
 [egress]
 pin = "192.0.2.10"      # the source address to send from, not discovered
 ttl = 1                 # required; no default. 1 is the attached segment only
+# snapshot_budget = 4000000 # periodic snapshot bytes per second, whole process
 
 [[feed]]
 spec = "top-of-book"
@@ -851,6 +852,35 @@ kind = "a-venue-tob"
   owes at most one snapshot: a reset while it is paying finds nothing to
   finish, and a storm of resets stalls the channel no longer than one deep
   snapshot takes at the rate. A recovery does not wait for the debt.
+- **Every channel's periodic snapshots share one budget, in bytes.** A tick
+  serves as many due snapshots as `[egress] snapshot_budget` carries, 4,000,000
+  bytes a second when absent: about 30,000 small books on 10 s cycles three
+  times over. Each channel is still held to its own `snapshot_rate` beneath
+  it, and a small book is one datagram, so a channel needs a rate of at
+  least its published count over its cycle: 1,580 for 15,800 instruments on
+  10 s. Set it a few percent above that. At 1,600, that channel laps in
+  10.0 s on the 11 to 13 ms ticks a loaded loop runs, because the rate and
+  the budget are credited for the time a tick actually took, up to two
+  ticks; headroom beyond that only repays sooner the backlog a stall of more
+  than 20 ms leaves. At the default 800 the same channel laps in 19.75 s.
+  This is on by default: a process that upgrades goes from a hundred
+  periodic snapshots a second to as many as its cycles ask for, within
+  4,000,000 bytes a second. Deep groups in flight count against it at their
+  channels' rates, so no more start together than the budget carries. The
+  one exception is a channel whose own `snapshot_rate`, in full datagrams
+  (about 1,232 bytes each), passes the budget: it sends at that rate while
+  its group is in flight, alone, and the debt it leaves holds the rest back
+  until repaid. Keep every channel's rate within the budget. The publisher
+  states the budget at startup. A
+  tick that runs out of budget with a snapshot still due is counted
+  (`dz_publisher_snapshot_schedule_overruns_total`), and a lap a channel's
+  own rate held back past its cycle is counted separately
+  (`dz_publisher_snapshot_laps_late_total`). Each depth channel's last pass
+  is `dz_publisher_snapshot_pass_seconds`, its cycle
+  `dz_publisher_snapshot_cycle_seconds`, and when its last pass closed
+  `dz_publisher_snapshot_last_pass_timestamp_seconds`: alert on the pass
+  above `1.1 x` the cycle, and on the last pass older than that, which is a
+  rotation that has stopped. The metrics crate's README has both rules.
 - **Addresses in examples are documentation ranges** (RFC 5737 and
   MCAST-TEST-NET). `scripts/check-public-repo-rules.sh` enforces that for code
   in this repository, and it is the same habit worth keeping in a config
