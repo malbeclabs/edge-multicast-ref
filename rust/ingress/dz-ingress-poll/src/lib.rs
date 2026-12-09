@@ -28,6 +28,22 @@
 //!   swallowed. A transport that retried internally would report a healthy
 //!   connection while nothing arrived.
 //!
+//! # A state response is not a catalogue
+//!
+//! By default a body identical to the last one, and a `304`, are liveness:
+//! the endpoint answered and said nothing new, and the idle guard still fires
+//! on a catalogue that has stopped changing. That is right for a catalogue,
+//! which an adapter only needs to hear about when it moves.
+//!
+//! A state response is different. Perp-stats publishes a full pass on every
+//! poll, because the pass is how a subscriber that joins late recovers: read
+//! as liveness, a quiet poll would publish nothing, and that subscriber would
+//! wait for a poll whose body changed. `deliver_unchanged = true` makes every
+//! successful body a payload and offers no validator, so no `304` comes back.
+//! The idle guard then counts time since the last poll that answered, which
+//! is what silence means for such an endpoint. Leave it `false` for a
+//! catalogue.
+//!
 //! # The cost this crate is: a second HTTP client in this workspace
 //!
 //! [`Input`](dz_ingress_core::Input) is async and this workspace's other HTTP

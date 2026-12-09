@@ -48,6 +48,10 @@ pub struct PollInput {
     /// every error detail this type raises carries this and not the endpoint.
     authority: String,
     poll_interval: Duration,
+    /// [`PollConfig::deliver_unchanged`]: every successful body is a payload,
+    /// so no validator is kept to offer, and no body is compared with the
+    /// last one.
+    deliver_unchanged: bool,
     client: Arc<dyn PollClient>,
     clock: Arc<dyn Clock>,
     /// What the adapter last wrote through [`Input::send`], held as the next
@@ -104,6 +108,7 @@ impl PollInput {
             authority: authority_of(&endpoint),
             endpoint,
             poll_interval: config.poll_interval,
+            deliver_unchanged: config.deliver_unchanged,
             client,
             clock,
             parameters: None,
@@ -128,6 +133,10 @@ impl PollInput {
     }
 
     /// The request to make now, from what this connection holds.
+    ///
+    /// With `deliver_unchanged` it offers no validator, because
+    /// [`recv`](Input::recv) keeps none: a `304` would be liveness, and a
+    /// state response's recovery is the next payload.
     fn request(&self, budget: Duration) -> Request<'_> {
         Request {
             endpoint: &self.endpoint,
@@ -161,6 +170,7 @@ impl core::fmt::Debug for PollInput {
             .field("connection", &self.connection)
             .field("authority", &self.authority)
             .field("poll_interval", &self.poll_interval)
+            .field("deliver_unchanged", &self.deliver_unchanged)
             .field("connected", &self.connected)
             .field("parameterised", &self.parameters.is_some())
             .finish()
@@ -312,6 +322,12 @@ impl Input for PollInput {
     /// value returned here — a `Liveness` that behaved like a payload would
     /// satisfy any test that only read the discriminant.
     ///
+    /// # Unless the input is a state response
+    ///
+    /// With [`PollConfig::deliver_unchanged`] every successful body is a
+    /// payload, identical or not, and no validator is offered. That is a
+    /// state response's rule, not a catalogue's: see the crate's note on it.
+    ///
     /// # An unconditional `304` is not an unchanged response, on either path
     ///
     /// *Not modified* is an answer to a validator, and this transport offers
@@ -461,13 +477,21 @@ impl Input for PollInput {
             }
             // A body identical to the last one delivered. Same case as a `304`
             // and the same answer, for an endpoint that offers no validator.
-            if self.held.as_deref() == Some(body.as_slice()) {
+            // Not under `deliver_unchanged`: there every body is a pass, and a
+            // pass is the recovery a joining subscriber waits for.
+            if !self.deliver_unchanged && self.held.as_deref() == Some(body.as_slice()) {
                 self.validator = validator;
                 return Ok(Received::Liveness);
             }
 
             self.held = Some(body);
-            self.validator = validator;
+            // Kept only to be offered back, and under `deliver_unchanged`
+            // nothing is: a `304` would be liveness. See `request`.
+            self.validator = if self.deliver_unchanged {
+                None
+            } else {
+                validator
+            };
             Ok(Received::Payload {
                 // `None`, and the driver stamps it: a response body carries no
                 // receive time this transport knows better than the driver's.

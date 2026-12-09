@@ -6,8 +6,8 @@ use prometheus::{GaugeVec, HistogramVec, IntCounterVec, IntGaugeVec, Registry};
 use crate::buckets::{
     messages_per_datagram_buckets, CANCELS_BY_CLIENT_ID_PER_DATAGRAM, INTENT_CANCELS_PER_DATAGRAM,
     ORDER_CANCELS_PER_DATAGRAM, ORDER_EXECUTES_PER_DATAGRAM, ORDER_MODIFIES_PER_DATAGRAM,
-    ORDER_NEWS_PER_DATAGRAM, QUOTES_PER_DATAGRAM, SNAPSHOT_ORDERS_PER_DATAGRAM,
-    TRADES_PER_DATAGRAM,
+    ORDER_NEWS_PER_DATAGRAM, PERP_STATS_PER_DATAGRAM, QUOTES_PER_DATAGRAM,
+    SNAPSHOT_ORDERS_PER_DATAGRAM, TRADES_PER_DATAGRAM,
 };
 use crate::labels::{channel_id_label, EgressErrorReason, EgressMessageType, SourceIdLabels};
 use crate::opts::{histogram_opts, opts};
@@ -200,7 +200,9 @@ impl EgressMetrics {
                      datagram of one message type is full at {ORDER_NEWS_PER_DATAGRAM} order \
                      news, {ORDER_MODIFIES_PER_DATAGRAM} order modifies, \
                      {CANCELS_BY_CLIENT_ID_PER_DATAGRAM} cancels by client ID, or \
-                     {INTENT_CANCELS_PER_DATAGRAM} cancels by order ID or schedule cancels. Each \
+                     {INTENT_CANCELS_PER_DATAGRAM} cancels by order ID or schedule cancels. On \
+                     perp-stats, a mktdata datagram is full at {PERP_STATS_PER_DATAGRAM} perp \
+                     stats, the order news' bound. Each \
                      capacity N and N-1 are bounds, so le=N less le=N-1 counts the datagrams of \
                      exactly N messages. The series mixes every message type and every feed on \
                      the port role, so a datagram counted there need not be a full one of that \

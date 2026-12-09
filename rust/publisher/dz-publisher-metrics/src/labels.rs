@@ -552,12 +552,16 @@ pub enum EgressMessageType {
     OrderModify,
     /// `0x34`, order-intent: the account-wide dead-man switch set or cleared.
     ScheduleCancel,
+    /// `0x30`, perp-stats: one perpetual's statistics from one poll. The
+    /// same Type ID as `OrderNew` on another feed, told apart by the magic,
+    /// and a token of its own for the reason `OrderCancelByOrderId` has one.
+    PerpStats,
 }
 
 impl EgressMessageType {
     /// Every variant, in no particular order. Used to pre-create every
     /// child series of this closed-label family at construction.
-    pub(crate) const ALL: [Self; 24] = [
+    pub(crate) const ALL: [Self; 25] = [
         Self::Heartbeat,
         Self::EndOfSession,
         Self::Quote,
@@ -582,6 +586,7 @@ impl EgressMessageType {
         Self::OrderCancelByClientId,
         Self::OrderModify,
         Self::ScheduleCancel,
+        Self::PerpStats,
     ];
 
     #[must_use]
@@ -611,6 +616,7 @@ impl EgressMessageType {
             Self::OrderCancelByClientId => "order_cancel_by_client_id",
             Self::OrderModify => "order_modify",
             Self::ScheduleCancel => "schedule_cancel",
+            Self::PerpStats => "perp_stats",
         }
     }
 
@@ -643,7 +649,8 @@ impl EgressMessageType {
             | Self::OrderCancelByOrderId
             | Self::OrderCancelByClientId
             | Self::OrderModify
-            | Self::ScheduleCancel => &[PortRole::Mktdata],
+            | Self::ScheduleCancel
+            | Self::PerpStats => &[PortRole::Mktdata],
             Self::InstrumentDefinition | Self::ManifestSummary | Self::StrikeInterval => {
                 &[PortRole::Refdata]
             }
@@ -767,11 +774,14 @@ mod tests {
         check::<dz_edge_order_intent::OrderModify>(EgressMessageType::OrderModify);
         check::<dz_edge_order_intent::ScheduleCancel>(EgressMessageType::ScheduleCancel);
 
+        // Perp-stats' one message, on mktdata only.
+        check::<dz_edge_perp_stats::PerpStats>(EgressMessageType::PerpStats);
+
         // Every variant is covered above. A message type added to the codec
         // with no entry here would be pre-created nowhere, silently.
         assert_eq!(
             EgressMessageType::ALL.len(),
-            24,
+            25,
             "a new message type needs a port-role entry and a line in this test"
         );
     }

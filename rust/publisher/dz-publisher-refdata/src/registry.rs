@@ -4,7 +4,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
-use dz_adapter_core::{InstrumentRef, InstrumentSpec, ListingSink, Strike, DEFAULT_SHARD};
+use dz_adapter_core::{
+    AssetClass, InstrumentRef, InstrumentSpec, ListingSink, Strike, DEFAULT_SHARD,
+};
 use dz_edge_core::AppMessage;
 use dz_edge_refdata::{InstrumentDefinition, ManifestSummary, StrikeInterval, SYMBOL_LEN};
 use dz_publisher_lowering::{InstrumentTable, SourceId};
@@ -67,6 +69,41 @@ pub struct ShardConfig {
     /// this shard under. Two shards may state one ID, and then recall one
     /// another's instruments as one engine's.
     pub source_id: SourceId,
+    /// Which asset classes an offer to this shard may state.
+    ///
+    /// [`Admits::Any`] for every feed but perp-stats, which carries
+    /// perpetuals only. Per shard, because admission is: an instrument
+    /// admitted to a shard reaches every feed of it, and the published set
+    /// and its `Instrument Count` are the shard's.
+    pub admits: Admits,
+}
+
+/// Which asset classes a shard admits.
+///
+/// Checked in [`Registry::offer`] right after the shard resolves, before
+/// anything is recalled or minted: an offer of another class is refused as
+/// [`Refusal::AssetClassNotCarried`] and costs no `Instrument ID`. Before the
+/// recall, so a published instrument re-offered as another class keeps the
+/// definition it was published with, and the restatement is counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Admits {
+    /// Every class: every feed but perp-stats.
+    #[default]
+    Any,
+    /// One class only: perp-stats admits `AssetClass::PerpetualFuture`.
+    Only(AssetClass),
+}
+
+impl Admits {
+    /// Whether an offer stating `class` may be admitted.
+    #[must_use]
+    pub fn admits(self, class: AssetClass) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Only(only) => only == class,
+        }
+    }
 }
 
 impl ShardConfig {
@@ -80,6 +117,7 @@ impl ShardConfig {
             name: DEFAULT_SHARD.to_string(),
             channel_id,
             source_id,
+            admits: Admits::Any,
         }
     }
 }
@@ -406,6 +444,13 @@ pub struct Counts {
     /// apart from [`declined_unrepresentable`](Self::declined_unrepresentable)
     /// because nothing about the instrument was wrong.
     pub declined_unknown_shard: u64,
+    /// Offers of an asset class their shard does not carry; see
+    /// [`Refusal::AssetClassNotCarried`]. Counted apart because nothing about
+    /// the instrument was wrong: the shard's feed does not carry it. An
+    /// adapter that reads which feeds it serves offers only what they carry
+    /// and never meets it; one that re-offers its whole set each poll counts
+    /// each other-class instrument each poll.
+    pub declined_asset_class: u64,
     /// Offers stating a venue key other than their `symbol` under
     /// `venue_keys = "symbol"`; see [`Refusal::VenueKeyNotDeclared`]. Counted
     /// apart from [`declined_unrepresentable`](Self::declined_unrepresentable)
@@ -1631,6 +1676,13 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
             self.count_refusal(refusal);
             return Err(refusal);
         }
+        // Before the recall and the mint: an offer of a class this shard does
+        // not carry costs no `Instrument ID`, and a published instrument
+        // re-offered as another class keeps the definition it has.
+        if !self.config.shards[index].admits.admits(spec.asset_class) {
+            self.count_refusal(Refusal::AssetClassNotCarried);
+            return Err(Refusal::AssetClassNotCarried);
+        }
         let (symbol, _fit) = definition::symbol_field(spec.symbol);
         let key: &[u8] = match self.config.identity {
             Identity::Symbol => &symbol,
@@ -2280,6 +2332,7 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
             }
             Refusal::IdMoved => self.counts.declined_id_moved += 1,
             Refusal::UnknownShard => self.counts.declined_unknown_shard += 1,
+            Refusal::AssetClassNotCarried => self.counts.declined_asset_class += 1,
             Refusal::VenueKeyNotDeclared => self.counts.declined_venue_key_undeclared += 1,
             Refusal::ShardRestated => self.counts.declined_shard_restated += 1,
             Refusal::StrikeUnfixed => self.counts.declined_strike_unfixed += 1,

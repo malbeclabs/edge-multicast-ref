@@ -718,6 +718,207 @@ fn order_intent_is_not_a_depth_feed() {
     assert!(config.feeds.iter().all(|feed| feed.shard.is_default()));
 }
 
+/// A perp-stats block resolves with its two ports, and each snapshot key is
+/// refused on it by the rules that already read `has_snapshot_port`: the pass
+/// is the recovery, so there is no snapshot port role to configure.
+///
+/// **The revert:** `has_snapshot_port` true for `PerpStats`. The first
+/// document is refused as `SnapshotPortRequired`.
+#[test]
+fn a_perp_stats_block_resolves_with_two_ports_and_refuses_the_snapshot_keys() {
+    let resolve = |block: String| {
+        Document::parse(&Doc::valid().feed(block).render())
+            .expect("parses")
+            .resolve()
+    };
+
+    let config = resolve(Doc::perp_stats_block()).expect("two ports");
+    let feed = &config.feeds[0];
+    assert_eq!(feed.spec, FeedSpec::PerpStats);
+    assert_eq!(feed.spec.as_str(), "perp-stats");
+    assert_eq!(feed.channel_id, harness::PERP_STATS_CHANNEL_ID);
+    assert_eq!(feed.mktdata_port, harness::PERP_STATS_MKTDATA_PORT);
+    assert_eq!(feed.refdata_port, harness::PERP_STATS_REFDATA_PORT);
+    assert_eq!(feed.snapshot_port, None);
+    assert_eq!(feed.snapshot_cycle, None);
+    assert_eq!(config.port_roles(), [PortRole::Mktdata, PortRole::Refdata]);
+    assert_eq!(
+        feed_channels(&config),
+        [("perp-stats", harness::PERP_STATS_CHANNEL_ID)]
+    );
+
+    let error = resolve(format!(
+        "{}snapshot_port = 30073\n",
+        Doc::perp_stats_block()
+    ))
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            StartupError::SnapshotPortNotCarried {
+                spec: "perp-stats",
+                port: 30073,
+            }
+        ),
+        "{error}"
+    );
+    let error = resolve(format!(
+        "{}snapshot_cycle = \"5s\"\n",
+        Doc::perp_stats_block()
+    ))
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            StartupError::SnapshotCycleWithoutPort { spec: "perp-stats" }
+        ),
+        "{error}"
+    );
+}
+
+/// A shard that names perp-stats names no other feed: beside top-of-book the
+/// refusal names the shard and `top-of-book`, and beside order-intent it
+/// names `order-intent`. Two shards each naming perp-stats alone resolve,
+/// one engine each under its own `Source ID`, which is the documented
+/// deployment.
+///
+/// **The revert:** skip the check. Both mixed documents resolve.
+#[test]
+fn a_shard_naming_perp_stats_and_another_feed_is_refused_by_name() {
+    let resolve = |blocks: String| {
+        Document::parse(&Doc::valid().feed(blocks).render())
+            .expect("parses")
+            .resolve()
+    };
+
+    let beside_top_of_book = format!("{}\n{}", Doc::valid().feed, Doc::perp_stats_block());
+    let error = resolve(beside_top_of_book).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            StartupError::PerpStatsNotAlone { shard, other: "top-of-book" } if shard == "default"
+        ),
+        "{error}"
+    );
+    let message = error.to_string();
+    for named in ["default", "perp-stats", "top-of-book"] {
+        assert!(message.contains(named), "{message}");
+    }
+
+    let beside_order_intent = format!("{}\n{}", Doc::perp_stats_block(), Doc::order_intent_block());
+    let error = resolve(beside_order_intent).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            StartupError::PerpStatsNotAlone { shard, other: "order-intent" } if shard == "default"
+        ),
+        "{error}"
+    );
+
+    let block = |shard: &str, source_id: u16, mktdata: u16, refdata: u16| {
+        format!(
+            "[[feed]]\n\
+             spec = \"perp-stats\"\n\
+             enabled = true\n\
+             shard = \"{shard}\"\n\
+             channel_id = 0\n\
+             source_id = {source_id}\n\
+             multicast_group = \"{GROUP}\"\n\
+             mktdata_port = {mktdata}\n\
+             refdata_port = {refdata}\n"
+        )
+    };
+    let two_engines = format!(
+        "{}\n{}",
+        block(harness::ENGINE_A, harness::ENGINE_A_SOURCE_ID, 30071, 30072),
+        block(harness::ENGINE_B, harness::ENGINE_B_SOURCE_ID, 30081, 30082)
+    );
+    let config = resolve(two_engines).expect("two shards, each carrying perp-stats alone");
+    let claims: Vec<(FeedSpec, &str, u16)> = config
+        .feeds
+        .iter()
+        .map(|feed| (feed.spec, feed.shard.as_str(), feed.source_id.get()))
+        .collect();
+    assert_eq!(
+        claims,
+        [
+            (
+                FeedSpec::PerpStats,
+                harness::ENGINE_A,
+                harness::ENGINE_A_SOURCE_ID
+            ),
+            (
+                FeedSpec::PerpStats,
+                harness::ENGINE_B,
+                harness::ENGINE_B_SOURCE_ID
+            ),
+        ]
+    );
+}
+
+/// A perp-stats process's polled input states `deliver_unchanged = true`,
+/// or the publisher refuses, naming where the key goes. A `[[source]]` block
+/// that omits it, one that states `false`, and `[adapter.upstream]` without
+/// it are each refused; stated `true`, each resolves. A top-of-book process
+/// polling without the key still resolves, since a catalogue's rule is the
+/// transport's default.
+///
+/// **The revert:** skip `check_perp_stats_polls`. Every document resolves.
+#[test]
+fn a_perp_stats_poll_without_deliver_unchanged_is_refused() {
+    let poll = |name: &str, keys: &str| {
+        format!(
+            "[[source]]\nname = \"{name}\"\ningress = \"poll\"\nrole = \"primary\"\n\
+             [source.upstream]\nendpoint = \"https://192.0.2.30/info\"\n\
+             poll_interval = \"1s\"\n{keys}\n"
+        )
+    };
+    let blocks = |keys: &str| {
+        with_blocks("connect_timeout = \"5s\"\n", &poll("stats", keys))
+            .feed(Doc::perp_stats_block())
+    };
+
+    for keys in ["", "deliver_unchanged = false\n"] {
+        let error = resolve(&blocks(keys)).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                StartupError::PerpStatsPollSkipsUnchanged { table }
+                    if table.contains("[source.upstream]") && table.contains("`stats`")
+            ),
+            "{keys:?}: {error}"
+        );
+        let message = error.to_string();
+        for named in ["deliver_unchanged = true", "perp-stats", "liveness"] {
+            assert!(message.contains(named), "{message}");
+        }
+    }
+    resolve(&blocks("deliver_unchanged = true\n")).expect("every poll a pass");
+
+    let one_input = |keys: &str| {
+        Doc::valid()
+            .feed(Doc::perp_stats_block())
+            .ingress("[ingress]\nkind = \"poll\"\n")
+            .adapter(format!(
+                "[adapter]\nkind = \"a-venue\"\n\n[adapter.upstream]\n\
+                 endpoint = \"https://192.0.2.30/info\"\npoll_interval = \"1s\"\n{keys}"
+            ))
+    };
+    let error = resolve(&one_input("")).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            StartupError::PerpStatsPollSkipsUnchanged { table } if table == "`[adapter.upstream]`"
+        ),
+        "{error}"
+    );
+    resolve(&one_input("deliver_unchanged = true\n")).expect("every poll a pass");
+
+    let catalogue =
+        with_blocks("connect_timeout = \"5s\"\n", &poll("catalogue", "")).feed(Doc::valid().feed);
+    resolve(&catalogue).expect("top-of-book keeps the transport's default");
+}
+
 #[test]
 fn a_depth_feed_with_no_snapshot_port_is_refused() {
     // Refused rather than run without one. A subscriber that lost a datagram
@@ -2381,8 +2582,8 @@ fn a_fan_out_socket_is_named_by_the_shard_as_well_as_the_feed_and_the_role() {
         .collect();
     let opened = sockets.len();
     assert_eq!(
-        opened, 30,
-        "three shards of the four feeds open ten sockets each"
+        opened, 36,
+        "three shards of the five feeds open twelve sockets each"
     );
     sockets.sort();
     sockets.dedup();

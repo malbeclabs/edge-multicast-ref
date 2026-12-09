@@ -43,6 +43,10 @@
 //!   its specification asks a publisher to pack several messages into one
 //!   datagram, up to the MTU. A datagram holds intents in the order the
 //!   adapter emitted them.
+//! - **Perp-stats** packs its live path the same way: one poll's pass of one
+//!   message per perpetual leaves nine to a datagram, and the last partial one
+//!   at the drain. Nothing paces it, since its specification asks for the
+//!   pass promptly per poll.
 //! - **Top-of-book** (batching is a MAY), heartbeat, `EndOfSession` and
 //!   `InstrumentReset` send at once.
 //! - **The definition cycle and a snapshot pack.** Both are bulk state the
@@ -76,6 +80,7 @@ use dz_edge_core::{
 use dz_edge_mbo::{MarketByOrder, OrderAdd, OrderCancel, OrderExecute, SnapshotOrder};
 use dz_edge_mbp::{BookClear, InstrumentReset, LevelUpdate, MarketByPrice};
 use dz_edge_order_intent::OrderIntent;
+use dz_edge_perp_stats::{PerpStats, PerpStatsFeed};
 use dz_edge_refdata::{ManifestSummary, StrikeInterval};
 use dz_edge_tob::{Liquidation, Quote, Trade};
 use dz_publisher_egress::{
@@ -225,7 +230,8 @@ pub struct FeedPipeline<F: EmittedFeed> {
     last_mktdata_ns: Option<u64>,
     /// Whether live messages are packed rather than sent one per datagram.
     ///
-    /// Always for both depth feeds. For top-of-book only once
+    /// Always for both depth feeds, order-intent and perp-stats. For
+    /// top-of-book only once
     /// [`pack_live`](Self::pack_live) is called, which the runtime does for a
     /// threaded venue, whose loop sends what is packed at the end of every
     /// batch. An inline venue's top-of-book keeps one datagram per message.
@@ -434,7 +440,10 @@ impl<F: EmittedFeed> FeedPipeline<F> {
             last_mktdata_ns: None,
             packs_live: matches!(
                 F::SPEC,
-                FeedSpec::MarketByPrice | FeedSpec::MarketByOrder | FeedSpec::OrderIntent
+                FeedSpec::MarketByPrice
+                    | FeedSpec::MarketByOrder
+                    | FeedSpec::OrderIntent
+                    | FeedSpec::PerpStats
             ),
             live_packed: false,
             live_since_ns: None,
@@ -1552,6 +1561,35 @@ impl FeedPipeline<OrderIntent> {
                 send_ts_ns,
             ),
         }
+    }
+}
+
+/// The perp-stats feed's one message: one per perpetual per poll, packed.
+impl FeedPipeline<PerpStatsFeed> {
+    /// One lowered `0x30 PerpStats`, packed on mktdata.
+    ///
+    /// Packed and not sent, nine to a datagram: the MTU sends each full one as
+    /// the next message arrives, and the last partial one leaves when the
+    /// input drains, on the tick or at [`MAX_LIVE_HOLD`]. Nothing paces a
+    /// pass: its specification asks for it promptly per poll.
+    ///
+    /// [`MAX_LIVE_HOLD`]: crate::publisher::MAX_LIVE_HOLD
+    ///
+    /// # Errors
+    ///
+    /// As [`send_quote`](Self::send_quote).
+    pub fn send_perp_stats(
+        &mut self,
+        message: &PerpStats,
+        now_mono_ns: u64,
+        send_ts_ns: u64,
+    ) -> Result<(), EgressError> {
+        self.live_mktdata(
+            message,
+            EgressMessageType::PerpStats,
+            now_mono_ns,
+            send_ts_ns,
+        )
     }
 }
 

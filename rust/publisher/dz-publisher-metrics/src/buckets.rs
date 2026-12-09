@@ -100,14 +100,24 @@ pub const INTENT_CANCELS_PER_DATAGRAM: usize = (dz_edge_core::MAX_DATAGRAM_SIZE
     - dz_edge_core::DATAGRAM_HEADER_SIZE)
     / <dz_edge_order_intent::OrderCancel as dz_edge_core::AppMessage>::SIZE;
 
+/// Perp-stats `PerpStats` in a full datagram, as for [`QUOTES_PER_DATAGRAM`].
+/// The same size as an `OrderNew`, so it adds no bound of its own: its two,
+/// 8 and 9, are [`ORDER_NEWS_PER_DATAGRAM`]'s. Listed anyway, so a codec that
+/// changed its size would move the ladder.
+pub const PERP_STATS_PER_DATAGRAM: usize = (dz_edge_core::MAX_DATAGRAM_SIZE
+    - dz_edge_core::DATAGRAM_HEADER_SIZE)
+    / <dz_edge_perp_stats::PerpStats as dz_edge_core::AppMessage>::SIZE;
+
 /// Buckets for `dz_publisher_egress_messages_per_datagram`.
 ///
 /// A coarse ladder, and then each capacity and one below it as a bound of its
 /// own: a full datagram of quotes is `le=Q` less `le=Q-1`, and a full one of
 /// trades `le=T` less `le=T-1`, so a full datagram can be told from a nearly
 /// full one. The order feed adds its snapshot orders, its cancels and its
-/// executes, and the order-intent feed each of its message sizes. Sorted and deduplicated, because two capacities may land next to
-/// each other, or on one another, as an `OrderAdd`'s does on a `Trade`'s.
+/// executes, the order-intent feed each of its message sizes, and perp-stats
+/// its one. Sorted and deduplicated, because two capacities may land next to
+/// each other, or on one another, as an `OrderAdd`'s does on a `Trade`'s and
+/// a `PerpStats`' on an `OrderNew`'s.
 ///
 /// The bounds mark single-type capacity. The series mixes every message type
 /// and every feed on a port role, so a datagram counted at a capacity is a
@@ -125,6 +135,7 @@ pub fn messages_per_datagram_buckets() -> Vec<f64> {
         ORDER_MODIFIES_PER_DATAGRAM,
         CANCELS_BY_CLIENT_ID_PER_DATAGRAM,
         INTENT_CANCELS_PER_DATAGRAM,
+        PERP_STATS_PER_DATAGRAM,
     ] {
         // Message counts, exact in an `f64`.
         #[allow(clippy::cast_precision_loss)]

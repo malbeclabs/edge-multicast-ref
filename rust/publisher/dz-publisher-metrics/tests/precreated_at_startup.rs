@@ -622,6 +622,7 @@ fn egress_message_types_are_precreated_only_on_the_port_roles_that_permit_them()
         "order_cancel_by_client_id",
         "order_modify",
         "schedule_cancel",
+        "perp_stats",
     ] {
         assert_zero(
             &rendered,
@@ -703,6 +704,7 @@ fn every_message_type_is_precreated_on_its_own_port_only() {
         "order_cancel_by_client_id",
         "order_modify",
         "schedule_cancel",
+        "perp_stats",
     ] {
         on(message_type, "mktdata");
     }
@@ -735,6 +737,7 @@ fn every_egress_message_type_precreates_an_encode_duration_series() {
         "order_cancel_by_client_id",
         "order_modify",
         "schedule_cancel",
+        "perp_stats",
         "instrument_definition",
         "manifest_summary",
         "strike_interval",
