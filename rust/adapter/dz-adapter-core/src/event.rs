@@ -1,6 +1,8 @@
 //! What an adapter produces: one market event, resolved, in the venue's own
 //! units.
 
+use core::num::{NonZeroU64, NonZeroU8};
+
 use crate::instrument::InstrumentRef;
 use crate::intent::Intent;
 use crate::scalar::Scalar;
@@ -27,6 +29,10 @@ use crate::scalar::Scalar;
 /// venue saw before accepting it, which may never rest or trade. And it is the
 /// one variant that may name no instrument: an account-wide schedule-cancel
 /// names none, by its kind. Every other event names an instrument.
+///
+/// [`PerpStats`](Self::PerpStats) is not book state either. It is one poll's
+/// statement of a perpetual's funding, open interest and marks, complete each
+/// time, so there is nothing to fold and no delta to resolve.
 ///
 /// `#[non_exhaustive]` because feeds are added over time and a venue pinned to
 /// an old tag must not be broken by a message type it does not emit. Adding a
@@ -239,6 +245,45 @@ pub enum Event<'a> {
     /// core fields, and the runtime routes every one by
     /// [`Intent::instrument`], whatever its kind.
     Intent(&'a Intent<'a>),
+
+    /// One perpetual's statistics, from one poll of the venue: what it
+    /// reports, and nothing derived.
+    ///
+    /// Not book state either: a complete statement of the instrument's
+    /// funding, open interest and marks, which the next poll restates in full.
+    /// One event per perpetual per poll, all from the one `on_payload` that
+    /// read the poll, so a pass of many instruments is many events.
+    ///
+    /// **What a venue may leave unstated.** Any value may be momentarily
+    /// unavailable, so every value is an `Option`, and `None` publishes the
+    /// wire's `0`, which the specification reads as unavailable:
+    ///
+    /// | Value | Absent |
+    /// |---|---|
+    /// | the six prices | `None` publishes `0` |
+    /// | open interest, the day's base and notional volume | `None` publishes `0` |
+    /// | funding, predicted funding, premium | `None` publishes `0` |
+    /// | the funding interval, the next funding time | `None` publishes `0`; `Some(0)` cannot be written |
+    ///
+    /// The instrument and the fetch time cannot be left out: there is no
+    /// message without an instrument, and the fetch always happened.
+    ///
+    /// **A stated zero publishes as unavailable.** The wire has one `0` for
+    /// both, and a [`Scalar`] cannot be tested for zero, so a venue that
+    /// states a funding rate of exactly zero publishes what a venue that
+    /// states none does.
+    ///
+    /// **A rate goes in as the venue's text.** A rate the venue sends as a
+    /// decimal string is stated as [`Scalar::Text`], so the lowering converts
+    /// it exactly at the specification's fixed exponent. Parsed to `f64`
+    /// first, it is already rounded.
+    PerpStats {
+        instrument: InstrumentRef,
+        /// Borrowed, so this variant adds a reference to `Event` and not
+        /// fourteen fields. An adapter builds the struct on its stack, emits
+        /// a reference, and builds the next instrument's.
+        stats: &'a PerpStats<'a>,
+    },
 }
 
 /// One side of a two-sided quote: what rests there, or that nothing does.
@@ -522,6 +567,87 @@ pub enum ClearScope<'a> {
     FromPrice { side: Side, px: Scalar<'a> },
 }
 
+/// What one poll says about one perpetual. Every value the venue may lack is
+/// an `Option`, and `None` publishes the wire's marker for "unavailable".
+///
+/// `#[non_exhaustive]`: the wire appends fields within its major version, and
+/// a field added here must not break every venue that builds one. A venue
+/// starts from [`PerpStats::fetched_at`] and sets what it has. Unlike
+/// [`RestingOrder`](crate::RestingOrder), which a venue builds as a literal.
+///
+/// No field the wire cannot carry, and nothing derived: the specification
+/// relays what the venue states. Prices are at the instrument's price
+/// exponent on the wire and quantities at its quantity exponent; the three
+/// rates and the notional are at exponents the specification fixes, which no
+/// instrument definition changes. The lowering applies both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PerpStats<'a> {
+    /// When this poll's data was fetched, on our clock: the payload's
+    /// `recv_ts_ns`. The wire's `Source Timestamp`, but never the venue's
+    /// time. Every event of one poll states the same value, so a subscriber
+    /// can tell passes apart, and a replay is exact.
+    pub fetched_ts_ns: u64,
+    /// The funding period's length, in whole hours.
+    pub funding_interval_hours: Option<NonZeroU8>,
+    /// The mark price.
+    pub mark_px: Option<Scalar<'a>>,
+    /// The oracle price.
+    pub oracle_px: Option<Scalar<'a>>,
+    /// The poll's mid, as the venue states it, not one taken from a book.
+    pub mid_px: Option<Scalar<'a>>,
+    /// The previous day's reference price.
+    pub prev_day_px: Option<Scalar<'a>>,
+    /// The impact bid price.
+    pub impact_bid_px: Option<Scalar<'a>>,
+    /// The impact ask price.
+    pub impact_ask_px: Option<Scalar<'a>>,
+    /// Open interest, in base units.
+    pub open_interest: Option<Scalar<'a>>,
+    /// The day's volume, in base units.
+    pub day_base_volume: Option<Scalar<'a>>,
+    /// The day's volume, in the quote currency. Not a size, so no contract
+    /// factor applies to it.
+    pub day_notional_volume: Option<Scalar<'a>>,
+    /// The current funding rate. Dimensionless, as the venue states it:
+    /// `0.0000125`, not a percent. May be negative.
+    pub funding: Option<Scalar<'a>>,
+    /// The next interval's predicted funding rate, dimensionless. May be
+    /// negative.
+    pub predicted_funding: Option<Scalar<'a>>,
+    /// The mark's premium over the oracle, dimensionless. May be negative.
+    pub premium: Option<Scalar<'a>>,
+    /// The next funding boundary, nanoseconds since the Unix epoch.
+    pub next_funding_ts_ns: Option<NonZeroU64>,
+}
+
+impl PerpStats<'_> {
+    /// Fetched at `fetched_ts_ns`, and nothing else stated yet.
+    ///
+    /// The one way to build this struct outside this crate, so a field the
+    /// wire adds later starts as `None` in every venue that predates it.
+    #[must_use]
+    pub const fn fetched_at(fetched_ts_ns: u64) -> Self {
+        Self {
+            fetched_ts_ns,
+            funding_interval_hours: None,
+            mark_px: None,
+            oracle_px: None,
+            mid_px: None,
+            prev_day_px: None,
+            impact_bid_px: None,
+            impact_ask_px: None,
+            open_interest: None,
+            day_base_volume: None,
+            day_notional_volume: None,
+            funding: None,
+            predicted_funding: None,
+            premium: None,
+            next_funding_ts_ns: None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -536,6 +662,50 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     fn event_does_not_grow() {
         assert_eq!(core::mem::size_of::<Event<'_>>(), EVENT_SIZE_AT_BASE);
+    }
+
+    #[test]
+    fn fetched_at_states_nothing_else() {
+        // A venue starts here and sets what it has, so anything this sets
+        // beyond the fetch time is a value the venue never stated, published
+        // as if it had.
+        let stats = PerpStats::fetched_at(1_700_000_000_000_000_013);
+        let PerpStats {
+            fetched_ts_ns,
+            funding_interval_hours,
+            mark_px,
+            oracle_px,
+            mid_px,
+            prev_day_px,
+            impact_bid_px,
+            impact_ask_px,
+            open_interest,
+            day_base_volume,
+            day_notional_volume,
+            funding,
+            predicted_funding,
+            premium,
+            next_funding_ts_ns,
+        } = stats;
+        assert_eq!(fetched_ts_ns, 1_700_000_000_000_000_013);
+        assert_eq!(funding_interval_hours, None);
+        assert_eq!(next_funding_ts_ns, None);
+        for (name, value) in [
+            ("mark_px", mark_px),
+            ("oracle_px", oracle_px),
+            ("mid_px", mid_px),
+            ("prev_day_px", prev_day_px),
+            ("impact_bid_px", impact_bid_px),
+            ("impact_ask_px", impact_ask_px),
+            ("open_interest", open_interest),
+            ("day_base_volume", day_base_volume),
+            ("day_notional_volume", day_notional_volume),
+            ("funding", funding),
+            ("predicted_funding", predicted_funding),
+            ("premium", premium),
+        ] {
+            assert_eq!(value, None, "{name}");
+        }
     }
 
     #[test]

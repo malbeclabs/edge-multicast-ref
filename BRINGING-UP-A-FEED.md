@@ -195,6 +195,32 @@ book leaves `snapshot_orders` defaulted, and it refuses, which is counted;
 writing no orders would claim the book is empty.
 `rust/adapter/dz-adapter-core/tests/order_book.rs` is a worked example.
 
+**A perp-stats venue states one event per perpetual per poll.** Each poll's
+`on_payload` emits one `Event::PerpStats` for every perpetual the response
+covers, so a pass of many instruments is many events. Build each `PerpStats`
+from `PerpStats::fetched_at(payload.recv_ts_ns)`, set what the response
+states, and lend it to the event; then build the next. The fetch time is our
+clock, not the venue's, and every event of one poll carries the same one,
+which is what lets a subscriber tell passes apart and keeps a replay exact. A
+value the response omits stays `None` and publishes the wire's unavailable. A
+stated zero publishes the same, since the wire has one `0` for both. State a
+rate the venue sends as decimal text as `Scalar::Text`: the lowering converts
+it exactly at the specification's fixed exponent, and parsed to `f64` first
+it is already rounded. A rate or a notional that still does not fit that
+exponent is published unavailable and counted, and the rest of the message
+goes out.
+
+Where the venue splits its values across two requests, one polled more slowly
+than the other, the two reach the same adapter as two inputs, told apart by
+`Payload::connection`. Hold the slow request's latest values, state them on
+every pass of the fast one, and clear them in `on_disconnected`, so a value
+the slow input can no longer refresh goes unavailable rather than stale. A
+perp-stats payload is a market-data payload under the allocation rule, even
+though the same body lists the instruments: every poll reaches the adapter,
+so keep the listing table and parse buffers across polls, and emit without
+allocating. Perp-stats never crosses the threaded queue: a decoder that
+pushes one has the payload counted as a parse error, so read the feed inline.
+
 **A unit of work that ends by time is closed in `on_tick`.** Some venues write
 a block of events across several files, and a block is complete either when a
 later one appears or when a grace period ends with nothing more written. The
