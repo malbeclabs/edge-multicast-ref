@@ -1,0 +1,24 @@
+[package]
+name = "dz-edge-perp-stats"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Perp-stats feed wire format for DoubleZero Edge"
+
+[dependencies]
+dz-edge-core = { path = "../dz-edge-core" }
+
+# Tests only. Each names messages this feed carries or refuses that live in
+# another feed's crate: dz-edge-refdata for an InstrumentDefinition and a
+# ManifestSummary this feed carries and a StrikeInterval it does not,
+# dz-edge-tob for a Trade, a Quote and a Liquidation it refuses, and
+# dz-edge-order-intent for the OrderNew that shares this feed's 0x30 at the
+# same size. serde_json reads testdata/golden/manifest.json, so the file the
+# corpus names as its source of truth is one a drift fails against.
+[dev-dependencies]
+dz-edge-refdata = { path = "../dz-edge-refdata" }
+dz-edge-tob = { path = "../dz-edge-tob" }
+dz-edge-order-intent = { path = "../dz-edge-order-intent" }
+serde_json = { workspace = true }

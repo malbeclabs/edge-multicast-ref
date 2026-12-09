@@ -648,7 +648,7 @@ func TestGoldenManifestStatesWhatTheseCasesAssert(t *testing.T) {
 // goldenVectorsReadElsewhere names the vectors the manifest carries that this
 // parser has no message type for, and the suite that reads each.
 //
-// This parser decodes eighteen of the thirty-two, which makes it the one
+// This parser decodes eighteen of the thirty-four, which makes it the one
 // place a vector nobody reads can be noticed at all. That is what the list is
 // for: a vector no suite reads and no document mentions is invisible rather
 // than merely unbound, and it stays that way until someone counts the files by
@@ -670,6 +670,10 @@ var goldenVectorsReadElsewhere = map[string]string{
 	"order-intent-order-modify-absent-v3.bin":       "rust/codec/dz-edge-order-intent's tests/golden.rs; no Go parser for this feed exists",
 	"order-intent-schedule-cancel-v3.bin":           "rust/codec/dz-edge-order-intent's tests/golden.rs; no Go parser for this feed exists",
 	"order-intent-schedule-cancel-clear-v3.bin":     "rust/codec/dz-edge-order-intent's tests/golden.rs; no Go parser for this feed exists",
+
+	// The perp-stats feed's two, read by Rust only.
+	"perp-stats-v3.bin":             "rust/codec/dz-edge-perp-stats/tests/golden.rs; no Go parser decodes perp-stats",
+	"perp-stats-unavailable-v3.bin": "rust/codec/dz-edge-perp-stats/tests/golden.rs; no Go parser decodes perp-stats",
 }
 
 // TestGoldenManifestHasNoVectorNobodyReads holds the corpus to being wholly
