@@ -218,6 +218,9 @@ pub struct SnapshotRotation {
     held_gaps_ns: u64,
     /// How long the lap in progress was held back that way.
     lap_held_ns: u64,
+    /// Whether the lap in progress was held for a book no group has shown
+    /// the size of yet. See [`first_capture_held`](Self::first_capture_held).
+    lap_held_unproven: bool,
     /// Laps that hold delayed. See [`laps_held`](Self::laps_held).
     laps_held: u64,
     /// Monotonic. When the lap in progress took its first instrument.
@@ -254,6 +257,7 @@ impl SnapshotRotation {
             held_since_ns: None,
             held_gaps_ns: 0,
             lap_held_ns: 0,
+            lap_held_unproven: false,
             laps_held: 0,
             lap_began_ns: None,
             pass: None,
@@ -321,6 +325,23 @@ impl SnapshotRotation {
         }
     }
 
+    /// As [`commitment_held`](Self::commitment_held), for a book whose
+    /// group has not been captured yet, so the caller held it as if the
+    /// group stays in flight.
+    ///
+    /// The hold still explains the lap's delay, so the lap is not counted
+    /// [late](Self::laps_late) for it. But it is not counted
+    /// [held](Self::laps_held) either: it ends once the book's first group
+    /// shows its size, so it is not a shortfall a larger budget is the
+    /// remedy for, and counting it would make the first lap after every
+    /// start an overrun.
+    pub fn first_capture_held(&mut self, now_ns: u64) {
+        if self.lap_started && self.is_due(now_ns) {
+            self.held_since_ns.get_or_insert(now_ns);
+            self.lap_held_unproven = true;
+        }
+    }
+
     /// The caller could not ask for an instrument at `now_ns`, because its
     /// channel's slot still holds a paced snapshot, or its pacer still owes
     /// for one that was finished whole.
@@ -363,7 +384,9 @@ impl SnapshotRotation {
             // make the lap late.
             if excess > Duration::ZERO {
                 if held >= excess {
-                    self.laps_held = self.laps_held.saturating_add(1);
+                    if !self.lap_held_unproven {
+                        self.laps_held = self.laps_held.saturating_add(1);
+                    }
                 } else if self.lap_waited_ns > 0 {
                     self.laps_late = self.laps_late.saturating_add(1);
                 }
@@ -374,6 +397,7 @@ impl SnapshotRotation {
             self.lap_began_ns = Some(now_ns);
             self.lap_waited_ns = 0;
             self.lap_held_ns = 0;
+            self.lap_held_unproven = false;
             self.lap_gaps_ns = 0;
             self.wrapped = false;
         }
@@ -419,6 +443,24 @@ impl SnapshotRotation {
     #[must_use]
     pub fn is_due(&self, now_ns: u64) -> bool {
         self.next_due_ns.is_some_and(|due| now_ns >= due)
+    }
+
+    /// The instrument [`due`](Self::due) would take next, without taking it.
+    ///
+    /// For the caller that has to know what the next capture is before it
+    /// asks for one: whether that book's group stays in flight decides
+    /// whether the process's budget can take it on. Walks the slots from the
+    /// cursor as `due` does, with the same `on_shard`, and moves nothing.
+    #[must_use]
+    pub fn peek(
+        &self,
+        instruments: &InstrumentTable,
+        on_shard: impl Fn(InstrumentRef) -> bool,
+    ) -> Option<InstrumentRef> {
+        let slots = u32::try_from(instruments.slots()).unwrap_or(u32::MAX);
+        (0..slots)
+            .map(|offset| InstrumentRef::from_admission((self.cursor + offset) % slots))
+            .find(|candidate| instruments.holds(*candidate) && on_shard(*candidate))
     }
 
     /// The cycle this rotation was configured with.
@@ -922,6 +964,36 @@ mod tests {
         // Without the hold, the same rate is never late.
         let mut rotation = SnapshotRotation::new(Duration::from_secs(5));
         let _ = taken_holding(&mut rotation, &table, 1_600, 1_600_000_000, |_| false);
+        assert_eq!((rotation.laps_held(), rotation.laps_late()), (0, 0));
+    }
+
+    #[test]
+    fn a_hold_for_a_book_not_captured_yet_is_neither_held_nor_late() {
+        // As above, but the held instrument has no group captured yet, so the
+        // caller held it as if its group stays. The hold still explains the
+        // lap's two seconds, so the rate is not blamed, and it is not an
+        // overrun, since the book's first group ends it.
+        //
+        // The revert: count it as a commitment hold. The first lap after
+        // every start is an overrun.
+        let table = table(3);
+        let mut rotation = SnapshotRotation::new(Duration::from_secs(5));
+        let start = 3_340_000_000;
+        let tick = PROCESS_TICK.as_nanos() as u64;
+        let busy = 1_600_000_000;
+        let mut taken: Vec<u64> = Vec::new();
+        for n in 0..1_600 {
+            let at = n * tick;
+            let in_flight = taken.last().is_some_and(|last| at < last + busy);
+            if (start..start + 2_000_000_000).contains(&at) {
+                rotation.first_capture_held(at);
+            } else if in_flight {
+                rotation.slot_busy(at);
+            } else if due(&mut rotation, at, &table).is_some() {
+                taken.push(at);
+            }
+        }
+        assert!(taken.len() >= 6, "{taken:?}");
         assert_eq!((rotation.laps_held(), rotation.laps_late()), (0, 0));
     }
 

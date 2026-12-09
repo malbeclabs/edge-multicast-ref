@@ -1176,6 +1176,10 @@ pub struct FakeAdapter {
     /// snapshot, as `(order_id, side, px, qty)`. `None` refuses as a book that
     /// has not bootstrapped; `Some` of nothing is an empty book.
     orders: Option<Vec<(u64, dz_adapter_core::Side, String, String)>>,
+    /// The symbols whose order snapshot holds only the first of `orders`, and
+    /// the handles the runtime admitted them under.
+    single_order: Vec<String>,
+    single_order_handles: Vec<InstrumentRef>,
 }
 
 impl FakeAdapter {
@@ -1190,6 +1194,8 @@ impl FakeAdapter {
             book: Vec::new(),
             depth: dz_adapter_core::DepthBound::Complete,
             orders: None,
+            single_order: Vec::new(),
+            single_order_handles: Vec::new(),
         }
     }
 
@@ -1238,6 +1244,14 @@ impl FakeAdapter {
         self
     }
 
+    /// Give these symbols a book of only the first resting order, so one
+    /// channel can carry a small book beside a deep one.
+    #[must_use]
+    pub fn with_one_order_for(mut self, symbols: &[&str]) -> Self {
+        self.single_order = symbols.iter().map(|s| (*s).to_owned()).collect();
+        self
+    }
+
     /// Report a bounded book rather than a complete one.
     ///
     /// The two are different statements on the wire and only the adapter can
@@ -1279,6 +1293,7 @@ impl Adapter for FakeAdapter {
             out.delist(handle);
         }
         self.handles.clear();
+        self.single_order_handles.clear();
         self.declined = 0;
         for (symbol, shard) in self.symbols.iter().zip(&self.shards) {
             let admitted = match shard {
@@ -1286,7 +1301,12 @@ impl Adapter for FakeAdapter {
                 None => out.list(&spec(symbol)),
             };
             match admitted {
-                Some(handle) => self.handles.push(handle),
+                Some(handle) => {
+                    if self.single_order.contains(symbol) {
+                        self.single_order_handles.push(handle);
+                    }
+                    self.handles.push(handle);
+                }
                 None => self.declined += 1,
             }
         }
@@ -1320,7 +1340,7 @@ impl Adapter for FakeAdapter {
 
     fn snapshot_orders(
         &self,
-        _instrument: InstrumentRef,
+        instrument: InstrumentRef,
         out: &mut dyn dz_adapter_core::OrderSnapshotSink,
     ) -> Result<(), dz_adapter_core::AdapterError> {
         let Some(orders) = &self.orders else {
@@ -1328,7 +1348,12 @@ impl Adapter for FakeAdapter {
                 detail: "the order book has not bootstrapped",
             });
         };
-        for (order_id, side, px, qty) in orders {
+        let count = if self.single_order_handles.contains(&instrument) {
+            1
+        } else {
+            orders.len()
+        };
+        for (order_id, side, px, qty) in orders.iter().take(count) {
             out.order(dz_adapter_core::RestingOrder {
                 order_id: *order_id,
                 side: *side,

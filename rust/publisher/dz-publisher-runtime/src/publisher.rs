@@ -1093,10 +1093,10 @@ pub struct Publisher<S: StateStore, K: Clock + Clone> {
     /// stall of the loop is told to the rotations. See
     /// [`Publisher::note_loop_gap`].
     last_snapshot_step_ns: Option<u64>,
-    /// Per shard, whether the last periodic group captured on its channel
-    /// stayed in flight past the call that captured it. `true` until one
-    /// has not. See [`Publisher::committed_beyond_budget`].
-    group_stays: Vec<bool>,
+    /// Per instrument, by admission index, whether its last periodic group
+    /// stayed in flight past the call that captured it. `None` until one is
+    /// captured. See [`Publisher::committed_beyond_budget`].
+    group_stays: Vec<Option<bool>>,
     /// The rotations' [`laps_held`](SnapshotRotation::laps_held) as last
     /// added to the overruns, so each such lap is added once.
     laps_held_counted: u64,
@@ -1156,7 +1156,6 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         // shard that carries no depth block, or one whose block states no
         // cycle, holds `None` rather than being left out: leaving it out would
         // shift every later shard's rotation onto another shard's instruments.
-        let shard_count = feeds.shard_count();
         let snapshots = feeds
             .shards()
             .map(|shard| {
@@ -1211,7 +1210,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             snapshot_schedule_overruns: 0,
             laps_late_counted: 0,
             last_snapshot_step_ns: None,
-            group_stays: vec![true; shard_count],
+            group_stays: Vec::new(),
             laps_held_counted: 0,
             live_per_batch: false,
             next_trade_token: 0,
@@ -2016,14 +2015,27 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// not hold it back: a channel of small books at 1,600 beside three deep
     /// channels at 800 would wait on every one of their groups, and lap in
     /// about 18 s instead of 10. Whether the next group stays is not known
-    /// before it is captured, so the channel's last periodic group answers
-    /// for it, and a channel answers `true` until one has not stayed. A
-    /// channel whose books change from small to deep can start one deep
-    /// group past the commitment; that group is still charged as it leaves,
-    /// as every group is, and the channel's next capture is weighed against
-    /// the commitment again.
-    fn committed_beyond_budget(&self, shard: usize) -> bool {
-        if !self.group_stays.get(shard).copied().unwrap_or(true) {
+    /// before it is captured, so the last periodic group of the same book
+    /// answers for it. A book not captured yet answers `true`.
+    ///
+    /// **Per book, not per channel.** A channel can carry small books beside
+    /// deep ones, as a market-by-order channel does, and the rotation takes
+    /// them in a fixed order: read off the channel's last group, every deep
+    /// group that follows a small one would skip the commitment on every
+    /// lap. So a channel of small books commits its full rate for each book
+    /// on its first lap only, and that lap can be held past its cycle once
+    /// after a start. A book that changes from small to deep can start one
+    /// deep group past the commitment; that group is still charged as it
+    /// leaves, as every group is, and the book's next capture is weighed
+    /// against the commitment again.
+    fn committed_beyond_budget(&self, shard: usize, instrument: InstrumentRef) -> bool {
+        let stays = self
+            .group_stays
+            .get(instrument.index() as usize)
+            .copied()
+            .flatten()
+            .unwrap_or(true);
+        if !stays {
             return false;
         }
         let per_datagram = dz_edge_core::MAX_DATAGRAM_SIZE as u64;
@@ -2079,17 +2091,19 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     ) -> Option<Result<Captured, SnapshotError>> {
         let due = self.due_snapshot(now_ns)?;
         let outcome = self.snapshot_paced(adapter, due, send);
-        // Whether this channel's groups stay in flight, read off the group
-        // just captured: see `committed_beyond_budget`.
+        // Whether this book's groups stay in flight, read off the group just
+        // captured: see `committed_beyond_budget`.
         if outcome.is_ok() {
             if let Some(shard) = self.shard_of(due) {
                 let stays = self
                     .feeds
                     .depth_on(shard)
                     .is_some_and(DepthPipeline::snapshot_in_flight);
-                if let Some(slot) = self.group_stays.get_mut(shard) {
-                    *slot = stays;
+                let index = due.index() as usize;
+                if self.group_stays.len() <= index {
+                    self.group_stays.resize(index + 1, None);
                 }
+                self.group_stays[index] = Some(stays);
             }
         }
         Some(outcome)
@@ -2324,12 +2338,35 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             });
             // Not the channel's rate holding it back but the process's
             // budget, already committed to the groups in flight: not a wait
-            // on the slot, and an overrun only if it delays the lap.
-            if !busy && self.committed_beyond_budget(shard) {
-                if let Some(rotation) = self.snapshots[shard].as_mut() {
-                    rotation.commitment_held(now_mono_ns);
+            // on the slot, and an overrun only if it delays the lap. Asked of
+            // the book the rotation would take next, since only its own last
+            // group says whether it stays in flight.
+            if !busy {
+                let next = self.snapshots[shard].as_ref().and_then(|rotation| {
+                    rotation.peek(
+                        self.refdata.instruments(),
+                        rotation_takes(&self.refdata, &self.held, shard),
+                    )
+                });
+                if let Some(instrument) =
+                    next.filter(|instrument| self.committed_beyond_budget(shard, *instrument))
+                {
+                    // A book not captured yet is held as if its group stays,
+                    // since a deep one would otherwise start beside groups
+                    // that already fill the budget.
+                    let captured = self
+                        .group_stays
+                        .get(instrument.index() as usize)
+                        .is_some_and(Option::is_some);
+                    if let Some(rotation) = self.snapshots[shard].as_mut() {
+                        if captured {
+                            rotation.commitment_held(now_mono_ns);
+                        } else {
+                            rotation.first_capture_held(now_mono_ns);
+                        }
+                    }
+                    continue;
                 }
-                continue;
             }
             let Some(rotation) = self.snapshots[shard].as_mut() else {
                 continue;
@@ -2343,24 +2380,11 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
                 rotation.slot_busy(now_mono_ns);
                 continue;
             }
-            let held = &self.held;
             let due = rotation.due(
                 now_mono_ns,
                 self.refdata.instruments(),
                 published,
-                // The slots are shared across shards, so a rotation that
-                // walked all of them would spend most of its ticks on
-                // instruments another channel serves and lap its own set as
-                // many times too slowly as there are shards. A held
-                // instrument is skipped: its recovery covers it, and it comes
-                // back on the next lap.
-                |instrument| {
-                    self.refdata.shard_of(instrument) == Some(shard)
-                        && !held
-                            .get(instrument.index() as usize)
-                            .copied()
-                            .unwrap_or(false)
-                },
+                rotation_takes(&self.refdata, &self.held, shard),
             );
             if let Some(instrument) = due {
                 self.snapshot_cursor = (shard + 1) % shards;
@@ -3319,6 +3343,28 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
 /// say whether a packed datagram left: `(feed, channel_id, reached_wire,
 /// monotonic, unix)` of the last one, for the channel's freshness and the idle
 /// guard.
+/// Whether the rotation of `shard` takes an instrument: one of the shard's
+/// own, and not held for its recovery.
+///
+/// The slots are shared across shards, so a rotation that walked all of them
+/// would spend most of its ticks on instruments another channel serves and
+/// lap its own set as many times too slowly as there are shards. A held
+/// instrument is skipped: its recovery covers it, and it comes back on the
+/// next lap.
+fn rotation_takes<'a, S: StateStore, K: Clock + Clone>(
+    refdata: &'a Registry<S, K>,
+    held: &'a [bool],
+    shard: usize,
+) -> impl Fn(InstrumentRef) -> bool + 'a {
+    move |instrument| {
+        refdata.shard_of(instrument) == Some(shard)
+            && !held
+                .get(instrument.index() as usize)
+                .copied()
+                .unwrap_or(false)
+    }
+}
+
 fn settle<F: EmittedFeed>(
     pipeline: &mut FeedPipeline<F>,
     metrics: &PublisherMetrics,

@@ -1000,13 +1000,39 @@ fn several_deep_groups_in_flight_stay_within_the_budget() {
         })
         .collect();
 
-    let ticks = 400;
-    let mut sent_before = vec![0usize; shards];
+    let (worst, in_flight_most) = window_over_bound(&mut h, &adapter, &ports, 400);
+    assert!(worst <= 0, "a window sent {worst} bytes over the bound");
+    assert!(
+        in_flight_most <= IN_FLIGHT_AT_MOST,
+        "{in_flight_most} channels sent in one tick"
+    );
+    assert!(
+        ports.iter().all(|port| port.len() > 371),
+        "every channel was served: {:?}",
+        ports.iter().map(Recorder::len).collect::<Vec<_>>()
+    );
+}
+
+/// The channels with a group in flight at once under the default budget,
+/// each sending at the default 800 full datagrams a second.
+const IN_FLIGHT_AT_MOST: usize = 4;
+
+/// Run `ticks` of the tick body's two snapshot steps and measure the
+/// snapshot bytes sent on `ports` against the budget's window bound: the
+/// most any window of ticks sent past `2B + rate x W` and one tick of every
+/// channel in flight, and the most channels that sent in one tick.
+fn window_over_bound(
+    h: &mut Harness,
+    adapter: &FakeAdapter,
+    ports: &[Recorder],
+    ticks: usize,
+) -> (i64, usize) {
+    let mut sent_before = vec![0usize; ports.len()];
     let mut per_tick_bytes = Vec::with_capacity(ticks);
     let mut in_flight_most = 0;
     for _ in 0..ticks {
         h.clock.advance(TICK);
-        let refused = h.publisher.periodic_snapshots(&adapter);
+        let refused = h.publisher.periodic_snapshots(adapter);
         assert!(refused.is_empty(), "{refused:?}");
         let refused = h.publisher.pace_snapshots();
         assert!(refused.is_empty(), "{refused:?}");
@@ -1030,8 +1056,7 @@ fn several_deep_groups_in_flight_stay_within_the_budget() {
     // One tick of every channel that can be in flight at once: two ticks'
     // worth of full datagrams each, the most a pacer holds.
     let channel_tick = 2 * 8 * 1_232;
-    let in_flight_at_most = 4;
-    let excess = in_flight_at_most * channel_tick;
+    let excess = IN_FLIGHT_AT_MOST as u64 * channel_tick;
     let mut worst = 0i64;
     for start in 0..ticks {
         let mut sent = 0u64;
@@ -1042,15 +1067,75 @@ fn several_deep_groups_in_flight_stay_within_the_budget() {
             worst = worst.max(sent as i64 - bound as i64);
         }
     }
+    (worst, in_flight_most)
+}
+
+/// Seven market-by-order channels as above, each with a book of one order
+/// beside its book of 10,000 orders. The rotation takes a channel's books in
+/// a fixed order, so every lap a deep group is captured right after a small
+/// one. The small group leaves in the call that captured it, but the deep
+/// group after it stays in flight at the channel's rate, so it must still be
+/// weighed against the groups already in flight: the window bound holds,
+/// and every channel is served about equally.
+///
+/// **The revert:** decide from the channel's last group, not from the book
+/// about to be captured. Each deep group follows a small group that did not
+/// stay, so it skips the commitment on every lap: one window goes about
+/// 1.1 MB over the bound, and two channels fall to about two thirds of the
+/// others' datagrams.
+#[test]
+fn a_deep_book_after_a_small_one_still_commits_its_rate() {
+    let shards = 7;
+    let feeds = order_shards(0, shards, Duration::from_secs(1));
+    let mut h = harness_publishing(&feeds, 2 * shards);
+    let orders: Vec<(u64, Side, &str, &str)> = (1..=10_000)
+        .map(|id| (id, Side::Bid, "100.25", "2.500"))
+        .collect();
+    let symbols: Vec<(String, String, String)> = (0..shards)
+        .map(|index| {
+            (
+                format!("SMALL-{index}"),
+                format!("DEEP-{index}"),
+                shard_name(index),
+            )
+        })
+        .collect();
+    let listings: Vec<(&str, &str)> = symbols
+        .iter()
+        .flat_map(|(small, deep, shard)| {
+            [
+                (small.as_str(), shard.as_str()),
+                (deep.as_str(), shard.as_str()),
+            ]
+        })
+        .collect();
+    let small: Vec<&str> = symbols.iter().map(|(small, _, _)| small.as_str()).collect();
+    let mut adapter = FakeAdapter::on_shards(&listings)
+        .with_orders(&orders)
+        .with_one_order_for(&small);
+    assert!(h.publisher.poll_listings(&mut adapter));
+    let ports: Vec<Recorder> = (0..shards)
+        .map(|shard| {
+            h.shards[shard]
+                .mbo
+                .as_ref()
+                .and_then(|feed| feed.snapshot.clone())
+                .expect("an order feed with a snapshot port")
+        })
+        .collect();
+
+    // A small group is one datagram and leaves in the tick that captured
+    // it, so a tick can see every channel send. What the commitment bounds
+    // is the bytes, so only the window is checked.
+    let (worst, _) = window_over_bound(&mut h, &adapter, &ports, 400);
     assert!(worst <= 0, "a window sent {worst} bytes over the bound");
+    let sent: Vec<usize> = ports.iter().map(Recorder::len).collect();
+    let (fewest, most) = (sent.iter().min(), sent.iter().max());
     assert!(
-        in_flight_most <= in_flight_at_most as usize,
-        "{in_flight_most} channels sent in one tick"
-    );
-    assert!(
-        ports.iter().all(|port| port.len() > 371),
-        "every channel was served: {:?}",
-        ports.iter().map(Recorder::len).collect::<Vec<_>>()
+        fewest
+            .zip(most)
+            .is_some_and(|(fewest, most)| fewest * 10 >= most * 9),
+        "every channel was served about equally: {sent:?}"
     );
 }
 
@@ -1129,7 +1214,11 @@ fn a_channel_of_small_books_is_not_held_back_by_deep_groups_in_flight() {
     let mut adapter = mixed_adapter(&per_shard, 10_000);
     assert!(h.publisher.poll_listings(&mut adapter));
 
-    step(&mut h, &adapter, 2_100);
+    // The first lap commits the small channel's rate for each book, which
+    // no group has yet shown to be small, so it waits on the deep groups
+    // and takes about 18 s. That hold is not counted. Every lap after it
+    // takes the cycle.
+    step(&mut h, &adapter, 4_100);
     let pass = gauge(
         &h,
         "dz_publisher_snapshot_pass_seconds",

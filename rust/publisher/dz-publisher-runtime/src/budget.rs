@@ -58,8 +58,12 @@
 //! when nothing is in flight, so a channel whose own rate passes the budget
 //! is not starved; while its group is in flight it is the only one. Only a
 //! group that stays in flight commits a rate: a small book is one datagram
-//! and leaves in the call that captured it, so a channel whose last group
-//! did not stay is admitted on the budget alone. A channel the commitment
+//! and leaves in the call that captured it, so a book whose last group did
+//! not stay is admitted on the budget alone. This is decided per book, not
+//! per channel, because a channel can carry small books beside deep ones. A
+//! book with no group captured yet commits its channel's rate, so on the
+//! first lap after a start a channel of small books can wait on the deep
+//! groups in flight; that hold is not counted. A channel the commitment
 //! holds back is the budget's shortfall, counted as an overrun when it
 //! delays the lap past its cycle, not as that channel's late lap. A hold the
 //! lap absorbs is not counted.
@@ -73,10 +77,10 @@
 //! passes the budget sends at that rate while its group is in flight, the
 //! one case the budget is not a ceiling over a short window; the debt it
 //! leaves holds every capture back until it is repaid, so over a window
-//! that ends with the debt repaid the bound holds again. A channel whose
-//! books change from small to deep is the other: admitted as small, its
-//! first deep group can send beside groups that already fill the budget,
-//! until that group ends; the channel's next capture is weighed against the
+//! that ends with the debt repaid the bound holds again. A book that
+//! changes from small to deep is the other: admitted as small, its first
+//! deep group can send beside groups that already fill the budget, until
+//! that group ends; the book's next capture is weighed against the
 //! commitment again.
 //!
 //! The budget reads the clock rather than counting ticks, for the reason the
