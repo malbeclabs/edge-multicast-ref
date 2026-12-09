@@ -207,10 +207,13 @@ pub struct SnapshotRotation {
     wrapped: bool,
     /// Laps a busy slot held back. See [`laps_late`](Self::laps_late).
     laps_late: u64,
-    /// The lap in progress had an instrument due that the process's budget
-    /// held back, for the groups other channels have in flight. See
+    /// Monotonic. When the caller first found an instrument due in the lap
+    /// in progress and the process's budget held it back, for the groups
+    /// other channels have in flight, until the rotation is next asked. See
     /// [`commitment_held`](Self::commitment_held).
-    lap_commitment_held: bool,
+    held_since_ns: Option<u64>,
+    /// How long the lap in progress was held back that way.
+    lap_held_ns: u64,
     /// Laps that hold delayed. See [`laps_held`](Self::laps_held).
     laps_held: u64,
     /// Monotonic. When the lap in progress took its first instrument.
@@ -244,7 +247,8 @@ impl SnapshotRotation {
             lap_gaps_ns: 0,
             wrapped: false,
             laps_late: 0,
-            lap_commitment_held: false,
+            held_since_ns: None,
+            lap_held_ns: 0,
             laps_held: 0,
             lap_began_ns: None,
             pass: None,
@@ -277,11 +281,16 @@ impl SnapshotRotation {
     /// in flight: the rotation had an instrument due that the budget could
     /// not take on beside them, and the lap took longer than its cycle and
     /// [`CATCH_UP`], less the time the loop [stalled](Self::loop_gap), as
-    /// [`laps_late`](Self::laps_late) judges a lap.
+    /// [`laps_late`](Self::laps_late) judges a lap, by at most the time it
+    /// was held.
     ///
     /// A hold the lap absorbs is not counted: the next instrument is taken
     /// once a group in flight ends, and the catch-up brings the lap back on
-    /// its cycle. Only a hold that delays the lap is the budget's shortfall.
+    /// its cycle. Nor is a lap whose excess is longer than every hold in it:
+    /// the holds alone did not make it late, so something else did, most
+    /// often the channel's own rate, which [`laps_late`](Self::laps_late)
+    /// counts. Only a hold that accounts for the delay is the budget's
+    /// shortfall.
     #[must_use]
     pub const fn laps_held(&self) -> u64 {
         self.laps_held
@@ -291,12 +300,14 @@ impl SnapshotRotation {
     /// process's budget could not take on this channel's rate beside the
     /// groups other channels have in flight.
     ///
-    /// If an instrument is due, the lap in progress was held, and it counts
-    /// in [`laps_held`](Self::laps_held) if it closes late. If none is due
-    /// yet, the budget held nothing back.
+    /// If an instrument is due in a lap that has begun, the lap is held from
+    /// here, and the hold counts against it when the rotation is next asked.
+    /// If none is due yet, the budget held nothing back. Before the first
+    /// lap begins there is no lap to delay: the first lap is measured from
+    /// the first instrument taken.
     pub fn commitment_held(&mut self, now_ns: u64) {
-        if self.is_due(now_ns) {
-            self.lap_commitment_held = true;
+        if self.lap_started && self.is_due(now_ns) {
+            self.held_since_ns.get_or_insert(now_ns);
         }
     }
 
@@ -333,7 +344,14 @@ impl SnapshotRotation {
             if self.lap_waited_ns > 0 && slipped {
                 self.laps_late = self.laps_late.saturating_add(1);
             }
-            if self.lap_commitment_held && slipped {
+            // The budget's only if the holds account for the whole excess:
+            // a hold the catch-up absorbed, before a delay of the channel's
+            // own rate, did not make the lap late.
+            let excess = pass.map_or(Duration::ZERO, |pass| {
+                pass.saturating_sub(gaps)
+                    .saturating_sub(self.cycle() + CATCH_UP)
+            });
+            if slipped && self.lap_held_ns > 0 && Duration::from_nanos(self.lap_held_ns) >= excess {
                 self.laps_held = self.laps_held.saturating_add(1);
             }
             if pass.is_some() {
@@ -341,7 +359,7 @@ impl SnapshotRotation {
             }
             self.lap_began_ns = Some(now_ns);
             self.lap_waited_ns = 0;
-            self.lap_commitment_held = false;
+            self.lap_held_ns = 0;
             self.lap_gaps_ns = 0;
             self.wrapped = false;
         }
@@ -450,6 +468,11 @@ impl SnapshotRotation {
         if let Some(since) = self.waiting_since_ns.take() {
             self.lap_waited_ns = self
                 .lap_waited_ns
+                .saturating_add(now_ns.saturating_sub(since));
+        }
+        if let Some(since) = self.held_since_ns.take() {
+            self.lap_held_ns = self
+                .lap_held_ns
                 .saturating_add(now_ns.saturating_sub(since));
         }
 
@@ -788,6 +811,85 @@ mod tests {
         assert_eq!(taken.len(), 8, "{taken:?}");
         // Laps begin at the first, fourth and seventh capture.
         assert_eq!(rotation.laps_late(), 2);
+    }
+
+    /// Drive a rotation on 10 ms ticks: on a tick `held` says, the budget's
+    /// commitment holds it back; otherwise, while the last capture is still
+    /// in flight for `busy` ns, its slot is busy; otherwise it is asked.
+    fn taken_holding(
+        rotation: &mut SnapshotRotation,
+        table: &InstrumentTable,
+        ticks: u64,
+        busy: u64,
+        held: impl Fn(u64) -> bool,
+    ) -> Vec<u64> {
+        let tick = PROCESS_TICK.as_nanos() as u64;
+        let mut taken: Vec<u64> = Vec::new();
+        for n in 0..ticks {
+            let at = n * tick;
+            let in_flight = taken.last().is_some_and(|last| at < last + busy);
+            if held(at) {
+                rotation.commitment_held(at);
+            } else if in_flight {
+                rotation.slot_busy(at);
+            } else if due(rotation, at, table).is_some() {
+                taken.push(at);
+            }
+        }
+        taken
+    }
+
+    #[test]
+    fn a_hold_before_the_first_lap_is_not_counted_against_it() {
+        // Three instruments on 5 s, held by the commitment for three seconds
+        // before the first is taken, then each capture busy for 1.8 s: the
+        // laps are a few hundred milliseconds late, less than the hold, and
+        // that is the channel's own rate.
+        //
+        // The revert: mark the hold before any lap has begun. The first lap
+        // carries it and is counted against the budget as well.
+        let table = table(3);
+        let mut rotation = SnapshotRotation::new(Duration::from_secs(5));
+        let start = 1_670_000_000;
+        let taken = taken_holding(&mut rotation, &table, 2_000, 1_800_000_000, |at| {
+            (start..start + 3_000_000_000).contains(&at)
+        });
+        assert!(taken.len() >= 6, "{taken:?}");
+        assert!(rotation.laps_late() > 0);
+        assert_eq!(rotation.laps_held(), 0);
+    }
+
+    #[test]
+    fn a_hold_the_lap_absorbed_is_not_blamed_for_a_late_rate() {
+        // Three instruments on 5 s. The second instrument of the first lap is
+        // held 50 ms, which the catch-up absorbs; every capture is then busy
+        // for two seconds, which makes the lap seconds late on its own.
+        //
+        // The revert: blame every late lap with a hold in it. The lap is
+        // counted against the budget for a delay that was the rate's.
+        let table = table(3);
+        let mut rotation = SnapshotRotation::new(Duration::from_secs(5));
+        let start = 3_340_000_000;
+        let taken = taken_holding(&mut rotation, &table, 1_600, 2_000_000_000, |at| {
+            (start..start + 50_000_000).contains(&at)
+        });
+        assert!(taken.len() >= 6, "{taken:?}");
+        assert!(rotation.laps_late() > 0);
+        assert_eq!(rotation.laps_held(), 0);
+    }
+
+    #[test]
+    fn a_hold_that_makes_the_lap_late_is_counted() {
+        // Three instruments on 5 s, a free slot, and the second instrument of
+        // the first lap held for two seconds: the lap is late by the hold.
+        let table = table(3);
+        let mut rotation = SnapshotRotation::new(Duration::from_secs(5));
+        let start = 3_340_000_000;
+        let _ = taken_holding(&mut rotation, &table, 1_200, 0, |at| {
+            (start..start + 2_000_000_000).contains(&at)
+        });
+        assert_eq!(rotation.laps_held(), 1);
+        assert_eq!(rotation.laps_late(), 0);
     }
 
     /// A sufficient rate and a loop gap: 100 instruments on a 1 s cycle, a 10 ms derived
