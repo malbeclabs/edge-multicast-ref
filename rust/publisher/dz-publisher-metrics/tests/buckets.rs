@@ -1,9 +1,10 @@
 use dz_edge_core::{AppMessage, PortRole, DATAGRAM_HEADER_SIZE, MAX_DATAGRAM_SIZE};
 use dz_publisher_metrics::{
     messages_per_datagram_buckets, PublisherMetrics, PublisherMetricsConfig,
-    INGRESS_BATCH_SIZE_BUCKETS, LATENCY_BUCKETS, ORDER_CANCELS_PER_DATAGRAM,
-    ORDER_EXECUTES_PER_DATAGRAM, QUOTES_PER_DATAGRAM, SNAPSHOT_ORDERS_PER_DATAGRAM,
-    TICK_LATENESS_BUCKETS, TRADES_PER_DATAGRAM,
+    CANCELS_BY_CLIENT_ID_PER_DATAGRAM, INGRESS_BATCH_SIZE_BUCKETS, INTENT_CANCELS_PER_DATAGRAM,
+    LATENCY_BUCKETS, ORDER_CANCELS_PER_DATAGRAM, ORDER_EXECUTES_PER_DATAGRAM,
+    ORDER_MODIFIES_PER_DATAGRAM, ORDER_NEWS_PER_DATAGRAM, QUOTES_PER_DATAGRAM,
+    SNAPSHOT_ORDERS_PER_DATAGRAM, TICK_LATENESS_BUCKETS, TRADES_PER_DATAGRAM,
 };
 
 #[test]
@@ -106,6 +107,65 @@ fn a_full_datagram_of_snapshot_orders_has_a_bound_of_its_own() {
 
     let buckets = messages_per_datagram_buckets();
     for bound in [26.0, 27.0, 36.0, 37.0, 20.0, 21.0, 22.0, 23.0] {
+        assert!(buckets.contains(&bound), "{bound} in {buckets:?}");
+    }
+    for pair in buckets.windows(2) {
+        assert!(pair[0] < pair[1], "sorted and deduplicated: {buckets:?}");
+    }
+}
+
+/// A full datagram of each order-intent message has a bound and one below it,
+/// so a full one can be told from a nearly full one.
+///
+/// The capacities are the codec's, re-derived here from its sizes, and also
+/// the spec's table the design cites (Part 2, Decision 15): 9 order news of
+/// 124 bytes, 8 modifies of 148, 12 cancels by client ID of 96, and 13 cancels
+/// or schedule cancels of 88, in 1,208 bytes. 8 and 12 were already bounds;
+/// 7, 9, 11 and 13 are new.
+///
+/// **The revert:** state `ORDER_NEWS_PER_DATAGRAM` as 9 and set
+/// `OrderNew::SIZE` to 148. The derivation gives 8, and the constant stays
+/// at 9.
+#[test]
+fn a_full_datagram_of_each_intent_has_a_bound_of_its_own() {
+    use dz_edge_order_intent::{
+        OrderCancel, OrderCancelByClientId, OrderModify, OrderNew, ScheduleCancel,
+    };
+    let room = MAX_DATAGRAM_SIZE - DATAGRAM_HEADER_SIZE;
+    assert_eq!(
+        ORDER_NEWS_PER_DATAGRAM,
+        room / <OrderNew as AppMessage>::SIZE
+    );
+    assert_eq!(
+        ORDER_MODIFIES_PER_DATAGRAM,
+        room / <OrderModify as AppMessage>::SIZE
+    );
+    assert_eq!(
+        CANCELS_BY_CLIENT_ID_PER_DATAGRAM,
+        room / <OrderCancelByClientId as AppMessage>::SIZE
+    );
+    assert_eq!(
+        INTENT_CANCELS_PER_DATAGRAM,
+        room / <OrderCancel as AppMessage>::SIZE
+    );
+    assert_eq!(
+        INTENT_CANCELS_PER_DATAGRAM,
+        room / <ScheduleCancel as AppMessage>::SIZE,
+        "a schedule cancel is bounded by the cancels' capacity"
+    );
+    assert_eq!(
+        [
+            ORDER_MODIFIES_PER_DATAGRAM,
+            ORDER_NEWS_PER_DATAGRAM,
+            CANCELS_BY_CLIENT_ID_PER_DATAGRAM,
+            INTENT_CANCELS_PER_DATAGRAM,
+        ],
+        [8, 9, 12, 13],
+        "the spec's capacities"
+    );
+
+    let buckets = messages_per_datagram_buckets();
+    for bound in [7.0, 8.0, 9.0, 11.0, 12.0, 13.0] {
         assert!(buckets.contains(&bound), "{bound} in {buckets:?}");
     }
     for pair in buckets.windows(2) {

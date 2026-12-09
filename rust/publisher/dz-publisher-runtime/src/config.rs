@@ -42,6 +42,7 @@ use dz_adapter_core::ConnectionId;
 use dz_edge_core::{Feed as WireFeed, PortRole};
 use dz_edge_mbo::MarketByOrder;
 use dz_edge_mbp::MarketByPrice;
+use dz_edge_order_intent::OrderIntent;
 use dz_edge_tob::TopOfBook;
 use dz_ingress_core::{IngressConfig, Kind, Policy, PolicyOverrides};
 use dz_publisher_egress::{EgressPolicy, Ipv4Prefix};
@@ -934,6 +935,10 @@ impl EmittedFeed for MarketByOrder {
     const SPEC: FeedSpec = FeedSpec::MarketByOrder;
 }
 
+impl EmittedFeed for OrderIntent {
+    const SPEC: FeedSpec = FeedSpec::OrderIntent;
+}
+
 /// Which shard of the instrument set a block carries, as a venue names it.
 ///
 /// A channel *is* "a logical shard of the instrument set, named by `Channel
@@ -1197,6 +1202,21 @@ impl Document {
                     spec: feed.spec.as_str().to_owned(),
                     shard: feed.shard.as_str().to_owned(),
                 });
+            }
+            // Order-intent has one `Source ID` per venue, so one shard per
+            // process. Checked before the `Source ID` and `Channel ID` rules,
+            // which a second order-intent shard also breaks under one
+            // `Source ID`, because this refusal says what to do instead.
+            if feed.spec == FeedSpec::OrderIntent {
+                if let Some(first) = feeds
+                    .iter()
+                    .find(|earlier| earlier.spec == FeedSpec::OrderIntent)
+                {
+                    return Err(StartupError::OrderIntentOnTwoShards {
+                        first_shard: first.shard.as_str().to_owned(),
+                        second_shard: feed.shard.as_str().to_owned(),
+                    });
+                }
             }
             // A shard publishes one matching engine, so every block of it
             // states one `Source ID`. Checked before the `Channel ID` claim, so
@@ -1610,6 +1630,15 @@ impl FeedSection {
                 named
             }
         };
+        // Order-intent fixes its `Channel ID` at 0 in this version. Checked
+        // here, once the shard the refusal names is known, and for that one
+        // specification only: every other feed's ID is the document's.
+        if spec == FeedSpec::OrderIntent && self.channel_id != 0 {
+            return Err(StartupError::OrderIntentChannelNotZero {
+                shard: shard.as_str().to_owned(),
+                channel_id: self.channel_id,
+            });
+        }
         let source_id = SourceId::new(self.source_id).ok_or(StartupError::BadSourceId {
             source_id: self.source_id,
         })?;

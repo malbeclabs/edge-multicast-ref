@@ -418,6 +418,306 @@ fn a_shard_naming_both_depth_feeds_is_refused_by_name() {
     assert_eq!(specs, [FeedSpec::TopOfBook, FeedSpec::MarketByOrder]);
 }
 
+/// An order-intent block resolves with its two ports, and each snapshot key is
+/// refused on it by the rule that already reads `has_snapshot_port`: a port,
+/// a cycle and a rate for a role the feed does not carry are keys nobody
+/// reads. No check is new; the feed only has to answer `false`.
+///
+/// **The revert:** `has_snapshot_port` true for `OrderIntent`. The first
+/// document is refused as `SnapshotPortRequired`.
+#[test]
+fn an_order_intent_block_resolves_with_two_ports_and_refuses_every_snapshot_key() {
+    let resolve = |block: String| {
+        Document::parse(&Doc::valid().feed(block).render())
+            .expect("parses")
+            .resolve()
+    };
+
+    let config = resolve(Doc::order_intent_block()).expect("two ports");
+    let feed = &config.feeds[0];
+    assert_eq!(feed.spec, FeedSpec::OrderIntent);
+    assert_eq!(feed.spec.as_str(), "order-intent");
+    assert_eq!(feed.channel_id, harness::INTENT_CHANNEL_ID);
+    assert_eq!(feed.mktdata_port, harness::INTENT_MKTDATA_PORT);
+    assert_eq!(feed.refdata_port, harness::INTENT_REFDATA_PORT);
+    assert_eq!(feed.snapshot_port, None);
+    assert_eq!(feed.snapshot_cycle, None);
+    assert_eq!(config.port_roles(), [PortRole::Mktdata, PortRole::Refdata]);
+    assert_eq!(
+        feed_channels(&config),
+        [("order-intent", harness::INTENT_CHANNEL_ID)]
+    );
+
+    let error = resolve(format!(
+        "{}snapshot_port = 30053\n",
+        Doc::order_intent_block()
+    ))
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            StartupError::SnapshotPortNotCarried {
+                spec: "order-intent",
+                port: 30053,
+            }
+        ),
+        "{error}"
+    );
+    let error = resolve(format!(
+        "{}snapshot_cycle = \"5s\"\n",
+        Doc::order_intent_block()
+    ))
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            StartupError::SnapshotCycleWithoutPort {
+                spec: "order-intent"
+            }
+        ),
+        "{error}"
+    );
+    let error = resolve(format!(
+        "{}snapshot_rate = 800\n",
+        Doc::order_intent_block()
+    ))
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            StartupError::SnapshotRateWithoutPort {
+                spec: "order-intent"
+            }
+        ),
+        "{error}"
+    );
+}
+
+/// An order-intent block off `Channel ID` 0 is refused, naming the shard and
+/// the ID. On 0 it resolves, and a top-of-book block on 1 beside it still
+/// does: the rule is order-intent's alone.
+///
+/// **The revert:** check `channel_id` against 0 for every specification. The
+/// top-of-book block on 1 is refused.
+#[test]
+fn an_order_intent_block_off_channel_zero_is_refused_by_name() {
+    let resolve = |blocks: String| {
+        Document::parse(&Doc::valid().feed(blocks).render())
+            .expect("parses")
+            .resolve()
+    };
+    let off_zero = Doc::order_intent_block().replace(
+        &format!("channel_id = {}", harness::INTENT_CHANNEL_ID),
+        "channel_id = 1",
+    );
+    let error = resolve(off_zero).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            StartupError::OrderIntentChannelNotZero { shard, channel_id: 1 } if shard == "default"
+        ),
+        "{error}"
+    );
+    let message = error.to_string();
+    for named in [
+        "order-intent",
+        "default",
+        "channel_id = 1",
+        "channel_id = 0",
+    ] {
+        assert!(message.contains(named), "{message}");
+    }
+
+    let top_of_book_on_one = Doc::valid()
+        .feed
+        .replace(&format!("channel_id = {CHANNEL_ID}"), "channel_id = 1");
+    let config = resolve(format!(
+        "{top_of_book_on_one}\n{}",
+        Doc::order_intent_block()
+    ))
+    .expect("order-intent on 0 beside top-of-book on 1");
+    let channels: Vec<(FeedSpec, u8)> = config
+        .feeds
+        .iter()
+        .map(|feed| (feed.spec, feed.channel_id))
+        .collect();
+    assert_eq!(
+        channels,
+        [(FeedSpec::TopOfBook, 1), (FeedSpec::OrderIntent, 0)]
+    );
+}
+
+/// One `[[feed]]` block for `order-intent` on a named shard.
+fn intent_block_on(shard: &str, source_id: u16, mktdata: u16, refdata: u16) -> String {
+    format!(
+        "[[feed]]\n\
+         spec = \"order-intent\"\n\
+         enabled = true\n\
+         shard = \"{shard}\"\n\
+         channel_id = 0\n\
+         source_id = {source_id}\n\
+         multicast_group = \"{GROUP}\"\n\
+         mktdata_port = {mktdata}\n\
+         refdata_port = {refdata}\n"
+    )
+}
+
+/// Order-intent on two shards is refused, naming both, whatever their
+/// `Source ID`s. The specification uses one `Source ID` per venue, so a
+/// second shard would split a signer's actions across two and send an
+/// account-wide cancel as two events. The message says why and what to do.
+///
+/// Under one `Source ID` the second shard's claim on `Channel ID` 0 would be
+/// refused anyway, as `DuplicateChannelId`. This refusal comes first,
+/// because it names the remedy.
+///
+/// **The revert:** drop the order-intent check from `Config::resolve`. The
+/// two shards under two `Source ID`s resolve, and the pair under one is
+/// refused as `DuplicateChannelId`.
+#[test]
+fn a_second_order_intent_shard_is_refused_naming_both_shards() {
+    let resolve = |blocks: String| {
+        Document::parse(&Doc::valid().feed(blocks).render())
+            .expect("parses")
+            .resolve()
+    };
+
+    for (a, b) in [
+        (harness::ENGINE_A_SOURCE_ID, harness::ENGINE_B_SOURCE_ID),
+        (SOURCE_ID, SOURCE_ID),
+    ] {
+        let blocks = format!(
+            "{}\n{}",
+            intent_block_on(harness::SHARD_A, a, 30051, 30052),
+            intent_block_on(harness::SHARD_B, b, 30061, 30062)
+        );
+        let error = resolve(blocks).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                StartupError::OrderIntentOnTwoShards { first_shard, second_shard }
+                    if first_shard == harness::SHARD_A && second_shard == harness::SHARD_B
+            ),
+            "{error}"
+        );
+        let message = error.to_string();
+        for named in [
+            harness::SHARD_A,
+            harness::SHARD_B,
+            "`order-intent`",
+            "one `Source ID` per venue",
+            "on one shard only",
+        ] {
+            assert!(message.contains(named), "{message}");
+        }
+    }
+}
+
+/// A document with order-intent on two shards, one of which lacks a block
+/// the other has, is told about the order-intent shards and not about the
+/// missing block. Adding the missing block would only lead to this refusal,
+/// so it is the one worth hearing first.
+///
+/// **The revert:** run the order-intent check after
+/// `check_shards_carry_the_same_specifications`. The document is refused as
+/// `ShardSpecsDisagree`, naming `beta` and `top-of-book`.
+#[test]
+fn order_intent_on_two_shards_is_named_before_a_shard_missing_a_feed() {
+    // The default shard carries top-of-book and order-intent; `beta` carries
+    // order-intent alone, under its own `Source ID` and ports, so no
+    // `Source ID` or `Channel ID` rule refuses it first.
+    let blocks = format!(
+        "{}\n{}\n{}",
+        Doc::valid().feed,
+        Doc::order_intent_block(),
+        intent_block_on(harness::SHARD_B, harness::ENGINE_B_SOURCE_ID, 30061, 30062)
+    );
+    let error = Document::parse(&Doc::valid().feed(blocks).render())
+        .expect("parses")
+        .resolve()
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            StartupError::OrderIntentOnTwoShards { first_shard, second_shard }
+                if first_shard == "default" && second_shard == harness::SHARD_B
+        ),
+        "{error}"
+    );
+}
+
+/// The order-intent document `BRINGING-UP-A-FEED.md` shows loads as
+/// written: one order-intent block on the default shard and one file-tail
+/// input. The guide presents it as a process's whole document, so an
+/// operator copying it gets a document that resolves.
+///
+/// **The revert:** give the sample's block `channel_id = 1`, or add a second
+/// order-intent block on a named shard. The load refuses it.
+#[test]
+fn the_guides_order_intent_document_loads() {
+    let guide = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../BRINGING-UP-A-FEED.md"
+    ))
+    .expect("the guide at the repository root");
+    // The one TOML block in the guide that names the feed, with the list
+    // item's two-space indent taken off.
+    let sample: Vec<&str> = guide
+        .split("```toml\n")
+        .skip(1)
+        .filter_map(|after| after.split_once("```").map(|(block, _)| block))
+        .filter(|block| block.contains("spec = \"order-intent\""))
+        .collect();
+    assert_eq!(sample.len(), 1, "one order-intent document in the guide");
+    let document: String = sample[0]
+        .lines()
+        .map(|line| line.strip_prefix("  ").unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let config = Document::parse(&document)
+        .expect("parses")
+        .resolve()
+        .expect("resolves");
+    let feeds: Vec<(FeedSpec, &str, u8)> = config
+        .feeds
+        .iter()
+        .map(|feed| (feed.spec, feed.shard.as_str(), feed.channel_id))
+        .collect();
+    assert_eq!(feeds, [(FeedSpec::OrderIntent, "default", 0)]);
+    assert_eq!(config.sources.len(), 1);
+}
+
+/// Order-intent is not a depth feed: one shard with top-of-book,
+/// market-by-order and order-intent resolves, and the one-depth-feed rule does
+/// not count it.
+///
+/// **The revert:** count `OrderIntent` in the one-depth-feed pass. The
+/// document is refused as `TwoDepthFeedsOnOneShard`.
+#[test]
+fn order_intent_is_not_a_depth_feed() {
+    let blocks = format!(
+        "{}\n{}\n{}",
+        Doc::valid().feed,
+        Doc::order_feed_block(),
+        Doc::order_intent_block()
+    );
+    let config = Document::parse(&Doc::valid().feed(blocks).render())
+        .expect("parses")
+        .resolve()
+        .expect("top-of-book, one depth feed and order-intent on one shard");
+    let specs: Vec<FeedSpec> = config.feeds.iter().map(|feed| feed.spec).collect();
+    assert_eq!(
+        specs,
+        [
+            FeedSpec::TopOfBook,
+            FeedSpec::MarketByOrder,
+            FeedSpec::OrderIntent
+        ]
+    );
+    assert!(config.feeds.iter().all(|feed| feed.shard.is_default()));
+}
+
 #[test]
 fn a_depth_feed_with_no_snapshot_port_is_refused() {
     // Refused rather than run without one. A subscriber that lost a datagram
@@ -1309,7 +1609,7 @@ fn a_transport_this_binary_was_not_built_with_is_a_different_error() {
     // build, which cargo's feature unification makes true of every
     // whole-workspace run — so a test asserting the unlinked case over
     // `websocket` or `fix` would pass alone and fail in CI. This crate's own
-    // harness turns on the marker for `uds` and nothing else.
+    // harness turns on the markers for `uds` and `filetail` and nothing else.
     let mut doc = Doc::valid();
     doc.ingress = "[ingress]\nkind = \"multicast\"\n".to_owned();
     let error = Document::parse(&doc.render())
@@ -2081,8 +2381,8 @@ fn a_fan_out_socket_is_named_by_the_shard_as_well_as_the_feed_and_the_role() {
         .collect();
     let opened = sockets.len();
     assert_eq!(
-        opened, 24,
-        "three shards of the three feeds open eight sockets each"
+        opened, 30,
+        "three shards of the four feeds open ten sockets each"
     );
     sockets.sort();
     sockets.dedup();

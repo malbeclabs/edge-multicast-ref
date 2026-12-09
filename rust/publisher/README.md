@@ -20,7 +20,7 @@ A fleet dashboard only works if every publisher emits the same names, so publish
 | Decimal and contract scaling | `-lowering` | The conversion has distinct failure modes and each is a different operator action; a venue doing it inline reports none of them |
 | `Update Flags`, `Action`, `Per-Instrument Seq` | `-lowering` | Each is derived, and two of them are bytes a venue was allowed to author and got wrong |
 | `Sequence Number`, `Reset Count`, the datagram | `-egress` | Per channel instance, persisted across restarts, and capped by the specification |
-| Config, guards, shutdown, `EndOfSession` | `-runtime` | Spec-timed, and the venue's `main` is one call into it |
+| Config, guards, shutdown, `EndOfSession` where the feed carries it | `-runtime` | Spec-timed, and the venue's `main` is one call into it |
 
 ## The shard and the channel instance
 
@@ -56,6 +56,8 @@ Refused at load, each for a failure that is otherwise silent:
 | two blocks on one `channel_id` sharing a destination port, whatever their shard or `Source ID` | one channel instance carrying two `Sequence Number` series |
 | two blocks of different `Source ID`s on one group sharing a destination port, whatever their `channel_id`s (`SourceIdsShareAPort`) | two matching engines in what one recorder feed archives and one parser reads, since both take one group and one port per port role and key on `Channel ID`. One engine's two shards may share a port set |
 | a shard naming both depth feeds, `market-by-price` and `market-by-order` (`TwoDepthFeedsOnOneShard`) | a second rotation, owed list and book shape per shard that nothing keeps, and an adapter answering two snapshot pulls from one book |
+| an `order-intent` block on a `channel_id` other than 0 (`OrderIntentChannelNotZero`) | a channel this version of the order-intent specification does not define, which a subscriber told the channel is constant may not handle |
+| `order-intent` on two shards (`OrderIntentOnTwoShards`), checked before a shard missing a block | two `Source ID`s for one venue, which splits one signer's actions across two dedupe keys and sends one account-wide cancel as two events |
 | a shard with no block for a specification another shard has one for | an instrument admitted to it has quotes that reach no wire, which is the check that makes `list_on` total. It holds across engines: an engine published on fewer feeds runs as a second process with its own `state_dir` |
 | a shard name that is not one lowercase path component of at most sixty-four bytes | the name becomes a path component later, and one with a slash in it writes somewhere nobody configured |
 | a block spelling the default shard's own token | two spellings of one shard, and so two era files for one channel instance |
@@ -104,6 +106,22 @@ A shard carries top-of-book and at most one depth feed, market-by-price or marke
 **The batch boundary goes on every shard's depth feed**, market-by-price as well as market-by-order, because `EventSink::batch_boundary` names no shard. Each channel keeps `Batch ID` rising within its era until `u32::MAX`: a boundary with no stated ID gets the last ID plus one, from 1, and a stated ID goes out as its low 32 bits when they rise, as the wire asks of a venue that numbers batches by block. One that does not rise goes out as the last plus one instead and is counted in `Publisher::batch_ids_replaced`. Past `u32::MAX` the last plus one wraps to 0, as truncation would, so block numbers that run on through `2^32` go out as `u32::MAX`, 0, 1 and fall once. The wire sanctions that wrap, and the design's open question 11 asks about it. The boundary sends its feed's open datagram. An adapter that states no boundary sends none, so market-by-price output is unchanged for it.
 
 **A lost book ends the process.** `EventSink::book_lost` records an inconsistency, the next tick exits through the consistency guard, and the restart begins a new era. It ends every shard of the process.
+
+## Order-intent
+
+`[[feed]] spec = "order-intent"` carries intent, not book state: the five intent messages on mktdata, reference data on refdata, and no snapshot port, so every snapshot key is refused on it. It is not a depth feed, so a shard may carry it beside top-of-book and one depth feed, in its own slot with its own ports and era. Its documented deployment is a process of its own; `BRINGING-UP-A-FEED.md` says why.
+
+| | What the runtime does |
+|---|---|
+| An intent naming an instrument | `0x30` to `0x33` on its shard's order-intent feed, packed. Routed before the lowering, so an intent no order-intent feed carries is counted unroutable and never refused |
+| An account-wide intent | one `0x34` on the order-intent feed, lowered with its `Source ID` |
+| A refusal | counted by reason on `dz_publisher_lowering_refusals_total`, and nothing sent. The entry leaves a gap in its action's indexes, which the wire reads as withheld |
+| Definitions, heartbeats, the manifest | as on the other feeds: paced definitions, a heartbeat on idle mktdata only, the manifest on its cadence |
+| The teardown | the final manifest with `Valid = 0`, and **no `EndOfSession`**: the feed does not carry `0x06`. A restart is a new era, `Reset Count` one past the last and each port from 0 |
+
+**One shard per process.** The order-intent specification uses one `Source ID` per venue, part of the subscriber's dedupe key and the scope account ids are compared in. The feed's `Channel ID` is 0, so two shards would need two `Source ID`s, and a document naming the feed on two shards is refused as `OrderIntentOnTwoShards`. `compose_feeds` and `Feeds::push` refuse a composition built without a document the same way. Run one order-intent process per venue.
+
+**The runtime does not dedupe intents.** It holds no key, window or claim table for one, compares nothing across connections or shards, and keeps nothing across a restart. The adapter claims each action once, in its decoder, by the venue's own full-precision identity.
 
 ## The tick under a backlog
 

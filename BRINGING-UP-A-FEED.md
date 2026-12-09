@@ -601,6 +601,9 @@ idle_guard = "30s"
 # snapshot_cycle = "15s"
 # snapshot_rate = 800       # 12,000 datagrams per 15 s cycle, about 324,000 orders
 
+# Order-intent runs in a process of its own, with a document of its own;
+# see the order-intent note below for that document.
+
 # A second matching engine behind the same upstream: its own shard, its own
 # source_id, the same channel_id, and destination ports of its own.
 # [[feed]]
@@ -716,6 +719,81 @@ kind = "a-venue-tob"
   renames no state a running deployment reads — a renamed era file reads as *no*
   era file, and a publisher that has been on era 7 for months would restart on
   era 1 and announce nothing.
+- **Order-intent runs in a process of its own, with a document of its own.**
+  One `[[feed]]` block, and the sections every document has around it:
+
+  ```toml
+  venue = "a-venue"
+
+  [egress]
+  pin = "192.0.2.10"
+  ttl = 1
+
+  [[feed]]
+  spec = "order-intent"
+  channel_id = 0
+  source_id = 32768
+  multicast_group = "233.252.0.12"
+  mktdata_port = 7100
+  refdata_port = 7101
+  heartbeat_interval = "1s"
+  definition_cycle = "30s"
+  manifest_cadence = "5s"
+  idle_guard = "30s"
+
+  [refdata]
+  state_dir = "/var/lib/a-venue-intent-publisher"   # not the book publisher's
+
+  [refdata.selection]
+  bootstrap_top_n = 64
+  max_published = 256
+  warn_published_above = 200
+
+  [[source]]
+  name    = "actions"
+  ingress = "filetail"
+  role    = "primary"
+
+  [source.upstream]
+  path = "/var/lib/venue-node/data/actions/hourly/{yyyy}{mm}{dd}/{H}"
+  start = "end"
+  jump_after = "10s"
+
+  [adapter]
+  kind = "a-venue-intents"
+  ```
+
+  Its block takes `mktdata_port` and `refdata_port` and no snapshot key: a
+  `snapshot_port`, `snapshot_cycle` or `snapshot_rate` on it is refused at
+  load. Its `channel_id` is 0, the one channel this version of its
+  specification defines, and any other is refused as
+  `OrderIntentChannelNotZero`. It goes on one shard. The order-intent
+  specification uses one `Source ID` per venue, which subscribers dedupe and
+  compare accounts on, and two shards would need two, so a document naming
+  the feed on two shards is refused as `OrderIntentOnTwoShards`. Run one
+  order-intent process per venue. The runtime does not refuse the feed beside
+  top-of-book and a depth feed on that one shard, but the documented
+  deployment runs it alone, for four reasons.
+  A process ends whole: a lost book or a consistency-guard exit ends every
+  shard and feed, and would restart the intent feed and change its
+  `Reset Count`. The load: recovering each action's signer costs CPU that
+  belongs on a decoder thread of its own. The upstream source differs: a venue
+  that writes its actions to their own files has its own dedupe window and
+  live-edge rule. And the latency families would mix, since an intent counts as
+  `book_update`.
+
+  **A restart is a new era, and nothing from the downtime is published.** The
+  feed sends no `EndOfSession`; a subscriber learns of the restart from the
+  `Reset Count` change. For a file tail feeding an intent process, keep
+  `start = "end"`, the default: a restart is a first connect, and
+  `"beginning"` or `"offset"` re-emits old actions on every restart. Set a
+  `jump_after`, so a reader that falls behind jumps to the live edge: late
+  intents are worse than absent ones. The runtime cannot check either key,
+  since it does not know which input feeds which feed.
+
+  **The runtime does not dedupe intents.** The adapter claims each action once,
+  in its decoder, by the venue's full-precision identity, before it recovers
+  the signer, in a table every decoder shares.
 - **`definition_cycle` and `idle_guard` are one answer per publisher**, even
   though they are written per feed. One reference-data registry serves every
   feed, because `Instrument ID` identity can only be one thing, and the idle
@@ -1532,6 +1610,7 @@ infrastructure repositories, and each of those owns its own review.
 - [ ] for a depth feed: `snapshot_cycle` set, and the adapter's `DepthBound` checked against what its book actually holds
 - [ ] for a depth feed: the startup capacity line compared with the deepest books, and no late snapshot laps in the exit report of a trial run
 - [ ] for market-by-order: one depth feed per shard, beside top-of-book if the venue publishes it; `snapshot_orders` writes the book as emitted; `full_fill` is the venue's statement; a batching venue states `batch_boundary`; and the venue accepts that `book_lost` restarts every shard of the process
+- [ ] for order-intent: one block alone in its own process, `channel_id = 0`, no snapshot key; a file tail at `start = "end"` with a `jump_after`; the adapter dedupes each action in its decoder, since the runtime does not; and no Go parser reads the feed yet, so the offline check is the recording's self-check suite, not a subscriber
 - [ ] a recorder is configured for the feed before the publisher is pointed at production
 - [ ] the recorder's arrangement is a decision, and the configuration states it: the two `[archive]` directories for a feed being recorded for evidence, `--inline-config` only where nobody was going to keep the bytes. `--check` prints which one on its first line, and refuses if the configuration states both or neither. In inline mode, the alert on the age of the oldest unposted window exists, and nothing on this host expects `event`, `instrument` or `book_top` rows
 - [ ] metrics scraped, and the connection-state alert exists
@@ -1542,5 +1621,5 @@ infrastructure repositories, and each of those owns its own review.
 - [ ] golden vectors in `testdata/golden/`, asserted by both languages
 - [ ] codec crate with `MAGIC` and `CARRIES` transcribed from the message table
 - [ ] the lowering builds every message the feed carries
-- [ ] a Go parser exists, and a book-builder if the feed has book state
+- [ ] a Go parser exists, and a book-builder if the feed has book state. Order-intent has none yet, and its vectors are asserted by Rust alone; `dz-recorder-e2e/tests/intent_feed.rs` holds what a recording can show until the checker and a parser land
 - [ ] the feed is nameable in a recorder configuration

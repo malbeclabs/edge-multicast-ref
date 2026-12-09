@@ -1,8 +1,9 @@
-//! An order intent before the order-intent feed exists.
+//! An order intent on a publisher with no order-intent feed.
 //!
-//! No shard carries order-intent yet, so an intent has nowhere to go: it is
+//! No shard carries order-intent, so an intent has nowhere to go: it is
 //! counted unroutable, as every event no enabled feed carries is, and nothing
-//! reaches any feed. The order-intent runtime feed replaces this.
+//! reaches any feed. `tests/order_intent.rs` holds where it goes once a shard
+//! carries the feed.
 
 mod harness;
 
