@@ -45,10 +45,10 @@ Seven pull requests on top of the design's own, each based on the one before it.
 
 ### 1. A message may name the one feed it belongs to
 
-- [ ] `rust/codec/dz-edge-core/src/message.rs`: `const FEED_MAGIC: Option<u16> = None;` on `AppMessage`, documented as in Part 1, Decision 5.
-- [ ] `src/encode_error.rs`: `AnotherFeedsPayload { feed: &'static str, type_id: u8, owner: u16 }`.
-- [ ] `src/datagram.rs`: in `push`, after the `SIZES` check (`:262-271`) and before `validate` (`:274`), refuse a message whose `FEED_MAGIC` is `Some` and not `F::MAGIC`.
-- [ ] `rust/publisher/dz-publisher-egress/src/error.rs:215-216`: `AnotherFeedsPayload { .. }` maps to `EgressErrorReason::NotCarriedByFeed`.
+- [x] `rust/codec/dz-edge-core/src/message.rs`: `const FEED_MAGIC: Option<u16> = None;` on `AppMessage`, documented as in Part 1, Decision 5.
+- [x] `src/encode_error.rs`: `AnotherFeedsPayload { feed: &'static str, type_id: u8, owner: u16 }`.
+- [x] `src/datagram.rs`: in `push`, after the `SIZES` check (`:262-271`) and before `validate` (`:274`), refuse a message whose `FEED_MAGIC` is `Some` and not `F::MAGIC`.
+- [x] `rust/publisher/dz-publisher-egress/src/error.rs:215-216`: `AnotherFeedsPayload { .. }` maps to `EgressErrorReason::NotCarriedByFeed`.
 
 **Test** (`rust/codec/dz-edge-core/tests/datagram.rs`, `another_feeds_payload_under_a_shared_type_id_is_refused`): a test feed with magic `0xAAAA` carrying `0x7E` at 8 bytes, and three 8-byte test messages at `0x7E`: one with `FEED_MAGIC = Some(0xBBBB)`, one with `Some(0xAAAA)`, one with `None`. The first returns `AnotherFeedsPayload { type_id: 0x7E, owner: 0xBBBB, .. }` and leaves the builder empty; the other two push.
 
@@ -62,9 +62,9 @@ Further tests:
 
 ### 2. The crate, its feed and its value sets
 
-- [ ] `rust/codec/dz-edge-order-intent/Cargo.toml` (dependency `dz-edge-core`; dev-dependencies `dz-edge-refdata`, `dz-edge-mbo`, `dz-edge-tob`, `serde_json`), added to `rust/Cargo.toml` members after `codec/dz-edge-mbo` (`:7`).
-- [ ] `src/lib.rs`: `#![forbid(unsafe_code)]`, the crate doc, `MAGIC_ORDER_INTENT`, `NO_INSTRUMENT`, `OrderIntent` with `CARRIES` and `SIZES` (Part 1, Decision 1), and the private helpers after `rust/codec/dz-edge-mbo/src/lib.rs:57-117`, with `bytes_at::<N>`.
-- [ ] `src/vocabulary.rs`: `Side`, `OrderType` (with `is_trigger`), `TimeInForce` and `Grouping`, each with `ALL`, `assigned`, `get`, `is_assigned`, `or_unknown` and a crate-private `from_wire`; `EventFlags` with `NONE`, the eight named bits, `ALL`, `BitOr`, `contains`, `get` and `from_wire` (Part 1, Decision 3).
+- [x] `rust/codec/dz-edge-order-intent/Cargo.toml` (dependency `dz-edge-core`; dev-dependencies `dz-edge-refdata`, `dz-edge-mbo`, `dz-edge-tob`, `serde_json`), added to `rust/Cargo.toml` members after `codec/dz-edge-mbo` (`:7`).
+- [x] `src/lib.rs`: `#![forbid(unsafe_code)]`, the crate doc, `MAGIC_ORDER_INTENT`, `NO_INSTRUMENT`, `OrderIntent` with `CARRIES` and `SIZES` (Part 1, Decision 1), and the private helpers after `rust/codec/dz-edge-mbo/src/lib.rs:57-117`, with `bytes_at::<N>`.
+- [x] `src/vocabulary.rs`: `Side`, `OrderType` (with `is_trigger`), `TimeInForce` and `Grouping`, each with `ALL`, `assigned`, `get`, `is_assigned`, `or_unknown` and a crate-private `from_wire`; `EventFlags` with `NONE`, the eight named bits, `ALL`, `BitOr`, `contains`, `get` and `from_wire` (Part 1, Decision 3).
 
 **Test** (`rust/codec/dz-edge-order-intent/tests/wire_layout.rs`, `the_feeds_tables_are_the_specifications`): `MAGIC_ORDER_INTENT == 0x494F`, `NAME == "order-intent"`, `NO_INSTRUMENT == 0xFFFF_FFFF`, and `CARRIES` and `SIZES` equal lists transcribed by hand from `order-intent/spec.md:118-131`. The keys of `SIZES` equal `CARRIES`.
 
@@ -81,8 +81,8 @@ Further tests, in `tests/vocabulary.rs`:
 
 ### 3. The five messages
 
-- [ ] `src/order_new.rs`, `order_cancel.rs`, `order_cancel_by_client_id.rs`, `order_modify.rs`, `schedule_cancel.rs`: fields, offsets and roles from Part 1, Decision 2; `FEED_MAGIC = Some(MAGIC_ORDER_INTENT)`; `encode_into` zeroing the reserved byte; `decode` refusing framing only; `defect` with every row of Decision 4; `validate` refusing what `defect` names; the reader accessors; `ScheduleCancel::CLEAR`.
-- [ ] Doc comments state each field's absent value, or that it has none (Part 1, "Absent values on the wire").
+- [x] `src/order_new.rs`, `order_cancel.rs`, `order_cancel_by_client_id.rs`, `order_modify.rs`, `schedule_cancel.rs`: fields, offsets and roles from Part 1, Decision 2; `FEED_MAGIC = Some(MAGIC_ORDER_INTENT)`; `encode_into` zeroing the reserved byte; `decode` refusing framing only; `defect` with every row of Decision 4; `validate` refusing what `defect` names; the reader accessors; `ScheduleCancel::CLEAR`.
+- [x] Doc comments state each field's absent value, or that it has none (Part 1, "Absent values on the wire").
 
 **Test** (`tests/wire_layout.rs`, `an_order_modify_puts_every_field_where_the_spec_says`): an `OrderModify` with distinct values in every field, including the three byte arrays, encoded into a `0xFF` buffer. Assert 0 Type `0x33`, 1 Length 148, 2 to 3 `Flags` 0, then each field at its offset and width from `order-intent/spec.md:326-349`: 4 `Instrument ID`, 8 `Source ID`, 10 `Side`, 11 `Order Type`, 12 `TIF`, 13 `Event Flags`, 14 `Batch Index`, 16 `Batch Count`, 18 `Grouping`, 19 reserved 0, 20 `Action Tag`, 28 `Nonce`, 36 `Source Timestamp`, 44 `Target Order ID`, 52 `Target Client Order ID`, 68 `Price`, 76 `Trigger Price`, 84 `Quantity`, 92 `New Client Order ID`, 108 `Signer`, 128 `Vault`.
 
@@ -102,7 +102,7 @@ Further tests:
 
 ### 4. Datagrams of this feed
 
-- [ ] `tests/datagram.rs`, after `rust/codec/dz-edge-mbo/tests/datagram.rs`.
+- [x] `tests/datagram.rs`, after `rust/codec/dz-edge-mbo/tests/datagram.rs`.
 
 **Test** (`an_order_new_is_refused_by_another_feed_that_carries_0x30`): a test feed with magic `0x4450` carrying `0x30` at 124 bytes, standing in for perp-stats until #270, refuses `OrderNew` with `AnotherFeedsPayload { type_id: 0x30, owner: 0x494F, .. }`. A 124-byte test message at `0x30` with `FEED_MAGIC = Some(0x4450)` is refused by `DatagramBuilder<OrderIntent>`.
 
@@ -118,8 +118,8 @@ Further tests:
 
 ### 5. Golden vectors
 
-- [ ] `tests/generate_golden.rs`, `#[ignore]`d: writes the eight files of Part 1, Decision 6 field by field from the spec's tables with its own little-endian writer, `Flags` 0. It never calls `encode_into`.
-- [ ] Canonical values, distinct within each message. Every file: `source_id` 2, `action_tag` 1234605616436508552 (`0x1122334455667788`), `nonce` 1700000000123, `source_timestamp_ns` 1700000000000000021. Where present: `signer` `0x2122232425262728292a2b2c2d2e2f3031323334`, `vault` `0x4142434445464748494a4b4c4d4e4f5051525354`, client order ID `0x6162636465666768696a6b6c6d6e6f70`, new client order ID `0x7172737475767778797a7b7c7d7e7f80`. Absent arrays are zeros.
+- [x] `tests/generate_golden.rs`, `#[ignore]`d: writes the eight files of Part 1, Decision 6 field by field from the spec's tables with its own little-endian writer, `Flags` 0. It never calls `encode_into`.
+- [x] Canonical values, distinct within each message. Every file: `source_id` 2, `action_tag` 1234605616436508552 (`0x1122334455667788`), `nonce` 1700000000123, `source_timestamp_ns` 1700000000000000021. Where present: `signer` `0x2122232425262728292a2b2c2d2e2f3031323334`, `vault` `0x4142434445464748494a4b4c4d4e4f5051525354`, client order ID `0x6162636465666768696a6b6c6d6e6f70`, new client order ID `0x7172737475767778797a7b7c7d7e7f80`. Absent arrays are zeros.
 
 | File | Values |
 |---|---|
@@ -132,9 +132,9 @@ Further tests:
 | `order-intent-schedule-cancel-v3.bin` | `instrument_id` 4294967295, `event_flags` 16, `batch_index` 0, `batch_count` 1, `trigger_time_ms` 1700000060000, signer, vault |
 | `order-intent-schedule-cancel-clear-v3.bin` | `instrument_id` 4294967295, `event_flags` 40, `batch_index` 0, `batch_count` 1, `trigger_time_ms` 0 |
 
-- [ ] `testdata/golden/manifest.json`: eight entries with `feed: "order-intent"`, `flags_on_wire` 0, `spec_revision` naming edge-feed-spec `79b2ed8` and order-intent `3.2.0`, and each byte array as `0x` and lowercase hex.
-- [ ] `tests/golden.rs`, on the shape of `rust/codec/dz-edge-mbo/tests/golden.rs`: the encoder reproduces each file; the decoder reads each back; each length is its size; `Flags` 0; the accessors read the absent files as absent; `manifest_states` both ways.
-- [ ] `go/marketbyprice-parser/golden_test.go:656-663`: eight `goldenVectorsReadElsewhere` entries, each naming `dz-edge-order-intent`'s `tests/golden.rs` and that no Go parser for this feed exists; the counts at `:648-655`.
+- [x] `testdata/golden/manifest.json`: eight entries with `feed: "order-intent"`, `flags_on_wire` 0, `spec_revision` naming edge-feed-spec `79b2ed8` and order-intent `3.2.0`, and each byte array as `0x` and lowercase hex.
+- [x] `tests/golden.rs`, on the shape of `rust/codec/dz-edge-mbo/tests/golden.rs`: the encoder reproduces each file; the decoder reads each back; each length is its size; `Flags` 0; the accessors read the absent files as absent; `manifest_states` both ways.
+- [x] `go/marketbyprice-parser/golden_test.go:656-663`: eight `goldenVectorsReadElsewhere` entries, each naming `dz-edge-order-intent`'s `tests/golden.rs` and that no Go parser for this feed exists; the counts at `:648-655`.
 
 **Test** (`tests/golden.rs`, `the_encoder_reproduces_every_golden_vector`): each of the eight messages, built from the canonical values and pushed through `on_the_wire`, equals its file byte for byte.
 
@@ -149,8 +149,8 @@ Further tests:
 
 ### 6. Docs
 
-- [ ] `rust/codec/dz-edge-order-intent/README.md`, new.
-- [ ] `rust/codec/README.md`, `dz-edge-core/src/message.rs` and `src/feed.rs:35-50`, `README.md:41-46`, `RELEASING.md:60`, `testdata/golden/README.md`, as Part 1's "Docs to update" lists.
+- [x] `rust/codec/dz-edge-order-intent/README.md`, new.
+- [x] `rust/codec/README.md`, `dz-edge-core/src/message.rs` and `src/feed.rs:35-50`, `README.md:41-46`, `RELEASING.md:60`, `testdata/golden/README.md`, as Part 1's "Docs to update" lists.
 
 ## Pull request 2: intent events, their lowering and their record kinds (#267)
 

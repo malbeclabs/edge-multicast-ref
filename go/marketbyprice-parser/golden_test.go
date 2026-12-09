@@ -648,7 +648,7 @@ func TestGoldenManifestStatesWhatTheseCasesAssert(t *testing.T) {
 // goldenVectorsReadElsewhere names the vectors the manifest carries that this
 // parser has no message type for, and the suite that reads each.
 //
-// This parser decodes eighteen of the twenty-four, which makes it the one
+// This parser decodes eighteen of the thirty-two, which makes it the one
 // place a vector nobody reads can be noticed at all. That is what the list is
 // for: a vector no suite reads and no document mentions is invisible rather
 // than merely unbound, and it stays that way until someone counts the files by
@@ -660,6 +660,16 @@ var goldenVectorsReadElsewhere = map[string]string{
 	"order-execute-v3.bin":                  "go/marketbyorder-parser's TestGoldenOrderExecute; market-by-price carries no OrderExecute",
 	"snapshot-begin-market-by-order-v3.bin": "go/marketbyorder-parser's TestGoldenSnapshotBeginMarketByOrder; this feed's SnapshotBegin is 40 bytes, not 36",
 	"snapshot-order-v3.bin":                 "go/marketbyorder-parser's TestGoldenSnapshotOrder; market-by-price carries no SnapshotOrder",
+
+	// The order-intent feed's eight, read by Rust only.
+	"order-intent-order-new-v3.bin":                 "rust/codec/dz-edge-order-intent's tests/golden.rs; no Go parser for this feed exists",
+	"order-intent-order-new-absent-v3.bin":          "rust/codec/dz-edge-order-intent's tests/golden.rs; no Go parser for this feed exists",
+	"order-intent-order-cancel-v3.bin":              "rust/codec/dz-edge-order-intent's tests/golden.rs; no Go parser for this feed exists",
+	"order-intent-order-cancel-by-client-id-v3.bin": "rust/codec/dz-edge-order-intent's tests/golden.rs; no Go parser for this feed exists",
+	"order-intent-order-modify-v3.bin":              "rust/codec/dz-edge-order-intent's tests/golden.rs; no Go parser for this feed exists",
+	"order-intent-order-modify-absent-v3.bin":       "rust/codec/dz-edge-order-intent's tests/golden.rs; no Go parser for this feed exists",
+	"order-intent-schedule-cancel-v3.bin":           "rust/codec/dz-edge-order-intent's tests/golden.rs; no Go parser for this feed exists",
+	"order-intent-schedule-cancel-clear-v3.bin":     "rust/codec/dz-edge-order-intent's tests/golden.rs; no Go parser for this feed exists",
 }
 
 // TestGoldenManifestHasNoVectorNobodyReads holds the corpus to being wholly
