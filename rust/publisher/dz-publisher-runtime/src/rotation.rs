@@ -212,6 +212,10 @@ pub struct SnapshotRotation {
     /// other channels have in flight, until the rotation is next asked. See
     /// [`commitment_held`](Self::commitment_held).
     held_since_ns: Option<u64>,
+    /// How much of the hold in progress the loop spent stalled, as the
+    /// caller [reports](Self::loop_gap) it. Left out of the hold, as it is
+    /// left out of the lap.
+    held_gaps_ns: u64,
     /// How long the lap in progress was held back that way.
     lap_held_ns: u64,
     /// Laps that hold delayed. See [`laps_held`](Self::laps_held).
@@ -248,6 +252,7 @@ impl SnapshotRotation {
             wrapped: false,
             laps_late: 0,
             held_since_ns: None,
+            held_gaps_ns: 0,
             lap_held_ns: 0,
             laps_held: 0,
             lap_began_ns: None,
@@ -259,7 +264,12 @@ impl SnapshotRotation {
     /// its channel's slot still held a paced snapshot, or its pacer still
     /// owed for one or had spent the tick's worth, and the lap took longer
     /// than its cycle and [`CATCH_UP`], less the time the loop
-    /// [stalled](Self::loop_gap) during it.
+    /// [stalled](Self::loop_gap) during it, by more than the
+    /// [commitment holds](Self::laps_held) in it.
+    ///
+    /// A lap the holds account for is the budget's and not counted here,
+    /// though the backlog a hold leaves can make the next capture wait on
+    /// its slot: that wait is the hold's, not the rate's.
     ///
     /// Both, because neither alone is the rate's fault. A wait the catch-up
     /// absorbs is a backlog after a loop gap that wanted more than a tick's
@@ -339,20 +349,24 @@ impl SnapshotRotation {
             // dropped from the schedule and lengthens the lap whatever the
             // rate, so it is left out before the lap is judged.
             let gaps = Duration::from_nanos(self.lap_gaps_ns);
-            let slipped =
-                pass.is_some_and(|pass| pass.saturating_sub(gaps) > self.cycle() + CATCH_UP);
-            if self.lap_waited_ns > 0 && slipped {
-                self.laps_late = self.laps_late.saturating_add(1);
-            }
-            // The budget's only if the holds account for the whole excess:
-            // a hold the catch-up absorbed, before a delay of the channel's
-            // own rate, did not make the lap late.
             let excess = pass.map_or(Duration::ZERO, |pass| {
                 pass.saturating_sub(gaps)
                     .saturating_sub(self.cycle() + CATCH_UP)
             });
-            if slipped && self.lap_held_ns > 0 && Duration::from_nanos(self.lap_held_ns) >= excess {
-                self.laps_held = self.laps_held.saturating_add(1);
+            let held = Duration::from_nanos(self.lap_held_ns);
+            // One verdict per lap. The budget's if the holds account for the
+            // whole excess: the backlog a hold leaves can make the next
+            // capture wait on its slot, and that wait is the hold's, not the
+            // rate's. The rate's if the excess is longer than every hold in
+            // the lap and the lap waited on its slot: a hold the catch-up
+            // absorbed, before a delay of the channel's own rate, did not
+            // make the lap late.
+            if excess > Duration::ZERO {
+                if held >= excess {
+                    self.laps_held = self.laps_held.saturating_add(1);
+                } else if self.lap_waited_ns > 0 {
+                    self.laps_late = self.laps_late.saturating_add(1);
+                }
             }
             if pass.is_some() {
                 self.pass = pass;
@@ -380,6 +394,9 @@ impl SnapshotRotation {
     pub fn loop_gap(&mut self, gap: Duration) {
         let gap = u64::try_from(gap.as_nanos()).unwrap_or(u64::MAX);
         self.lap_gaps_ns = self.lap_gaps_ns.saturating_add(gap);
+        if self.held_since_ns.is_some() {
+            self.held_gaps_ns = self.held_gaps_ns.saturating_add(gap);
+        }
     }
 
     /// How long the last lap took, from the first instrument it took to the
@@ -470,10 +487,13 @@ impl SnapshotRotation {
                 .lap_waited_ns
                 .saturating_add(now_ns.saturating_sub(since));
         }
+        // Less the time the loop stalled during the hold: the lap is judged
+        // without it, so the hold is measured without it too.
         if let Some(since) = self.held_since_ns.take() {
+            let gaps = std::mem::take(&mut self.held_gaps_ns);
             self.lap_held_ns = self
                 .lap_held_ns
-                .saturating_add(now_ns.saturating_sub(since));
+                .saturating_add(now_ns.saturating_sub(since).saturating_sub(gaps));
         }
 
         // At most one pass over the slots. A table of nothing but holes cannot
@@ -876,6 +896,74 @@ mod tests {
         assert!(taken.len() >= 6, "{taken:?}");
         assert!(rotation.laps_late() > 0);
         assert_eq!(rotation.laps_held(), 0);
+    }
+
+    #[test]
+    fn a_wait_a_hold_leaves_behind_is_not_blamed_on_the_rate() {
+        // Three instruments on 5 s, each capture busy for 1.6 s, less than
+        // the 1.667 s tick: on its own the rate keeps every lap on its cycle.
+        // The second instrument of the first lap is held for two seconds;
+        // the third is then due at once, waits on the slot the second still
+        // holds, and the lap closes about two seconds late. The hold is the
+        // whole of that.
+        //
+        // The revert: count a lap late whenever it waited and slipped. The
+        // lap is counted against the rate as well as the budget.
+        let table = table(3);
+        let mut rotation = SnapshotRotation::new(Duration::from_secs(5));
+        let start = 3_340_000_000;
+        let taken = taken_holding(&mut rotation, &table, 1_600, 1_600_000_000, |at| {
+            (start..start + 2_000_000_000).contains(&at)
+        });
+        assert!(taken.len() >= 6, "{taken:?}");
+        assert_eq!(rotation.laps_held(), 1);
+        assert_eq!(rotation.laps_late(), 0);
+
+        // Without the hold, the same rate is never late.
+        let mut rotation = SnapshotRotation::new(Duration::from_secs(5));
+        let _ = taken_holding(&mut rotation, &table, 1_600, 1_600_000_000, |_| false);
+        assert_eq!((rotation.laps_held(), rotation.laps_late()), (0, 0));
+    }
+
+    #[test]
+    fn a_loop_stall_during_a_hold_is_not_part_of_the_hold() {
+        // Three instruments on 5 s. The second instrument of the first lap is
+        // held for 20 ms, and during that hold the loop stalls for a second;
+        // then every capture is busy for 1.9 s, which makes the lap late by
+        // a few hundred milliseconds of the channel's own rate. Measured
+        // without the stall, as the lap is, the hold is 20 ms and cannot
+        // account for that.
+        //
+        // The revert: measure the hold on the wall. It reads about 1.02 s,
+        // longer than the excess, and the lap is blamed on the budget.
+        let table = table(3);
+        let tick = PROCESS_TICK.as_nanos() as u64;
+        let busy = 1_900_000_000;
+        let held = 3_350_000_000..3_370_000_000;
+        let stall_at = 3_360_000_000;
+        let stall = 1_000_000_000;
+        let mut rotation = SnapshotRotation::new(Duration::from_secs(5));
+        let mut taken: Vec<u64> = Vec::new();
+        let mut at = 0;
+        while at < 16_000_000_000 {
+            at += tick;
+            if at == stall_at {
+                at += stall;
+                rotation.loop_gap(Duration::from_nanos(stall));
+            }
+            let in_flight = taken.last().is_some_and(|last| at < last + busy);
+            if held.contains(&at) {
+                rotation.commitment_held(at);
+            } else if in_flight {
+                rotation.slot_busy(at);
+            } else if due(&mut rotation, at, &table).is_some() {
+                taken.push(at);
+            }
+        }
+        // The second instrument is due at 3.35 s and taken after the stall.
+        assert_eq!(taken.get(1), Some(&(stall_at + stall)), "{taken:?}");
+        assert_eq!(rotation.laps_held(), 0, "{taken:?}");
+        assert!(rotation.laps_late() > 0, "{taken:?}");
     }
 
     #[test]
