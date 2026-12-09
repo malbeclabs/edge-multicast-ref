@@ -49,7 +49,11 @@
 //! [`Order`] applies a delta exactly once and in order: a dropped add is a lost
 //! order, and a redundant upstream under [`Order::None`] adds each order twice.
 //! The loop half still may emit order events, from `on_decoded` or `on_tick`,
-//! because nothing reorders them there; only the queue refuses them. A [`Scalar::Text`] is the expensive
+//! because nothing reorders them there; only the queue refuses them. An
+//! [`Event::Intent`] is refused too, for another reason: it borrows its
+//! [`Intent`](crate::Intent), and an owned event cannot hold a reference built
+//! at run time. An intent that must cross the queue crosses as the struct
+//! itself, which this model does not carry yet. A [`Scalar::Text`] is the expensive
 //! half of the decode left undone, and an owned event cannot borrow the payload
 //! it came from anyway. Both are refused at `push`: the event is dropped and the
 //! payload is counted as a parse error. See [`carried`].
@@ -340,7 +344,11 @@ pub struct Decoded {
 /// every per-connection check passing. For an [`Event::OrderAdd`],
 /// [`Event::OrderCancel`] or [`Event::OrderExecute`], for the same reason: an
 /// order event is a delta, and no [`Order`] applies one exactly once, in
-/// order. An adapter emits them from the loop half instead. And for a
+/// order. An adapter emits them from the loop half instead. For an
+/// [`Event::Intent`], whatever its kind: it borrows its struct, and an
+/// `Event<'static>` cannot hold a reference to one built at run time, so this
+/// model carries no intent yet and an adapter emits intents from the loop
+/// half. An account-wide intent names no instrument to return either. And for a
 /// [`Scalar::Text`] anywhere in a
 /// quote or a trade, a liquidation's mark price included: the decode stage
 /// exists to parse the decimal, and a text scalar is that work handed back to
@@ -396,6 +404,9 @@ pub fn carried(event: &Event<'_>) -> Result<InstrumentRef, ParseError> {
                 "the threaded model carries no order events: an order event is a delta",
             ))
         }
+        Event::Intent(_) => Err(ParseError::schema(
+            "the threaded model carries no intent: an intent borrows its struct, and a decoded event is owned",
+        )),
     }
 }
 

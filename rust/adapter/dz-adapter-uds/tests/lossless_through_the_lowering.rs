@@ -9,15 +9,20 @@
 //! process in another language publishes what a Rust adapter would have, and a
 //! reference stream can be re-lowered and compared.
 
+use core::num::NonZeroU64;
+
 use dz_adapter_core::{
-    Adapter, Aggressor, AssetClass, CancelReason, ClearScope, ConnectionId, Event, EventSink,
-    ExecFlags, InstrumentRef, InstrumentSpec, LiquidatedSide, Liquidation, LiquidationMethod,
-    ListingSink, MarketModel, OrderFlags, Payload, Presence, PriceBound, Scalar, SettleType, Side,
-    SideUpdate, TradeFlags,
+    ActionEntry, ActionTag, Adapter, Aggressor, AssetClass, CancelReason, CancelSchedule,
+    ClearScope, ConnectionId, Event, EventSink, ExecFlags, Grouping, InstrumentRef, InstrumentSpec,
+    Intent, IntentKind, LiquidatedSide, Liquidation, LiquidationMethod, ListingSink, MarketModel,
+    ModifyTarget, OrderFlags, OrderTerms, OrderType, Payload, Presence, PriceBound, Scalar,
+    SettleType, Side, SideUpdate, Signer, TimeInForce, TradeFlags, TriggerRole,
 };
 use dz_adapter_uds::{decode, Record, RecordError, RecordWriter, UdsAdapter, UdsListing, VERSION};
 use dz_edge_core::AppMessage;
-use dz_publisher_lowering::{DepthLowering, Instrument, InstrumentTable, Lowering, SourceId};
+use dz_publisher_lowering::{
+    lower_intent, DepthLowering, Instrument, InstrumentTable, IntentMessage, Lowering, SourceId,
+};
 
 const SYMBOL: &str = "EXAMPLE-1";
 const PRICE_EXPONENT: i8 = -4;
@@ -191,6 +196,20 @@ impl EventSink for Lowered {
                 let mut b = vec![0u8; dz_edge_mbp::BookClear::SIZE];
                 c.encode_into(&mut b);
                 b
+            }
+            Event::Intent(intent) => {
+                fn encode<M: AppMessage>(message: &M) -> Vec<u8> {
+                    let mut b = vec![0u8; M::SIZE];
+                    message.encode_into(&mut b);
+                    b
+                }
+                match lower_intent(&self.instruments, intent, source_id()).expect("lowers") {
+                    IntentMessage::New(m) => encode(&m),
+                    IntentMessage::Cancel(m) => encode(&m),
+                    IntentMessage::CancelByClientId(m) => encode(&m),
+                    IntentMessage::Modify(m) => encode(&m),
+                    IntentMessage::ScheduleCancel(m) => encode(&m),
+                }
             }
             other => panic!("unhandled {other:?}"),
         };
@@ -1039,4 +1058,366 @@ fn an_order_flags_byte_with_an_undefined_bit_is_malformed() {
             detail: "a cancel reason is outside its range"
         })
     );
+}
+
+/// One intent of each kind, with every value distinct, over the instrument
+/// above: price exponent -4, quantity exponent -2. Text and fixed scalars
+/// both, and each optional field present in one and absent in another.
+fn one_intent_of_each_kind() -> [Intent<'static>; 6] {
+    let terms = OrderTerms {
+        side: None,
+        order_type: OrderType::TriggerMarket {
+            px: Some(Scalar::text("0.4105")),
+            trigger_px: Scalar::fixed(4_110, PRICE_EXPONENT),
+            role: TriggerRole::TakeProfit,
+        },
+        tif: TimeInForce::Alo,
+        grouping: Grouping::PositionTpsl,
+        reduce_only: true,
+        qty: Scalar::text("5.25"),
+    };
+    let limit = OrderTerms {
+        side: Some(Side::Bid),
+        order_type: OrderType::Limit {
+            px: Scalar::fixed(4_120, PRICE_EXPONENT),
+        },
+        tif: TimeInForce::Ioc,
+        grouping: Grouping::NotApplicable,
+        reduce_only: false,
+        qty: Scalar::fixed(700, QTY_EXPONENT),
+    };
+    let kinds = [
+        IntentKind::New {
+            instrument: handle(),
+            entry: ActionEntry::new(0, 6).expect("0 of 6"),
+            terms,
+            client_order_id: Some([0x61; 16]),
+        },
+        IntentKind::New {
+            instrument: handle(),
+            entry: ActionEntry::new(1, 6).expect("1 of 6"),
+            terms: limit,
+            client_order_id: None,
+        },
+        IntentKind::Cancel {
+            instrument: handle(),
+            entry: ActionEntry::new(2, 6).expect("2 of 6"),
+            order_id: 5_000_000_001,
+        },
+        IntentKind::CancelByClientId {
+            instrument: handle(),
+            entry: ActionEntry::new(3, 6).expect("3 of 6"),
+            client_order_id: [0x62; 16],
+        },
+        IntentKind::Modify {
+            instrument: handle(),
+            entry: ActionEntry::new(5, 6).expect("5 of 6"),
+            target: ModifyTarget::ClientOrderId([0x63; 16]),
+            terms: limit,
+            new_client_order_id: Some([0x71; 16]),
+        },
+        IntentKind::ScheduleCancel {
+            schedule: CancelSchedule::Set {
+                fires_at_ms: NonZeroU64::new(1_700_000_060_000).expect("not zero"),
+            },
+        },
+    ];
+    let mut n = 0;
+    kinds.map(|kind| {
+        n += 1;
+        Intent {
+            source_ts_ns: 1_700_000_000_000_000_000 + n,
+            action_tag: if n % 2 == 0 {
+                ActionTag::Fallback(0x1122_3344_5566_7700 + n)
+            } else {
+                ActionTag::Primary(0x1122_3344_5566_7700 + n)
+            },
+            nonce: 1_700_000_000_100 + n,
+            signer: if n % 3 == 0 {
+                None
+            } else {
+                Signer::new([0x20 + n as u8; 20])
+            },
+            vault: (n % 2 == 1).then_some([0x40 + n as u8; 20]),
+            kind,
+        }
+    })
+}
+
+#[test]
+fn every_intent_lowers_the_same_before_and_after_the_encoding() {
+    let intents = one_intent_of_each_kind();
+    let events = intents.each_ref().map(Event::Intent);
+    assert_eq!(
+        lowered_directly(&events),
+        lowered_through_the_encoding(&events),
+        "the encoding changed what reaches the wire"
+    );
+}
+
+/// Holds each intent it is handed against the one written in its place.
+struct Intents {
+    expected: Vec<Intent<'static>>,
+    received: usize,
+}
+
+impl EventSink for Intents {
+    fn upstream_message(&mut self, _message_type: &'static str) {}
+
+    fn event(&mut self, event: Event<'_>) {
+        let Event::Intent(intent) = event else {
+            panic!("expected an intent, got {event:?}");
+        };
+        assert_eq!(
+            Some(intent),
+            self.expected.get(self.received),
+            "record {}",
+            self.received
+        );
+        self.received += 1;
+    }
+}
+
+#[test]
+fn the_uds_adapter_emits_each_intent_record() {
+    let intents = one_intent_of_each_kind();
+    let mut writer = RecordWriter::new();
+    let mut stream = Vec::new();
+    for intent in &intents {
+        writer
+            .write(SYMBOL, &Event::Intent(intent), &mut stream)
+            .expect("the encoding covers every intent");
+    }
+
+    let mut sink = Intents {
+        expected: intents.to_vec(),
+        received: 0,
+    };
+    admitted_adapter()
+        .on_payload(
+            &Payload {
+                bytes: &stream,
+                recv_ts_ns: 1,
+                connection: ConnectionId::new("mktdata"),
+            },
+            &mut sink,
+        )
+        .expect("every record reads");
+    assert_eq!(
+        sink.received,
+        intents.len(),
+        "every record reached the sink"
+    );
+}
+
+/// One intent of each kind, beside its record as this encoding writes it.
+///
+/// The values are chosen so that each code table shows more than its zero:
+/// both action tag rules, ask and an unstated side, both trigger order types
+/// with both roles, IOC and ALO, both TP/SL groupings, and a target by client
+/// order ID.
+fn one_pinned_record_per_intent_kind() -> [(Intent<'static>, Vec<u8>); 5] {
+    let symbol: &[u8] = &[9, 0, 69, 88, 65, 77, 80, 76, 69, 45, 49];
+    let signer = Signer::new([0x21; 20]);
+    let new = Intent {
+        source_ts_ns: 2,
+        action_tag: ActionTag::Primary(0x0102_0304_0506_0708),
+        nonce: 3,
+        signer,
+        vault: None,
+        kind: IntentKind::New {
+            instrument: handle(),
+            entry: ActionEntry::new(1, 2).expect("1 of 2"),
+            terms: OrderTerms {
+                side: Some(Side::Ask),
+                order_type: OrderType::TriggerLimit {
+                    px: Scalar::fixed(4_100, PRICE_EXPONENT),
+                    trigger_px: Scalar::text("0.4110"),
+                    role: TriggerRole::StopLoss,
+                },
+                tif: TimeInForce::Ioc,
+                grouping: Grouping::NormalTpsl,
+                reduce_only: true,
+                qty: Scalar::fixed(500, QTY_EXPONENT),
+            },
+            client_order_id: Some([0x61; 16]),
+        },
+    };
+    #[rustfmt::skip]
+    let new_bytes = [
+        &[116, 0, 0, 0][..],                        // length
+        &[1, 11],                                   // version, KIND_INTENT_NEW
+        symbol,
+        &[2, 0, 0, 0, 0, 0, 0, 0],                  // source_ts_ns
+        &[0],                                       // tag rule: primary
+        &[8, 7, 6, 5, 4, 3, 2, 1],                  // action tag
+        &[3, 0, 0, 0, 0, 0, 0, 0],                  // nonce
+        &[1], &[0x21; 20],                          // signer
+        &[0],                                       // vault: absent
+        &[1, 0, 2, 0],                              // entry 1 of 2
+        &[1],                                       // side: ask
+        &[3],                                       // order type: trigger-limit
+        &[1, 4, 16, 0, 0, 0, 0, 0, 0, 252],         // price, fixed 4100e-4
+        &[0, 6, 0, 48, 46, 52, 49, 49, 48],         // trigger, text "0.4110"
+        &[2],                                       // role: stop-loss
+        &[2],                                       // TIF: IOC
+        &[1],                                       // grouping: normal TP/SL
+        &[1],                                       // reduce-only
+        &[1, 244, 1, 0, 0, 0, 0, 0, 0, 254],        // quantity, fixed 500e-2
+        &[1], &[0x61; 16],                          // client order ID
+    ]
+    .concat();
+
+    let cancel = Intent {
+        source_ts_ns: 4,
+        action_tag: ActionTag::Fallback(9),
+        nonce: 5,
+        signer: None,
+        vault: Some([0x41; 20]),
+        kind: IntentKind::Cancel {
+            instrument: handle(),
+            entry: ActionEntry::SINGLE,
+            order_id: 5_000_000_001,
+        },
+    };
+    #[rustfmt::skip]
+    let cancel_bytes = [
+        &[72, 0, 0, 0][..],                         // length
+        &[1, 12],                                   // version, KIND_INTENT_CANCEL
+        symbol,
+        &[4, 0, 0, 0, 0, 0, 0, 0],                  // source_ts_ns
+        &[1],                                       // tag rule: fallback
+        &[9, 0, 0, 0, 0, 0, 0, 0],                  // action tag
+        &[5, 0, 0, 0, 0, 0, 0, 0],                  // nonce
+        &[0],                                       // signer: absent
+        &[1], &[0x41; 20],                          // vault
+        &[0, 0, 1, 0],                              // entry 0 of 1
+        &[1, 242, 5, 42, 1, 0, 0, 0],               // order ID
+    ]
+    .concat();
+
+    let cancel_by_client_id = Intent {
+        source_ts_ns: 6,
+        action_tag: ActionTag::Primary(10),
+        nonce: 7,
+        signer,
+        vault: None,
+        kind: IntentKind::CancelByClientId {
+            instrument: handle(),
+            entry: ActionEntry::new(3, 4).expect("3 of 4"),
+            client_order_id: [0x62; 16],
+        },
+    };
+    #[rustfmt::skip]
+    let cancel_by_client_id_bytes = [
+        &[80, 0, 0, 0][..],                         // length
+        &[1, 13],                                   // version, KIND_INTENT_CANCEL_BY_CLIENT_ID
+        symbol,
+        &[6, 0, 0, 0, 0, 0, 0, 0],                  // source_ts_ns
+        &[0],                                       // tag rule: primary
+        &[10, 0, 0, 0, 0, 0, 0, 0],                 // action tag
+        &[7, 0, 0, 0, 0, 0, 0, 0],                  // nonce
+        &[1], &[0x21; 20],                          // signer
+        &[0],                                       // vault: absent
+        &[3, 0, 4, 0],                              // entry 3 of 4
+        &[0x62; 16],                                // client order ID
+    ]
+    .concat();
+
+    let modify = Intent {
+        source_ts_ns: 8,
+        action_tag: ActionTag::Fallback(11),
+        nonce: 9,
+        signer: None,
+        vault: None,
+        kind: IntentKind::Modify {
+            instrument: handle(),
+            entry: ActionEntry::SINGLE,
+            target: ModifyTarget::ClientOrderId([0x63; 16]),
+            terms: OrderTerms {
+                side: None,
+                order_type: OrderType::TriggerMarket {
+                    px: None,
+                    trigger_px: Scalar::fixed(4_110, PRICE_EXPONENT),
+                    role: TriggerRole::TakeProfit,
+                },
+                tif: TimeInForce::Alo,
+                grouping: Grouping::PositionTpsl,
+                reduce_only: false,
+                qty: Scalar::text("5.25"),
+            },
+            new_client_order_id: None,
+        },
+    };
+    #[rustfmt::skip]
+    let modify_bytes = [
+        &[86, 0, 0, 0][..],                         // length
+        &[1, 14],                                   // version, KIND_INTENT_MODIFY
+        symbol,
+        &[8, 0, 0, 0, 0, 0, 0, 0],                  // source_ts_ns
+        &[1],                                       // tag rule: fallback
+        &[11, 0, 0, 0, 0, 0, 0, 0],                 // action tag
+        &[9, 0, 0, 0, 0, 0, 0, 0],                  // nonce
+        &[0],                                       // signer: absent
+        &[0],                                       // vault: absent
+        &[0, 0, 1, 0],                              // entry 0 of 1
+        &[1], &[0x63; 16],                          // target: client order ID
+        &[2],                                       // side: not stated
+        &[2],                                       // order type: trigger-market
+        &[0],                                       // price: absent
+        &[1, 14, 16, 0, 0, 0, 0, 0, 0, 252],        // trigger, fixed 4110e-4
+        &[1],                                       // role: take-profit
+        &[3],                                       // TIF: ALO
+        &[2],                                       // grouping: position TP/SL
+        &[0],                                       // reduce-only: no
+        &[0, 4, 0, 53, 46, 50, 53],                 // quantity, text "5.25"
+        &[0],                                       // new client order ID: absent
+    ]
+    .concat();
+
+    let schedule_cancel = Intent {
+        source_ts_ns: 10,
+        action_tag: ActionTag::Primary(12),
+        nonce: 11,
+        signer,
+        vault: Some([0x41; 20]),
+        kind: IntentKind::ScheduleCancel {
+            schedule: CancelSchedule::Set {
+                fires_at_ms: NonZeroU64::new(1_700_000_060_000).expect("not zero"),
+            },
+        },
+    };
+    #[rustfmt::skip]
+    let schedule_cancel_bytes = [
+        &[79, 0, 0, 0][..],                         // length
+        &[1, 15],                                   // version, KIND_INTENT_SCHEDULE_CANCEL
+        &[0, 0],                                    // symbol: empty
+        &[10, 0, 0, 0, 0, 0, 0, 0],                 // source_ts_ns
+        &[0],                                       // tag rule: primary
+        &[12, 0, 0, 0, 0, 0, 0, 0],                 // action tag
+        &[11, 0, 0, 0, 0, 0, 0, 0],                 // nonce
+        &[1], &[0x21; 20],                          // signer
+        &[1], &[0x41; 20],                          // vault
+        &[96, 82, 230, 207, 139, 1, 0, 0],          // fires at, 1700000060000 ms
+    ]
+    .concat();
+
+    [
+        (new, new_bytes),
+        (cancel, cancel_bytes),
+        (cancel_by_client_id, cancel_by_client_id_bytes),
+        (modify, modify_bytes),
+        (schedule_cancel, schedule_cancel_bytes),
+    ]
+}
+
+/// The intent codes are this encoding's own, so a writer in another
+/// language emits them as written here. A round trip cannot hold them: a
+/// code moved in both the writer and the reader still round-trips.
+#[test]
+fn each_intent_kind_keeps_its_bytes() {
+    for (intent, pinned) in one_pinned_record_per_intent_kind() {
+        assert_eq!(written(&Event::Intent(&intent)), pinned, "{intent:?}");
+        assert_eq!(read_back(&pinned), Ok(Some(Record::Intent(intent))));
+    }
 }

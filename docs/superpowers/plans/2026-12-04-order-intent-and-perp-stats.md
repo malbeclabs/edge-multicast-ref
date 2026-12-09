@@ -171,9 +171,9 @@ Further tests:
 
 ### 1. The intent event and its types
 
-- [ ] `rust/adapter/dz-adapter-core/src/event.rs` (or `src/intent.rs`, re-exported): `Event::Intent(&'a Intent<'a>)` after `OrderExecute`, and the types of Part 1, Decision 8, each documented with what a venue may leave unstated and what that publishes. `Intent::instrument`, `Signer::new` and `bytes`, `ActionEntry::SINGLE`, `new`, `index`, `count`.
-- [ ] `src/lib.rs:140-143`: the re-exports.
-- [ ] `event.rs:7-29`: an intent is an observed submission, not book state, and the one variant that may name no instrument. `sink.rs:150-151`: every event but an account-wide intent names an instrument.
+- [x] `rust/adapter/dz-adapter-core/src/event.rs` (or `src/intent.rs`, re-exported): `Event::Intent(&'a Intent<'a>)` after `OrderExecute`, and the types of Part 1, Decision 8, each documented with what a venue may leave unstated and what that publishes. `Intent::instrument`, `Signer::new` and `bytes`, `ActionEntry::SINGLE`, `new`, `index`, `count`.
+- [x] `src/lib.rs:140-143`: the re-exports.
+- [x] `event.rs:7-29`: an intent is an observed submission, not book state, and the one variant that may name no instrument. `sink.rs:150-151`: every event but an account-wide intent names an instrument.
 
 **Test** (`rust/adapter/dz-adapter-core/src/event.rs` tests, `event_does_not_grow`, `#[cfg(target_pointer_width = "64")]`): `size_of::<Event<'_>>()` is 152, its size at the base, with the base commit named beside the constant.
 
@@ -189,7 +189,7 @@ Further tests:
 
 ### 2. `carried()` refuses an intent
 
-- [ ] `rust/adapter/dz-adapter-core/src/threaded.rs:363-401`: an `Event::Intent(_)` branch returning `ParseError::schema("the threaded model carries no intent: an intent borrows its struct, and a decoded event is owned")`. The module doc (`:41-55`) and `carried`'s doc (`:331-350`) name intents.
+- [x] `rust/adapter/dz-adapter-core/src/threaded.rs:363-401`: an `Event::Intent(_)` branch returning `ParseError::schema("the threaded model carries no intent: an intent borrows its struct, and a decoded event is owned")`. The module doc (`:41-55`) and `carried`'s doc (`:331-350`) name intents.
 
 **Test** (`rust/adapter/dz-adapter-core/tests/threaded.rs`, `the_threaded_model_refuses_an_intent_until_it_carries_one`): `carried(&Event::Intent(&intent))` is `Err(ParseError::Schema { .. })` for an `OrderNew` intent with fixed scalars, and for a `ScheduleCancel`.
 
@@ -199,8 +199,8 @@ Further tests:
 
 ### 3. The vocabulary tests
 
-- [ ] `rust/adapter/dz-adapter-core/Cargo.toml`: `dz-edge-order-intent` as a dev-dependency.
-- [ ] `tests/wire_vocabularies.rs`: hand-transcribed tables from each boundary type to the codec's byte, distinct, dense and covering the codec's `ALL` both ways, with the existing helpers (`:391-445`).
+- [x] `rust/adapter/dz-adapter-core/Cargo.toml`: `dz-edge-order-intent` as a dev-dependency.
+- [x] `tests/wire_vocabularies.rs`: hand-transcribed tables from each boundary type to the codec's byte, distinct, dense and covering the codec's `ALL` both ways, with the existing helpers (`:391-445`).
 
 **Test** (`order_type_covers_the_order_intent_table`): `Unknown` 0, `Limit` 1, `TriggerMarket` 2, `TriggerLimit` 3, against `dz_edge_order_intent::OrderType::ALL`.
 
@@ -215,10 +215,10 @@ Further tests:
 
 ### 4. Lowering an intent
 
-- [ ] `rust/publisher/dz-publisher-lowering/Cargo.toml`: `dz-edge-order-intent` as a dependency.
-- [ ] `src/intent.rs`: `IntentMessage` and `lower_intent`, as Part 1, Decision 10: scaling in wire order through `price_for` and `qty_for` with the fields `price`, `trigger_price` and `qty`; the `Source ID` from the instrument, or `account_source_id` for `ScheduleCancel`; `NO_INSTRUMENT`, index 0 and count 1 for `ScheduleCancel`; every unused field written as zero.
-- [ ] `src/flags.rs`: exhaustive `const fn`s for side (`None` to `Side::UNKNOWN`), order type, time in force, grouping, and the `Event Flags` byte from Decision 10's table.
-- [ ] `src/lib.rs`: `pub mod intent`, the re-exports, and the "decided here" and "Scope" text (`:9-55`).
+- [x] `rust/publisher/dz-publisher-lowering/Cargo.toml`: `dz-edge-order-intent` as a dependency.
+- [x] `src/intent.rs`: `IntentMessage` and `lower_intent`, as Part 1, Decision 10: scaling in wire order through `price_for` and `qty_for` with the fields `price`, `trigger_price` and `qty`; the `Source ID` from the instrument, or `account_source_id` for `ScheduleCancel`; `NO_INSTRUMENT`, index 0 and count 1 for `ScheduleCancel`; every unused field written as zero.
+- [x] `src/flags.rs`: exhaustive `const fn`s for side (`None` to `Side::UNKNOWN`), order type, time in force, grouping, and the `Event Flags` byte from Decision 10's table.
+- [x] `src/lib.rs`: `pub mod intent`, the re-exports, and the "decided here" and "Scope" text (`:9-55`).
 
 **Test** (`rust/publisher/dz-publisher-lowering/tests/intent.rs`, `an_absent_conditional_field_is_zero_on_the_wire`): lower an `OrderNew` intent with `signer: None`, `vault: None`, `client_order_id: None` and `OrderType::Limit`, encode it into a `0xFF` buffer, and assert bytes 52 to 59 (`Trigger Price`), 68 to 83 (`Client Order ID`), 84 to 103 (`Signer`) and 104 to 123 (`Vault`) are zero, and byte 13 is `0b0000_1000`, bit 3 alone.
 
@@ -236,7 +236,7 @@ Further tests:
 
 ### 5. Each kind lowers to its golden vector
 
-- [ ] `tests/intent.rs`: an instrument table holding one instrument, `instrument_id` 1, `source_id` 2, `price_exponent` -2, `qty_exponent` -3. Eight intents built from #266's canonical values, half stating prices as `Scalar::Text` and half as `Scalar::Fixed`.
+- [x] `tests/intent.rs`: an instrument table holding one instrument, `instrument_id` 1, `source_id` 2, `price_exponent` -2, `qty_exponent` -3. Eight intents built from #266's canonical values, half stating prices as `Scalar::Text` and half as `Scalar::Fixed`.
 
 **Test** (`each_kind_lowers_to_its_golden_vector`): each intent, lowered and pushed through a `DatagramBuilder<OrderIntent>`, equals its `testdata/golden/order-intent-*-v3.bin` file byte for byte. The two `ScheduleCancel` files are lowered with `account_source_id` 2.
 
@@ -246,8 +246,8 @@ Further tests:
 
 ### 6. The record kinds for intents
 
-- [ ] `rust/adapter/dz-adapter-uds/src/record.rs`: kinds 11 to 15 with the bodies of Part 1, Decision 11; `Record::Intent(Intent<'a>)`; `decode` reading kind 15's empty symbol, refusing a non-empty one as `Malformed`, and never resolving it; `RecordWriter::write` covering every intent kind and writing `""` for kind 15. The module doc (`:42-47`) names kind 15 beside the boundary.
-- [ ] `src/lib.rs:220-227`: `Ok(Some(Record::Intent(intent))) => out.event(Event::Intent(&intent))`.
+- [x] `rust/adapter/dz-adapter-uds/src/record.rs`: kinds 11 to 15 with the bodies of Part 1, Decision 11; `Record::Intent(Intent<'a>)`; `decode` reading kind 15's empty symbol, refusing a non-empty one as `Malformed`, and never resolving it; `RecordWriter::write` covering every intent kind and writing `""` for kind 15. The module doc (`:42-47`) names kind 15 beside the boundary.
+- [x] `src/lib.rs:220-227`: `Ok(Some(Record::Intent(intent))) => out.event(Event::Intent(&intent))`.
 
 **Test** (`record.rs` tests, `every_intent_kind_round_trips_through_a_record`): each kind, with each optional field present and absent and each `OrderType` case, written then decoded, equals what was written.
 
@@ -265,7 +265,7 @@ Further tests:
 
 ### 7. The registry declines a derived `0xFFFFFFFF`
 
-- [ ] `rust/publisher/dz-publisher-refdata/src/registry.rs:1628-1634`: `instrument_id == u32::MAX` joins the derived decline, as `Refusal::IdUnavailable`. `src/state.rs:691` and `:703`: the doc names `u32::MAX`.
+- [x] `rust/publisher/dz-publisher-refdata/src/registry.rs:1628-1634`: `instrument_id == u32::MAX` joins the derived decline, as `Refusal::IdUnavailable`. `src/state.rs:691` and `:703`: the doc names `u32::MAX`.
 
 **Test** (`dz-publisher-refdata` tests, `a_derived_id_of_u32_max_is_declined`): under `IdAllocation::DerivedKey`, a venue key whose CRC-32 is `0xFFFFFFFF` is refused with `IdUnavailable` and nothing is persisted. The key is a prefix plus the four bytes that force the CRC, computed in the test, since CRC-32 is invertible over four appended bytes.
 
@@ -278,8 +278,8 @@ Further tests:
 
 ### 8. Consumers that do not lower an intent yet
 
-- [ ] A comment at each `_` branch naming intents: `publisher.rs:3457` (arrives with #268), `dz-recorder-relower/src/relower.rs:681` (Follow-up 3), `dz-recorder-venue/src/derive.rs:895-906` (not folded), and above the match in `dz-recorder-relower/src/wire.rs:394-403` (a feed-specific Type ID is matched with `expected_magic`).
-- [ ] `dz-recorder-relower` gains `dz-edge-order-intent` as a dev-dependency.
+- [x] A comment at each `_` branch naming intents: `publisher.rs:3457` (arrives with #268), `dz-recorder-relower/src/relower.rs:681` (Follow-up 3), `dz-recorder-venue/src/derive.rs:895-906` (not folded), and above the match in `dz-recorder-relower/src/wire.rs:394-403` (a feed-specific Type ID is matched with `expected_magic`).
+- [x] `dz-recorder-relower` gains `dz-edge-order-intent` as a dev-dependency.
 
 **Test** (`dz-recorder-relower` tests, `an_order_intent_datagram_is_counted_unknown_type`): `WireCapture::absorb` with `expected_magic` `0x494F` over one datagram holding an `OrderNew` and a `ScheduleCancel` counts `unknown_type` 2, `undecodable` 0, and pushes no `WireMessage`.
 
@@ -294,7 +294,7 @@ Further tests:
 
 ### 9. Docs
 
-- [ ] `dz-adapter-core/src/event.rs`, `sink.rs`, `threaded.rs` and `lib.rs`; `dz-adapter-uds/src/record.rs`; `dz-publisher-lowering/src/lib.rs`; `dz-publisher-refdata/src/state.rs`; as Part 1's "Docs to update" lists.
+- [x] `dz-adapter-core/src/event.rs`, `sink.rs`, `threaded.rs` and `lib.rs`; `dz-adapter-uds/src/record.rs`; `dz-publisher-lowering/src/lib.rs`; `dz-publisher-refdata/src/state.rs`; as Part 1's "Docs to update" lists.
 
 ## Pull request 3: order-intent as a runtime feed (#268)
 
