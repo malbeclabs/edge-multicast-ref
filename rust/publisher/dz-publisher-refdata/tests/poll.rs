@@ -16,7 +16,7 @@ use dz_adapter_core::{
 };
 use dz_publisher_lowering::SourceId;
 use dz_publisher_refdata::{
-    CycleSchedule, IdAllocation, ManualClock, MemoryStore, Registry, RegistryConfig,
+    Admits, CycleSchedule, IdAllocation, ManualClock, MemoryStore, Registry, RegistryConfig,
     SelectionPolicy, ShardConfig,
 };
 
@@ -51,11 +51,13 @@ fn registry() -> Registry<MemoryStore, ManualClock> {
                 name: ALPHA.to_string(),
                 channel_id: 3,
                 source_id: SourceId::new(7).expect("7 is an assigned production id"),
+                admits: Admits::Any,
             },
             ShardConfig {
                 name: BETA.to_string(),
                 channel_id: 4,
                 source_id: SourceId::new(7).expect("7 is an assigned production id"),
+                admits: Admits::Any,
             },
         ],
         selection: SelectionPolicy::from_seed(64).expect("a seed"),

@@ -117,7 +117,9 @@ pub fn compose(
     // physical. The midpoint feed fixes `Settle Type` at `0` and binds only
     // the expiry, so this check is right only while every feed this
     // workspace can emit takes the top-of-book rule. `FeedSpec` is closed
-    // over top-of-book and market-by-price today. A midpoint send path would
+    // over five feeds today: top-of-book, market-by-price, market-by-order,
+    // order-intent and perp-stats, each taking that rule. A midpoint send
+    // path would
     // need the settle-type half scoped to the feed, and `dz-publisher-runtime`'s
     // `tests/feed_specs.rs` does not compile until a new feed makes that choice.
     if spec.asset_class == AssetClass::DatedFuture

@@ -914,7 +914,7 @@ Further tests:
 
 ### 1. The harness
 
-- [ ] `dz-publisher-runtime/tests/harness/mod.rs`: `market_by_order_feed()`, `harness_top_and_order()`, an order-capable `FakeAdapter` (`with_orders`) that states boundaries, and a harness built in a stated era.
+- [x] `dz-publisher-runtime/tests/harness/mod.rs`: `market_by_order_feed()`, `harness_top_and_order()`, an order-capable `FakeAdapter` (`with_orders`) that states boundaries, and a harness built in a stated era.
 
 **Test:** `tests/order_feed.rs` from #262 runs over the new constructors unchanged.
 
@@ -924,7 +924,7 @@ Further tests:
 
 ### 2. The suite
 
-- [ ] `dz-recorder-e2e/tests/order_feed.rs`, including the harness by path; one test per scenario in Part 3, Decision 15's table. Each records the three roles and, behind `conformance`, runs `-feed mbo` and asserts no `must` violation and a pass row for each rule its scenario names.
+- [x] `dz-recorder-e2e/tests/order_feed.rs`, including the harness by path; one test per scenario in Part 3, Decision 15's table. Each records the three roles and, behind `conformance`, runs `-feed mbo` and asserts no `must` violation and a pass row for each rule its scenario names.
 
 **Test** (`a_full_paced_cycle_passes_the_checker`): a full cycle, with one book deep enough to pace over several ticks, reports no violation, and `SNAP.ROUND_ROBIN_COVERS_MANIFEST`, `SNAP.SNAPSHOT_ID_MONOTONIC`, `SNAP.ANCHOR_MONOTONIC_PER_INSTRUMENT` and `SNAP.RECONSTRUCTED_BOOK_MATCHES_SNAPSHOT` report pass.
 
@@ -932,7 +932,7 @@ Further tests:
 
 **The reset scenario is checked in and ignored.** `a_reset_and_its_recovery_pass_the_checker` asserts that `RESET.SNAPSHOT_FOLLOWS`, `RESET.RECOVERY_SNAPSHOT_ANCHOR_MATCHES_RESET` and `RESET.NO_DANGLING_DELTAS_AT_OR_BELOW_ANCHOR` pass. It is marked `#[ignore]`, with a reason, because of the checker behavior in design Follow-up 9: `dz-recorder-conformance/src/tool.rs` passes no `-reorder-window`, and at the default the pinned checker reads the first delta after the reset while the recovery still sits in its snapshot-port reorder buffer, and flags `RESET.SNAPSHOT_FOLLOWS`. With `-reorder-window 1` the same capture passes. The hold stays guarded without the checker by #262's `order_recovery.rs`, which asserts the reset, recovery, delta order on the recording sinks. The test is un-ignored once a checker release with a snapshot-port counterpart to its mktdata pending queue is pinned.
 
-Further tests: one per remaining scenario. The batch scenario's mutation is a falling `Batch ID` (`BATCH.ID_MONOTONIC`).
+Further tests: one per remaining scenario. `BATCH.ID_MONOTONIC` reports only violations, so the batch scenario has a negative control, `a_falling_batch_id_fails_the_suite`: the sixth boundary's `Batch ID` is rewritten from 6 to 2, the tool reports `BATCH.ID_MONOTONIC` as a violation, and the suite's judgment fails. The rule is `should`, so the tool exits 0 and only the judgment's reading of the report catches it. Its mutation: leave the `Batch ID` as sent; no violation is named. v0.6.1 reports nothing for `BATCH.ATOMICITY_CONSISTENCY` on this recording.
 
 ---
 
@@ -946,7 +946,7 @@ Further tests: one per remaining scenario. The batch scenario's mutation is a fa
 
 ### 4. A restart into a new era
 
-**Test** (`a_restart_starts_every_series_again`): two harness runs, eras `n` and `n + 1`, recorded into one capture. `FRAME.MKTDATA_SEQ_START` and `DELTA.PERINSTR_NO_SNAPSHOT_RESET` pass, and the second run's first order message carries seq 1 and its first minted `Batch ID` is 1.
+**Test** (`a_restart_starts_every_series_again`): two harness runs, eras `n` and `n + 1`, recorded into one capture. The second run's mktdata series starts at 0, its first order message carries seq 1, and its first minted `Batch ID` is 1. This test needs no tool. Behind `conformance`, `the_rule_set_passes_a_restart_into_a_new_era` runs the checker over the same capture, but `FRAME.MKTDATA_SEQ_START` and `DELTA.PERINSTR_NO_SNAPSHOT_RESET` report only violations, and v0.6.1 reports neither on it.
 
 **Mutation:** reuse the first run's `OrderLowering` in the second. The second run starts above 1 in a new era.
 
@@ -954,7 +954,7 @@ Further tests: one per remaining scenario. The batch scenario's mutation is a fa
 
 ### 5. The recorder crates stay total
 
-- [ ] Tests in `dz-recorder-relower`, `dz-recorder-venue` and `dz-recorder-events` over the suite's recording.
+- [x] Tests in `dz-recorder-relower`, `dz-recorder-venue` and `dz-recorder-events` over the suite's recording.
 
 **Test** (`dz-recorder-relower/tests`, `order_events_are_counted_not_lowerable_and_order_messages_unknown`): re-lowering a recording with order events counts each in `events_not_lowerable`; reading its market-by-order capture counts each order message as `unknown_type` (`wire.rs:480`) and each `SnapshotBegin` as `undecodable`; `dz-recorder-events` derives no row from them. Nothing panics.
 
@@ -962,4 +962,4 @@ Further tests: one per remaining scenario. The batch scenario's mutation is a fa
 
 ### Review fixes
 
-- [ ] A scenario with an `InstrumentReset` during a paced snapshot is judged clean, because the runtime finishes the snapshot before the reset (Part 3, Decision 10's table).
+- [x] The runtime finishes a paced snapshot before an `InstrumentReset` on its channel (Part 3, Decision 10's table). `pacing.rs` holds that order on the recording sinks (`a_reset_waits_for_the_end_of_a_paced_snapshot_on_its_channel`). No checker test judges it yet: the only reset scenario is ignored, and paces no snapshot around its reset (design Follow-up 9).

@@ -42,6 +42,8 @@ use dz_adapter_core::ConnectionId;
 use dz_edge_core::{Feed as WireFeed, PortRole};
 use dz_edge_mbo::MarketByOrder;
 use dz_edge_mbp::MarketByPrice;
+use dz_edge_order_intent::OrderIntent;
+use dz_edge_perp_stats::PerpStatsFeed;
 use dz_edge_tob::TopOfBook;
 use dz_ingress_core::{IngressConfig, Kind, Policy, PolicyOverrides};
 use dz_publisher_egress::{EgressPolicy, Ipv4Prefix};
@@ -934,6 +936,14 @@ impl EmittedFeed for MarketByOrder {
     const SPEC: FeedSpec = FeedSpec::MarketByOrder;
 }
 
+impl EmittedFeed for OrderIntent {
+    const SPEC: FeedSpec = FeedSpec::OrderIntent;
+}
+
+impl EmittedFeed for PerpStatsFeed {
+    const SPEC: FeedSpec = FeedSpec::PerpStats;
+}
+
 /// Which shard of the instrument set a block carries, as a venue names it.
 ///
 /// A channel *is* "a logical shard of the instrument set, named by `Channel
@@ -1198,6 +1208,21 @@ impl Document {
                     shard: feed.shard.as_str().to_owned(),
                 });
             }
+            // Order-intent has one `Source ID` per venue, so one shard per
+            // process. Checked before the `Source ID` and `Channel ID` rules,
+            // which a second order-intent shard also breaks under one
+            // `Source ID`, because this refusal says what to do instead.
+            if feed.spec == FeedSpec::OrderIntent {
+                if let Some(first) = feeds
+                    .iter()
+                    .find(|earlier| earlier.spec == FeedSpec::OrderIntent)
+                {
+                    return Err(StartupError::OrderIntentOnTwoShards {
+                        first_shard: first.shard.as_str().to_owned(),
+                        second_shard: feed.shard.as_str().to_owned(),
+                    });
+                }
+            }
             // A shard publishes one matching engine, so every block of it
             // states one `Source ID`. Checked before the `Channel ID` claim, so
             // a block with a wrong `source_id` is told about that and not
@@ -1292,6 +1317,10 @@ impl Document {
         };
 
         let (sources, connection_policies) = resolve_sources(self.sources, &self.ingress)?;
+
+        if feeds.iter().any(|feed| feed.spec == FeedSpec::PerpStats) {
+            check_perp_stats_polls(ingress_kind, &self.adapter.upstream, &sources)?;
+        }
 
         check_credentials(&self.adapter.credentials)?;
         for source in &sources {
@@ -1610,6 +1639,15 @@ impl FeedSection {
                 named
             }
         };
+        // Order-intent fixes its `Channel ID` at 0 in this version. Checked
+        // here, once the shard the refusal names is known, and for that one
+        // specification only: every other feed's ID is the document's.
+        if spec == FeedSpec::OrderIntent && self.channel_id != 0 {
+            return Err(StartupError::OrderIntentChannelNotZero {
+                shard: shard.as_str().to_owned(),
+                channel_id: self.channel_id,
+            });
+        }
         let source_id = SourceId::new(self.source_id).ok_or(StartupError::BadSourceId {
             source_id: self.source_id,
         })?;
@@ -1908,6 +1946,16 @@ fn check_shards_carry_the_same_specifications(feeds: &[Feed]) -> Result<(), Star
                 second: second.as_str(),
             });
         }
+        // Perp-stats alone, since its admission is perpetuals only and a
+        // shard's admission reaches every feed of it.
+        if specs.contains(&FeedSpec::PerpStats) {
+            if let Some(other) = specs.iter().find(|spec| **spec != FeedSpec::PerpStats) {
+                return Err(StartupError::PerpStatsNotAlone {
+                    shard: (*shard).to_owned(),
+                    other: other.as_str(),
+                });
+            }
+        }
     }
     // The union, because the question is not what the first shard carries but
     // what any of them does: a specification one shard has is one every shard
@@ -1929,6 +1977,46 @@ fn check_shards_carry_the_same_specifications(feeds: &[Feed]) -> Result<(), Star
                 });
             }
         }
+    }
+    Ok(())
+}
+
+/// Every enabled polled input of a perp-stats process states
+/// `deliver_unchanged = true`, or the publisher refuses; see
+/// [`StartupError::PerpStatsPollSkipsUnchanged`].
+///
+/// The key is the polled transport's, and that crate parses the table. It is
+/// read here off the raw table because this crate links no transport: a
+/// stated `true` is the one value that passes. The table is the one
+/// `dz-ingress-poll` documents for each form: `[source.upstream]` for a
+/// polled `[[source]]` block, `[adapter.upstream]` for a publisher with one
+/// input.
+fn check_perp_stats_polls(
+    ingress_kind: Option<Kind>,
+    adapter_upstream: &toml::Table,
+    sources: &[Source],
+) -> Result<(), StartupError> {
+    let every_body = |table: &toml::Table| {
+        matches!(
+            table.get("deliver_unchanged"),
+            Some(toml::Value::Boolean(true))
+        )
+    };
+    if ingress_kind == Some(Kind::Poll) && !every_body(adapter_upstream) {
+        return Err(StartupError::PerpStatsPollSkipsUnchanged {
+            table: "`[adapter.upstream]`".to_owned(),
+        });
+    }
+    if let Some(source) = sources
+        .iter()
+        .find(|source| source.kind == Kind::Poll && !every_body(&source.upstream))
+    {
+        return Err(StartupError::PerpStatsPollSkipsUnchanged {
+            table: format!(
+                "`[source.upstream]` of the `[[source]]` named `{}`",
+                source.connection.as_str()
+            ),
+        });
     }
     Ok(())
 }

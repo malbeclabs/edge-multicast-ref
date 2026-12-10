@@ -25,6 +25,8 @@ use dz_adapter_core::ConnectionId;
 use dz_edge_core::{Feed as WireFeed, PortRole};
 use dz_edge_mbo::MarketByOrder;
 use dz_edge_mbp::MarketByPrice;
+use dz_edge_order_intent::OrderIntent;
+use dz_edge_perp_stats::PerpStatsFeed;
 use dz_edge_tob::TopOfBook;
 use dz_ingress_core::Kind;
 use serde::Deserialize;
@@ -309,18 +311,42 @@ pub enum FeedSpec {
     /// same `Trade` and `Liquidation` as the other two. A shard carries it or
     /// market-by-price, never both.
     MarketByOrder,
+    /// `dz-edge-order-intent`: the five intent messages on mktdata, and
+    /// reference data on refdata. No snapshot port role: the feed carries
+    /// intent, not book state, and has no snapshot or replay.
+    ///
+    /// Not a depth feed, so it may sit on a shard beside top-of-book and one
+    /// depth feed. Its `Channel ID` is 0, the one channel this version of its
+    /// specification defines; the runtime refuses any other.
+    OrderIntent,
+    /// `dz-edge-perp-stats`: one `PerpStats` per perpetual per poll on
+    /// mktdata, and reference data on refdata. No snapshot port role: each
+    /// poll is a full pass, and the pass is the recovery.
+    ///
+    /// Alone on its shard, and perpetuals only: admission is per shard, so
+    /// beside another feed either that feed loses every other asset class or
+    /// this one is handed them. The runtime refuses a shard that names it
+    /// with any other feed.
+    PerpStats,
 }
 
 impl FeedSpec {
     /// Every specification, in the order an error message names them.
-    pub const ALL: [Self; 3] = [Self::TopOfBook, Self::MarketByPrice, Self::MarketByOrder];
+    pub const ALL: [Self; 5] = [
+        Self::TopOfBook,
+        Self::MarketByPrice,
+        Self::MarketByOrder,
+        Self::OrderIntent,
+        Self::PerpStats,
+    ];
 
     /// The specifications this build can emit, for an error message.
     ///
     /// A literal so that it is a `&'static str` usable in a `thiserror` format
     /// string; held to [`ALL`](Self::ALL) by `dz-publisher-runtime`'s
     /// `tests/feed_specs.rs::the_supported_list_is_the_specification_set`.
-    pub const SUPPORTED: &'static str = "top-of-book, market-by-price, market-by-order";
+    pub const SUPPORTED: &'static str =
+        "top-of-book, market-by-price, market-by-order, order-intent, perp-stats";
 
     /// The configuration token, which is the codec crate's own `Feed::NAME`.
     #[must_use]
@@ -329,6 +355,8 @@ impl FeedSpec {
             Self::TopOfBook => <TopOfBook as WireFeed>::NAME,
             Self::MarketByPrice => <MarketByPrice as WireFeed>::NAME,
             Self::MarketByOrder => <MarketByOrder as WireFeed>::NAME,
+            Self::OrderIntent => <OrderIntent as WireFeed>::NAME,
+            Self::PerpStats => <PerpStatsFeed as WireFeed>::NAME,
         }
     }
 
@@ -341,7 +369,13 @@ impl FeedSpec {
     #[must_use]
     pub const fn port_roles(self) -> &'static [PortRole] {
         match self {
-            Self::TopOfBook => &[PortRole::Mktdata, PortRole::Refdata],
+            // Order-intent's two-port table: intents on mktdata, definitions
+            // and the manifest on refdata. It holds no book, so there is
+            // nothing to recover from a snapshot. Perp-stats' is the same
+            // pair: each poll is a full pass, which is its recovery.
+            Self::TopOfBook | Self::OrderIntent | Self::PerpStats => {
+                &[PortRole::Mktdata, PortRole::Refdata]
+            }
             // The third role is the whole difference at this level: a
             // subscriber to a depth feed holds a book that only exists because
             // it applied every message in order, so it needs somewhere to
@@ -356,7 +390,7 @@ impl FeedSpec {
     #[must_use]
     pub const fn has_snapshot_port(self) -> bool {
         match self {
-            Self::TopOfBook => false,
+            Self::TopOfBook | Self::OrderIntent | Self::PerpStats => false,
             Self::MarketByPrice | Self::MarketByOrder => true,
         }
     }

@@ -438,6 +438,46 @@ impl FixtureAdapter {
                     flags: dz_adapter_core::OrderFlags::NONE,
                 });
             }
+            // An order intent, which the derivation counts and does not fold:
+            // `intent <symbol>` a new order on that instrument, `intent
+            // account` the account's switch cleared, which names none.
+            "intent" => {
+                let target = fields.next().ok_or_else(|| ParseError::truncated("sym"))?;
+                let kind = if target == "account" {
+                    dz_adapter_core::IntentKind::ScheduleCancel {
+                        schedule: dz_adapter_core::CancelSchedule::Clear,
+                    }
+                } else {
+                    let instrument = *self
+                        .handles
+                        .get(target)
+                        .ok_or_else(|| ParseError::unknown_field("symbol"))?;
+                    dz_adapter_core::IntentKind::New {
+                        instrument,
+                        entry: dz_adapter_core::ActionEntry::SINGLE,
+                        terms: dz_adapter_core::OrderTerms {
+                            side: Some(Side::Bid),
+                            order_type: dz_adapter_core::OrderType::Limit {
+                                px: Scalar::text("1.00"),
+                            },
+                            tif: dz_adapter_core::TimeInForce::Gtc,
+                            grouping: dz_adapter_core::Grouping::NotApplicable,
+                            reduce_only: false,
+                            qty: Scalar::text("1"),
+                        },
+                        client_order_id: None,
+                    }
+                };
+                let intent = dz_adapter_core::Intent {
+                    source_ts_ns: payload.recv_ts_ns.saturating_sub(1_000),
+                    action_tag: dz_adapter_core::ActionTag::Primary(1),
+                    nonce: 1,
+                    signer: None,
+                    vault: None,
+                    kind,
+                };
+                out.event(Event::Intent(&intent));
+            }
             // The one op that closes the payload scope the derivation opened
             // and then reports an event anyway, which the sink's contract
             // permits an adapter to do. What follows is attributable to no

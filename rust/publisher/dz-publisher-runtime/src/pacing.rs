@@ -283,7 +283,9 @@ pub fn capacity_line(feed: &Feed) -> Option<String> {
     let (unit, size) = match feed.spec {
         FeedSpec::MarketByOrder => ("orders", dz_edge_mbo::SnapshotOrder::SIZE),
         FeedSpec::MarketByPrice => ("levels", dz_edge_mbp::SnapshotLevel::SIZE),
-        FeedSpec::TopOfBook => return None,
+        // None of these has a snapshot port, so none states a cycle; the `?`
+        // above has already returned. Stated so a feed added later decides.
+        FeedSpec::TopOfBook | FeedSpec::OrderIntent | FeedSpec::PerpStats => return None,
     };
     let rate = feed.snapshot_rate.unwrap_or(DEFAULT_SNAPSHOT_RATE).get();
     let datagrams = u128::from(rate) * cycle.as_nanos() / u128::from(NANOS_PER_SECOND);

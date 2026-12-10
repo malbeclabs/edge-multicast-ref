@@ -58,7 +58,11 @@ without it.
 6. **Write the Go parser** under [`go/`](go/), and a book-builder if the feed
    has book state. The parser is not optional: it is how a publisher is proven
    to be readable by something that was not written alongside it, and every
-   end-to-end exercise in this repository reads its output.
+   end-to-end exercise in this repository reads its output. Order-intent and
+   perp-stats ship without one, an exception this step does not otherwise
+   allow: until a parser and the specification's checker land, a self-check
+   suite in `dz-recorder-e2e` (`intent_feed.rs`, `perp_stats_feed.rs`) holds
+   what a recording of each can show.
 7. **Add the feed to the recorder's spec list** so a recorder can be configured
    for it. Nothing in the record path decodes a datagram, so this is naming and
    accounting rather than parsing.
@@ -164,6 +168,25 @@ executions, with the same `trade_id`. Order events never cross the threaded
 queue: a decoder that pushes one has the payload counted as a parse error, so
 a threaded venue emits them from its loop half.
 
+**An order intent does cross the threaded queue, owned.** It is a point
+event, not a delta, and decoding one can be the most expensive work a
+publisher does. A decoder builds the `Intent<'static>` with fixed scalars only
+and calls `out.push_intent(intent, Order::None)`; the loop hands it to
+`on_decoded_intent`, which forwards it by default. Any other `Order`, or a
+text scalar, is a parse error on the payload. **The runtime does not dedupe
+intents; the adapter does, in its decoder.** Compute the venue's
+full-precision identity for each action, claim it once in a table whose handle
+`ThreadedAdapter::decoder` gives every decoder, and on a lost claim call
+`out.duplicate()` and stop, before the signer recovery the claim exists to
+save. Claim after what is likely to fail, and forget claims by the venue's
+stated time in storage the table keeps. `Inline` builds its decoders from the
+same `decoder`, so a replay of several connections dedupes as live does.
+`rust/adapter/dz-adapter-core/tests/claimed_actions/mod.rs` is a worked
+example. One connection is one decoder: a venue that needs more threads for
+one connection runs a pool inside its decoder, built in `decoder`, and
+`decode` returns only after it has pushed the payload's intents in
+publication order.
+
 **An order snapshot writes the book as emitted.** `snapshot_orders` writes each
 resting order once, within the one call, and the runtime frames them. Write the
 book as it stands after the last order event the adapter emitted, never with a
@@ -175,6 +198,36 @@ boundary, never has a snapshot fall inside a batch. An adapter with no order
 book leaves `snapshot_orders` defaulted, and it refuses, which is counted;
 writing no orders would claim the book is empty.
 `rust/adapter/dz-adapter-core/tests/order_book.rs` is a worked example.
+
+**A perp-stats venue states one event per perpetual per poll.** Each poll's
+`on_payload` emits one `Event::PerpStats` for every perpetual the runtime
+admitted, so a pass of many instruments is many events. A perpetual the
+response omits is still emitted, from `PerpStats::fetched_at` alone with every
+value unavailable, so each pass holds the whole published set and no
+subscriber keeps an earlier pass's values for it. Offer only perpetuals: the
+shard admits no other class, and refuses and counts each other offer on every
+listing poll. Build each `PerpStats` from
+`PerpStats::fetched_at(payload.recv_ts_ns)`, set what the response states, and
+lend it to the event; then build the next. The fetch time is our clock, not
+the venue's, and every event of one poll carries the same one, which is what
+lets a subscriber tell passes apart and keeps a replay exact. A value the
+response omits stays `None` and publishes the wire's unavailable. A stated
+zero publishes the same, since the wire has one `0` for both. State a rate the
+venue sends as decimal text as `Scalar::Text`: the lowering converts it
+exactly at the specification's fixed exponent, and parsed to `f64` first it is
+already rounded. A rate or a notional that still does not fit that exponent is
+published unavailable and counted, and the rest of the message goes out.
+
+Where the venue splits its values across two requests, one polled more slowly
+than the other, the two reach the same adapter as two inputs, told apart by
+`Payload::connection`. Hold the slow request's latest values, state them on
+every pass of the fast one, and clear them in `on_disconnected`, so a value
+the slow input can no longer refresh goes unavailable rather than stale. A
+perp-stats payload is a market-data payload under the allocation rule, even
+though the same body lists the instruments: every poll reaches the adapter,
+so keep the listing table and parse buffers across polls, and emit without
+allocating. Perp-stats never crosses the threaded queue: a decoder that
+pushes one has the payload counted as a parse error, so read the feed inline.
 
 **A unit of work that ends by time is closed in `on_tick`.** Some venues write
 a block of events across several files, and a block is complete either when a
@@ -220,13 +273,13 @@ one, but the two lines that matter here:
 
 ```toml
 [workspace.dependencies]
-dz-adapter-core = { git = "https://github.com/malbeclabs/edge-multicast-ref", tag = "v0.10.0" }
-dz-publisher-runtime = { git = "https://github.com/malbeclabs/edge-multicast-ref", tag = "v0.10.0" }
-dz-ingress-core = { git = "https://github.com/malbeclabs/edge-multicast-ref", tag = "v0.10.0", features = ["websocket"] }
+dz-adapter-core = { git = "https://github.com/malbeclabs/edge-multicast-ref", tag = "v0.11.0" }
+dz-publisher-runtime = { git = "https://github.com/malbeclabs/edge-multicast-ref", tag = "v0.11.0" }
+dz-ingress-core = { git = "https://github.com/malbeclabs/edge-multicast-ref", tag = "v0.11.0", features = ["websocket"] }
 # or, for a venue whose feed arrives over a session:
-dz-ingress-fix = { git = "https://github.com/malbeclabs/edge-multicast-ref", tag = "v0.10.0" }
+dz-ingress-fix = { git = "https://github.com/malbeclabs/edge-multicast-ref", tag = "v0.11.0" }
 # or, for a venue whose own node writes its feed to local files:
-dz-venue-composition = { git = "https://github.com/malbeclabs/edge-multicast-ref", tag = "v0.10.0", features = ["filetail"] }
+dz-venue-composition = { git = "https://github.com/malbeclabs/edge-multicast-ref", tag = "v0.11.0", features = ["filetail"] }
 ```
 
 **Every crate from the same tag, pinned in one place.** Two tags in one graph
@@ -601,6 +654,22 @@ idle_guard = "30s"
 # snapshot_cycle = "15s"
 # snapshot_rate = 800       # 12,000 datagrams per 15 s cycle, about 324,000 orders
 
+# Order-intent runs in a process of its own, with a document of its own;
+# see the order-intent note below for that document.
+
+# Perp-stats: two ports and no snapshot key, alone on its shard and, in
+# practice, in a process of its own; see below. Its polled input states
+# deliver_unchanged = true under [source.upstream], so every poll is a pass;
+# a document without it is refused.
+# [[feed]]
+# spec = "perp-stats"
+# shard = "perps"
+# channel_id = 0
+# source_id = 32768
+# multicast_group = "233.252.0.20"
+# mktdata_port = 7100
+# refdata_port = 7101
+
 # A second matching engine behind the same upstream: its own shard, its own
 # source_id, the same channel_id, and destination ports of its own.
 # [[feed]]
@@ -716,6 +785,113 @@ kind = "a-venue-tob"
   renames no state a running deployment reads — a renamed era file reads as *no*
   era file, and a publisher that has been on era 7 for months would restart on
   era 1 and announce nothing.
+- **Order-intent runs in a process of its own, with a document of its own.**
+  One `[[feed]]` block, and the sections every document has around it:
+
+  ```toml
+  venue = "a-venue"
+
+  [egress]
+  pin = "192.0.2.10"
+  ttl = 1
+
+  [[feed]]
+  spec = "order-intent"
+  channel_id = 0
+  source_id = 32768
+  multicast_group = "233.252.0.12"
+  mktdata_port = 7100
+  refdata_port = 7101
+  heartbeat_interval = "1s"
+  definition_cycle = "30s"
+  manifest_cadence = "5s"
+  idle_guard = "30s"
+
+  [refdata]
+  state_dir = "/var/lib/a-venue-intent-publisher"   # not the book publisher's
+
+  [refdata.selection]
+  bootstrap_top_n = 64
+  max_published = 256
+  warn_published_above = 200
+
+  [[source]]
+  name    = "actions"
+  ingress = "filetail"
+  role    = "primary"
+
+  [source.upstream]
+  path = "/var/lib/venue-node/data/actions/hourly/{yyyy}{mm}{dd}/{H}"
+  start = "end"
+  jump_after = "10s"
+
+  [adapter]
+  kind = "a-venue-intents"
+  ```
+
+  Its block takes `mktdata_port` and `refdata_port` and no snapshot key: a
+  `snapshot_port`, `snapshot_cycle` or `snapshot_rate` on it is refused at
+  load. Its `channel_id` is 0, the one channel this version of its
+  specification defines, and any other is refused as
+  `OrderIntentChannelNotZero`. It goes on one shard. The order-intent
+  specification uses one `Source ID` per venue, which subscribers dedupe and
+  compare accounts on, and two shards would need two, so a document naming
+  the feed on two shards is refused as `OrderIntentOnTwoShards`. Run one
+  order-intent process per venue. The runtime does not refuse the feed beside
+  top-of-book and a depth feed on that one shard, but the documented
+  deployment runs it alone, for four reasons.
+  A process ends whole: a lost book or a consistency-guard exit ends every
+  shard and feed, and would restart the intent feed and change its
+  `Reset Count`. The load: recovering each action's signer costs CPU that
+  belongs on a decoder thread of its own. The upstream source differs: a venue
+  that writes its actions to their own files has its own dedupe window and
+  live-edge rule. And the latency families would mix, since an intent counts as
+  `book_update`.
+
+  **A restart is a new era, and nothing from the downtime is published.** The
+  feed sends no `EndOfSession`; a subscriber learns of the restart from the
+  `Reset Count` change. For a file tail feeding an intent process, keep
+  `start = "end"`, the default: a restart is a first connect, and
+  `"beginning"` or `"offset"` re-emits old actions on every restart. Set a
+  `jump_after`, so a reader that falls behind jumps to the live edge: late
+  intents are worse than absent ones. The runtime cannot check either key,
+  since it does not know which input feeds which feed.
+
+  **The runtime does not dedupe intents.** The adapter claims each action once,
+  in its decoder, by the venue's full-precision identity, before it recovers
+  the signer, in a table every decoder shares.
+- **Perp-stats runs in a process of its own, alone on its shard.** A shard
+  that names it beside any other feed is refused as `PerpStatsNotAlone`:
+  admission is per shard, the feed carries perpetuals only, and beside
+  top-of-book either top-of-book would lose every spot instrument or
+  perp-stats would be handed them. Its block takes `mktdata_port` and
+  `refdata_port` and no snapshot key, since each poll is a full pass. Run one
+  shard per matching engine, each with its own `source_id` and `channel_id`.
+  Its polled input sets `deliver_unchanged = true`:
+
+  ```toml
+  [[source]]
+  name    = "stats"
+  ingress = "poll"
+  role    = "primary"
+
+  [source.upstream]
+  endpoint          = "https://192.0.2.30/info"
+  poll_interval     = "1s"
+  deliver_unchanged = true
+  ```
+
+  Without it a poll whose body did not change is liveness, publishes nothing,
+  and leaves a subscriber who joined during it waiting for a poll that did.
+  So a perp-stats document whose polled input omits it, or states `false`, is
+  refused as `PerpStatsPollSkipsUnchanged`. That holds for every enabled
+  polled input, `[adapter.upstream]` for a publisher with one.
+  A slower second request, where a venue splits its values, is a second
+  `[[source]]` at its own `poll_interval` with `role = "upstream-partition"`,
+  so a fatal error on it ends the process rather than leaving three fields
+  unavailable with nothing to say so. **An upstream that takes its request in
+  a `POST` body cannot be polled yet**: the polled transport sends a `GET`
+  with an empty body, and the request body is a planned follow-up.
 - **`definition_cycle` and `idle_guard` are one answer per publisher**, even
   though they are written per feed. One reference-data registry serves every
   feed, because `Instrument ID` identity can only be one thing, and the idle
@@ -1534,6 +1710,8 @@ infrastructure repositories, and each of those owns its own review.
 - [ ] for a depth feed: `snapshot_cycle` set, and the adapter's `DepthBound` checked against what its book actually holds
 - [ ] for a depth feed: the startup capacity line compared with the deepest books, and no late snapshot laps in the exit report of a trial run
 - [ ] for market-by-order: one depth feed per shard, beside top-of-book if the venue publishes it; `snapshot_orders` writes the book as emitted; `full_fill` is the venue's statement; a batching venue states `batch_boundary`; and the venue accepts that `book_lost` restarts every shard of the process
+- [ ] for order-intent: one block alone in its own process, `channel_id = 0`, no snapshot key; a file tail at `start = "end"` with a `jump_after`; the adapter dedupes each action in its decoder, since the runtime does not; and no Go parser reads the feed yet, so the offline check is the recording's self-check suite, not a subscriber
+- [ ] for perp-stats: one block alone on its shard in its own process; the adapter offers perpetuals only and emits one event per admitted perpetual per poll, every value unavailable where the response omits one, `fetched_ts_ns` from the payload, rates as text; the polled input has `deliver_unchanged = true`, which the runtime refuses to start without; a slower second request is `upstream-partition`, its values held and cleared on disconnect; each perpetual's price exponent is fine enough for a mid between two ticks; and no Go parser reads the feed yet, so the offline check is `perp_stats_feed.rs`, not a subscriber
 - [ ] a recorder is configured for the feed before the publisher is pointed at production
 - [ ] the recorder's arrangement is a decision, and the configuration states it: the two `[archive]` directories for a feed being recorded for evidence, `--inline-config` only where nobody was going to keep the bytes. `--check` prints which one on its first line, and refuses if the configuration states both or neither. In inline mode, the alert on the age of the oldest unposted window exists, and nothing on this host expects `event`, `instrument` or `book_top` rows
 - [ ] metrics scraped, and the connection-state alert exists
@@ -1544,5 +1722,5 @@ infrastructure repositories, and each of those owns its own review.
 - [ ] golden vectors in `testdata/golden/`, asserted by both languages
 - [ ] codec crate with `MAGIC` and `CARRIES` transcribed from the message table
 - [ ] the lowering builds every message the feed carries
-- [ ] a Go parser exists, and a book-builder if the feed has book state
+- [ ] a Go parser exists, and a book-builder if the feed has book state. Order-intent and perp-stats have none yet, and their vectors are asserted by Rust alone; `dz-recorder-e2e/tests/intent_feed.rs` and `perp_stats_feed.rs` hold what a recording can show until the checker and a parser land
 - [ ] the feed is nameable in a recorder configuration

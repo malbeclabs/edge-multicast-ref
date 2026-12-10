@@ -13,8 +13,8 @@ use dz_adapter_core::{
 use dz_edge_refdata::StrikeInterval;
 use dz_publisher_lowering::SourceId;
 use dz_publisher_refdata::{
-    CycleSchedule, IdAllocation, ManualClock, MemoryStore, PublishedDefinition, Refusal, Registry,
-    RegistryConfig, SelectionPolicy, ShardConfig,
+    Admits, CycleSchedule, IdAllocation, ManualClock, MemoryStore, PublishedDefinition, Refusal,
+    Registry, RegistryConfig, SelectionPolicy, ShardConfig,
 };
 
 const MTU: u16 = 1232;
@@ -385,11 +385,13 @@ fn a_changed_strike_is_owed_on_its_own_shard_only() {
             name: ALPHA.to_string(),
             channel_id: 3,
             source_id: SourceId::new(7).expect("7 is an assigned production id"),
+            admits: Admits::Any,
         },
         ShardConfig {
             name: BETA.to_string(),
             channel_id: 4,
             source_id: SourceId::new(7).expect("7 is an assigned production id"),
+            admits: Admits::Any,
         },
     ];
     let (mut registry, clock) = registry(shards, 4);

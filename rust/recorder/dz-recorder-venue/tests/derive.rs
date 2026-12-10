@@ -708,6 +708,50 @@ fn an_event_on_a_handle_nobody_minted_is_not_an_exponent_refusal() {
     );
 }
 
+/// An order intent is an observed submission, not book state, and an
+/// account-wide one names no instrument at all. The derivation counts each as
+/// an event the adapter emitted and folds neither into the book.
+#[test]
+fn an_intent_is_counted_as_an_event_and_folds_nothing() {
+    let mut object = FixtureObject::of(
+        BASE,
+        &[
+            "chan=113 pubseq=990001 seq=1 sid=7 quote AAA 100.50 3 100.60 4",
+            "chan=113 pubseq=990001 seq=2 sid=7 intent AAA",
+            "chan=113 pubseq=990001 seq=3 sid=7 intent account",
+            "chan=113 pubseq=990001 seq=4 sid=7 quote AAA 100.70 5 100.80 6",
+        ],
+    );
+    let mut sink = CollectingSink::new();
+    let derived = derive_venue_object(&mut adapter(), &mut object, &mut sink).expect("the object");
+
+    assert_eq!(derived.event_count, 4, "both intents are events");
+    assert_eq!(derived.unknown_instrument_count, 0);
+    assert_eq!(derived.unpriced_count, 0);
+    assert_eq!(
+        tops(&sink),
+        vec![
+            (
+                BASE,
+                "AAA".to_owned(),
+                Some(10_050),
+                Some(3),
+                Some(10_060),
+                Some(4)
+            ),
+            (
+                BASE + 3_000_000,
+                "AAA".to_owned(),
+                Some(10_070),
+                Some(5),
+                Some(10_080),
+                Some(6)
+            ),
+        ],
+        "an intent wrote a row"
+    );
+}
+
 /// **A bounded clear removes one side outward from its price, and outward is
 /// away from the top.**
 ///

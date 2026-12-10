@@ -766,8 +766,10 @@ const CRC32_TABLE: [u32; 256] = {
 ///
 /// Stated in full so the derivation can be audited. It does not let a consumer
 /// recompute IDs: a seeded symbol keeps its sequential ID and the floor is not
-/// on the wire. The result may be `0`, below a record's floor, or already
-/// held, and the registry declines all three rather than moving the ID.
+/// on the wire. The result may be `0`, `u32::MAX`, below a record's floor, or
+/// already held, and the registry declines all four rather than moving the
+/// ID. `u32::MAX` is order-intent's "no instrument", so no new instrument on
+/// any feed is given it. One a record already holds is recalled unchanged.
 #[must_use]
 pub fn derive_instrument_id(symbol: &[u8; SYMBOL_LEN]) -> u32 {
     crc32(unpadded(symbol))
@@ -778,9 +780,9 @@ pub fn derive_instrument_id(symbol: &[u8; SYMBOL_LEN]) -> u32 {
 /// [`derive_instrument_id`].
 ///
 /// The key, not its `Symbol`: two keys that share a `Symbol` derive two IDs.
-/// The result may be `0`, below a record's floor, or already held, and the
-/// registry declines all three rather than moving the ID, as it does under
-/// [`IdAllocation::Derived`].
+/// The result may be `0`, `u32::MAX`, below a record's floor, or already
+/// held, and the registry declines all four rather than moving the ID, as it
+/// does under [`IdAllocation::Derived`].
 #[must_use]
 pub fn derive_instrument_id_from_key(venue_key: &[u8]) -> u32 {
     crc32(venue_key)

@@ -12,6 +12,8 @@ dz-adapter-core = { path = "../../adapter/dz-adapter-core" }
 dz-edge-core = { path = "../../codec/dz-edge-core" }
 dz-edge-mbo = { path = "../../codec/dz-edge-mbo" }
 dz-edge-mbp = { path = "../../codec/dz-edge-mbp" }
+dz-edge-order-intent = { path = "../../codec/dz-edge-order-intent" }
+dz-edge-perp-stats = { path = "../../codec/dz-edge-perp-stats" }
 dz-edge-refdata = { path = "../../codec/dz-edge-refdata" }
 dz-edge-tob = { path = "../../codec/dz-edge-tob" }
 dz-ingress-core = { path = "../../ingress/dz-ingress-core" }
@@ -57,7 +59,7 @@ tokio = { version = "1", default-features = false, features = [
 ] }
 
 [dev-dependencies]
-# One marker feature, and no transport crate. `Kind::is_linked` answers "is
+# Two marker features, and no transport crate. `Kind::is_linked` answers "is
 # that transport built into this binary?" from a `cfg!` on a feature that the
 # *transport crate* turns on, which is what lets the core answer the question
 # while depending on none of them - so a crate like this one, which links no
@@ -69,8 +71,14 @@ tokio = { version = "1", default-features = false, features = [
 # inherit it and the library build still links no transport; and the
 # distinction it papers over is asserted directly by
 # `a_transport_this_binary_was_not_built_with_is_a_different_error`, which uses
-# a kind the feature does not cover.
-dz-ingress-core = { path = "../../ingress/dz-ingress-core", features = ["uds"] }
+# a kind the feature does not cover. `filetail` is on so the order-intent
+# document in `BRINGING-UP-A-FEED.md`, which reads a file tail, resolves as
+# written in `the_guides_order_intent_document_loads`.
+#
+# `poll` too, for the perp-stats refusal of a polled input without
+# `deliver_unchanged`: a whole-workspace run links it through
+# `dz-ingress-poll` anyway, and a run of this crate alone must agree.
+dz-ingress-core = { path = "../../ingress/dz-ingress-core", features = ["uds", "filetail", "poll"] }
 
 # `test-util` on top of what the library already takes. `ReplayInput::connect`
 # waits `SETTLE` before it yields, for the reason its own comment gives, and a

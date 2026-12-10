@@ -18,6 +18,14 @@
 
 #![allow(dead_code)]
 
+/// The order-intent feed's canonical intents, shared with the loopback
+/// example rather than copied. A test that includes the example's document
+/// as well loads the file twice, as two modules of the same values, which is
+/// harmless.
+#[allow(clippy::duplicate_mod)]
+#[path = "../../examples/loopback/intents.rs"]
+pub mod canonical;
+
 use std::cell::{Cell, RefCell};
 use std::net::Ipv4Addr;
 use std::rc::Rc;
@@ -31,12 +39,14 @@ use dz_adapter_core::{
 use dz_edge_core::{Datagram, PortRole, ResetCount};
 use dz_edge_mbo::{MarketByOrder, MAGIC_MBO};
 use dz_edge_mbp::{MarketByPrice, MAGIC_MBP};
+use dz_edge_order_intent::{OrderIntent, MAGIC_ORDER_INTENT};
+use dz_edge_perp_stats::{PerpStatsFeed, MAGIC_PERP_STATS};
 use dz_edge_tob::{TopOfBook, MAGIC_TOB};
 use dz_publisher_egress::{DatagramSink, EgressEndpoint, FailureScope, SinkError, Tee};
 use dz_publisher_lowering::SourceId;
 use dz_publisher_metrics::{ChannelLabels, PublisherMetrics, PublisherMetricsConfig};
 use dz_publisher_refdata::{
-    CycleSchedule, MemoryStore, Registry, RegistryConfig, SelectionPolicy, ShardConfig,
+    Admits, CycleSchedule, MemoryStore, Registry, RegistryConfig, SelectionPolicy, ShardConfig,
 };
 use dz_publisher_runtime::{
     DepthPipeline, EmittedFeed, Feed, FeedPipeline, FeedSpec, Feeds, ManualClock, Port, Ports,
@@ -69,8 +79,26 @@ pub const MBP_ERA: u8 = 5;
 /// The market-by-order feed's era, distinct from the other two so a header
 /// read off the wrong feed's datagram fails.
 pub const MBO_ERA: u8 = 6;
+/// The order-intent feed's era, distinct from the other three for the same
+/// reason.
+pub const INTENT_ERA: u8 = 7;
 /// In the assigned production range, which is what `SourceId` admits.
 pub const SOURCE_ID: u16 = 41;
+/// The order-intent feed's `Channel ID` and ports. The ID is 0, the one
+/// channel its specification defines; the ports are its own, so it may sit on
+/// a shard beside the top-of-book and depth blocks without a collision.
+pub const INTENT_CHANNEL_ID: u8 = 0;
+pub const INTENT_MKTDATA_PORT: u16 = 30051;
+pub const INTENT_REFDATA_PORT: u16 = 30052;
+/// The perp-stats feed's era, distinct from the other four for the same
+/// reason.
+pub const PERP_STATS_ERA: u8 = 8;
+/// The perp-stats feed's `Channel ID` and ports. A perp-stats shard names no
+/// other feed, so these only have to differ from the blocks a test refuses it
+/// beside.
+pub const PERP_STATS_CHANNEL_ID: u8 = 7;
+pub const PERP_STATS_MKTDATA_PORT: u16 = 30071;
+pub const PERP_STATS_REFDATA_PORT: u16 = 30072;
 
 /// The two shards a two-shard harness carries, named as a venue would name a
 /// partition of its instrument set rather than after a `Channel ID`.
@@ -421,6 +449,12 @@ pub struct Harness {
     /// The market-by-order feed's recorders on the first shard, when this
     /// publisher emits it.
     pub mbo: Option<FeedRecorders>,
+    /// The order-intent feed's recorders on the first shard, when this
+    /// publisher emits it.
+    pub intent: Option<FeedRecorders>,
+    /// The perp-stats feed's recorders on the first shard, when this
+    /// publisher emits it.
+    pub perp_stats: Option<FeedRecorders>,
     /// Every shard's recorders, in the order the send paths are indexed.
     ///
     /// What a test asserting *and no other shard's* reads: an emptiness across
@@ -435,6 +469,8 @@ pub struct ShardRecorders {
     pub tob: Option<FeedRecorders>,
     pub mbp: Option<FeedRecorders>,
     pub mbo: Option<FeedRecorders>,
+    pub intent: Option<FeedRecorders>,
+    pub perp_stats: Option<FeedRecorders>,
 }
 
 /// What one feed's port roles recorded, and the switches that break them.
@@ -592,6 +628,34 @@ pub fn order_feed() -> Feed {
     }
 }
 
+/// The order-intent `[[feed]]`: `Channel ID` 0, its own two ports, no
+/// snapshot port role, on the default shard under the harness's `Source ID`,
+/// so it composes alone or beside the other blocks.
+#[must_use]
+pub fn order_intent_feed() -> Feed {
+    Feed {
+        spec: FeedSpec::OrderIntent,
+        channel_id: INTENT_CHANNEL_ID,
+        mktdata_port: INTENT_MKTDATA_PORT,
+        refdata_port: INTENT_REFDATA_PORT,
+        ..feed()
+    }
+}
+
+/// The perp-stats `[[feed]]`: its own `Channel ID` and two ports, no snapshot
+/// port role, on the default shard under the harness's `Source ID`. It
+/// composes alone: a perp-stats shard names no other feed.
+#[must_use]
+pub fn perp_stats_feed() -> Feed {
+    Feed {
+        spec: FeedSpec::PerpStats,
+        channel_id: PERP_STATS_CHANNEL_ID,
+        mktdata_port: PERP_STATS_MKTDATA_PORT,
+        refdata_port: PERP_STATS_REFDATA_PORT,
+        ..feed()
+    }
+}
+
 /// The market-by-order `[[feed]]` with a snapshot rotation configured.
 #[must_use]
 pub fn order_feed_with_rotation(cycle: Duration) -> Feed {
@@ -604,7 +668,7 @@ pub fn order_feed_with_rotation(cycle: Duration) -> Feed {
 /// Top-of-book and market-by-order from one adapter on one shard.
 #[must_use]
 pub fn harness_with_orders() -> Harness {
-    harness_inner(&[feed(), order_feed()], false)
+    harness_inner(&[feed(), order_feed()], false, 0)
 }
 
 /// Two shards: top-of-book and market-by-price on the first, top-of-book
@@ -617,20 +681,33 @@ pub fn harness_with_orders() -> Harness {
 pub fn harness_mixed_depth() -> Harness {
     let mut feeds = two_shard_feeds();
     feeds[3].spec = FeedSpec::MarketByOrder;
-    harness_inner(&feeds, false)
+    harness_inner(&feeds, false, 0)
 }
 
 /// A publisher composed from the stated blocks, as a document would state
 /// them: shards in first-appearance order, one depth feed per shard.
 #[must_use]
 pub fn harness_of(feeds: &[Feed]) -> Harness {
-    harness_inner(feeds, false)
+    harness_inner(feeds, false, 0)
+}
+
+/// The same as [`harness_of`], in the era a process begins after `restarts`
+/// restarts: every feed's `Reset Count` is its first era's plus `restarts`.
+///
+/// What the supervisor's restart does. `EraStore::begin_era` bumps every port
+/// of every feed together, and the process builds its lowerings, pipelines
+/// and batch counters again from nothing, which building a second harness
+/// does too. A test that records a run of each into one capture holds what a
+/// subscriber sees across a restart.
+#[must_use]
+pub fn harness_restarted(feeds: &[Feed], restarts: u8) -> Harness {
+    harness_inner(feeds, false, restarts)
 }
 
 /// A publisher emitting the stated feed and nothing else.
 #[must_use]
 pub fn harness(feed: Feed) -> Harness {
-    harness_inner(&[feed], false)
+    harness_inner(&[feed], false, 0)
 }
 
 /// A publisher emitting **both** feeds from one process.
@@ -640,7 +717,7 @@ pub fn harness(feed: Feed) -> Harness {
 /// two feeds, and the same bytes on both.
 #[must_use]
 pub fn harness_both() -> Harness {
-    harness_inner(&[feed(), depth_feed()], false)
+    harness_inner(&[feed(), depth_feed()], false, 0)
 }
 
 /// The same, with a snapshot rotation on the depth block.
@@ -651,7 +728,7 @@ pub fn harness_both() -> Harness {
 /// wants every kind of traffic this publisher paces itself, on both channels.
 #[must_use]
 pub fn harness_both_with_rotation(cycle: Duration) -> Harness {
-    harness_inner(&[feed(), depth_feed_with_rotation(cycle)], false)
+    harness_inner(&[feed(), depth_feed_with_rotation(cycle)], false, 0)
 }
 
 /// Both feeds on **one** `Channel ID`, the top-of-book block's, with a snapshot
@@ -663,7 +740,7 @@ pub fn harness_both_on_one_channel_with_rotation(cycle: Duration) -> Harness {
         channel_id: CHANNEL_ID,
         ..depth_feed_with_rotation(cycle)
     };
-    harness_inner(&[feed(), depth], false)
+    harness_inner(&[feed(), depth], false, 0)
 }
 
 /// The four `[[feed]]` blocks of a publisher carrying two shards of both
@@ -712,7 +789,7 @@ pub fn two_shard_feeds() -> Vec<Feed> {
 /// what it gates is exactly the routing these tests are about.
 #[must_use]
 pub fn harness_two_shards() -> Harness {
-    harness_inner(&two_shard_feeds(), false)
+    harness_inner(&two_shard_feeds(), false, 0)
 }
 
 /// The same, with a snapshot rotation on each shard's depth block.
@@ -725,10 +802,13 @@ pub fn harness_two_shards_with_rotation(cycle: Duration) -> Harness {
                 snapshot_cycle: Some(cycle),
                 ..feed
             },
-            FeedSpec::TopOfBook | FeedSpec::MarketByOrder => feed,
+            FeedSpec::TopOfBook
+            | FeedSpec::MarketByOrder
+            | FeedSpec::OrderIntent
+            | FeedSpec::PerpStats => feed,
         })
         .collect();
-    harness_inner(&configured, false)
+    harness_inner(&configured, false, 0)
 }
 
 /// The four blocks of [`two_source_id_blocks`], as structs: two engines, each
@@ -783,7 +863,7 @@ pub fn two_source_id_feeds() -> Vec<Feed> {
 /// A publisher carrying two matching engines on `Channel ID` 0.
 #[must_use]
 pub fn harness_two_source_ids() -> Harness {
-    harness_inner(&two_source_id_feeds(), false)
+    harness_inner(&two_source_id_feeds(), false, 0)
 }
 
 /// The same as [`harness`], over a state directory whose writes fail.
@@ -793,7 +873,7 @@ pub fn harness_two_source_ids() -> Harness {
 /// one costs privileges a suite should not need.
 #[must_use]
 pub fn harness_with_broken_writes(feed: Feed) -> Harness {
-    harness_inner(&[feed], true)
+    harness_inner(&[feed], true, 0)
 }
 
 /// The same as [`harness`], with the registry under `id_allocation` and
@@ -922,12 +1002,14 @@ fn split<F: EmittedFeed>(
     }
 }
 
-fn harness_inner(configured: &[Feed], break_writes: bool) -> Harness {
-    harness_inner_with(
+fn harness_inner(configured: &[Feed], break_writes: bool, restarts: u8) -> Harness {
+    harness_selecting_inner(
         configured,
         break_writes,
+        restarts,
         dz_publisher_refdata::IdAllocation::Sequential,
         dz_publisher_refdata::Identity::Symbol,
+        SelectionPolicy::new(8, 16, 8).expect("a coherent policy"),
     )
 }
 
@@ -940,6 +1022,7 @@ fn harness_inner_with(
     harness_selecting_inner(
         configured,
         break_writes,
+        0,
         id_allocation,
         recalled_by,
         SelectionPolicy::new(8, 16, 8).expect("a coherent policy"),
@@ -955,6 +1038,7 @@ pub fn harness_publishing(feeds: &[Feed], max_published: usize) -> Harness {
     harness_selecting_inner(
         feeds,
         false,
+        0,
         dz_publisher_refdata::IdAllocation::Sequential,
         dz_publisher_refdata::Identity::Symbol,
         SelectionPolicy::new(max_published, max_published, max_published - 1)
@@ -965,9 +1049,71 @@ pub fn harness_publishing(feeds: &[Feed], max_published: usize) -> Harness {
 fn harness_selecting_inner(
     configured: &[Feed],
     break_writes: bool,
+    restarts: u8,
     id_allocation: dz_publisher_refdata::IdAllocation,
     recalled_by: dz_publisher_refdata::Identity,
     selection: SelectionPolicy,
+) -> Harness {
+    harness_built(
+        configured,
+        break_writes,
+        restarts,
+        id_allocation,
+        recalled_by,
+        selection,
+        None,
+    )
+}
+
+/// A publisher composed through the runtime's own `compose_feeds`, over
+/// recording ports, with its eras from `eras`: what a process does at
+/// startup, so a second one built over the same store is a restart.
+///
+/// The harness's other builders state each feed's era; this one takes what
+/// the store says, which is the thing a restart test is about.
+#[must_use]
+pub fn harness_composed(feeds: &[Feed], eras: &dz_publisher_egress::EraStore) -> Harness {
+    harness_built(
+        feeds,
+        false,
+        0,
+        dz_publisher_refdata::IdAllocation::Sequential,
+        dz_publisher_refdata::Identity::Symbol,
+        SelectionPolicy::new(8, 16, 8).expect("a coherent policy"),
+        Some(eras),
+    )
+}
+
+/// A port opener that opens no socket and keeps each feed's recorders, in the
+/// order the composition asked for them.
+struct RecordingOpener {
+    metrics: Arc<PublisherMetrics>,
+    opened: RefCell<Vec<(Feed, FeedRecorders)>>,
+}
+
+impl dz_publisher_runtime::PortOpener for RecordingOpener {
+    fn open(&self, feed: &Feed) -> Result<Ports, dz_publisher_runtime::StartupError> {
+        let magic = match feed.spec {
+            FeedSpec::TopOfBook => MAGIC_TOB,
+            FeedSpec::MarketByPrice => MAGIC_MBP,
+            FeedSpec::MarketByOrder => MAGIC_MBO,
+            FeedSpec::OrderIntent => MAGIC_ORDER_INTENT,
+            FeedSpec::PerpStats => MAGIC_PERP_STATS,
+        };
+        let (opened, recorders) = ports(feed, &self.metrics, magic);
+        self.opened.borrow_mut().push((feed.clone(), recorders));
+        Ok(opened)
+    }
+}
+
+fn harness_built(
+    configured: &[Feed],
+    break_writes: bool,
+    restarts: u8,
+    id_allocation: dz_publisher_refdata::IdAllocation,
+    recalled_by: dz_publisher_refdata::Identity,
+    selection: SelectionPolicy,
+    eras: Option<&dz_publisher_egress::EraStore>,
 ) -> Harness {
     let clock = ManualClock::at_unix_ns(1_700_000_000_000_000_000);
     let identity = configured.first().expect("at least one feed");
@@ -1020,23 +1166,76 @@ fn harness_selecting_inner(
 
     let mut feeds = Feeds::default();
     let mut recorded: Vec<ShardRecorders> = Vec::new();
-    for shard in &shards {
+    if let Some(eras) = eras {
+        let opener = RecordingOpener {
+            metrics: Arc::clone(&metrics),
+            opened: RefCell::new(Vec::new()),
+        };
+        feeds = dz_publisher_runtime::compose_feeds(&shards, configured, eras, &metrics, &opener)
+            .expect("the stated blocks compose");
+        let opened = opener.opened.into_inner();
+        for shard in &shards {
+            let of = |spec: FeedSpec| {
+                opened
+                    .iter()
+                    .find(|(feed, _)| &feed.shard == shard && feed.spec == spec)
+                    .map(|(_, recorders)| recorders.clone())
+            };
+            recorded.push(ShardRecorders {
+                tob: of(FeedSpec::TopOfBook),
+                mbp: of(FeedSpec::MarketByPrice),
+                mbo: of(FeedSpec::MarketByOrder),
+                intent: of(FeedSpec::OrderIntent),
+                perp_stats: of(FeedSpec::PerpStats),
+            });
+        }
+    }
+    for shard in shards.iter().filter(|_| eras.is_none()) {
         let mut top_of_book = None;
         let mut market_by_price = None;
         let mut market_by_order = None;
+        let mut order_intent = None;
+        let mut perp_stats = None;
         for feed in configured.iter().filter(|feed| &feed.shard == shard) {
             match feed.spec {
                 FeedSpec::TopOfBook => {
-                    top_of_book = Some(pipeline::<TopOfBook>(feed, &metrics, TOB_ERA, MAGIC_TOB));
+                    top_of_book = Some(pipeline::<TopOfBook>(
+                        feed,
+                        &metrics,
+                        TOB_ERA + restarts,
+                        MAGIC_TOB,
+                    ));
                 }
                 FeedSpec::MarketByPrice => {
                     market_by_price = Some(pipeline::<MarketByPrice>(
-                        feed, &metrics, MBP_ERA, MAGIC_MBP,
+                        feed,
+                        &metrics,
+                        MBP_ERA + restarts,
+                        MAGIC_MBP,
                     ));
                 }
                 FeedSpec::MarketByOrder => {
                     market_by_order = Some(pipeline::<MarketByOrder>(
-                        feed, &metrics, MBO_ERA, MAGIC_MBO,
+                        feed,
+                        &metrics,
+                        MBO_ERA + restarts,
+                        MAGIC_MBO,
+                    ));
+                }
+                FeedSpec::OrderIntent => {
+                    order_intent = Some(pipeline::<OrderIntent>(
+                        feed,
+                        &metrics,
+                        INTENT_ERA + restarts,
+                        MAGIC_ORDER_INTENT,
+                    ));
+                }
+                FeedSpec::PerpStats => {
+                    perp_stats = Some(pipeline::<PerpStatsFeed>(
+                        feed,
+                        &metrics,
+                        PERP_STATS_ERA + restarts,
+                        MAGIC_PERP_STATS,
                     ));
                 }
             }
@@ -1044,6 +1243,8 @@ fn harness_selecting_inner(
         let (top_of_book, tob) = split(top_of_book);
         let (market_by_price, mbp) = split(market_by_price);
         let (market_by_order, mbo) = split(market_by_order);
+        let (order_intent, intent) = split(order_intent);
+        let (perp_stats, perp_stats_recorders) = split(perp_stats);
         // One depth feed per shard, as the load refuses otherwise.
         let depth = match (market_by_price, market_by_order) {
             (Some(pipeline), None) => Some(DepthPipeline::MarketByPrice(pipeline)),
@@ -1051,11 +1252,19 @@ fn harness_selecting_inner(
             (None, None) => None,
             (Some(_), Some(_)) => panic!("a shard carries at most one depth feed"),
         };
-        feeds.push(
-            ShardFeeds::new(top_of_book, depth)
-                .expect("a shard in the list has at least one block"),
-        );
-        recorded.push(ShardRecorders { tob, mbp, mbo });
+        feeds
+            .push(
+                ShardFeeds::new(top_of_book, depth, order_intent, perp_stats)
+                    .expect("a shard in the list has at least one block"),
+            )
+            .expect("the stated blocks compose");
+        recorded.push(ShardRecorders {
+            tob,
+            mbp,
+            mbo,
+            intent,
+            perp_stats: perp_stats_recorders,
+        });
     }
 
     let store = MemoryStore::new();
@@ -1081,6 +1290,13 @@ fn harness_selecting_inner(
                         name: shard.as_str().to_owned(),
                         channel_id: first.channel_id,
                         source_id: first.source_id,
+                        // As `shard_configs` states it: perpetuals only on a
+                        // perp-stats shard, every class elsewhere.
+                        admits: if first.spec == FeedSpec::PerpStats {
+                            Admits::Only(AssetClass::PerpetualFuture)
+                        } else {
+                            Admits::Any
+                        },
                     }
                 })
                 .collect(),
@@ -1104,9 +1320,15 @@ fn harness_selecting_inner(
         identity.idle_guard,
     );
 
-    let (tob, mbp, mbo) = {
+    let (tob, mbp, mbo, intent, perp_stats) = {
         let first = recorded.first().expect("at least one shard");
-        (first.tob.clone(), first.mbp.clone(), first.mbo.clone())
+        (
+            first.tob.clone(),
+            first.mbp.clone(),
+            first.mbo.clone(),
+            first.intent.clone(),
+            first.perp_stats.clone(),
+        )
     };
     Harness {
         publisher,
@@ -1115,6 +1337,8 @@ fn harness_selecting_inner(
         tob,
         mbp,
         mbo,
+        intent,
+        perp_stats,
         shards: recorded,
     }
 }
@@ -1180,6 +1404,9 @@ pub struct FakeAdapter {
     /// the handles the runtime admitted them under.
     single_order: Vec<String>,
     single_order_handles: Vec<InstrumentRef>,
+    /// Books the order events a test emits move, read in place of `orders`
+    /// when set. See [`OrderBooks`].
+    live: Option<OrderBooks>,
 }
 
 impl FakeAdapter {
@@ -1196,6 +1423,7 @@ impl FakeAdapter {
             orders: None,
             single_order: Vec::new(),
             single_order_handles: Vec::new(),
+            live: None,
         }
     }
 
@@ -1249,6 +1477,17 @@ impl FakeAdapter {
     #[must_use]
     pub fn with_one_order_for(mut self, symbols: &[&str]) -> Self {
         self.single_order = symbols.iter().map(|s| (*s).to_owned()).collect();
+        self
+    }
+
+    /// Answer order snapshots from books the test moves as it emits order
+    /// events, so each snapshot holds what the events before it built.
+    ///
+    /// Every instrument this adapter offers bootstraps empty: a snapshot of
+    /// one with no order yet is an empty group, not a refusal.
+    #[must_use]
+    pub fn with_order_books(mut self, books: &OrderBooks) -> Self {
+        self.live = Some(books.clone());
         self
     }
 
@@ -1312,11 +1551,22 @@ impl Adapter for FakeAdapter {
         }
     }
 
+    /// Nothing, unless this adapter keeps order books: then each line of the
+    /// payload is one statement of [`OrderBooks::apply`], timed at the
+    /// payload's receive stamp.
     fn on_payload(
         &mut self,
-        _payload: &Payload<'_>,
-        _out: &mut dyn EventSink,
+        payload: &Payload<'_>,
+        out: &mut dyn EventSink,
     ) -> Result<(), ParseError> {
+        let Some(books) = &self.live else {
+            return Ok(());
+        };
+        let text = std::str::from_utf8(payload.bytes)
+            .map_err(|_| ParseError::malformed("the payload is not text"))?;
+        for line in text.lines() {
+            books.apply(line, &self.symbols, &self.handles, payload.recv_ts_ns, out)?;
+        }
         Ok(())
     }
 
@@ -1343,6 +1593,10 @@ impl Adapter for FakeAdapter {
         instrument: InstrumentRef,
         out: &mut dyn dz_adapter_core::OrderSnapshotSink,
     ) -> Result<(), dz_adapter_core::AdapterError> {
+        if let Some(live) = &self.live {
+            live.write(instrument, out);
+            return Ok(());
+        }
         let Some(orders) = &self.orders else {
             return Err(dz_adapter_core::AdapterError::NotReady {
                 detail: "the order book has not bootstrapped",
@@ -1364,6 +1618,311 @@ impl Adapter for FakeAdapter {
             });
         }
         Ok(())
+    }
+}
+
+/// One order resting in [`OrderBooks`], at the harness instrument's
+/// exponents: `px` in hundredths and `qty` in thousandths, so an execute is a
+/// subtraction rather than a decimal parse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Resting {
+    pub order_id: u64,
+    pub side: dz_adapter_core::Side,
+    pub px: i64,
+    pub qty: u64,
+    /// The add's venue time, which a snapshot states as `Enter Timestamp`.
+    pub enter_ts_ns: u64,
+}
+
+/// The order books a venue keeps, one per instrument: moved by the order
+/// events a test emits through them, and read when the runtime pulls an order
+/// snapshot from a [`FakeAdapter`] built `with_order_books`.
+///
+/// A snapshot that holds what the deltas before it built is what the
+/// specification's checker reconstructs and compares, so a fixed book would
+/// either refuse every comparison or only pass one that states no deltas.
+///
+/// A shared handle rather than the adapter's own field, because the tick body
+/// holds the adapter behind a lock as `Box<dyn Adapter>`, where a test cannot
+/// reach its concrete type to move the book.
+#[derive(Clone, Default)]
+pub struct OrderBooks {
+    books: Arc<std::sync::Mutex<std::collections::BTreeMap<InstrumentRef, Vec<Resting>>>>,
+}
+
+impl OrderBooks {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn with<R>(
+        &self,
+        f: impl FnOnce(&mut std::collections::BTreeMap<InstrumentRef, Vec<Resting>>) -> R,
+    ) -> R {
+        f(&mut self.books.lock().unwrap_or_else(|held| held.into_inner()))
+    }
+
+    /// The orders resting on an instrument, in the order they were added.
+    #[must_use]
+    pub fn orders(&self, instrument: InstrumentRef) -> Vec<Resting> {
+        self.with(|books| books.get(&instrument).cloned().unwrap_or_default())
+    }
+
+    /// Rest an order and emit its add.
+    ///
+    /// # Panics
+    ///
+    /// When the order is already resting: a venue does not reuse a live ID.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add(
+        &self,
+        out: &mut dyn EventSink,
+        instrument: InstrumentRef,
+        order_id: u64,
+        side: dz_adapter_core::Side,
+        px: i64,
+        qty: u64,
+        source_ts_ns: u64,
+    ) {
+        self.with(|books| {
+            let book = books.entry(instrument).or_default();
+            assert!(
+                book.iter().all(|order| order.order_id != order_id),
+                "order {order_id} is already resting"
+            );
+            book.push(Resting {
+                order_id,
+                side,
+                px,
+                qty,
+                enter_ts_ns: source_ts_ns,
+            });
+        });
+        out.event(dz_adapter_core::Event::OrderAdd {
+            instrument,
+            source_ts_ns,
+            order_id,
+            side,
+            px: Scalar::fixed(px, -2),
+            qty: Scalar::fixed(i64::try_from(qty).expect("a test quantity"), -3),
+            flags: dz_adapter_core::OrderFlags::NONE,
+        });
+    }
+
+    /// Take a resting order off the book at its owner's request, and emit the
+    /// cancel.
+    ///
+    /// # Panics
+    ///
+    /// When the order is not resting.
+    pub fn cancel(
+        &self,
+        out: &mut dyn EventSink,
+        instrument: InstrumentRef,
+        order_id: u64,
+        source_ts_ns: u64,
+    ) {
+        self.with(|books| {
+            let book = books.entry(instrument).or_default();
+            let at = book
+                .iter()
+                .position(|order| order.order_id == order_id)
+                .unwrap_or_else(|| panic!("order {order_id} is not resting"));
+            book.remove(at);
+        });
+        out.event(dz_adapter_core::Event::OrderCancel {
+            instrument,
+            source_ts_ns,
+            order_id,
+            reason: dz_adapter_core::CancelReason::UserCancel,
+        });
+    }
+
+    /// Fill `qty` of a resting order at its own price, from the other side,
+    /// in trade `trade_id`, and emit the execute. An execute that consumes the
+    /// order states `full_fill` and takes the order off the book, as a venue
+    /// that knows its own book does.
+    ///
+    /// # Panics
+    ///
+    /// When the order is not resting, or rests less than `qty`.
+    pub fn execute(
+        &self,
+        out: &mut dyn EventSink,
+        instrument: InstrumentRef,
+        order_id: u64,
+        qty: u64,
+        trade_id: u64,
+        source_ts_ns: u64,
+    ) {
+        let (px, side, full_fill) = self.with(|books| {
+            let book = books.entry(instrument).or_default();
+            let at = book
+                .iter()
+                .position(|order| order.order_id == order_id)
+                .unwrap_or_else(|| panic!("order {order_id} is not resting"));
+            let order = &mut book[at];
+            assert!(order.qty >= qty, "order {order_id} rests less than {qty}");
+            order.qty -= qty;
+            let filled = (order.px, order.side, order.qty == 0);
+            if filled.2 {
+                book.remove(at);
+            }
+            filled
+        });
+        out.event(dz_adapter_core::Event::OrderExecute {
+            instrument,
+            source_ts_ns,
+            order_id,
+            px: Scalar::fixed(px, -2),
+            qty: Scalar::fixed(i64::try_from(qty).expect("a test quantity"), -3),
+            aggressor: match side {
+                dz_adapter_core::Side::Bid => dz_adapter_core::Aggressor::Sell,
+                dz_adapter_core::Side::Ask => dz_adapter_core::Aggressor::Buy,
+            },
+            trade_id: Some(trade_id),
+            flags: dz_adapter_core::ExecFlags {
+                full_fill,
+                self_match: false,
+            },
+        });
+    }
+
+    /// Close the batch: everything emitted since the last boundary applies
+    /// together, as a venue that runs in blocks states it. `None` leaves the
+    /// numbering to each channel.
+    pub fn end_batch(&self, out: &mut dyn EventSink, batch_id: Option<u64>, batch_ts_ns: u64) {
+        out.batch_boundary(batch_id, batch_ts_ns);
+    }
+
+    /// Apply one line of the venue's text, the statement a payload makes to a
+    /// [`FakeAdapter`] built `with_order_books`, and emit what it says:
+    ///
+    /// - `add <symbol> <order_id> <bid|ask> <px> <qty>`, `px` in hundredths and
+    ///   `qty` in thousandths;
+    /// - `cancel <symbol> <order_id>`;
+    /// - `exec <symbol> <order_id> <qty> <trade_id>`;
+    /// - `trade <symbol> <trade_id> <px> <qty>`, the summary of the executes in
+    ///   that trade, the aggressor the side that took the bid;
+    /// - `batch` or `batch <batch_id>`, the end of a batch;
+    /// - `reset <symbol>`, the venue resynchronised one instrument;
+    /// - `lost`, the whole book is untrustworthy.
+    ///
+    /// Text and not events, so a test can keep what it sent as the payloads a
+    /// recorder would have archived, and hand them to the recorder's own
+    /// re-lowering.
+    ///
+    /// # Errors
+    ///
+    /// A line this protocol does not state, or a symbol not offered.
+    ///
+    /// # Panics
+    ///
+    /// As [`add`](Self::add), [`cancel`](Self::cancel) and
+    /// [`execute`](Self::execute) do, on a statement the book cannot hold.
+    pub fn apply(
+        &self,
+        line: &str,
+        symbols: &[String],
+        handles: &[InstrumentRef],
+        source_ts_ns: u64,
+        out: &mut dyn EventSink,
+    ) -> Result<(), ParseError> {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let instrument = |at: usize| -> Result<InstrumentRef, ParseError> {
+            let symbol = fields
+                .get(at)
+                .ok_or(ParseError::Truncated { detail: "symbol" })?;
+            symbols
+                .iter()
+                .position(|offered| offered == symbol)
+                .and_then(|index| handles.get(index).copied())
+                .ok_or(ParseError::schema("a symbol this venue has not listed"))
+        };
+        let number = |at: usize| -> Result<u64, ParseError> {
+            fields
+                .get(at)
+                .ok_or(ParseError::Truncated { detail: "a number" })?
+                .parse()
+                .map_err(|_| ParseError::malformed("not a number"))
+        };
+        match fields.first().copied() {
+            Some("add") => {
+                let side = match fields.get(3).copied() {
+                    Some("bid") => dz_adapter_core::Side::Bid,
+                    Some("ask") => dz_adapter_core::Side::Ask,
+                    _ => return Err(ParseError::malformed("a side is bid or ask")),
+                };
+                let px = i64::try_from(number(4)?)
+                    .map_err(|_| ParseError::malformed("a price out of range"))?;
+                self.add(
+                    out,
+                    instrument(1)?,
+                    number(2)?,
+                    side,
+                    px,
+                    number(5)?,
+                    source_ts_ns,
+                );
+            }
+            Some("cancel") => self.cancel(out, instrument(1)?, number(2)?, source_ts_ns),
+            Some("exec") => self.execute(
+                out,
+                instrument(1)?,
+                number(2)?,
+                number(3)?,
+                number(4)?,
+                source_ts_ns,
+            ),
+            Some("trade") => {
+                let px = i64::try_from(number(3)?)
+                    .map_err(|_| ParseError::malformed("a price out of range"))?;
+                let qty = i64::try_from(number(4)?)
+                    .map_err(|_| ParseError::malformed("a quantity out of range"))?;
+                out.event(dz_adapter_core::Event::Trade {
+                    instrument: instrument(1)?,
+                    source_ts_ns,
+                    px: Scalar::fixed(px, -2),
+                    qty: Scalar::fixed(qty, -3),
+                    aggressor: dz_adapter_core::Aggressor::Sell,
+                    trade_id: Some(number(2)?),
+                    cumulative_volume: None,
+                    flags: dz_adapter_core::TradeFlags::NONE,
+                    liquidation: None,
+                });
+            }
+            Some("batch") => {
+                let batch_id = if fields.len() > 1 {
+                    Some(number(1)?)
+                } else {
+                    None
+                };
+                self.end_batch(out, batch_id, source_ts_ns);
+            }
+            Some("reset") => {
+                out.desynchronised(instrument(1)?, dz_adapter_core::Desync::VenueResync);
+            }
+            Some("lost") => out.book_lost(dz_adapter_core::Desync::VenueResync),
+            _ => return Err(ParseError::schema("a statement this venue does not make")),
+        }
+        Ok(())
+    }
+
+    /// Write one instrument's resting orders into an order snapshot.
+    fn write(&self, instrument: InstrumentRef, out: &mut dyn dz_adapter_core::OrderSnapshotSink) {
+        self.with(|books| {
+            for order in books.get(&instrument).into_iter().flatten() {
+                out.order(dz_adapter_core::RestingOrder {
+                    order_id: order.order_id,
+                    side: order.side,
+                    px: Scalar::fixed(order.px, -2),
+                    qty: Scalar::fixed(i64::try_from(order.qty).expect("a test quantity"), -3),
+                    flags: dz_adapter_core::OrderFlags::NONE,
+                    enter_ts_ns: order.enter_ts_ns,
+                });
+            }
+        });
     }
 }
 
@@ -1513,6 +2072,38 @@ impl Doc {
              refdata_port = {DEPTH_REFDATA_PORT}\n\
              snapshot_port = {DEPTH_SNAPSHOT_PORT}\n\
              snapshot_cycle = \"15s\"\n"
+        )
+    }
+
+    /// An order-intent block: two ports, `Channel ID` 0, and no snapshot key.
+    /// Its own ports, so it resolves beside the top-of-book and depth blocks.
+    #[must_use]
+    pub fn order_intent_block() -> String {
+        format!(
+            "[[feed]]\n\
+             spec = \"order-intent\"\n\
+             enabled = true\n\
+             channel_id = {INTENT_CHANNEL_ID}\n\
+             source_id = {SOURCE_ID}\n\
+             multicast_group = \"{GROUP}\"\n\
+             mktdata_port = {INTENT_MKTDATA_PORT}\n\
+             refdata_port = {INTENT_REFDATA_PORT}\n"
+        )
+    }
+
+    /// A perp-stats block: two ports, its own `Channel ID`, and no snapshot
+    /// key.
+    #[must_use]
+    pub fn perp_stats_block() -> String {
+        format!(
+            "[[feed]]\n\
+             spec = \"perp-stats\"\n\
+             enabled = true\n\
+             channel_id = {PERP_STATS_CHANNEL_ID}\n\
+             source_id = {SOURCE_ID}\n\
+             multicast_group = \"{GROUP}\"\n\
+             mktdata_port = {PERP_STATS_MKTDATA_PORT}\n\
+             refdata_port = {PERP_STATS_REFDATA_PORT}\n"
         )
     }
 
@@ -1743,6 +2334,174 @@ pub fn too_precise_quote(
     }
 }
 
+/// An `OrderNew` intent for `instrument`: a limit bid at `100.25` for
+/// `2.500`, good until cancelled, entry 0 of 1, with `action_tag` as its
+/// primary tag so a test can tell intents apart on the wire.
+///
+/// At the harness's exponents, `100.25` is `10_025` and `2.500` is `2_500`.
+#[must_use]
+pub fn order_new(
+    instrument: InstrumentRef,
+    source_ts_ns: u64,
+    action_tag: u64,
+) -> dz_adapter_core::Intent<'static> {
+    order_new_at(instrument, source_ts_ns, action_tag, "100.25")
+}
+
+/// [`order_new`] at a stated price, for a price the instrument's exponent
+/// cannot state.
+#[must_use]
+pub fn order_new_at(
+    instrument: InstrumentRef,
+    source_ts_ns: u64,
+    action_tag: u64,
+    px: &'static str,
+) -> dz_adapter_core::Intent<'static> {
+    use dz_adapter_core::{
+        ActionEntry, ActionTag, Grouping, Intent, IntentKind, OrderTerms, OrderType, Side,
+        TimeInForce,
+    };
+    Intent {
+        source_ts_ns,
+        action_tag: ActionTag::Primary(action_tag),
+        nonce: action_tag,
+        signer: None,
+        vault: None,
+        kind: IntentKind::New {
+            instrument,
+            entry: ActionEntry::SINGLE,
+            terms: OrderTerms {
+                side: Some(Side::Bid),
+                order_type: OrderType::Limit {
+                    px: Scalar::text(px),
+                },
+                tif: TimeInForce::Gtc,
+                grouping: Grouping::NotApplicable,
+                reduce_only: false,
+                qty: Scalar::text("2.500"),
+            },
+            client_order_id: None,
+        },
+    }
+}
+
+/// An account-wide `ScheduleCancel` setting the dead-man switch to fire at
+/// `fires_at_ms`, the venue's milliseconds.
+#[must_use]
+pub fn schedule_cancel(source_ts_ns: u64, fires_at_ms: u64) -> dz_adapter_core::Intent<'static> {
+    use dz_adapter_core::{ActionTag, CancelSchedule, Intent, IntentKind};
+    Intent {
+        source_ts_ns,
+        action_tag: ActionTag::Primary(fires_at_ms),
+        nonce: fires_at_ms,
+        signer: None,
+        vault: None,
+        kind: IntentKind::ScheduleCancel {
+            schedule: CancelSchedule::Set {
+                fires_at_ms: std::num::NonZeroU64::new(fires_at_ms).expect("a set switch"),
+            },
+        },
+    }
+}
+
+/// The order-intent `[[feed]]` alone, under the golden vectors' `Source ID`,
+/// 2, so the canonical intents reach the wire as the vectors' bytes.
+#[must_use]
+pub fn vector_intent_feed() -> Feed {
+    Feed {
+        source_id: SourceId::new(canonical::SOURCE_ID).expect("in the assigned range"),
+        ..order_intent_feed()
+    }
+}
+
+/// A venue that states intents, one per line of each payload, in the order
+/// the lines are written.
+///
+/// - `canonical <n>`: the `n`th canonical intent, on the first instrument.
+/// - `new <i> <tag>`: [`order_new`] on the `i`th instrument, with `tag` as
+///   its `Action Tag`, at the payload's receive stamp.
+/// - `schedule <ms>`: [`schedule_cancel`], set to fire at `ms`.
+///
+/// Its instruments are stated at the vectors' exponents, -2 and -3, which
+/// are [`spec`]'s too. It dedupes nothing: the runtime's tests hold that the
+/// runtime does not either, and a payload stated twice is published twice.
+pub struct IntentAdapter {
+    symbols: Vec<String>,
+    handles: Vec<InstrumentRef>,
+}
+
+impl IntentAdapter {
+    #[must_use]
+    pub fn new(symbols: &[&str]) -> Self {
+        Self {
+            symbols: symbols.iter().map(|s| (*s).to_owned()).collect(),
+            handles: Vec::new(),
+        }
+    }
+
+    /// Every instrument the runtime admitted, in listing order.
+    #[must_use]
+    pub fn handles(&self) -> &[InstrumentRef] {
+        &self.handles
+    }
+}
+
+impl Adapter for IntentAdapter {
+    fn message_types(&self) -> &[&'static str] {
+        &["intent"]
+    }
+
+    fn poll_listings(&mut self, out: &mut dyn ListingSink) {
+        self.handles.clear();
+        for symbol in &self.symbols {
+            if let Some(handle) = out.list(&spec(symbol)) {
+                self.handles.push(handle);
+            }
+        }
+    }
+
+    fn on_payload(
+        &mut self,
+        payload: &Payload<'_>,
+        out: &mut dyn EventSink,
+    ) -> Result<(), ParseError> {
+        let text = std::str::from_utf8(payload.bytes)
+            .map_err(|_| ParseError::malformed("the payload is not text"))?;
+        let number = |word: Option<&str>| -> Result<u64, ParseError> {
+            word.and_then(|word| word.parse().ok())
+                .ok_or_else(|| ParseError::malformed("a statement is missing a number"))
+        };
+        let handle = |index: u64| -> Result<InstrumentRef, ParseError> {
+            usize::try_from(index)
+                .ok()
+                .and_then(|index| self.handles.get(index).copied())
+                .ok_or_else(|| ParseError::malformed("no such instrument"))
+        };
+        for line in text.lines() {
+            let mut words = line.split_whitespace();
+            let intent = match words.next() {
+                Some("canonical") => {
+                    let n = usize::try_from(number(words.next())?)
+                        .map_err(|_| ParseError::malformed("no such intent"))?;
+                    canonical::canonical(handle(0)?)
+                        .get(n)
+                        .map(|(_, intent)| *intent)
+                        .ok_or_else(|| ParseError::malformed("no such intent"))?
+                }
+                Some("new") => {
+                    let on = handle(number(words.next())?)?;
+                    order_new(on, payload.recv_ts_ns, number(words.next())?)
+                }
+                Some("schedule") => schedule_cancel(payload.recv_ts_ns, number(words.next())?),
+                _ => return Err(ParseError::malformed("an unknown statement")),
+            };
+            out.upstream_message("intent");
+            out.event(dz_adapter_core::Event::Intent(&intent));
+        }
+        Ok(())
+    }
+}
+
 /// An [`Input`](dz_ingress_core::Input) that refuses everything, named.
 ///
 /// For the checks about *which* sources a venue built: nothing in those tests
@@ -1848,4 +2607,230 @@ pub struct NoEvents;
 impl dz_adapter_core::EventSink for NoEvents {
     fn upstream_message(&mut self, _message_type: &'static str) {}
     fn event(&mut self, _event: dz_adapter_core::Event<'_>) {}
+}
+
+// ---------------------------------------------------------------------------
+// Perp-stats
+// ---------------------------------------------------------------------------
+
+/// [`spec`], stated as a perpetual: the one asset class a perp-stats shard
+/// admits. The same exponents, -2 and -3, so a test transcribes a scaled
+/// price or quantity as the mantissa it stated.
+#[must_use]
+pub fn perpetual(symbol: &str) -> InstrumentSpec<'_> {
+    InstrumentSpec {
+        asset_class: AssetClass::PerpetualFuture,
+        ..spec(symbol)
+    }
+}
+
+/// The day's notional every perpetual states, in the quote currency: two
+/// decimals, so it converts exactly at the fixed exponent of `-2`.
+pub const PERP_STATS_NOTIONAL: &str = "987654321.01";
+/// The three rates every perpetual states, as a venue sends them: decimal
+/// text, dimensionless, two of them negative so a sign error cannot hide.
+pub const PERP_STATS_FUNDING: &str = "0.0000125";
+pub const PERP_STATS_PREDICTED_FUNDING: &str = "-0.00000625";
+pub const PERP_STATS_PREMIUM: &str = "-0.00031";
+/// How far past the fetch the next funding falls: one hour.
+pub const PERP_STATS_NEXT_FUNDING_NS: u64 = 3_600_000_000_000;
+
+/// What the `index`th perpetual of [`PerpStatsAdapter`] states in a poll
+/// fetched at `fetched_ts_ns`, when the response states it.
+///
+/// Prices and quantities are fixed-point at the instrument's own exponents,
+/// so each wire value is the mantissa written here. The day's notional and
+/// the rates are text at no exponent of the instrument's: the lowering
+/// scales them at the spec's fixed exponents. Every third perpetual lacks its
+/// impact prices and its predicted funding, so each pass carries absent
+/// values beside stated ones.
+#[must_use]
+pub fn perp_stats_stated(index: usize, fetched_ts_ns: u64) -> dz_adapter_core::PerpStats<'static> {
+    let step = i64::try_from(index).expect("a small index") * 100;
+    let unit = u64::try_from(index).expect("a small index");
+    let mut stats = dz_adapter_core::PerpStats::fetched_at(fetched_ts_ns);
+    stats.funding_interval_hours = std::num::NonZeroU8::new(1);
+    stats.mark_px = Some(Scalar::fixed(100_025 + step, -2));
+    stats.oracle_px = Some(Scalar::fixed(100_010 + step, -2));
+    stats.mid_px = Some(Scalar::fixed(100_000 + step, -2));
+    stats.prev_day_px = Some(Scalar::fixed(98_000 + step, -2));
+    stats.open_interest = Some(Scalar::fixed(
+        i64::try_from(1_234_567 + unit).expect("fits"),
+        -3,
+    ));
+    stats.day_base_volume = Some(Scalar::fixed(
+        i64::try_from(7_654_321 + unit).expect("fits"),
+        -3,
+    ));
+    stats.day_notional_volume = Some(Scalar::text(PERP_STATS_NOTIONAL));
+    stats.funding = Some(Scalar::text(PERP_STATS_FUNDING));
+    stats.premium = Some(Scalar::text(PERP_STATS_PREMIUM));
+    stats.next_funding_ts_ns =
+        std::num::NonZeroU64::new(fetched_ts_ns.saturating_add(PERP_STATS_NEXT_FUNDING_NS));
+    if index % 3 != 2 {
+        stats.impact_bid_px = Some(Scalar::fixed(99_900 + step, -2));
+        stats.impact_ask_px = Some(Scalar::fixed(100_100 + step, -2));
+        stats.predicted_funding = Some(Scalar::text(PERP_STATS_PREDICTED_FUNDING));
+    }
+    stats
+}
+
+/// A venue whose poll answers one perpetual statistics response: each
+/// payload is one poll, and it emits one `Event::PerpStats` per perpetual
+/// the runtime admitted, in listing order, every one stamped with the
+/// payload's `recv_ts_ns` as its fetch time.
+///
+/// A perpetual is stated as [`perp_stats_stated`] unless a line of the
+/// payload says otherwise:
+///
+/// - `omit <i>`: the response leaves the `i`th perpetual out. It is still
+///   emitted, with every value unavailable, so the pass stays whole.
+/// - `notional <i> <text>`: the `i`th perpetual states this day's notional.
+///
+/// It offers its symbols as perpetuals unless built with
+/// [`PerpStatsAdapter::with_spot`], which offers the named ones as spot.
+pub struct PerpStatsAdapter {
+    symbols: Vec<String>,
+    /// The shard every offer names, or `None` to offer through
+    /// [`ListingSink::list`].
+    shard: Option<String>,
+    spot: Vec<String>,
+    handles: Vec<InstrumentRef>,
+    declined: usize,
+}
+
+impl PerpStatsAdapter {
+    #[must_use]
+    pub fn new(symbols: &[&str]) -> Self {
+        Self {
+            symbols: symbols.iter().map(|s| (*s).to_owned()).collect(),
+            shard: None,
+            spot: Vec::new(),
+            handles: Vec::new(),
+            declined: 0,
+        }
+    }
+
+    /// Name `shard` in every offer.
+    #[must_use]
+    pub fn on_shard(mut self, shard: &str) -> Self {
+        self.shard = Some(shard.to_owned());
+        self
+    }
+
+    /// Offer each of `symbols`, too, as a spot instrument.
+    #[must_use]
+    pub fn with_spot(mut self, symbols: &[&str]) -> Self {
+        self.spot = symbols.iter().map(|s| (*s).to_owned()).collect();
+        self
+    }
+
+    /// Offer one more perpetual from the next listing poll on.
+    pub fn list_another(&mut self, symbol: &str) {
+        self.symbols.push(symbol.to_owned());
+    }
+
+    /// Every perpetual the runtime admitted, in listing order.
+    #[must_use]
+    pub fn handles(&self) -> &[InstrumentRef] {
+        &self.handles
+    }
+
+    /// How many offers the runtime declined on the last listing poll.
+    #[must_use]
+    pub const fn declined(&self) -> usize {
+        self.declined
+    }
+
+    /// One poll fetched at `fetched_ts_ns`, as the driver hands it over.
+    ///
+    /// # Panics
+    ///
+    /// On a script this adapter cannot read.
+    pub fn poll(&mut self, script: &str, fetched_ts_ns: u64, out: &mut dyn EventSink) {
+        Adapter::on_payload(
+            self,
+            &Payload {
+                bytes: script.as_bytes(),
+                recv_ts_ns: fetched_ts_ns,
+                connection: dz_adapter_core::ConnectionId::new("upstream"),
+            },
+            out,
+        )
+        .expect("the script parses");
+    }
+}
+
+impl Adapter for PerpStatsAdapter {
+    fn message_types(&self) -> &[&'static str] {
+        &["perp_stats"]
+    }
+
+    fn poll_listings(&mut self, out: &mut dyn ListingSink) {
+        self.handles.clear();
+        self.declined = 0;
+        let shard = self.shard.as_deref();
+        let mut offer = |spec: &InstrumentSpec<'_>| match shard {
+            Some(shard) => out.list_on(shard, spec),
+            None => out.list(spec),
+        };
+        for symbol in &self.symbols {
+            match offer(&perpetual(symbol)) {
+                Some(handle) => self.handles.push(handle),
+                None => self.declined += 1,
+            }
+        }
+        for symbol in &self.spot {
+            if offer(&spec(symbol)).is_none() {
+                self.declined += 1;
+            }
+        }
+    }
+
+    fn on_payload(
+        &mut self,
+        payload: &Payload<'_>,
+        out: &mut dyn EventSink,
+    ) -> Result<(), ParseError> {
+        let text = std::str::from_utf8(payload.bytes)
+            .map_err(|_| ParseError::malformed("the payload is not text"))?;
+        let mut omitted: Vec<usize> = Vec::new();
+        let mut notionals: Vec<(usize, &str)> = Vec::new();
+        for line in text.lines() {
+            let mut words = line.split_whitespace();
+            let index = |word: Option<&str>| {
+                word.and_then(|word| word.parse::<usize>().ok())
+                    .ok_or_else(|| ParseError::malformed("a statement is missing an index"))
+            };
+            match words.next() {
+                Some("omit") => omitted.push(index(words.next())?),
+                Some("notional") => {
+                    let at = index(words.next())?;
+                    let value = words
+                        .next()
+                        .ok_or_else(|| ParseError::malformed("a notional with no value"))?;
+                    notionals.push((at, value));
+                }
+                Some(_) => return Err(ParseError::malformed("an unknown statement")),
+                None => {}
+            }
+        }
+        out.upstream_message("perp_stats");
+        for (index, instrument) in self.handles.iter().copied().enumerate() {
+            let stats = if omitted.contains(&index) {
+                dz_adapter_core::PerpStats::fetched_at(payload.recv_ts_ns)
+            } else {
+                let mut stats = perp_stats_stated(index, payload.recv_ts_ns);
+                if let Some((_, value)) = notionals.iter().find(|(at, _)| *at == index) {
+                    stats.day_notional_volume = Some(Scalar::text(value));
+                }
+                stats
+            };
+            out.event(dz_adapter_core::Event::PerpStats {
+                instrument,
+                stats: &stats,
+            });
+        }
+        Ok(())
+    }
 }

@@ -539,12 +539,29 @@ pub enum EgressMessageType {
     SnapshotOrder,
     SnapshotEnd,
     InstrumentReset,
+    /// `0x30`, order-intent: an order submitted.
+    OrderNew,
+    /// `0x31`, order-intent: a cancel by order ID. Not `order_cancel`, which
+    /// is market-by-order's `0x11`: neither egress family carries `feed`, and
+    /// a process may carry both feeds, so one token would sum a 32-byte book
+    /// delta and an 88-byte cancel request.
+    OrderCancelByOrderId,
+    /// `0x32`, order-intent: a cancel by client order ID.
+    OrderCancelByClientId,
+    /// `0x33`, order-intent: a modify.
+    OrderModify,
+    /// `0x34`, order-intent: the account-wide dead-man switch set or cleared.
+    ScheduleCancel,
+    /// `0x30`, perp-stats: one perpetual's statistics from one poll. The
+    /// same Type ID as `OrderNew` on another feed, told apart by the magic,
+    /// and a token of its own for the reason `OrderCancelByOrderId` has one.
+    PerpStats,
 }
 
 impl EgressMessageType {
     /// Every variant, in no particular order. Used to pre-create every
     /// child series of this closed-label family at construction.
-    pub(crate) const ALL: [Self; 19] = [
+    pub(crate) const ALL: [Self; 25] = [
         Self::Heartbeat,
         Self::EndOfSession,
         Self::Quote,
@@ -564,6 +581,12 @@ impl EgressMessageType {
         Self::SnapshotOrder,
         Self::SnapshotEnd,
         Self::InstrumentReset,
+        Self::OrderNew,
+        Self::OrderCancelByOrderId,
+        Self::OrderCancelByClientId,
+        Self::OrderModify,
+        Self::ScheduleCancel,
+        Self::PerpStats,
     ];
 
     #[must_use]
@@ -588,6 +611,12 @@ impl EgressMessageType {
             Self::SnapshotOrder => "snapshot_order",
             Self::SnapshotEnd => "snapshot_end",
             Self::InstrumentReset => "instrument_reset",
+            Self::OrderNew => "order_new",
+            Self::OrderCancelByOrderId => "order_cancel_by_order_id",
+            Self::OrderCancelByClientId => "order_cancel_by_client_id",
+            Self::OrderModify => "order_modify",
+            Self::ScheduleCancel => "schedule_cancel",
+            Self::PerpStats => "perp_stats",
         }
     }
 
@@ -615,7 +644,13 @@ impl EgressMessageType {
             | Self::BatchBoundary
             | Self::LevelUpdate
             | Self::BookClear
-            | Self::InstrumentReset => &[PortRole::Mktdata],
+            | Self::InstrumentReset
+            | Self::OrderNew
+            | Self::OrderCancelByOrderId
+            | Self::OrderCancelByClientId
+            | Self::OrderModify
+            | Self::ScheduleCancel
+            | Self::PerpStats => &[PortRole::Mktdata],
             Self::InstrumentDefinition | Self::ManifestSummary | Self::StrikeInterval => {
                 &[PortRole::Refdata]
             }
@@ -729,12 +764,49 @@ mod tests {
         check::<dz_edge_mbo::SnapshotEnd>(EgressMessageType::SnapshotEnd);
         check::<dz_edge_mbo::InstrumentReset>(EgressMessageType::InstrumentReset);
 
+        // Order-intent's five, each on mktdata only. Its `OrderCancel` is a
+        // type of its own, not market-by-order's, and takes a label of its own.
+        check::<dz_edge_order_intent::OrderNew>(EgressMessageType::OrderNew);
+        check::<dz_edge_order_intent::OrderCancel>(EgressMessageType::OrderCancelByOrderId);
+        check::<dz_edge_order_intent::OrderCancelByClientId>(
+            EgressMessageType::OrderCancelByClientId,
+        );
+        check::<dz_edge_order_intent::OrderModify>(EgressMessageType::OrderModify);
+        check::<dz_edge_order_intent::ScheduleCancel>(EgressMessageType::ScheduleCancel);
+
+        // Perp-stats' one message, on mktdata only.
+        check::<dz_edge_perp_stats::PerpStats>(EgressMessageType::PerpStats);
+
         // Every variant is covered above. A message type added to the codec
         // with no entry here would be pre-created nowhere, silently.
         assert_eq!(
             EgressMessageType::ALL.len(),
-            19,
+            25,
             "a new message type needs a port-role entry and a line in this test"
+        );
+    }
+
+    /// Every token in the family is distinct, and order-intent's cancel by
+    /// order ID is not market-by-order's `order_cancel`. Neither
+    /// `dz_publisher_egress_messages_total` nor
+    /// `dz_publisher_encode_duration_seconds` carries `feed`, so two message
+    /// types under one token would sum into one series in a process that
+    /// carries both feeds.
+    ///
+    /// **The revert:** spell `OrderCancelByOrderId` as `order_cancel`.
+    #[test]
+    fn order_intent_tokens_do_not_collide_with_the_order_feeds() {
+        let mut seen = std::collections::BTreeSet::new();
+        for message_type in EgressMessageType::ALL {
+            assert!(
+                seen.insert(message_type.as_str()),
+                "{} is the token of two message types",
+                message_type.as_str()
+            );
+        }
+        assert_ne!(
+            EgressMessageType::OrderCancelByOrderId.as_str(),
+            EgressMessageType::OrderCancel.as_str()
         );
     }
 }

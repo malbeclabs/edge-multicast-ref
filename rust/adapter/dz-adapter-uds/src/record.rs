@@ -39,24 +39,67 @@
 //! re-lowering reached for the same reason: the symbol is the only identity two
 //! sides can both state.
 //!
-//! # Except the batch boundary, which names none
+//! # Except the batch boundary and the schedule-cancel, which name none
 //!
 //! A batch boundary closes everything emitted since the one before, on every
-//! instrument, so it has no symbol to name. Its record still carries one, empty,
-//! in the place every other record carries its symbol. That keeps the envelope
-//! every reader already deployed walks: version, kind, symbol. Such a reader
-//! reads the symbol before it looks at the kind, so a boundary record with no
-//! symbol would have it take the batch ID's bytes as a symbol length, report
-//! the record truncated, and fail the whole payload, losing every record after
-//! it. With the empty symbol it resolves `""` to no instrument and skips the
-//! record, as it skips any record for an instrument it did not admit.
+//! instrument, so it has no symbol to name. An account-wide schedule-cancel,
+//! kind 15, sets or clears a switch on the whole account, so it has none
+//! either. Each record still carries one, empty, in the place every other
+//! record carries its symbol. That keeps the envelope every reader already
+//! deployed walks: version, kind, symbol. Such a reader reads the symbol
+//! before it looks at the kind, so a record with no symbol would have it take
+//! the next field's bytes as a symbol length, report the record truncated, and
+//! fail the whole payload, losing every record after it. With the empty symbol
+//! it resolves `""` to no instrument and skips the record, as it skips any
+//! record for an instrument it did not admit.
 //!
 //! [`decode`] returns a [`Record`] rather than an [`Event`], because a boundary
-//! is not an event, and it never resolves the boundary's empty symbol.
+//! is not an event and an intent is lent to one, and it never resolves an
+//! empty symbol.
+//!
+//! # The five intent kinds
+//!
+//! Kinds 11 to 15, one per [`IntentKind`], share three parts, written in this
+//! order after the symbol where a kind has them:
+//!
+//! ```text
+//! common   u64 source timestamp, u8 action tag rule (0 primary, 1 fallback),
+//!          u64 action tag, u64 nonce,
+//!          opt signer (presence tag, then 20 bytes; present and all zero is
+//!            malformed),
+//!          opt vault (presence tag, then 20 bytes)
+//! entry    u16 batch index, u16 batch count (count 0, or index not below
+//!            count, is malformed)
+//! terms    u8 side (0 bid, 1 ask, 2 not stated),
+//!          u8 order type (0 unknown, 1 limit, 2 trigger-market,
+//!            3 trigger-limit),
+//!          the prices that type holds: unknown opt scalar; limit scalar;
+//!            trigger-market opt scalar, scalar trigger, u8 role;
+//!            trigger-limit scalar, scalar trigger, u8 role
+//!            (role 0 unspecified, 1 take-profit, 2 stop-loss),
+//!          u8 time in force (0 unknown, 1 GTC, 2 IOC, 3 ALO),
+//!          u8 grouping (0 not applicable, 1 normal TP/SL, 2 position TP/SL),
+//!          u8 reduce-only (0 or 1), scalar quantity
+//! ```
+//!
+//! The codes are this encoding's own, as its aggressor and reason codes are,
+//! and a byte outside its table is malformed. Each kind's layout is on its
+//! constant.
+//!
+//! # The perp-stats kind
+//!
+//! Kind 16 is one perpetual's statistics from one poll, named by symbol like
+//! every kind with an instrument. [`decode`] returns it as
+//! [`Record::PerpStats`], holding the struct by value, and the caller lends it
+//! to `Event::PerpStats`, as for an intent. Its layout is on its constant.
+
+use core::num::{NonZeroU64, NonZeroU8};
 
 use dz_adapter_core::{
-    Aggressor, CancelReason, ClearScope, Event, ExecFlags, InstrumentRef, LiquidatedSide,
-    Liquidation, LiquidationMethod, OrderFlags, Presence, Scalar, Side, SideUpdate, TradeFlags,
+    ActionEntry, ActionTag, Aggressor, CancelReason, CancelSchedule, ClearScope, Event, ExecFlags,
+    Grouping, InstrumentRef, Intent, IntentKind, LiquidatedSide, Liquidation, LiquidationMethod,
+    ModifyTarget, OrderFlags, OrderTerms, OrderType, PerpStats, Presence, Scalar, Side, SideUpdate,
+    Signer, TimeInForce, TradeFlags, TriggerRole,
 };
 
 /// This encoding's version. Bumped when a body changes shape, never when a new
@@ -166,9 +209,101 @@ const KIND_ORDER_EXECUTE: u8 = 9;
 /// the batch ID as a symbol length and fail the payload as truncated. A
 /// non-empty symbol here is malformed.
 const KIND_BATCH_BOUNDARY: u8 = 10;
+/// A new order submitted: [`IntentKind::New`].
+///
+/// ```text
+/// str     symbol
+/// common
+/// entry
+/// terms
+/// opt     client order ID   presence tag, then 16 bytes
+/// ```
+const KIND_INTENT_NEW: u8 = 11;
+/// A cancel by the venue's order ID: [`IntentKind::Cancel`].
+///
+/// ```text
+/// str     symbol
+/// common
+/// entry
+/// u64     order ID
+/// ```
+const KIND_INTENT_CANCEL: u8 = 12;
+/// A cancel by the client's order ID: [`IntentKind::CancelByClientId`].
+///
+/// ```text
+/// str     symbol
+/// common
+/// entry
+/// 16B     client order ID
+/// ```
+const KIND_INTENT_CANCEL_BY_CLIENT_ID: u8 = 13;
+/// A replacement of a resting order: [`IntentKind::Modify`].
+///
+/// ```text
+/// str     symbol
+/// common
+/// entry
+/// u8      target            0 then a u64 order ID; 1 then a 16-byte client
+///                           order ID
+/// terms
+/// opt     new client order ID   presence tag, then 16 bytes
+/// ```
+const KIND_INTENT_MODIFY: u8 = 14;
+/// The account's dead-man switch, set or cleared:
+/// [`IntentKind::ScheduleCancel`].
+///
+/// ```text
+/// str     symbol            always empty
+/// common
+/// u64     fires at          the venue's milliseconds; 0 clears the switch
+/// ```
+///
+/// **An empty symbol**, for the reason [`KIND_BATCH_BOUNDARY`] has one: the
+/// intent is account-wide and names no instrument, and a version-1 reader
+/// reads the symbol before the kind. A non-empty symbol here is malformed.
+/// No entry: a schedule-cancel is a single entry by construction.
+const KIND_INTENT_SCHEDULE_CANCEL: u8 = 15;
+/// One perpetual's statistics from one poll: [`Event::PerpStats`].
+///
+/// ```text
+/// str     symbol
+/// u64     fetched time
+/// opt u8  funding interval hours     presence tag, then the hours; 0 is malformed
+/// opt     mark price                 presence tag, then a scalar
+/// opt     oracle price
+/// opt     mid price
+/// opt     prev day price
+/// opt     impact bid price
+/// opt     impact ask price
+/// opt     open interest
+/// opt     day base volume
+/// opt     day notional volume
+/// opt     funding
+/// opt     predicted funding
+/// opt     premium
+/// opt u64 next funding time          presence tag, then the time; 0 is malformed
+/// ```
+///
+/// A zero behind a presence tag is malformed, not absent: the boundary holds
+/// both integers as `NonZero`, so a writer that sent one meant something the
+/// event cannot say. Absent is the tag.
+const KIND_PERP_STATS: u8 = 16;
 
-/// The width of a liquidated account.
+/// The width of a liquidated account, a signer and a vault.
 const ACCOUNT_LEN: usize = 20;
+/// The width of a client order ID.
+const CLIENT_ORDER_ID_LEN: usize = 16;
+
+const TAG_PRIMARY: u8 = 0;
+const TAG_FALLBACK: u8 = 1;
+
+const ORDER_TYPE_UNKNOWN: u8 = 0;
+const ORDER_TYPE_LIMIT: u8 = 1;
+const ORDER_TYPE_TRIGGER_MARKET: u8 = 2;
+const ORDER_TYPE_TRIGGER_LIMIT: u8 = 3;
+
+const TARGET_ORDER_ID: u8 = 0;
+const TARGET_CLIENT_ORDER_ID: u8 = 1;
 
 const SCALAR_TEXT: u8 = 0;
 const SCALAR_FIXED: u8 = 1;
@@ -238,7 +373,10 @@ pub enum RecordWriteError {
 /// One record, read.
 ///
 /// Most records are an [`Event`]. A batch boundary is not one, because every
-/// event names an instrument and a boundary names none.
+/// event names an instrument and a boundary names none. An intent is held by
+/// value, because [`Event::Intent`] borrows its struct and a decoded record
+/// cannot lend out a reference to a local: the caller lends it. Perp-stats is
+/// held by value for the same reason.
 ///
 /// `#[non_exhaustive]`, so a record shape added later is not a break for a
 /// caller that matches on this one.
@@ -253,6 +391,16 @@ pub enum Record<'a> {
     BatchBoundary {
         batch_id: Option<u64>,
         batch_ts_ns: u64,
+    },
+    /// An order intent, its symbol resolved to the reader's handle, or none
+    /// for an account-wide one. The caller emits
+    /// `Event::Intent(&intent)`.
+    Intent(Intent<'a>),
+    /// One perpetual's statistics, its symbol resolved to the reader's
+    /// handle. The caller emits `Event::PerpStats { instrument, stats: &stats }`.
+    PerpStats {
+        instrument: InstrumentRef,
+        stats: PerpStats<'a>,
     },
 }
 
@@ -338,6 +486,46 @@ impl<'a> Reader<'a> {
                 detail: "a presence tag is outside its range",
             }),
         }
+    }
+
+    fn optional_u8(&mut self) -> Result<Option<u8>, RecordError> {
+        match self.u8()? {
+            ABSENT => Ok(None),
+            PRESENT => Ok(Some(self.u8()?)),
+            _ => Err(RecordError::Malformed {
+                detail: "a presence tag is outside its range",
+            }),
+        }
+    }
+
+    /// Kind 16's body, after its symbol, in field order.
+    fn perp_stats(&mut self) -> Result<PerpStats<'a>, RecordError> {
+        let mut stats = PerpStats::fetched_at(self.u64()?);
+        stats.funding_interval_hours = match self.optional_u8()? {
+            None => None,
+            Some(hours) => Some(NonZeroU8::new(hours).ok_or(RecordError::Malformed {
+                detail: "a present funding interval is zero",
+            })?),
+        };
+        stats.mark_px = self.optional_scalar()?;
+        stats.oracle_px = self.optional_scalar()?;
+        stats.mid_px = self.optional_scalar()?;
+        stats.prev_day_px = self.optional_scalar()?;
+        stats.impact_bid_px = self.optional_scalar()?;
+        stats.impact_ask_px = self.optional_scalar()?;
+        stats.open_interest = self.optional_scalar()?;
+        stats.day_base_volume = self.optional_scalar()?;
+        stats.day_notional_volume = self.optional_scalar()?;
+        stats.funding = self.optional_scalar()?;
+        stats.predicted_funding = self.optional_scalar()?;
+        stats.premium = self.optional_scalar()?;
+        stats.next_funding_ts_ns = match self.optional_u64()? {
+            None => None,
+            Some(time) => Some(NonZeroU64::new(time).ok_or(RecordError::Malformed {
+                detail: "a present next funding time is zero",
+            })?),
+        };
+        Ok(stats)
     }
 
     fn side_update(&mut self) -> Result<SideUpdate<'a>, RecordError> {
@@ -510,6 +698,156 @@ impl<'a> Reader<'a> {
             }),
         }
     }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], RecordError> {
+        Ok(self
+            .take(N)?
+            .try_into()
+            .expect("take returned the width it was asked for"))
+    }
+
+    fn optional_array<const N: usize>(&mut self) -> Result<Option<[u8; N]>, RecordError> {
+        match self.u8()? {
+            ABSENT => Ok(None),
+            PRESENT => Ok(Some(self.array()?)),
+            _ => Err(RecordError::Malformed {
+                detail: "a presence tag is outside its range",
+            }),
+        }
+    }
+
+    /// `common`, and the kind it is the start of.
+    fn intent(&mut self, kind: IntentKind<'a>) -> Result<Intent<'a>, RecordError> {
+        let source_ts_ns = self.u64()?;
+        let action_tag = match self.u8()? {
+            TAG_PRIMARY => ActionTag::Primary(self.u64()?),
+            TAG_FALLBACK => ActionTag::Fallback(self.u64()?),
+            _ => {
+                return Err(RecordError::Malformed {
+                    detail: "an action tag rule is outside its range",
+                })
+            }
+        };
+        let nonce = self.u64()?;
+        // A recovered signer is never zero, so a present zero is a writer
+        // that meant "not recovered" and said "recovered".
+        let signer = match self.optional_array::<ACCOUNT_LEN>()? {
+            None => None,
+            Some(bytes) => Some(Signer::new(bytes).ok_or(RecordError::Malformed {
+                detail: "a present signer is all zero",
+            })?),
+        };
+        let vault = self.optional_array::<ACCOUNT_LEN>()?;
+        Ok(Intent {
+            source_ts_ns,
+            action_tag,
+            nonce,
+            signer,
+            vault,
+            kind,
+        })
+    }
+
+    fn entry(&mut self) -> Result<ActionEntry, RecordError> {
+        let index = self.u16()?;
+        let count = self.u16()?;
+        ActionEntry::new(index, count).ok_or(RecordError::Malformed {
+            detail: "an entry's index is not below its count",
+        })
+    }
+
+    fn terms(&mut self) -> Result<OrderTerms<'a>, RecordError> {
+        let side = match self.u8()? {
+            0 => Some(Side::Bid),
+            1 => Some(Side::Ask),
+            2 => None,
+            _ => {
+                return Err(RecordError::Malformed {
+                    detail: "an intent's side is outside its range",
+                })
+            }
+        };
+        let order_type = match self.u8()? {
+            ORDER_TYPE_UNKNOWN => OrderType::Unknown {
+                px: self.optional_scalar()?,
+            },
+            ORDER_TYPE_LIMIT => OrderType::Limit { px: self.scalar()? },
+            ORDER_TYPE_TRIGGER_MARKET => OrderType::TriggerMarket {
+                px: self.optional_scalar()?,
+                trigger_px: self.scalar()?,
+                role: self.trigger_role()?,
+            },
+            ORDER_TYPE_TRIGGER_LIMIT => OrderType::TriggerLimit {
+                px: self.scalar()?,
+                trigger_px: self.scalar()?,
+                role: self.trigger_role()?,
+            },
+            _ => {
+                return Err(RecordError::Malformed {
+                    detail: "an order type is outside its range",
+                })
+            }
+        };
+        let tif = match self.u8()? {
+            0 => TimeInForce::Unknown,
+            1 => TimeInForce::Gtc,
+            2 => TimeInForce::Ioc,
+            3 => TimeInForce::Alo,
+            _ => {
+                return Err(RecordError::Malformed {
+                    detail: "a time in force is outside its range",
+                })
+            }
+        };
+        let grouping = match self.u8()? {
+            0 => Grouping::NotApplicable,
+            1 => Grouping::NormalTpsl,
+            2 => Grouping::PositionTpsl,
+            _ => {
+                return Err(RecordError::Malformed {
+                    detail: "a grouping is outside its range",
+                })
+            }
+        };
+        let reduce_only = match self.u8()? {
+            0 => false,
+            1 => true,
+            _ => {
+                return Err(RecordError::Malformed {
+                    detail: "a reduce-only byte is neither 0 nor 1",
+                })
+            }
+        };
+        Ok(OrderTerms {
+            side,
+            order_type,
+            tif,
+            grouping,
+            reduce_only,
+            qty: self.scalar()?,
+        })
+    }
+
+    fn trigger_role(&mut self) -> Result<TriggerRole, RecordError> {
+        match self.u8()? {
+            0 => Ok(TriggerRole::Unspecified),
+            1 => Ok(TriggerRole::TakeProfit),
+            2 => Ok(TriggerRole::StopLoss),
+            _ => Err(RecordError::Malformed {
+                detail: "a trigger role is outside its range",
+            }),
+        }
+    }
+
+    fn target(&mut self) -> Result<ModifyTarget, RecordError> {
+        match self.u8()? {
+            TARGET_ORDER_ID => Ok(ModifyTarget::OrderId(self.u64()?)),
+            TARGET_CLIENT_ORDER_ID => Ok(ModifyTarget::ClientOrderId(self.array()?)),
+            _ => Err(RecordError::Malformed {
+                detail: "a modify target tag is outside its range",
+            }),
+        }
+    }
 }
 
 /// How many bytes the record at the front of `bytes` occupies, if all of it is
@@ -530,8 +868,9 @@ pub fn record_len(bytes: &[u8]) -> Option<usize> {
 /// symbol and only the reader knows what it admitted it as. `Ok(None)` is a
 /// record for an instrument this reader holds no handle for, which is ordinary
 /// — an upstream source may offer more than a runtime's selection policy
-/// admits. A batch boundary names no instrument, so it is never `None`: its
-/// symbol is empty and is not resolved.
+/// admits. A batch boundary and an account-wide schedule-cancel name no
+/// instrument, so neither is ever `None`: the symbol is empty and is not
+/// resolved.
 ///
 /// The kind is read before the symbol, so a kind this reader does not know is
 /// reported as `Kind` whatever follows it.
@@ -569,6 +908,47 @@ pub fn decode<'a>(
             Record::BatchBoundary {
                 batch_id: r.optional_u64()?,
                 batch_ts_ns: r.u64()?,
+            }
+        }
+        KIND_INTENT_SCHEDULE_CANCEL => {
+            // Account-wide, so the symbol is empty for the reason a
+            // boundary's is, and never resolved.
+            if !r.str()?.is_empty() {
+                return Err(RecordError::Malformed {
+                    detail: "an account-wide schedule-cancel names a symbol",
+                });
+            }
+            // Read in field order: the common part, then the time, which the
+            // kind holds. A placeholder kind keeps `intent` the one reader of
+            // the common part.
+            let mut intent = r.intent(IntentKind::ScheduleCancel {
+                schedule: CancelSchedule::Clear,
+            })?;
+            let schedule = match NonZeroU64::new(r.u64()?) {
+                Some(fires_at_ms) => CancelSchedule::Set { fires_at_ms },
+                None => CancelSchedule::Clear,
+            };
+            intent.kind = IntentKind::ScheduleCancel { schedule };
+            Record::Intent(intent)
+        }
+        KIND_INTENT_NEW
+        | KIND_INTENT_CANCEL
+        | KIND_INTENT_CANCEL_BY_CLIENT_ID
+        | KIND_INTENT_MODIFY => {
+            let symbol = r.str()?;
+            let Some(instrument) = resolve(symbol) else {
+                return Ok(None);
+            };
+            Record::Intent(intent(&mut r, kind, instrument)?)
+        }
+        KIND_PERP_STATS => {
+            let symbol = r.str()?;
+            let Some(instrument) = resolve(symbol) else {
+                return Ok(None);
+            };
+            Record::PerpStats {
+                instrument,
+                stats: r.perp_stats()?,
             }
         }
         KIND_QUOTE
@@ -683,6 +1063,49 @@ fn event<'a>(
     Ok(event)
 }
 
+/// The body of an intent record that names an instrument, after its symbol.
+///
+/// The common part comes first on the wire and the kind's own fields after,
+/// so the kind is read into a placeholder and replaced: the common part has
+/// one reader.
+fn intent<'a>(
+    r: &mut Reader<'a>,
+    kind: u8,
+    instrument: InstrumentRef,
+) -> Result<Intent<'a>, RecordError> {
+    let mut intent = r.intent(IntentKind::ScheduleCancel {
+        schedule: CancelSchedule::Clear,
+    })?;
+    let entry = r.entry()?;
+    intent.kind = match kind {
+        KIND_INTENT_NEW => IntentKind::New {
+            instrument,
+            entry,
+            terms: r.terms()?,
+            client_order_id: r.optional_array::<CLIENT_ORDER_ID_LEN>()?,
+        },
+        KIND_INTENT_CANCEL => IntentKind::Cancel {
+            instrument,
+            entry,
+            order_id: r.u64()?,
+        },
+        KIND_INTENT_CANCEL_BY_CLIENT_ID => IntentKind::CancelByClientId {
+            instrument,
+            entry,
+            client_order_id: r.array()?,
+        },
+        KIND_INTENT_MODIFY => IntentKind::Modify {
+            instrument,
+            entry,
+            target: r.target()?,
+            terms: r.terms()?,
+            new_client_order_id: r.optional_array::<CLIENT_ORDER_ID_LEN>()?,
+        },
+        found => return Err(RecordError::Kind { found }),
+    };
+    Ok(intent)
+}
+
 /// Writes records, for the reference stream and for a source written in Rust.
 ///
 /// The symbol is a parameter rather than read off the event, because an event
@@ -701,6 +1124,9 @@ impl RecordWriter {
     }
 
     /// Encode one event, appending the whole record to `out`.
+    ///
+    /// An account-wide intent is written with an empty symbol, whatever
+    /// `symbol` says: it names no instrument.
     ///
     /// # Errors
     ///
@@ -928,6 +1354,8 @@ impl RecordWriter {
                 }
                 self.body.push(byte);
             }
+            Event::Intent(intent) => self.intent(symbol, intent),
+            Event::PerpStats { stats, .. } => self.perp_stats(symbol, stats),
             // `Event` is `#[non_exhaustive]`, so a variant added upstream lands
             // here rather than being written as something else. No variant
             // this release defines reaches it. Refused rather
@@ -970,6 +1398,202 @@ impl RecordWriter {
         self.optional_u64(batch_id);
         self.body.extend_from_slice(&batch_ts_ns.to_le_bytes());
         self.finish(out);
+    }
+
+    /// Kinds 11 to 15, after the version: the kind, the symbol, `common`, and
+    /// the kind's own fields.
+    fn intent(&mut self, symbol: &str, intent: &Intent<'_>) {
+        let (kind, symbol) = match intent.kind {
+            IntentKind::New { .. } => (KIND_INTENT_NEW, symbol),
+            IntentKind::Cancel { .. } => (KIND_INTENT_CANCEL, symbol),
+            IntentKind::CancelByClientId { .. } => (KIND_INTENT_CANCEL_BY_CLIENT_ID, symbol),
+            IntentKind::Modify { .. } => (KIND_INTENT_MODIFY, symbol),
+            IntentKind::ScheduleCancel { .. } => (KIND_INTENT_SCHEDULE_CANCEL, ""),
+        };
+        self.body.push(kind);
+        self.str(symbol);
+        self.body
+            .extend_from_slice(&intent.source_ts_ns.to_le_bytes());
+        let (rule, tag) = match intent.action_tag {
+            ActionTag::Primary(tag) => (TAG_PRIMARY, tag),
+            ActionTag::Fallback(tag) => (TAG_FALLBACK, tag),
+        };
+        self.body.push(rule);
+        self.body.extend_from_slice(&tag.to_le_bytes());
+        self.body.extend_from_slice(&intent.nonce.to_le_bytes());
+        self.optional_array(intent.signer.map(Signer::bytes).as_ref());
+        self.optional_array(intent.vault.as_ref());
+        match &intent.kind {
+            IntentKind::New {
+                entry,
+                terms,
+                client_order_id,
+                ..
+            } => {
+                self.entry(*entry);
+                self.terms(terms);
+                self.optional_array(client_order_id.as_ref());
+            }
+            IntentKind::Cancel {
+                entry, order_id, ..
+            } => {
+                self.entry(*entry);
+                self.body.extend_from_slice(&order_id.to_le_bytes());
+            }
+            IntentKind::CancelByClientId {
+                entry,
+                client_order_id,
+                ..
+            } => {
+                self.entry(*entry);
+                self.body.extend_from_slice(client_order_id);
+            }
+            IntentKind::Modify {
+                entry,
+                target,
+                terms,
+                new_client_order_id,
+                ..
+            } => {
+                self.entry(*entry);
+                match target {
+                    ModifyTarget::OrderId(order_id) => {
+                        self.body.push(TARGET_ORDER_ID);
+                        self.body.extend_from_slice(&order_id.to_le_bytes());
+                    }
+                    ModifyTarget::ClientOrderId(client_order_id) => {
+                        self.body.push(TARGET_CLIENT_ORDER_ID);
+                        self.body.extend_from_slice(client_order_id);
+                    }
+                }
+                self.terms(terms);
+                self.optional_array(new_client_order_id.as_ref());
+            }
+            IntentKind::ScheduleCancel { schedule } => {
+                let fires_at_ms = match schedule {
+                    CancelSchedule::Set { fires_at_ms } => fires_at_ms.get(),
+                    CancelSchedule::Clear => 0,
+                };
+                self.body.extend_from_slice(&fires_at_ms.to_le_bytes());
+            }
+        }
+    }
+
+    /// Kind 16, after the version: the kind, the symbol, and the body in
+    /// field order.
+    fn perp_stats(&mut self, symbol: &str, stats: &PerpStats<'_>) {
+        self.body.push(KIND_PERP_STATS);
+        self.str(symbol);
+        self.body
+            .extend_from_slice(&stats.fetched_ts_ns.to_le_bytes());
+        match stats.funding_interval_hours {
+            None => self.body.push(ABSENT),
+            Some(hours) => {
+                self.body.push(PRESENT);
+                self.body.push(hours.get());
+            }
+        }
+        for value in [
+            stats.mark_px,
+            stats.oracle_px,
+            stats.mid_px,
+            stats.prev_day_px,
+            stats.impact_bid_px,
+            stats.impact_ask_px,
+            stats.open_interest,
+            stats.day_base_volume,
+            stats.day_notional_volume,
+            stats.funding,
+            stats.predicted_funding,
+            stats.premium,
+        ] {
+            self.optional_scalar(value.as_ref());
+        }
+        self.optional_u64(stats.next_funding_ts_ns.map(NonZeroU64::get));
+    }
+
+    fn entry(&mut self, entry: ActionEntry) {
+        self.body.extend_from_slice(&entry.index().to_le_bytes());
+        self.body.extend_from_slice(&entry.count().to_le_bytes());
+    }
+
+    fn terms(&mut self, terms: &OrderTerms<'_>) {
+        self.body.push(match terms.side {
+            Some(Side::Bid) => 0,
+            Some(Side::Ask) => 1,
+            None => 2,
+        });
+        match &terms.order_type {
+            OrderType::Unknown { px } => {
+                self.body.push(ORDER_TYPE_UNKNOWN);
+                self.optional_scalar(px.as_ref());
+            }
+            OrderType::Limit { px } => {
+                self.body.push(ORDER_TYPE_LIMIT);
+                self.scalar(px);
+            }
+            OrderType::TriggerMarket {
+                px,
+                trigger_px,
+                role,
+            } => {
+                self.body.push(ORDER_TYPE_TRIGGER_MARKET);
+                self.optional_scalar(px.as_ref());
+                self.scalar(trigger_px);
+                self.trigger_role(*role);
+            }
+            OrderType::TriggerLimit {
+                px,
+                trigger_px,
+                role,
+            } => {
+                self.body.push(ORDER_TYPE_TRIGGER_LIMIT);
+                self.scalar(px);
+                self.scalar(trigger_px);
+                self.trigger_role(*role);
+            }
+        }
+        self.body.push(match terms.tif {
+            TimeInForce::Unknown => 0,
+            TimeInForce::Gtc => 1,
+            TimeInForce::Ioc => 2,
+            TimeInForce::Alo => 3,
+        });
+        self.body.push(match terms.grouping {
+            Grouping::NotApplicable => 0,
+            Grouping::NormalTpsl => 1,
+            Grouping::PositionTpsl => 2,
+        });
+        self.body.push(u8::from(terms.reduce_only));
+        self.scalar(&terms.qty);
+    }
+
+    fn trigger_role(&mut self, role: TriggerRole) {
+        self.body.push(match role {
+            TriggerRole::Unspecified => 0,
+            TriggerRole::TakeProfit => 1,
+            TriggerRole::StopLoss => 2,
+        });
+    }
+
+    fn optional_scalar(&mut self, value: Option<&Scalar<'_>>) {
+        match value {
+            None => self.body.push(ABSENT),
+            Some(scalar) => {
+                self.body.push(PRESENT);
+                self.scalar(scalar);
+            }
+        }
+    }
+
+    fn optional_array<const N: usize>(&mut self, value: Option<&[u8; N]>) {
+        match value {
+            None => self.body.push(ABSENT),
+            Some(bytes) => {
+                self.body.push(PRESENT);
+                self.body.extend_from_slice(bytes);
+            }
+        }
     }
 
     /// Append the length and the buffered body to `out`.
@@ -1064,5 +1688,357 @@ impl RecordWriter {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SYMBOL: &str = "EXAMPLE-1";
+
+    fn handle() -> InstrumentRef {
+        InstrumentRef::from_admission(3)
+    }
+
+    fn admitted(symbol: &str) -> Option<InstrumentRef> {
+        (symbol == SYMBOL).then(handle)
+    }
+
+    fn written(intent: &Intent<'_>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        RecordWriter::new()
+            .write(SYMBOL, &Event::Intent(intent), &mut bytes)
+            .expect("the encoding covers every intent");
+        bytes
+    }
+
+    fn signer() -> Signer {
+        Signer::new(core::array::from_fn(|i| 0x21 + i as u8)).expect("not all zero")
+    }
+
+    /// One of each order type, each trigger with each role, and each optional
+    /// price present and absent. Every value differs from every other, so a
+    /// field read into its neighbor's place cannot pass.
+    fn every_order_type() -> Vec<OrderType<'static>> {
+        let mut types = vec![
+            OrderType::Unknown { px: None },
+            OrderType::Unknown {
+                px: Some(Scalar::text("100.25")),
+            },
+            OrderType::Limit {
+                px: Scalar::fixed(-10_025, -2),
+            },
+        ];
+        for role in [
+            TriggerRole::Unspecified,
+            TriggerRole::TakeProfit,
+            TriggerRole::StopLoss,
+        ] {
+            types.extend([
+                OrderType::TriggerMarket {
+                    px: None,
+                    trigger_px: Scalar::text("101.5"),
+                    role,
+                },
+                OrderType::TriggerMarket {
+                    px: Some(Scalar::fixed(10_200, -2)),
+                    trigger_px: Scalar::text("101.5"),
+                    role,
+                },
+                OrderType::TriggerLimit {
+                    px: Scalar::text("103"),
+                    trigger_px: Scalar::fixed(10_400, -2),
+                    role,
+                },
+            ]);
+        }
+        types
+    }
+
+    /// Every kind, over every order type, side, time in force, grouping and
+    /// optional field, present and absent.
+    fn every_intent_kind() -> Vec<IntentKind<'static>> {
+        let entry = ActionEntry::new(2, 5).expect("2 of 5");
+        let mut kinds = Vec::new();
+        let sides = [Some(Side::Bid), Some(Side::Ask), None];
+        let tifs = [
+            TimeInForce::Unknown,
+            TimeInForce::Gtc,
+            TimeInForce::Ioc,
+            TimeInForce::Alo,
+        ];
+        let groupings = [
+            Grouping::NotApplicable,
+            Grouping::NormalTpsl,
+            Grouping::PositionTpsl,
+        ];
+        for (n, order_type) in every_order_type().into_iter().enumerate() {
+            let terms = OrderTerms {
+                side: sides[n % sides.len()],
+                order_type,
+                tif: tifs[n % tifs.len()],
+                grouping: groupings[n % groupings.len()],
+                reduce_only: n % 2 == 0,
+                qty: Scalar::fixed(1_500 + n as i64, -3),
+            };
+            for client_order_id in [None, Some([0x61; 16]), Some([0; 16])] {
+                kinds.push(IntentKind::New {
+                    instrument: handle(),
+                    entry,
+                    terms,
+                    client_order_id,
+                });
+                for target in [
+                    ModifyTarget::OrderId(5_000_000_001),
+                    ModifyTarget::ClientOrderId([0x71; 16]),
+                ] {
+                    kinds.push(IntentKind::Modify {
+                        instrument: handle(),
+                        entry,
+                        target,
+                        terms,
+                        new_client_order_id: client_order_id,
+                    });
+                }
+            }
+        }
+        kinds.extend([
+            IntentKind::Cancel {
+                instrument: handle(),
+                entry,
+                order_id: 5_000_000_002,
+            },
+            IntentKind::CancelByClientId {
+                instrument: handle(),
+                entry: ActionEntry::SINGLE,
+                client_order_id: [0x62; 16],
+            },
+            IntentKind::ScheduleCancel {
+                schedule: CancelSchedule::Clear,
+            },
+            IntentKind::ScheduleCancel {
+                schedule: CancelSchedule::Set {
+                    fires_at_ms: NonZeroU64::new(1_700_000_060_000).expect("not zero"),
+                },
+            },
+        ]);
+        kinds
+    }
+
+    fn intent(kind: IntentKind<'static>) -> Intent<'static> {
+        Intent {
+            source_ts_ns: 1_700_000_000_000_000_021,
+            action_tag: ActionTag::Primary(0x1122_3344_5566_7788),
+            nonce: 1_700_000_000_123,
+            signer: Some(signer()),
+            vault: None,
+            kind,
+        }
+    }
+
+    #[test]
+    fn every_intent_kind_round_trips_through_a_record() {
+        let mut cases = 0;
+        for kind in every_intent_kind() {
+            for signer in [Some(signer()), None] {
+                for vault in [None, Some([0x41; 20]), Some([0; 20])] {
+                    for action_tag in [ActionTag::Primary(7), ActionTag::Fallback(8)] {
+                        let case = Intent {
+                            signer,
+                            vault,
+                            action_tag,
+                            ..intent(kind)
+                        };
+                        let bytes = written(&case);
+                        assert_eq!(
+                            decode(&bytes, admitted),
+                            Ok(Some(Record::Intent(case))),
+                            "{case:?}"
+                        );
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        assert!(cases > 1_000, "{cases} cases");
+    }
+
+    #[test]
+    fn an_account_wide_record_is_never_unresolved() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let resolves_nothing = |symbol: &str| {
+            asked.borrow_mut().push(symbol.to_owned());
+            None
+        };
+
+        let schedule_cancel = intent(IntentKind::ScheduleCancel {
+            schedule: CancelSchedule::Clear,
+        });
+        let bytes = written(&schedule_cancel);
+        assert_eq!(
+            decode(&bytes, resolves_nothing),
+            Ok(Some(Record::Intent(schedule_cancel)))
+        );
+        assert!(
+            asked.borrow().is_empty(),
+            "the resolver was asked for {asked:?}"
+        );
+
+        // A per-instrument intent is resolved, and with nothing to resolve to
+        // it is a record for an instrument this reader did not admit.
+        let new = every_intent_kind()[0];
+        assert!(matches!(new, IntentKind::New { .. }));
+        assert_eq!(decode(&written(&intent(new)), resolves_nothing), Ok(None));
+        assert_eq!(*asked.borrow(), [SYMBOL]);
+
+        // Kind 15 with a symbol where its empty one belongs.
+        let mut body = vec![VERSION, KIND_INTENT_SCHEDULE_CANCEL];
+        body.extend_from_slice(&(SYMBOL.len() as u16).to_le_bytes());
+        body.extend_from_slice(SYMBOL.as_bytes());
+        // The rest of the record as the writer puts it, after its symbol.
+        body.extend_from_slice(&bytes[HEADER + 2..]);
+        let mut named = (body.len() as u32).to_le_bytes().to_vec();
+        named.extend_from_slice(&body);
+        assert_eq!(
+            decode(&named, admitted),
+            Err(RecordError::Malformed {
+                detail: "an account-wide schedule-cancel names a symbol"
+            })
+        );
+    }
+
+    /// Where `common`'s signer begins in a record naming [`SYMBOL`]: the
+    /// header, the symbol, the timestamp, the tag's rule and value, and the
+    /// nonce.
+    const SIGNER_AT: usize = HEADER + 2 + SYMBOL.len() + 8 + 1 + 8 + 8;
+
+    #[test]
+    fn a_present_all_zero_signer_is_malformed() {
+        let cancel = intent(IntentKind::Cancel {
+            instrument: handle(),
+            entry: ActionEntry::SINGLE,
+            order_id: 9,
+        });
+        let mut bytes = written(&cancel);
+        assert_eq!(bytes[SIGNER_AT], PRESENT);
+        assert_eq!(bytes[SIGNER_AT + 1..SIGNER_AT + 21], signer().bytes());
+        bytes[SIGNER_AT + 1..SIGNER_AT + 21].fill(0);
+        assert_eq!(
+            decode(&bytes, admitted),
+            Err(RecordError::Malformed {
+                detail: "a present signer is all zero"
+            })
+        );
+    }
+
+    #[test]
+    fn an_entry_index_at_its_count_is_malformed() {
+        let cancel = Intent {
+            signer: None,
+            vault: None,
+            ..intent(IntentKind::Cancel {
+                instrument: handle(),
+                entry: ActionEntry::new(2, 3).expect("2 of 3"),
+                order_id: 9,
+            })
+        };
+        let mut bytes = written(&cancel);
+        // Two absent tags, then the index and the count.
+        let entry_at = SIGNER_AT + 2;
+        assert_eq!(bytes[entry_at..entry_at + 4], [2, 0, 3, 0]);
+        bytes[entry_at] = 3;
+        assert_eq!(
+            decode(&bytes, admitted),
+            Err(RecordError::Malformed {
+                detail: "an entry's index is not below its count"
+            })
+        );
+        bytes[entry_at..entry_at + 4].copy_from_slice(&[0, 0, 0, 0]);
+        assert_eq!(
+            decode(&bytes, admitted),
+            Err(RecordError::Malformed {
+                detail: "an entry's index is not below its count"
+            }),
+            "a count of 0"
+        );
+    }
+
+    #[test]
+    fn a_schedule_at_zero_reads_as_the_clear() {
+        // The record has no tag for set or cleared: 0 clears, as on the wire.
+        // So a set switch at time 0 has no encoding to arrive in, and a zero
+        // always reads back as the clear.
+        let set = intent(IntentKind::ScheduleCancel {
+            schedule: CancelSchedule::Set {
+                fires_at_ms: NonZeroU64::MIN,
+            },
+        });
+        let mut bytes = written(&set);
+        let at = bytes.len() - 8;
+        assert_eq!(bytes[at..], 1u64.to_le_bytes());
+        bytes[at..].fill(0);
+        let cleared = intent(IntentKind::ScheduleCancel {
+            schedule: CancelSchedule::Clear,
+        });
+        assert_eq!(decode(&bytes, admitted), Ok(Some(Record::Intent(cleared))));
+    }
+
+    /// A perp-stats record for `SYMBOL` with its funding interval and next
+    /// funding time present, and the offset of each value behind its tag.
+    fn perp_stats_written() -> (Vec<u8>, usize, usize) {
+        let mut stats = PerpStats::fetched_at(7);
+        stats.funding_interval_hours = NonZeroU8::new(8);
+        stats.next_funding_ts_ns = NonZeroU64::new(9);
+        let mut bytes = Vec::new();
+        RecordWriter::new()
+            .write(
+                SYMBOL,
+                &Event::PerpStats {
+                    instrument: handle(),
+                    stats: &stats,
+                },
+                &mut bytes,
+            )
+            .expect("the encoding covers perp-stats");
+        // Length, version, kind, the symbol's length and bytes, the fetched
+        // time, then the interval's tag. The twelve absent scalars after the
+        // hours are one tag each, then the next funding time's tag.
+        let hours_at = 4 + 1 + 1 + 2 + SYMBOL.len() + 8 + 1;
+        let next_funding_at = hours_at + 1 + 12 + 1;
+        assert_eq!(bytes[hours_at - 1], PRESENT);
+        assert_eq!(bytes[hours_at], 8);
+        assert_eq!(bytes[next_funding_at - 1], PRESENT);
+        assert_eq!(
+            bytes[next_funding_at..next_funding_at + 8],
+            9u64.to_le_bytes()
+        );
+        (bytes, hours_at, next_funding_at)
+    }
+
+    #[test]
+    fn a_zero_funding_interval_behind_its_presence_tag_is_malformed() {
+        // The boundary holds the interval as NonZeroU8, so a present zero is
+        // a writer saying something the event cannot. Absent is the tag.
+        let (mut bytes, hours_at, _) = perp_stats_written();
+        bytes[hours_at] = 0;
+        assert_eq!(
+            decode(&bytes, admitted),
+            Err(RecordError::Malformed {
+                detail: "a present funding interval is zero"
+            })
+        );
+    }
+
+    #[test]
+    fn a_zero_next_funding_time_behind_its_presence_tag_is_malformed() {
+        let (mut bytes, _, next_funding_at) = perp_stats_written();
+        bytes[next_funding_at..next_funding_at + 8].fill(0);
+        assert_eq!(
+            decode(&bytes, admitted),
+            Err(RecordError::Malformed {
+                detail: "a present next funding time is zero"
+            })
+        );
     }
 }

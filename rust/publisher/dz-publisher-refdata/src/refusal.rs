@@ -107,6 +107,18 @@ pub enum Refusal {
     #[error("the venue named a shard this publisher was not configured with")]
     UnknownShard,
 
+    /// The offer states an asset class its shard does not carry.
+    ///
+    /// A perp-stats shard admits perpetuals only (`perp-stats/spec.md`,
+    /// "Instrument scope"), and its `Instrument Count` must count only them.
+    /// Checked before the recall, so nothing is minted for the offer, and a
+    /// published perpetual re-offered as another class keeps its definition.
+    /// Not a fault in the instrument: the shard's feed does not carry it. An
+    /// adapter that offers only what `AdapterContext::feeds` says it serves
+    /// never meets it.
+    #[error("the offer's asset class is not one its shard's feed carries")]
+    AssetClassNotCarried,
+
     /// The venue named a different shard for an instrument that is already
     /// published.
     ///
@@ -189,10 +201,13 @@ pub enum Refusal {
     IdSpaceExhausted,
 
     /// Under [`IdAllocation::Derived`](crate::IdAllocation::Derived), the ID
-    /// this symbol derives is `0`, below the record's floor, or held by another
-    /// symbol. Under [`IdAllocation::Stated`](crate::IdAllocation::Stated), the
-    /// ID the adapter states is held by another key, published or delisted, on
-    /// any shard: `Instrument ID`s are unique across the process.
+    /// this symbol derives is `0`, `u32::MAX`, below the record's floor, or
+    /// held by another symbol. `u32::MAX` is reserved: order-intent states it
+    /// as the `Instrument ID` of an account-wide message, and one published set
+    /// serves every feed of a shard. Under
+    /// [`IdAllocation::Stated`](crate::IdAllocation::Stated), the ID the adapter
+    /// states is held by another key, published or delisted, on any shard:
+    /// `Instrument ID`s are unique across the process.
     ///
     /// **Declined, never moved.** The instrument holding the ID keeps it, and
     /// nothing probes to a free neighbour: which neighbour is free depends on

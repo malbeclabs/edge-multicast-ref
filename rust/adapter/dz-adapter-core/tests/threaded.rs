@@ -2,17 +2,21 @@
 //! `push` refuses, and the inline helper that makes a threaded adapter an
 //! inline one.
 
+mod claimed_actions;
+
 use std::collections::HashSet;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use dz_adapter_core::threaded::{
-    self, carried, Admission, ClaimTable, Decoded, DecodedSink, Decoder, Dedupe, Inline, Order,
-    ThreadedAdapter, IDENTITY_WINDOW, MAX_TRACKED_INSTRUMENTS,
+    self, carried, carried_intent, Admission, ClaimTable, Decoded, DecodedIntent, DecodedSink,
+    Decoder, Dedupe, Inline, Order, ThreadedAdapter, IDENTITY_WINDOW, MAX_TRACKED_INSTRUMENTS,
 };
 use dz_adapter_core::{
-    Adapter, Aggressor, CancelReason, ClearScope, ConnectionId, Event, EventSink, ExecFlags,
-    InstrumentRef, LiquidatedSide, Liquidation, LiquidationMethod, ListingSink, OrderFlags,
-    ParseError, Payload, Presence, Scalar, Side, SideUpdate, TradeFlags,
+    ActionEntry, ActionTag, Adapter, Aggressor, CancelReason, CancelSchedule, ClearScope,
+    ConnectionId, Event, EventSink, ExecFlags, Grouping, InstrumentRef, Intent, IntentKind,
+    LiquidatedSide, Liquidation, LiquidationMethod, ListingSink, OrderFlags, OrderTerms, OrderType,
+    ParseError, Payload, PerpStats, Presence, Scalar, Side, SideUpdate, TimeInForce, TradeFlags,
 };
 
 fn instrument(index: u32) -> InstrumentRef {
@@ -316,15 +320,95 @@ fn push_carries_a_liquidation_with_its_trade_and_refuses_a_text_mark_price() {
     );
 }
 
+/// A limit order at `px` cents for one unit, with fixed scalars, tagged
+/// `tag` so a test can tell intents apart.
+fn intent_new(index: u32, px: i64, tag: u64) -> Intent<'static> {
+    intent_new_at(index, Scalar::fixed(px, -2), tag)
+}
+
+fn intent_new_at(index: u32, px: Scalar<'static>, tag: u64) -> Intent<'static> {
+    Intent {
+        source_ts_ns: 1,
+        action_tag: ActionTag::Primary(tag),
+        nonce: tag,
+        signer: None,
+        vault: None,
+        kind: IntentKind::New {
+            instrument: instrument(index),
+            entry: ActionEntry::SINGLE,
+            terms: OrderTerms {
+                side: Some(Side::Ask),
+                order_type: OrderType::Limit { px },
+                tif: TimeInForce::Gtc,
+                grouping: Grouping::NotApplicable,
+                reduce_only: false,
+                qty: Scalar::fixed(1, 0),
+            },
+            client_order_id: None,
+        },
+    }
+}
+
+/// The account's dead-man switch, cleared: an intent with no instrument.
+fn schedule_cancel(tag: u64) -> Intent<'static> {
+    Intent {
+        kind: IntentKind::ScheduleCancel {
+            schedule: CancelSchedule::Clear,
+        },
+        ..intent_new(0, 0, tag)
+    }
+}
+
+#[test]
+fn an_intent_crosses_only_as_order_none_and_only_without_text() {
+    let new = intent_new(4, 100, 2);
+    assert_eq!(carried_intent(&new, Order::None), Ok(()));
+    // The runtime holds no identity rule for an intent: a key would put it
+    // through a window that drops a hash below the highest key it let go.
+    for order in [Order::Identity(7), Order::Supersedes(7)] {
+        assert!(
+            matches!(carried_intent(&new, order), Err(ParseError::Schema { .. })),
+            "{order:?}"
+        );
+    }
+    let text = intent_new_at(4, Scalar::text("1.00"), 2);
+    assert!(
+        matches!(
+            carried_intent(&text, Order::None),
+            Err(ParseError::Schema { .. })
+        ),
+        "a text price is decode work handed back to the loop"
+    );
+    // Pushed as a borrowed event, it is refused and pointed at `push_intent`.
+    assert_eq!(
+        carried(&Event::Intent(&new)),
+        Err(ParseError::schema(
+            "an order intent is pushed owned, with `push_intent`"
+        ))
+    );
+}
+
+#[test]
+fn an_account_wide_intent_is_carried() {
+    // It names no instrument, and the rule needs none.
+    assert_eq!(carried_intent(&schedule_cancel(9), Order::None), Ok(()));
+}
+
 /// Payloads of space-separated messages, each `<kind>:<instrument>:<key>:<px>`:
 /// `q` a quote under `Supersedes`, `t` a trade under `Identity`, `L` a trade
 /// that was a liquidation under `Identity`, `n` a trade with no order, `l` a
-/// level (refused), `x` a quote with a text price (refused). A `q` is claimed
-/// before its price is read.
+/// level (refused), `x` a quote with a text price (refused), `p` a
+/// perp-stats event (refused). A `q` is claimed before its price is read.
+/// `i` is an order intent with `<key>` as its action tag, pushed owned under
+/// `Order::None`; `I` one with a text price (refused), and `k` one under
+/// `Order::Identity` (refused).
 pub struct Fixture {
     inline: Option<Inline>,
     /// Quotes `on_decoded` saw, so an override is observable.
     decoded: usize,
+    /// Each intent `on_decoded_intent` saw: its connection, its payload's
+    /// stamp and its action tag.
+    intents: Vec<(ConnectionId, u64, u64)>,
     /// Suppress a quote whose bid equals the last one forwarded.
     suppress_unchanged: bool,
     last_bid: Option<Event<'static>>,
@@ -335,6 +419,7 @@ impl Fixture {
         Self {
             inline: None,
             decoded: 0,
+            intents: Vec::new(),
             suppress_unchanged,
             last_bid: None,
         }
@@ -403,6 +488,14 @@ impl Decoder for FixtureDecoder {
                     },
                     Order::None,
                 ),
+                "i" => {
+                    let px = field(&mut fields)? as i64;
+                    out.push_intent(intent_new(index, px, key), Order::None);
+                }
+                "I" => {
+                    out.push_intent(intent_new_at(index, Scalar::text("1.00"), key), Order::None)
+                }
+                "k" => out.push_intent(intent_new(index, 100, key), Order::Identity(key)),
                 "x" => out.push(
                     Event::Quote {
                         instrument: instrument(index),
@@ -417,6 +510,18 @@ impl Decoder for FixtureDecoder {
                     },
                     Order::Supersedes(key),
                 ),
+                "p" => {
+                    // A `static`, because a decoded event is owned and this
+                    // one borrows its struct. The refusal is the variant's.
+                    static STATS: PerpStats<'static> = PerpStats::fetched_at(1);
+                    out.push(
+                        Event::PerpStats {
+                            instrument: instrument(index),
+                            stats: &STATS,
+                        },
+                        Order::None,
+                    );
+                }
                 _ => return Err(ParseError::schema("kind")),
             }
         }
@@ -438,6 +543,15 @@ impl ThreadedAdapter for Fixture {
             self.last_bid = Some(decoded.event);
         }
         out.event(decoded.event);
+    }
+
+    fn on_decoded_intent(&mut self, decoded: &DecodedIntent, out: &mut dyn EventSink) {
+        self.intents.push((
+            decoded.connection,
+            decoded.recv_ts_ns,
+            decoded.intent.action_tag.get(),
+        ));
+        out.event(Event::Intent(&decoded.intent));
     }
 }
 
@@ -477,11 +591,80 @@ impl EventSink for Recorded {
 }
 
 fn payload<'a>(bytes: &'a str, connection: &'static str) -> Payload<'a> {
+    payload_at(bytes, connection, 1)
+}
+
+fn payload_at<'a>(bytes: &'a str, connection: &'static str, recv_ts_ns: u64) -> Payload<'a> {
     Payload {
         bytes: bytes.as_bytes(),
-        recv_ts_ns: 1,
+        recv_ts_ns,
         connection: ConnectionId::new(connection),
     }
+}
+
+fn intent_event(intent: Intent<'static>) -> String {
+    format!("{:?}", Event::Intent(&intent))
+}
+
+#[test]
+fn the_inline_helper_applies_intents_through_on_decoded_intent_in_push_order() {
+    // A quote, two intents and a trade from one payload: the sink sees them in
+    // the order the decoder pushed the two kinds, and every intent went
+    // through `on_decoded_intent`, the loop's code path, with its payload's
+    // connection and stamp.
+    let mut adapter = Fixture::new(false);
+    let mut out = Recorded::default();
+    adapter
+        .on_payload(
+            &payload_at("q:1:1:100 i:1:5:100 i:2:6:101 t:1:7:100", "b", 42),
+            &mut out,
+        )
+        .expect("parses");
+    assert_eq!(
+        out.events,
+        vec![
+            format!("{:?}", quote(1, 100)),
+            intent_event(intent_new(1, 100, 5)),
+            intent_event(intent_new(2, 101, 6)),
+            format!("{:?}", trade(1, 100, 7)),
+        ]
+    );
+    assert_eq!(
+        adapter.intents,
+        [
+            (ConnectionId::new("b"), 42, 5),
+            (ConnectionId::new("b"), 42, 6)
+        ]
+    );
+}
+
+#[test]
+fn a_refused_intent_fails_the_payload_and_spares_its_neighbours() {
+    // A text price and an identity order are each refused, as `push` refuses a
+    // level: the payload is a parse error, and the intents beside them still
+    // apply.
+    let mut adapter = Fixture::new(false);
+    let mut out = Recorded::default();
+    let result = adapter.on_payload(
+        &payload("i:1:5:100 I:1:6:0 k:1:7:0 i:1:8:100", "a"),
+        &mut out,
+    );
+    assert!(
+        matches!(result, Err(ParseError::Schema { .. })),
+        "{result:?}"
+    );
+    assert_eq!(
+        out.events,
+        vec![
+            intent_event(intent_new(1, 100, 5)),
+            intent_event(intent_new(1, 100, 8)),
+        ]
+    );
+    assert_eq!(
+        adapter.intents.len(),
+        2,
+        "a refused intent reached the loop"
+    );
 }
 
 #[test]
@@ -542,6 +725,23 @@ fn an_order_event_is_refused_at_push_and_never_reaches_on_decoded() {
         result,
         Err(ParseError::schema(
             "the threaded model carries no order events: an order event is a delta"
+        ))
+    );
+    assert_eq!(adapter.decoded, 1, "only the quote reaches on_decoded");
+    assert_eq!(out.events, vec![format!("{:?}", quote(1, 100))]);
+}
+
+#[test]
+fn perp_stats_are_refused_at_push_and_never_reach_on_decoded() {
+    // A polled feed is read inline, and the event borrows its struct, so the
+    // queue refuses it. The quote beside it still applies.
+    let mut adapter = Fixture::new(false);
+    let mut out = Recorded::default();
+    let result = adapter.on_payload(&payload("q:1:1:100 p:1:0", "a"), &mut out);
+    assert_eq!(
+        result,
+        Err(ParseError::schema(
+            "the threaded model carries no perp-stats: a polled feed is read inline"
         ))
     );
     assert_eq!(adapter.decoded, 1, "only the quote reaches on_decoded");
@@ -803,4 +1003,83 @@ fn a_late_pre_restart_copy_does_not_adopt_a_newer_generation() {
     assert_eq!(b.generation(one), 0, "a late copy promoted its decoder");
     // A's next update still wins: nothing was wedged above it.
     assert!(matches!(a.claim(&claims, one, 2), Claim::Won(_)));
+}
+
+/// Each intent's action tag and entry index, in the order emitted.
+#[derive(Default)]
+struct Entries(Vec<(u64, u16)>);
+
+impl EventSink for Entries {
+    fn upstream_message(&mut self, _message_type: &'static str) {}
+
+    fn event(&mut self, event: Event<'_>) {
+        if let Event::Intent(Intent {
+            action_tag,
+            kind: IntentKind::New { entry, .. },
+            ..
+        }) = event
+        {
+            self.0.push((action_tag.get(), entry.index()));
+        }
+    }
+}
+
+#[test]
+fn the_inline_form_dedupes_the_same_two_connections() {
+    // Two connections deliver the same four actions, grouped into payloads
+    // differently and interleaved. `Inline` builds both decoders from the
+    // adapter's `decoder`, so they share its table: each action is applied
+    // once, and the recovery runs once per action.
+    let mut adapter = claimed_actions::Actions::new();
+    let recoveries = adapter.recoveries();
+    let mut out = Entries::default();
+    for (bytes, connection) in [
+        ("a:1:1000:0:3", "a"),
+        ("a:1:1000:0:3 a:2:2000:1:2", "b"),
+        ("a:2:2000:1:2", "a"),
+        ("a:3:3000:0:1", "b"),
+        ("a:3:3000:0:1 a:4:3500:1:4", "a"),
+        ("a:4:3500:1:4", "b"),
+    ] {
+        adapter
+            .on_payload(&payload(bytes, connection), &mut out)
+            .expect("parses");
+    }
+    assert_eq!(
+        out.0,
+        [
+            (1, 0),
+            (1, 1),
+            (1, 2),
+            (2, 0),
+            (2, 1),
+            (3, 0),
+            (4, 0),
+            (4, 1),
+            (4, 2),
+            (4, 3)
+        ]
+    );
+    assert_eq!(recoveries.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn the_claim_window_evicts_by_stated_time_and_keeps_its_storage() {
+    use claimed_actions::{Claims, WINDOW_NS};
+    let mut claims = Claims::default();
+    for id in 0..100 {
+        assert!(claims.claim(id, 1_000 + id as u64));
+    }
+    assert!(!claims.claim(7, 2_000), "a copy inside the window");
+    let capacity = claims.capacity();
+    // A claim a whole window later on the venue's clock: every earlier claim
+    // is forgotten, the storage is kept, and an action stated again after
+    // the window is new.
+    assert!(claims.claim(1_000, 1_100 + WINDOW_NS));
+    assert_eq!(claims.len(), 1);
+    assert!(
+        claims.capacity() >= capacity,
+        "the table gave its storage back"
+    );
+    assert!(claims.claim(7, 1_200 + WINDOW_NS));
 }

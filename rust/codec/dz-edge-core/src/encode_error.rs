@@ -53,6 +53,24 @@ pub enum EncodeError {
         carried: usize,
     },
 
+    /// This feed carries the Type ID at this size, but this message is another
+    /// feed's payload under the same number.
+    ///
+    /// The case [`Self::NotCarriedAtSize`] cannot see. `0x30` is `OrderNew` in
+    /// order-intent and `PerpStats` in perp-stats, both 124 bytes, so only the
+    /// message's own [`AppMessage::FEED_MAGIC`](crate::AppMessage::FEED_MAGIC)
+    /// says which feed defines it. A subscriber would read the message at the
+    /// layout of the feed it subscribed to, and every field would be wrong.
+    ///
+    /// Recoverable, like the others: the send path counts it and drops the
+    /// message rather than aborting, because a publisher that panics goes dark.
+    #[error("message type {type_id:#04x} here is the payload of the feed with magic {owner:#06x}, not of the {feed} feed")]
+    AnotherFeedsPayload {
+        feed: &'static str,
+        type_id: u8,
+        owner: u16,
+    },
+
     /// The message's fields are individually representable and their
     /// combination is one its own specification forbids.
     ///

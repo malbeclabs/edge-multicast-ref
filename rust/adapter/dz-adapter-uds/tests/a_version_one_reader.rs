@@ -7,13 +7,19 @@
 //! reads the symbol before it looks at the kind, and returns `Ok(None)` for a
 //! symbol it cannot resolve, which is how it skips a record it does not know.
 //! A boundary record without a symbol in that place would have it read the
-//! batch ID as a symbol length and fail the payload as truncated.
+//! batch ID as a symbol length and fail the payload as truncated, and an
+//! account-wide schedule-cancel, kind 15, would fail the same way on its
+//! timestamp.
 //!
 //! Do not update the frozen copy when the encoding changes. It stands for
 //! readers nobody can redeploy.
 
+use core::num::NonZeroU64;
+
 use dz_adapter_core::{
-    Aggressor, ClearScope, Event, InstrumentRef, Presence, Scalar, Side, SideUpdate, TradeFlags,
+    ActionEntry, ActionTag, Aggressor, CancelSchedule, ClearScope, Event, Grouping, InstrumentRef,
+    Intent, IntentKind, ModifyTarget, OrderTerms, OrderType, PerpStats, Presence, Scalar, Side,
+    SideUpdate, Signer, TimeInForce, TradeFlags, TriggerRole,
 };
 use dz_adapter_uds::{decode, Record, RecordError, RecordWriter};
 
@@ -400,5 +406,116 @@ fn a_batch_boundary_that_names_a_symbol_is_malformed() {
             batch_id: None,
             batch_ts_ns: 5
         }))
+    );
+}
+
+/// One intent of each kind, kinds 11 to 15, each naming [`SYMBOL`] where
+/// its kind names an instrument.
+fn one_intent_of_each_kind() -> [Intent<'static>; 5] {
+    let terms = OrderTerms {
+        side: Some(Side::Ask),
+        order_type: OrderType::TriggerLimit {
+            px: Scalar::text("101.5"),
+            trigger_px: Scalar::text("101"),
+            role: TriggerRole::StopLoss,
+        },
+        tif: TimeInForce::Gtc,
+        grouping: Grouping::NormalTpsl,
+        reduce_only: true,
+        qty: Scalar::text("2"),
+    };
+    let entry = ActionEntry::new(1, 4).expect("1 of 4");
+    let kinds = [
+        IntentKind::New {
+            instrument: handle(),
+            entry,
+            terms,
+            client_order_id: Some([0x61; 16]),
+        },
+        IntentKind::Cancel {
+            instrument: handle(),
+            entry,
+            order_id: 9,
+        },
+        IntentKind::CancelByClientId {
+            instrument: handle(),
+            entry,
+            client_order_id: [0x61; 16],
+        },
+        IntentKind::Modify {
+            instrument: handle(),
+            entry,
+            target: ModifyTarget::OrderId(9),
+            terms,
+            new_client_order_id: None,
+        },
+        IntentKind::ScheduleCancel {
+            schedule: CancelSchedule::Set {
+                fires_at_ms: NonZeroU64::new(1_700_000_060_000).expect("not zero"),
+            },
+        },
+    ];
+    kinds.map(|kind| Intent {
+        // Low 16 bits all set, so a record missing its symbol has the old
+        // reader take the timestamp's first two bytes as a symbol length of
+        // 65,535 and report the record truncated. A timestamp whose low bits
+        // were zero would read as an empty symbol and hide the mistake.
+        source_ts_ns: 1_700_000_000_000_065_535,
+        action_tag: ActionTag::Primary(7),
+        nonce: 1_700_000_000_123,
+        signer: Signer::new([0x21; 20]),
+        vault: Some([0x41; 20]),
+        kind,
+    })
+}
+
+#[test]
+fn an_old_reader_skips_every_intent_record() {
+    // The four that name an instrument resolve, then fail on the kind, which
+    // the old reader skips. The account-wide one resolves its empty symbol to
+    // nothing and is skipped before its kind is read.
+    let mut writer = RecordWriter::new();
+    let mut payload = Vec::new();
+    for intent in one_intent_of_each_kind() {
+        writer
+            .write(SYMBOL, &Event::Intent(&intent), &mut payload)
+            .expect("the encoding covers every intent");
+    }
+    writer
+        .write(SYMBOL, &quote(), &mut payload)
+        .expect("the encoding covers a quote");
+    assert_eq!(
+        version_one_payload(&payload),
+        Ok(vec![quote()]),
+        "the old reader skips the five intents and reads the quote"
+    );
+}
+
+#[test]
+fn an_old_reader_skips_a_perp_stats_record() {
+    // Kind 16 names its instrument by symbol where every kind does, so the
+    // old reader resolves it, reads the fetched time as a timestamp, fails on
+    // the kind, and skips the record by its length.
+    let mut stats = PerpStats::fetched_at(1_700_000_000_000_000_013);
+    stats.funding = Some(Scalar::text("0.0000125"));
+    let mut writer = RecordWriter::new();
+    let mut payload = Vec::new();
+    writer
+        .write(
+            SYMBOL,
+            &Event::PerpStats {
+                instrument: handle(),
+                stats: &stats,
+            },
+            &mut payload,
+        )
+        .expect("the encoding covers perp-stats");
+    writer
+        .write(SYMBOL, &quote(), &mut payload)
+        .expect("the encoding covers a quote");
+    assert_eq!(
+        version_one_payload(&payload),
+        Ok(vec![quote()]),
+        "the old reader skips the perp-stats record and reads the quote"
     );
 }

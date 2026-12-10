@@ -400,6 +400,13 @@ impl WireCapture {
     ) {
         use dz_edge_core::AppMessage;
 
+        // On the Type ID alone, after the per-datagram magic gate. That is
+        // safe only while every Type ID matched here means one payload on
+        // every feed this walk reads. Order-intent's `0x30` to `0x34` match
+        // nothing and fall to `unknown_type`, which is right: `0x30` is
+        // `OrderNew` on order-intent and `PerpStats` on perp-stats, at one
+        // size. A follow-up that decodes either passes `expected_magic` in and
+        // matches a feed-specific Type ID on the pair.
         match type_id {
             Quote::TYPE_ID => match Quote::decode(bytes) {
                 Ok(quote) => self.push(MessageBody::Quote(quote), quote.source_id, provenance),

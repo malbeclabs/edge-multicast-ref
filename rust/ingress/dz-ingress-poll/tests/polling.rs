@@ -495,6 +495,7 @@ fn config(poll_interval: Duration) -> PollConfig {
     PollConfig {
         endpoint: ENDPOINT.to_string(),
         poll_interval,
+        deliver_unchanged: false,
     }
 }
 
@@ -1331,6 +1332,7 @@ fn no_error_detail_carries_the_endpoints_query_string() {
         &PollConfig {
             endpoint: "http://192.0.2.10/catalogue?api_key=not-a-real-secret".to_string(),
             poll_interval: Duration::from_secs(30),
+            deliver_unchanged: false,
         },
         Arc::clone(&endpoint) as Arc<dyn PollClient>,
         Arc::clone(&clock) as Arc<dyn Clock>,
@@ -1343,4 +1345,89 @@ fn no_error_detail_carries_the_endpoints_query_string() {
     let rendered = format!("{transport:?}");
     assert!(!rendered.contains("api_key"), "{rendered}");
     assert!(rendered.contains("192.0.2.10"), "{rendered}");
+}
+
+// ---------------------------------------------------------------------------
+// A state response: every poll is a payload
+// ---------------------------------------------------------------------------
+
+/// A state response's rule, against a catalogue's, on one endpoint.
+///
+/// The endpoint answers every request with the same body under an entity tag,
+/// and honours a conditional request with a `304`. With `deliver_unchanged`
+/// set, three polls are three payloads and no request offers the tag, so the
+/// `304` never comes back. With it clear, the same endpoint gives one payload
+/// and then two liveness answers, which is today's behavior.
+#[test]
+fn with_deliver_unchanged_an_identical_body_is_a_payload_and_no_validator_is_offered() {
+    for deliver_unchanged in [true, false] {
+        let endpoint = ScriptedEndpoint::unchanging(Some(TAG));
+        let clock = TestClock::new();
+        let mut transport = PollInput::new(
+            CONNECTION,
+            &PollConfig {
+                deliver_unchanged,
+                ..config(Duration::from_secs(1))
+            },
+            Arc::clone(&endpoint) as Arc<dyn PollClient>,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        )
+        .expect("a usable endpoint and cadence");
+
+        block_on(transport.connect(Duration::from_secs(5))).expect("the endpoint answered");
+        let mut received = Vec::new();
+        for _ in 0..3 {
+            let answer = block_on(transport.recv(None)).expect("a poll");
+            received.push(match answer {
+                Received::Payload { bytes, .. } => Some(bytes.to_vec()),
+                Received::Liveness => None,
+                other => panic!("a poll with no budget is a payload or liveness: {other:?}"),
+            });
+        }
+        let seen = endpoint.seen();
+
+        if deliver_unchanged {
+            assert_eq!(
+                received,
+                vec![Some(CATALOGUE_BODY.to_vec()); 3],
+                "every poll of a state response is a payload, identical or not"
+            );
+            assert!(
+                seen.iter().all(|request| request.validator.is_none()),
+                "no request offers a validator, so the endpoint never answers `304`: \
+                 {seen:?}"
+            );
+        } else {
+            assert_eq!(
+                received,
+                vec![Some(CATALOGUE_BODY.to_vec()), None, None],
+                "a catalogue that has not moved is liveness after its first payload"
+            );
+            assert_eq!(
+                seen[2].validator,
+                Some(TAG.to_string()),
+                "and the poll after the first payload offers its tag: {seen:?}"
+            );
+        }
+    }
+}
+
+/// A document written before the key existed keeps its meaning: it resolves
+/// to `false`, the catalogue's rule, which every other test in this file
+/// runs under.
+#[test]
+fn an_input_without_the_key_keeps_todays_behavior() {
+    let config: PollConfig =
+        toml::from_str("endpoint = \"http://192.0.2.10/catalogue\"\npoll_interval = \"30s\"\n")
+            .expect("a table written before the key existed");
+    assert!(
+        !config.deliver_unchanged,
+        "an absent key is the catalogue's rule"
+    );
+    let config: PollConfig = toml::from_str(
+        "endpoint = \"http://192.0.2.10/catalogue\"\npoll_interval = \"30s\"\n\
+         deliver_unchanged = true\n",
+    )
+    .expect("a table that states the key");
+    assert!(config.deliver_unchanged, "a stated key is read");
 }

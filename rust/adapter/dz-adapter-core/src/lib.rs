@@ -121,6 +121,17 @@
 //! configuration, checks every stated ID, stores it, and publishes it. The
 //! method is defaulted, so no implementor breaks.
 //!
+//! # What breaks an implementor: [`DecodedSink::push_intent`]
+//!
+//! The threaded model's sink gained a **required** method, so an order intent
+//! can cross the queue owned. A decoder *calls* `DecodedSink`, so a threaded
+//! venue that pushes no intent needs no code change and publishes the same
+//! bytes. An implementor of the sink does, a venue's own test double among
+//! them. A default could only drop the intent without a word, which is the
+//! failure a compile error is better than: the error is where the sink's
+//! decision is due. [`ThreadedAdapter::on_decoded_intent`] is defaulted to
+//! forward, as `on_decoded` is, and the tag message names the break.
+//!
 //! # A second input model: [`threaded`]
 //!
 //! [`Adapter::on_payload`] runs on the publisher's own loop, one payload at a
@@ -138,6 +149,7 @@ pub mod depth;
 pub mod error;
 pub mod event;
 pub mod instrument;
+pub mod intent;
 pub mod payload;
 pub mod scalar;
 pub mod sink;
@@ -151,10 +163,14 @@ pub use depth::DepthBound;
 pub use error::{AdapterError, ParseError};
 pub use event::{
     Aggressor, CancelReason, ClearScope, Desync, Event, ExecFlags, LiquidatedSide, Liquidation,
-    LiquidationMethod, OrderFlags, Presence, Side, SideUpdate, TradeFlags,
+    LiquidationMethod, OrderFlags, PerpStats, Presence, Side, SideUpdate, TradeFlags,
 };
 pub use instrument::{
     AssetClass, InstrumentRef, InstrumentSpec, MarketModel, PriceBound, SettleType,
+};
+pub use intent::{
+    ActionEntry, ActionTag, CancelSchedule, Grouping, Intent, IntentKind, ModifyTarget, OrderTerms,
+    OrderType, Signer, TimeInForce, TriggerRole,
 };
 pub use payload::{ConnectionId, DisconnectReason, Payload};
 pub use scalar::Scalar;
@@ -164,8 +180,8 @@ pub use sink::{
 };
 pub use strike::{Strike, StrikeBound};
 pub use threaded::{
-    Admission, Claim, ClaimTable, CounterGenerations, Decoded, DecodedSink, Decoder, Order,
-    ThreadedAdapter,
+    Admission, Claim, ClaimTable, CounterGenerations, Decoded, DecodedIntent, DecodedSink, Decoder,
+    Order, ThreadedAdapter,
 };
 pub use tick::{RecordedTicks, RECORDED_TICK_TAIL, TICK_INTERVAL};
 pub use timestamp::VenueTimestampKind;

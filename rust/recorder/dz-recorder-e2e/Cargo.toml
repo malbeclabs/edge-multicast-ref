@@ -17,6 +17,10 @@ dz-edge-mbp = { path = "../../codec/dz-edge-mbp" }
 # The publisher harness these suites include by path composes a
 # market-by-order send path when a test asks for one.
 dz-edge-mbo = { path = "../../codec/dz-edge-mbo" }
+# And an order-intent send path, the same way.
+dz-edge-order-intent = { path = "../../codec/dz-edge-order-intent" }
+# And a perp-stats send path, the same way.
+dz-edge-perp-stats = { path = "../../codec/dz-edge-perp-stats" }
 # No message type in `dz-edge-core` or `dz-edge-tob` lists the `refdata` port
 # role, so without this the real encoder cannot produce a `refdata` datagram at
 # all and the round trip would cover one port role out of three.
@@ -47,6 +51,13 @@ dz-recorder-conformance = { path = "../dz-recorder-conformance" }
 # The runner that turns the rule set's report into `conformance_finding` rows,
 # for the suite that asserts the rows rather than the tool's exit code.
 dz-recorder-load = { path = "../dz-recorder-load" }
+# The recorder's re-lowering, venue derivation and upstream archive, for the
+# market-by-order suite: a recording of the order feed must be read to the end
+# by every recorder crate, each counting what it does not decode, and the one
+# place a recording of the runtime's own order feed exists is here.
+dz-recorder-relower = { path = "../dz-recorder-relower" }
+dz-recorder-upstream = { path = "../dz-recorder-upstream" }
+dz-recorder-venue = { path = "../dz-recorder-venue" }
 # The publisher as a venue links it, for the one suite whose feed no fixture
 # here can state: a strike is published by the reference-data registry behind
 # the runtime's own send path, so `strike_conformance.rs` composes that runtime

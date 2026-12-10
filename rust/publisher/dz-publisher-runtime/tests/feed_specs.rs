@@ -10,6 +10,10 @@ use dz_edge_mbo::{MarketByOrder, OrderAdd, OrderCancel, OrderExecute, SnapshotOr
 use dz_edge_mbp::{
     BookClear, LevelUpdate, MarketByPrice, SnapshotBegin, SnapshotEnd, SnapshotLevel,
 };
+use dz_edge_order_intent::{
+    OrderCancelByClientId, OrderIntent, OrderModify, OrderNew, ScheduleCancel,
+};
+use dz_edge_perp_stats::{PerpStats, PerpStatsFeed};
 use dz_edge_refdata::{InstrumentDefinition, ManifestSummary};
 use dz_edge_tob::{Quote, TopOfBook, Trade};
 use dz_publisher_runtime::{EmittedFeed, FeedSpec};
@@ -28,6 +32,14 @@ fn every_token_is_the_codec_crates_own_feed_name() {
     assert_eq!(
         FeedSpec::MarketByOrder.as_str(),
         <MarketByOrder as WireFeed>::NAME
+    );
+    assert_eq!(
+        FeedSpec::OrderIntent.as_str(),
+        <OrderIntent as WireFeed>::NAME
+    );
+    assert_eq!(
+        FeedSpec::PerpStats.as_str(),
+        <PerpStatsFeed as WireFeed>::NAME
     );
 }
 
@@ -56,15 +68,21 @@ fn the_supported_list_is_the_specification_set() {
     // format string. This is what keeps it from drifting from `ALL`.
     let built: Vec<&str> = FeedSpec::ALL.iter().map(|spec| spec.as_str()).collect();
     assert_eq!(FeedSpec::SUPPORTED, built.join(", "));
-    // And the set is the three this build composes, so a specification
+    // And the set is the five this build composes, so a specification
     // dropped from both lists at once is caught too.
     assert_eq!(
         FeedSpec::ALL,
         [
             FeedSpec::TopOfBook,
             FeedSpec::MarketByPrice,
-            FeedSpec::MarketByOrder
+            FeedSpec::MarketByOrder,
+            FeedSpec::OrderIntent,
+            FeedSpec::PerpStats
         ]
+    );
+    assert_eq!(
+        FeedSpec::SUPPORTED,
+        "top-of-book, market-by-price, market-by-order, order-intent, perp-stats"
     );
 }
 
@@ -82,6 +100,13 @@ fn every_feed_takes_the_settle_type_rule_the_dated_future_refusal_applies() {
             // Market-by-order carries the same definitions on the same
             // refdata port as the other two.
             FeedSpec::TopOfBook | FeedSpec::MarketByPrice | FeedSpec::MarketByOrder => true,
+            // Order-intent carries the same definitions on its refdata port,
+            // and its intents name instruments a dated future may be.
+            FeedSpec::OrderIntent => true,
+            // Perp-stats takes top-of-book's `InstrumentDefinition`
+            // (`perp-stats/spec.md:103`), so it takes its rule too. It admits
+            // perpetuals only, so it never meets a dated future.
+            FeedSpec::PerpStats => true,
         };
         assert!(
             requires_settle_type,
@@ -118,6 +143,16 @@ fn the_type_level_specification_agrees_with_the_value() {
     assert_eq!(
         <MarketByOrder as EmittedFeed>::SPEC.as_str(),
         <MarketByOrder as WireFeed>::NAME
+    );
+    assert_eq!(<OrderIntent as EmittedFeed>::SPEC, FeedSpec::OrderIntent);
+    assert_eq!(
+        <OrderIntent as EmittedFeed>::SPEC.as_str(),
+        <OrderIntent as WireFeed>::NAME
+    );
+    assert_eq!(<PerpStatsFeed as EmittedFeed>::SPEC, FeedSpec::PerpStats);
+    assert_eq!(
+        <PerpStatsFeed as EmittedFeed>::SPEC.as_str(),
+        <PerpStatsFeed as WireFeed>::NAME
     );
 }
 
@@ -178,6 +213,30 @@ fn each_specifications_port_roles_are_the_union_its_message_types_declare() {
         dz_edge_mbo::SnapshotEnd::PORT_ROLES,
     ]);
     assert_eq!(FeedSpec::MarketByOrder.port_roles(), market_by_order);
+
+    // No `EndOfSession` and no snapshot message: the feed's table has
+    // neither.
+    let order_intent = union(&[
+        Heartbeat::PORT_ROLES,
+        OrderNew::PORT_ROLES,
+        dz_edge_order_intent::OrderCancel::PORT_ROLES,
+        OrderCancelByClientId::PORT_ROLES,
+        OrderModify::PORT_ROLES,
+        ScheduleCancel::PORT_ROLES,
+        InstrumentDefinition::PORT_ROLES,
+        ManifestSummary::PORT_ROLES,
+    ]);
+    assert_eq!(FeedSpec::OrderIntent.port_roles(), order_intent);
+
+    // `EndOfSession` and no snapshot message: each poll is a full pass.
+    let perp_stats = union(&[
+        Heartbeat::PORT_ROLES,
+        EndOfSession::PORT_ROLES,
+        PerpStats::PORT_ROLES,
+        InstrumentDefinition::PORT_ROLES,
+        ManifestSummary::PORT_ROLES,
+    ]);
+    assert_eq!(FeedSpec::PerpStats.port_roles(), perp_stats);
 }
 
 #[test]
