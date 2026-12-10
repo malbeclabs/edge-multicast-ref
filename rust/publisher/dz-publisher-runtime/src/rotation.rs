@@ -889,11 +889,13 @@ mod tests {
         let mut taken: Vec<u64> = Vec::new();
         for n in 0..ticks {
             let at = n * tick;
+            // The order `due_snapshot` asks in: a busy slot first, and the
+            // budget only for a free one.
             let in_flight = taken.last().is_some_and(|last| at < last + busy);
-            if held(at) {
-                rotation.commitment_held(at);
-            } else if in_flight {
+            if in_flight {
                 rotation.slot_busy(at);
+            } else if held(at) {
+                rotation.commitment_held(at);
             } else if due(rotation, at, table).is_some() {
                 taken.push(at);
             }
@@ -923,18 +925,22 @@ mod tests {
 
     #[test]
     fn a_hold_the_lap_absorbed_is_not_blamed_for_a_late_rate() {
-        // Three instruments on 5 s. The second instrument of the first lap is
-        // held 50 ms, which the catch-up absorbs; every capture is then busy
-        // for two seconds, which makes the lap seconds late on its own.
+        // Three instruments on 5 s, every capture busy for two seconds, which
+        // makes the lap about a second late on its own. The second instrument
+        // of the first lap is due at 3.33 s, behind the first capture's slot
+        // until 3.67 s; once the slot is free the budget holds it 50 ms. The
+        // hold is the budget's to answer only on a free slot, as in
+        // `due_snapshot`, so it starts there.
         //
         // The revert: blame every late lap with a hold in it. The lap is
         // counted against the budget for a delay that was the rate's.
         let table = table(3);
         let mut rotation = SnapshotRotation::new(Duration::from_secs(5));
-        let start = 3_340_000_000;
+        let start = 3_670_000_000;
         let taken = taken_holding(&mut rotation, &table, 1_600, 2_000_000_000, |at| {
             (start..start + 50_000_000).contains(&at)
         });
+        assert_eq!(taken.get(..2), Some(&[1_670_000_000, start + 50_000_000][..]), "{taken:?}");
         assert!(taken.len() >= 6, "{taken:?}");
         assert!(rotation.laps_late() > 0);
         assert_eq!(rotation.laps_held(), 0);
@@ -1000,9 +1006,11 @@ mod tests {
     #[test]
     fn a_loop_stall_during_a_hold_is_not_part_of_the_hold() {
         // Three instruments on 5 s. The second instrument of the first lap is
-        // held for 20 ms, and during that hold the loop stalls for a second;
-        // then every capture is busy for 1.9 s, which makes the lap late by
-        // a few hundred milliseconds of the channel's own rate. Measured
+        // due at 3.34 s, behind the first capture's slot until 3.58 s; once
+        // the slot is free the budget holds it for 20 ms, and during that hold
+        // the loop stalls for a second. Every capture is busy for 1.9 s, which
+        // makes the lap late by a few hundred milliseconds of the channel's
+        // own rate. Measured
         // without the stall, as the lap is, the hold is 20 ms and cannot
         // account for that.
         //
@@ -1011,8 +1019,8 @@ mod tests {
         let table = table(3);
         let tick = PROCESS_TICK.as_nanos() as u64;
         let busy = 1_900_000_000;
-        let held = 3_350_000_000..3_370_000_000;
-        let stall_at = 3_360_000_000;
+        let held = 3_580_000_000..3_600_000_000;
+        let stall_at = 3_590_000_000;
         let stall = 1_000_000_000;
         let mut rotation = SnapshotRotation::new(Duration::from_secs(5));
         let mut taken: Vec<u64> = Vec::new();
@@ -1024,15 +1032,17 @@ mod tests {
                 rotation.loop_gap(Duration::from_nanos(stall));
             }
             let in_flight = taken.last().is_some_and(|last| at < last + busy);
-            if held.contains(&at) {
-                rotation.commitment_held(at);
-            } else if in_flight {
+            if in_flight {
                 rotation.slot_busy(at);
+            } else if held.contains(&at) {
+                rotation.commitment_held(at);
             } else if due(&mut rotation, at, &table).is_some() {
                 taken.push(at);
             }
         }
-        // The second instrument is due at 3.35 s and taken after the stall.
+        // The first capture holds the slot until 3.58 s, the hold starts
+        // then, and the second instrument is taken after the stall.
+        assert_eq!(taken.first(), Some(&(held.start - busy)), "{taken:?}");
         assert_eq!(taken.get(1), Some(&(stall_at + stall)), "{taken:?}");
         assert_eq!(rotation.laps_held(), 0, "{taken:?}");
         assert!(rotation.laps_late() > 0, "{taken:?}");
