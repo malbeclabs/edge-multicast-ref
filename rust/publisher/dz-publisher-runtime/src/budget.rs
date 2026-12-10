@@ -47,7 +47,7 @@
 //! a subscriber is already assembling it; its cost holds back the next
 //! captures instead.
 //!
-//! **What is in flight is committed, at its channel's rate.** Charging what
+//! **What stays in flight is committed, at its channel's rate.** Charging what
 //! leaves bounds the captures but not the groups already sending: several
 //! deep groups admitted on the same tick would each go on at its own rate,
 //! and seven channels at 800 full datagrams a second send about 6.9 MB a
@@ -56,9 +56,21 @@
 //! rates of the channels with a group in flight
 //! ([`Publisher::committed_beyond_budget`](crate::Publisher)), and always
 //! when nothing is in flight, so a channel whose own rate passes the budget
-//! is not starved; while its group is in flight it is the only one. A
-//! channel the commitment holds back is the budget's shortfall and is
-//! counted as an overrun, not as that channel's late lap.
+//! is not starved; while its group is in flight it is the only one. Only a
+//! group that stays in flight commits a rate: a small book is one datagram
+//! and leaves in the call that captured it, so a book whose last group did
+//! not stay is admitted on the budget alone. This is decided per book, not
+//! per channel, because a channel can carry small books beside deep ones. A
+//! book with no group captured yet commits its channel's rate, so on the
+//! first lap after a start a channel of small books can wait on the deep
+//! groups in flight; that hold is not counted. A capture the adapter refuses,
+//! such as a book not ready yet, leaves nothing in flight, so it answers as
+//! a book whose group did not stay: a dormant book holds its channel on no
+//! lap after the first. A channel the commitment
+//! holds back is the budget's shortfall, counted as a held lap
+//! ([`Publisher::snapshot_laps_held`](crate::Publisher::snapshot_laps_held))
+//! when it delays the lap past its cycle, not as that channel's late lap. A hold the
+//! lap absorbs is not counted.
 //!
 //! So over any window `W`, with every channel's rate within the budget, the
 //! periodic snapshot bytes sent are at most `2B + rate x W` plus one tick's
@@ -69,7 +81,15 @@
 //! passes the budget sends at that rate while its group is in flight, the
 //! one case the budget is not a ceiling over a short window; the debt it
 //! leaves holds every capture back until it is repaid, so over a window
-//! that ends with the debt repaid the bound holds again.
+//! that ends with the debt repaid the bound holds again. A book that
+//! changes from small to deep is the other: admitted as small, its first
+//! deep group can send beside groups that already fill the budget, until
+//! that group ends; the book's next capture is weighed against the
+//! commitment again. When a channel's books grow together, and on every
+//! channel at once, each of them is let through once, so the excess can
+//! last about one lap of the books that grew: up to one deep group beside
+//! the budget per channel at a time, until each such book has been
+//! captured deep once.
 //!
 //! The budget reads the clock rather than counting ticks, for the reason the
 //! rotation and the pacer do: a late tick does not shift the schedule, and the

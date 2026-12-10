@@ -19,7 +19,7 @@ use dz_adapter_core::{Adapter, Desync, EventSink, Side};
 use dz_edge_mbp::SnapshotBegin;
 use dz_publisher_runtime::budget::{SnapshotBudget, DEFAULT_SNAPSHOT_BUDGET};
 use dz_publisher_runtime::run::{Listings, Snapshots, Tick, Ticker, TICK};
-use dz_publisher_runtime::{Feed, FeedSpec, ShardName};
+use dz_publisher_runtime::{Feed, FeedSpec, ShardName, SnapshotError};
 use harness::{depth_feed, harness_publishing, order_feed, FakeAdapter, Harness, Recorder};
 
 const TYPE_SNAPSHOT_BEGIN: u8 = 0x20;
@@ -1000,13 +1000,39 @@ fn several_deep_groups_in_flight_stay_within_the_budget() {
         })
         .collect();
 
-    let ticks = 400;
-    let mut sent_before = vec![0usize; shards];
+    let (worst, in_flight_most) = window_over_bound(&mut h, &adapter, &ports, 400);
+    assert!(worst <= 0, "a window sent {worst} bytes over the bound");
+    assert!(
+        in_flight_most <= IN_FLIGHT_AT_MOST,
+        "{in_flight_most} channels sent in one tick"
+    );
+    assert!(
+        ports.iter().all(|port| port.len() > 371),
+        "every channel was served: {:?}",
+        ports.iter().map(Recorder::len).collect::<Vec<_>>()
+    );
+}
+
+/// The channels with a group in flight at once under the default budget,
+/// each sending at the default 800 full datagrams a second.
+const IN_FLIGHT_AT_MOST: usize = 4;
+
+/// Run `ticks` of the tick body's two snapshot steps and measure the
+/// snapshot bytes sent on `ports` against the budget's window bound: the
+/// most any window of ticks sent past `2B + rate x W` and one tick of every
+/// channel in flight, and the most channels that sent in one tick.
+fn window_over_bound(
+    h: &mut Harness,
+    adapter: &FakeAdapter,
+    ports: &[Recorder],
+    ticks: usize,
+) -> (i64, usize) {
+    let mut sent_before = vec![0usize; ports.len()];
     let mut per_tick_bytes = Vec::with_capacity(ticks);
     let mut in_flight_most = 0;
     for _ in 0..ticks {
         h.clock.advance(TICK);
-        let refused = h.publisher.periodic_snapshots(&adapter);
+        let refused = h.publisher.periodic_snapshots(adapter);
         assert!(refused.is_empty(), "{refused:?}");
         let refused = h.publisher.pace_snapshots();
         assert!(refused.is_empty(), "{refused:?}");
@@ -1030,8 +1056,7 @@ fn several_deep_groups_in_flight_stay_within_the_budget() {
     // One tick of every channel that can be in flight at once: two ticks'
     // worth of full datagrams each, the most a pacer holds.
     let channel_tick = 2 * 8 * 1_232;
-    let in_flight_at_most = 4;
-    let excess = in_flight_at_most * channel_tick;
+    let excess = IN_FLIGHT_AT_MOST as u64 * channel_tick;
     let mut worst = 0i64;
     for start in 0..ticks {
         let mut sent = 0u64;
@@ -1042,14 +1067,300 @@ fn several_deep_groups_in_flight_stay_within_the_budget() {
             worst = worst.max(sent as i64 - bound as i64);
         }
     }
+    (worst, in_flight_most)
+}
+
+/// Seven market-by-order channels as above, each with a book of one order
+/// beside its book of 10,000 orders. The rotation takes a channel's books in
+/// a fixed order, so every lap a deep group is captured right after a small
+/// one. The small group leaves in the call that captured it, but the deep
+/// group after it stays in flight at the channel's rate, so it must still be
+/// weighed against the groups already in flight: the window bound holds,
+/// and every channel is served about equally.
+///
+/// **The revert:** decide from the channel's last group, not from the book
+/// about to be captured. Each deep group follows a small group that did not
+/// stay, so it skips the commitment on every lap: one window goes about
+/// 1.1 MB over the bound, and two channels fall to about two thirds of the
+/// others' datagrams.
+#[test]
+fn a_deep_book_after_a_small_one_still_commits_its_rate() {
+    let shards = 7;
+    let feeds = order_shards(0, shards, Duration::from_secs(1));
+    let mut h = harness_publishing(&feeds, 2 * shards);
+    let orders: Vec<(u64, Side, &str, &str)> = (1..=10_000)
+        .map(|id| (id, Side::Bid, "100.25", "2.500"))
+        .collect();
+    let symbols: Vec<(String, String, String)> = (0..shards)
+        .map(|index| {
+            (
+                format!("SMALL-{index}"),
+                format!("DEEP-{index}"),
+                shard_name(index),
+            )
+        })
+        .collect();
+    let listings: Vec<(&str, &str)> = symbols
+        .iter()
+        .flat_map(|(small, deep, shard)| {
+            [
+                (small.as_str(), shard.as_str()),
+                (deep.as_str(), shard.as_str()),
+            ]
+        })
+        .collect();
+    let small: Vec<&str> = symbols.iter().map(|(small, _, _)| small.as_str()).collect();
+    let mut adapter = FakeAdapter::on_shards(&listings)
+        .with_orders(&orders)
+        .with_one_order_for(&small);
+    assert!(h.publisher.poll_listings(&mut adapter));
+    let ports: Vec<Recorder> = (0..shards)
+        .map(|shard| {
+            h.shards[shard]
+                .mbo
+                .as_ref()
+                .and_then(|feed| feed.snapshot.clone())
+                .expect("an order feed with a snapshot port")
+        })
+        .collect();
+
+    // A small group is one datagram and leaves in the tick that captured
+    // it, so a tick can see every channel send. What the commitment bounds
+    // is the bytes, so only the window is checked.
+    let (worst, _) = window_over_bound(&mut h, &adapter, &ports, 400);
     assert!(worst <= 0, "a window sent {worst} bytes over the bound");
+    let sent: Vec<usize> = ports.iter().map(Recorder::len).collect();
+    let (fewest, most) = (sent.iter().min(), sent.iter().max());
     assert!(
-        in_flight_most <= in_flight_at_most as usize,
-        "{in_flight_most} channels sent in one tick"
+        fewest
+            .zip(most)
+            .is_some_and(|(fewest, most)| fewest * 10 >= most * 9),
+        "every channel was served about equally: {sent:?}"
     );
+}
+
+/// Run `ticks` of the tick body's two snapshot steps, as [`run`] does, on
+/// shards of any depth feed, recording nothing.
+fn step(h: &mut Harness, adapter: &FakeAdapter, ticks: usize) {
+    for _ in 0..ticks {
+        h.clock.advance(TICK);
+        let refused = h.publisher.periodic_snapshots(adapter);
+        assert!(refused.is_empty(), "{refused:?}");
+        let refused = h.publisher.pace_snapshots();
+        assert!(refused.is_empty(), "{refused:?}");
+    }
+}
+
+/// `count` market-by-order shards, each its own `Channel ID` and ports,
+/// after `first` shards of other feeds, on `cycle` at the default
+/// `[[feed]] snapshot_rate`.
+fn order_shards(first: usize, count: usize, cycle: Duration) -> Vec<Feed> {
+    (first..first + count)
+        .map(|index| {
+            let offset = u16::try_from(index).expect("few") * 10;
+            Feed {
+                spec: FeedSpec::MarketByOrder,
+                shard: ShardName::new(&shard_name(index)).expect("a lowercase name"),
+                channel_id: 10 + u8::try_from(index).expect("few"),
+                mktdata_port: 40_000 + offset,
+                refdata_port: 40_001 + offset,
+                snapshot_port: Some(40_002 + offset),
+                snapshot_cycle: Some(cycle),
+                ..depth_feed()
+            }
+        })
+        .collect()
+}
+
+/// `per_shard[i]` instruments on shard `i`, each with `orders` resting
+/// orders on an order shard or one level on a level shard.
+fn mixed_adapter(per_shard: &[usize], orders: u64) -> FakeAdapter {
+    let symbols: Vec<(String, String)> = per_shard
+        .iter()
+        .enumerate()
+        .flat_map(|(index, size)| {
+            (0..*size).map(move |n| (format!("I{index}-{n}"), shard_name(index)))
+        })
+        .collect();
+    let listings: Vec<(&str, &str)> = symbols
+        .iter()
+        .map(|(symbol, shard)| (symbol.as_str(), shard.as_str()))
+        .collect();
+    let resting: Vec<(u64, Side, &str, &str)> = (1..=orders)
+        .map(|id| (id, Side::Bid, "100.25", "2.500"))
+        .collect();
+    FakeAdapter::on_shards(&listings)
+        .with_book(&[(Side::Bid, "100.00", "5.000")])
+        .with_orders(&resting)
+}
+
+/// The largest measured channel, 15,800 small books on 10 s at the
+/// documented 1,600, beside three order channels at the default 800 whose
+/// deep books stay in flight for about 460 ms each. Their rates and the
+/// small channel's come to about 4.9 MB a second, over the default budget,
+/// but the small books are one datagram each and never stay in flight, so
+/// they commit nothing beside the deep groups. The small channel laps in its
+/// cycle, and neither shortfall is counted.
+///
+/// **The revert:** commit the small channel's full rate on every capture.
+/// It waits on every deep group and laps in about 18 s, with held and late
+/// laps that tell the operator to raise a rate that is not short.
+#[test]
+fn a_channel_of_small_books_is_not_held_back_by_deep_groups_in_flight() {
+    let mut feeds = depth_shards(&[15_800], Duration::from_secs(10), Some(1_600));
+    feeds.extend(order_shards(1, 3, Duration::from_secs(1)));
+    let per_shard = [15_800, 1, 1, 1];
+    let mut h = harness_publishing(&feeds, per_shard.iter().sum());
+    let mut adapter = mixed_adapter(&per_shard, 10_000);
+    assert!(h.publisher.poll_listings(&mut adapter));
+
+    // The first lap commits the small channel's rate for each book, which
+    // no group has yet shown to be small, so it waits on the deep groups
+    // and takes about 18 s. That hold is not counted. Every lap after it
+    // takes the cycle.
+    step(&mut h, &adapter, 4_100);
+    let pass = gauge(
+        &h,
+        "dz_publisher_snapshot_pass_seconds",
+        &[("channel_id", "10")],
+    );
+    assert!((pass - 10.0).abs() <= 0.011, "a pass of {pass} s");
+    assert_eq!(h.publisher.snapshot_schedule_overruns(), 0);
+    assert_eq!(h.publisher.snapshot_laps_held(), 0);
+    assert_eq!(h.publisher.snapshot_laps_late(), 0);
+}
+
+/// [`step`], letting through the refusals of books the adapter says are
+/// not ready, and nothing else.
+fn step_tolerating_not_ready(h: &mut Harness, adapter: &FakeAdapter, ticks: usize) {
+    for _ in 0..ticks {
+        h.clock.advance(TICK);
+        let refused = h.publisher.periodic_snapshots(adapter);
+        assert!(
+            refused.iter().all(|error| matches!(
+                error,
+                SnapshotError::Adapter(dz_adapter_core::AdapterError::NotReady { .. })
+            )),
+            "{refused:?}"
+        );
+        let refused = h.publisher.pace_snapshots();
+        assert!(refused.is_empty(), "{refused:?}");
+    }
+}
+
+/// 2,000 small books on 10 s, 50 of which the adapter never has ready,
+/// beside three order channels at the default 800 whose deep books stay in
+/// flight for about 460 ms each. A refused capture leaves nothing in
+/// flight, so a dormant book answers as one whose group did not stay, and
+/// after the first lap the small channel laps in its cycle.
+///
+/// **The revert:** record the answer only for a capture that succeeded. A
+/// dormant book stays unknown, commits its channel's rate on every lap and
+/// waits on the deep groups, so the pass is about 12.3 s, with no overrun,
+/// held lap or late lap counted to say why.
+#[test]
+fn a_book_that_is_never_ready_does_not_hold_its_channel_every_lap() {
+    let mut feeds = depth_shards(&[2_000], Duration::from_secs(10), Some(1_600));
+    feeds.extend(order_shards(1, 3, Duration::from_secs(1)));
+    let per_shard = [2_000, 1, 1, 1];
+    let mut h = harness_publishing(&feeds, per_shard.iter().sum());
+    let dormant: Vec<String> = (0..50).map(|n| format!("I0-{}", n * 40)).collect();
+    let dormant: Vec<&str> = dormant.iter().map(String::as_str).collect();
+    let mut adapter = mixed_adapter(&per_shard, 10_000).with_never_ready(&dormant);
+    assert!(h.publisher.poll_listings(&mut adapter));
+
+    step_tolerating_not_ready(&mut h, &adapter, 4_100);
+    let pass = gauge(
+        &h,
+        "dz_publisher_snapshot_pass_seconds",
+        &[("channel_id", "10")],
+    );
+    assert!((pass - 10.0).abs() <= 0.011, "a pass of {pass} s");
+    assert_eq!(h.publisher.snapshot_schedule_overruns(), 0);
+    assert_eq!(h.publisher.snapshot_laps_held(), 0);
+    assert_eq!(h.publisher.snapshot_laps_late(), 0);
+}
+
+/// Five order channels at the defaults, twenty books of 1,000 orders each
+/// on 10 s cycles: a few percent of the budget. When all five have a group
+/// in flight at once, their rates pass the budget, so the fifth waits a
+/// few milliseconds for one to end. That hold delays no lap, so it is not
+/// a held lap: every channel laps in its cycle and nothing is counted.
+///
+/// **The revert:** count every tick a hold falls on. Healthy channels count
+/// held laps that tell the operator to raise a budget they barely use.
+#[test]
+fn a_hold_that_delays_no_lap_is_not_an_overrun() {
+    let feeds = order_shards(0, 5, Duration::from_secs(10));
+    let per_shard = [20; 5];
+    let mut h = harness_publishing(&feeds, per_shard.iter().sum());
+    let mut adapter = mixed_adapter(&per_shard, 1_000);
+    assert!(h.publisher.poll_listings(&mut adapter));
+
+    step(&mut h, &adapter, 2_600);
+    assert_eq!(h.publisher.snapshot_schedule_overruns(), 0);
+    assert_eq!(h.publisher.snapshot_laps_held(), 0);
+    assert_eq!(h.publisher.snapshot_laps_late(), 0);
+    for shard in 0..per_shard.len() {
+        let pass = gauge(
+            &h,
+            "dz_publisher_snapshot_pass_seconds",
+            &[("channel_id", &(10 + shard).to_string())],
+        );
+        assert!((pass - 10.0).abs() <= 0.011, "shard {shard}: {pass}");
+    }
+}
+
+/// The largest measured channel at the default `[[feed]] snapshot_rate`,
+/// half what its cycle asks, on a loop whose every tick is 21 ms: just past
+/// the two ticks the pacer credits, so it loses almost nothing on each. Its
+/// laps take about 20 s, and they are counted late, as on 20 ms ticks.
+///
+/// **The revert:** leave out each gap less one tick, not less what the
+/// pacer credits. Every 21 ms tick then counts as an 11 ms stall, half of
+/// each lap is left out, and no lap is counted late.
+#[test]
+fn a_short_rate_on_ticks_just_past_the_credit_window_is_still_late() {
+    let (mut h, adapter) = composed(&[15_800], Duration::from_secs(10), None);
+    let _ = run_stepping(&mut h, &adapter, &vec![Duration::from_millis(21); 2_400]);
+    let pass = gauge(
+        &h,
+        "dz_publisher_snapshot_pass_seconds",
+        &[("channel_id", "10")],
+    );
+    assert!(pass > 19.0, "a pass of {pass} s");
     assert!(
-        ports.iter().all(|port| port.len() > 371),
-        "every channel was served: {:?}",
-        ports.iter().map(Recorder::len).collect::<Vec<_>>()
+        h.publisher.snapshot_laps_late() > 0,
+        "a rate half short of the cycle"
     );
+}
+
+/// Three order channels at the default 800, each a deep book on a 500 ms
+/// cycle that keeps its group in flight for about 460 ms, under a budget of
+/// 2,500,000 bytes a second: two channels' rates fit beside each other, not
+/// three. The third waits on the commitment until a group ends, its laps
+/// take longer than the cycle and the catch-up, and that is the budget's
+/// shortfall, counted as held laps on their own counter, and never as late
+/// laps of the channels' own rates.
+///
+/// **The revert:** never count a hold. The channels lap late with nothing
+/// counted against the budget.
+#[test]
+fn a_hold_that_delays_a_lap_is_a_held_lap() {
+    let feeds = order_shards(0, 3, Duration::from_millis(500));
+    let per_shard = [1; 3];
+    let mut h = harness_publishing(&feeds, per_shard.iter().sum());
+    h.publisher
+        .set_snapshot_budget(NonZeroU64::new(2_500_000).expect("not zero"));
+    let mut adapter = mixed_adapter(&per_shard, 10_000);
+    assert!(h.publisher.poll_listings(&mut adapter));
+
+    step(&mut h, &adapter, 1_000);
+    let held = h.publisher.snapshot_laps_held();
+    assert!(held > 0, "{held} held laps");
+    assert_eq!(
+        gauge(&h, "dz_publisher_snapshot_laps_held_total", &[]),
+        held as f64
+    );
+    assert_eq!(h.publisher.snapshot_laps_late(), 0);
 }

@@ -1602,6 +1602,12 @@ fn report<S: StateStore, K: Clock + Clone>(
     if publisher.snapshot_laps_late() > 0 {
         eprintln!("{}", laps_late_line(publisher.snapshot_laps_late()));
     }
+    if publisher.snapshot_laps_held() > 0 {
+        eprintln!(
+            "{}",
+            laps_held_line(publisher.snapshot_laps_held(), publisher.snapshot_budget())
+        );
+    }
     let counts = publisher.refdata().counts();
     if counts.declined_unknown_shard > 0 {
         eprintln!(
@@ -1728,6 +1734,16 @@ fn overrun_line(overruns: u64, budget: u64) -> String {
         "dz-publisher-runtime: on {overruns} ticks so far the periodic snapshots due wanted more \
          than `[egress] snapshot_budget` ({budget} bytes a second) carries, so the channels are \
          lapping more slowly than their `[[feed]] snapshot_cycle` states; raise the budget or \
+         lengthen a cycle"
+    )
+}
+
+/// The line for snapshot laps the budget held back past their cycle.
+fn laps_held_line(held: u64, budget: u64) -> String {
+    format!(
+        "dz-publisher-runtime: {held} snapshot laps so far were held back past their cycle \
+         because `[egress] snapshot_budget` ({budget} bytes a second) could not take on their \
+         channel beside the deep snapshots other channels had in flight; raise the budget or \
          lengthen a cycle"
     )
 }
@@ -1871,6 +1887,9 @@ pub struct Ticker {
     /// [`Publisher::snapshot_schedule_overruns`] as of the last tick, for
     /// the reason [`laps_late`](Self::laps_late) is kept.
     schedule_overruns: u64,
+    /// [`Publisher::snapshot_laps_held`] as of the last tick, for the reason
+    /// [`laps_late`](Self::laps_late) is kept.
+    laps_held: u64,
 }
 
 impl Ticker {
@@ -1884,6 +1903,7 @@ impl Ticker {
             last_tick_ns: 0,
             laps_late: 0,
             schedule_overruns: 0,
+            laps_held: 0,
         }
     }
 
@@ -1907,6 +1927,7 @@ impl Ticker {
             last_tick_ns,
             laps_late,
             schedule_overruns,
+            laps_held,
         } = self;
         // One synchronous critical section, and nothing awaited inside it. See
         // the module note: a borrow held across an await here is a panic rather
@@ -2106,6 +2127,13 @@ impl Ticker {
                 eprintln!("{}", laps_late_line(late));
             }
             *laps_late = late;
+            // A lap the budget held back for other channels' groups. The
+            // same schedule, on its own count.
+            let held = publisher.snapshot_laps_held();
+            if held != *laps_held && worth_a_line(held) {
+                eprintln!("{}", laps_held_line(held, publisher.snapshot_budget()));
+            }
+            *laps_held = held;
             exit
         }
     }
