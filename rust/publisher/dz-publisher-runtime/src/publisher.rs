@@ -2363,18 +2363,23 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         let outcome = self.snapshot_paced(adapter, due, send);
         // Whether this book's groups stay in flight, read off the group just
         // captured: see `committed_beyond_budget`.
-        if outcome.is_ok() {
-            if let Some(shard) = self.shard_of(due) {
-                let stays = self
-                    .feeds
-                    .depth_on(shard)
-                    .is_some_and(DepthPipeline::snapshot_in_flight);
-                let index = due.index() as usize;
-                if self.group_stays.len() <= index {
-                    self.group_stays.resize(index + 1, None);
-                }
-                self.group_stays[index] = Some(stays);
+        //
+        // **Whatever the outcome.** A refused capture, such as a book the
+        // adapter says is not ready, leaves nothing in flight, so it answers
+        // "does not stay". Skipping it would leave a dormant book unknown,
+        // and an unknown book commits its channel's rate: it would hold its
+        // channel on every lap, not only the first, and as a first-capture
+        // hold it would never be counted.
+        if let Some(shard) = self.shard_of(due) {
+            let stays = self
+                .feeds
+                .depth_on(shard)
+                .is_some_and(DepthPipeline::snapshot_in_flight);
+            let index = due.index() as usize;
+            if self.group_stays.len() <= index {
+                self.group_stays.resize(index + 1, None);
             }
+            self.group_stays[index] = Some(stays);
         }
         Some(outcome)
     }

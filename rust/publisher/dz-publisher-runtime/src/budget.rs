@@ -63,7 +63,10 @@
 //! per channel, because a channel can carry small books beside deep ones. A
 //! book with no group captured yet commits its channel's rate, so on the
 //! first lap after a start a channel of small books can wait on the deep
-//! groups in flight; that hold is not counted. A channel the commitment
+//! groups in flight; that hold is not counted. A capture the adapter refuses,
+//! such as a book not ready yet, leaves nothing in flight, so it answers as
+//! a book whose group did not stay: a dormant book holds its channel on no
+//! lap after the first. A channel the commitment
 //! holds back is the budget's shortfall, counted as a held lap
 //! ([`Publisher::snapshot_laps_held`](crate::Publisher::snapshot_laps_held))
 //! when it delays the lap past its cycle, not as that channel's late lap. A hold the
@@ -82,7 +85,11 @@
 //! changes from small to deep is the other: admitted as small, its first
 //! deep group can send beside groups that already fill the budget, until
 //! that group ends; the book's next capture is weighed against the
-//! commitment again.
+//! commitment again. When a channel's books grow together, and on every
+//! channel at once, each of them is let through once, so the excess can
+//! last about one lap of the books that grew: up to one deep group beside
+//! the budget per channel at a time, until each such book has been
+//! captured deep once.
 //!
 //! The budget reads the clock rather than counting ticks, for the reason the
 //! rotation and the pacer do: a late tick does not shift the schedule, and the

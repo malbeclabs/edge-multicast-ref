@@ -1404,6 +1404,10 @@ pub struct FakeAdapter {
     /// the handles the runtime admitted them under.
     single_order: Vec<String>,
     single_order_handles: Vec<InstrumentRef>,
+    /// The symbols whose snapshot is always refused as not ready, and the
+    /// handles the runtime admitted them under.
+    not_ready: Vec<String>,
+    not_ready_handles: Vec<InstrumentRef>,
     /// Books the order events a test emits move, read in place of `orders`
     /// when set. See [`OrderBooks`].
     live: Option<OrderBooks>,
@@ -1423,6 +1427,8 @@ impl FakeAdapter {
             orders: None,
             single_order: Vec::new(),
             single_order_handles: Vec::new(),
+            not_ready: Vec::new(),
+            not_ready_handles: Vec::new(),
             live: None,
         }
     }
@@ -1480,6 +1486,14 @@ impl FakeAdapter {
         self
     }
 
+    /// Refuse every snapshot of these symbols as a book that has not
+    /// bootstrapped, so a channel can carry dormant books beside live ones.
+    #[must_use]
+    pub fn with_never_ready(mut self, symbols: &[&str]) -> Self {
+        self.not_ready = symbols.iter().map(|s| (*s).to_owned()).collect();
+        self
+    }
+
     /// Answer order snapshots from books the test moves as it emits order
     /// events, so each snapshot holds what the events before it built.
     ///
@@ -1533,6 +1547,7 @@ impl Adapter for FakeAdapter {
         }
         self.handles.clear();
         self.single_order_handles.clear();
+        self.not_ready_handles.clear();
         self.declined = 0;
         for (symbol, shard) in self.symbols.iter().zip(&self.shards) {
             let admitted = match shard {
@@ -1543,6 +1558,9 @@ impl Adapter for FakeAdapter {
                 Some(handle) => {
                     if self.single_order.contains(symbol) {
                         self.single_order_handles.push(handle);
+                    }
+                    if self.not_ready.contains(symbol) {
+                        self.not_ready_handles.push(handle);
                     }
                     self.handles.push(handle);
                 }
@@ -1572,10 +1590,10 @@ impl Adapter for FakeAdapter {
 
     fn snapshot(
         &self,
-        _instrument: InstrumentRef,
+        instrument: InstrumentRef,
         out: &mut dyn dz_adapter_core::SnapshotSink,
     ) -> Result<dz_adapter_core::DepthBound, dz_adapter_core::AdapterError> {
-        if self.book.is_empty() {
+        if self.book.is_empty() || self.not_ready_handles.contains(&instrument) {
             // The runtime skips this instrument's slot and comes back, which is
             // the difference between one dormant instrument and a restart loop.
             return Err(dz_adapter_core::AdapterError::NotReady {
@@ -1593,6 +1611,11 @@ impl Adapter for FakeAdapter {
         instrument: InstrumentRef,
         out: &mut dyn dz_adapter_core::OrderSnapshotSink,
     ) -> Result<(), dz_adapter_core::AdapterError> {
+        if self.not_ready_handles.contains(&instrument) {
+            return Err(dz_adapter_core::AdapterError::NotReady {
+                detail: "the order book has not bootstrapped",
+            });
+        }
         if let Some(live) = &self.live {
             live.write(instrument, out);
             return Ok(());

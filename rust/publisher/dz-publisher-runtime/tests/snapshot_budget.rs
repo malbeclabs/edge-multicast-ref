@@ -19,7 +19,7 @@ use dz_adapter_core::{Adapter, Desync, EventSink, Side};
 use dz_edge_mbp::SnapshotBegin;
 use dz_publisher_runtime::budget::{SnapshotBudget, DEFAULT_SNAPSHOT_BUDGET};
 use dz_publisher_runtime::run::{Listings, Snapshots, Tick, Ticker, TICK};
-use dz_publisher_runtime::{Feed, FeedSpec, ShardName};
+use dz_publisher_runtime::{Feed, FeedSpec, ShardName, SnapshotError};
 use harness::{depth_feed, harness_publishing, order_feed, FakeAdapter, Harness, Recorder};
 
 const TYPE_SNAPSHOT_BEGIN: u8 = 0x20;
@@ -1219,6 +1219,57 @@ fn a_channel_of_small_books_is_not_held_back_by_deep_groups_in_flight() {
     // and takes about 18 s. That hold is not counted. Every lap after it
     // takes the cycle.
     step(&mut h, &adapter, 4_100);
+    let pass = gauge(
+        &h,
+        "dz_publisher_snapshot_pass_seconds",
+        &[("channel_id", "10")],
+    );
+    assert!((pass - 10.0).abs() <= 0.011, "a pass of {pass} s");
+    assert_eq!(h.publisher.snapshot_schedule_overruns(), 0);
+    assert_eq!(h.publisher.snapshot_laps_held(), 0);
+    assert_eq!(h.publisher.snapshot_laps_late(), 0);
+}
+
+/// [`step`], letting through the refusals of books the adapter says are
+/// not ready, and nothing else.
+fn step_tolerating_not_ready(h: &mut Harness, adapter: &FakeAdapter, ticks: usize) {
+    for _ in 0..ticks {
+        h.clock.advance(TICK);
+        let refused = h.publisher.periodic_snapshots(adapter);
+        assert!(
+            refused.iter().all(|error| matches!(
+                error,
+                SnapshotError::Adapter(dz_adapter_core::AdapterError::NotReady { .. })
+            )),
+            "{refused:?}"
+        );
+        let refused = h.publisher.pace_snapshots();
+        assert!(refused.is_empty(), "{refused:?}");
+    }
+}
+
+/// 2,000 small books on 10 s, 50 of which the adapter never has ready,
+/// beside three order channels at the default 800 whose deep books stay in
+/// flight for about 460 ms each. A refused capture leaves nothing in
+/// flight, so a dormant book answers as one whose group did not stay, and
+/// after the first lap the small channel laps in its cycle.
+///
+/// **The revert:** record the answer only for a capture that succeeded. A
+/// dormant book stays unknown, commits its channel's rate on every lap and
+/// waits on the deep groups, so the pass is about 12.3 s, with no overrun,
+/// held lap or late lap counted to say why.
+#[test]
+fn a_book_that_is_never_ready_does_not_hold_its_channel_every_lap() {
+    let mut feeds = depth_shards(&[2_000], Duration::from_secs(10), Some(1_600));
+    feeds.extend(order_shards(1, 3, Duration::from_secs(1)));
+    let per_shard = [2_000, 1, 1, 1];
+    let mut h = harness_publishing(&feeds, per_shard.iter().sum());
+    let dormant: Vec<String> = (0..50).map(|n| format!("I0-{}", n * 40)).collect();
+    let dormant: Vec<&str> = dormant.iter().map(String::as_str).collect();
+    let mut adapter = mixed_adapter(&per_shard, 10_000).with_never_ready(&dormant);
+    assert!(h.publisher.poll_listings(&mut adapter));
+
+    step_tolerating_not_ready(&mut h, &adapter, 4_100);
     let pass = gauge(
         &h,
         "dz_publisher_snapshot_pass_seconds",
