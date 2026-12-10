@@ -940,7 +940,11 @@ mod tests {
         let taken = taken_holding(&mut rotation, &table, 1_600, 2_000_000_000, |at| {
             (start..start + 50_000_000).contains(&at)
         });
-        assert_eq!(taken.get(..2), Some(&[1_670_000_000, start + 50_000_000][..]), "{taken:?}");
+        assert_eq!(
+            taken.get(..2),
+            Some(&[1_670_000_000, start + 50_000_000][..]),
+            "{taken:?}"
+        );
         assert!(taken.len() >= 6, "{taken:?}");
         assert!(rotation.laps_late() > 0);
         assert_eq!(rotation.laps_held(), 0);
