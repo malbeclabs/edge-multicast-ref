@@ -107,11 +107,11 @@
 //! a wrong answer, and whose remedy is a configuration edit an operator has to
 //! be told about rather than one the process can make. So
 //! [`Publisher::snapshot_schedule_overruns`](crate::publisher::Publisher::snapshot_schedule_overruns)
-//! counts the ticks, and the laps the budget held back past their cycle for
-//! the groups other channels had in flight
-//! ([`SnapshotRotation::laps_held`]);
-//! `dz_publisher_snapshot_schedule_overruns_total` carries them, and the exit
-//! report names them. What each channel's laps actually
+//! counts the ticks, and `dz_publisher_snapshot_schedule_overruns_total`
+//! carries them. The laps the budget held back past their cycle for the
+//! groups other channels had in flight ([`SnapshotRotation::laps_held`]) are
+//! a different unit, so they are counted apart, on
+//! `dz_publisher_snapshot_laps_held_total`. The exit report names both. What each channel's laps actually
 //! took is `dz_publisher_snapshot_pass_seconds`, per channel; see
 //! [`SnapshotRotation::take_pass`].
 //!

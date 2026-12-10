@@ -1355,8 +1355,8 @@ pub struct Publisher<S: StateStore, K: Clock + Clone> {
     /// stayed in flight past the call that captured it. `None` until one is
     /// captured. See [`Publisher::committed_beyond_budget`].
     group_stays: Vec<Option<bool>>,
-    /// The rotations' [`laps_held`](SnapshotRotation::laps_held) as last
-    /// added to the overruns, so each such lap is added once.
+    /// [`Publisher::snapshot_laps_held`] as last carried to its counter, so
+    /// the counter moves by what changed and never twice for one lap.
     laps_held_counted: u64,
     /// The threaded input model's sending rule: every packed live datagram
     /// leaves at the end of the batch it was packed in, and no hold timer
@@ -2455,18 +2455,15 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             }
         }
         // A lap the commitment held back past its cycle is the budget's
-        // shortfall: an overrun, counted once when the lap closes.
-        let held = self
-            .snapshots
-            .iter()
-            .flatten()
-            .map(SnapshotRotation::laps_held)
-            .fold(0, u64::saturating_add);
-        for _ in self.laps_held_counted..held {
-            self.snapshot_schedule_overruns = self.snapshot_schedule_overruns.saturating_add(1);
-            self.metrics.process().snapshot_schedule_overrun();
+        // shortfall, counted once when the lap closes, on its own counter: a
+        // lap is not a tick.
+        let held = self.snapshot_laps_held();
+        if held > self.laps_held_counted {
+            self.metrics
+                .process()
+                .snapshot_laps_held(held - self.laps_held_counted);
+            self.laps_held_counted = held;
         }
-        self.laps_held_counted = self.laps_held_counted.max(held);
         let late = self.snapshot_laps_late();
         if late > self.laps_late_counted {
             self.metrics
@@ -2499,9 +2496,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     }
 
     /// Ticks that spent the process's snapshot budget with a periodic
-    /// snapshot still due on a channel that could have sent it, and laps
-    /// the budget held back past their cycle for the groups other channels
-    /// had in flight.
+    /// snapshot still due on a channel that could have sent it.
     ///
     /// Non-zero means the configured `[[feed]] snapshot_cycle` values,
     /// together and over the books they carry, want more snapshot bytes than
@@ -2519,12 +2514,8 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// rather than computed. A tick the budget ran out on with nothing left
     /// due is not counted: that is the budget being used, not exceeded.
     ///
-    /// **And laps the commitment held back.** A channel the budget could not
-    /// take on beside the deep groups other channels had in flight waits for
-    /// one to end. That is counted once, when the lap closes, and only if it
-    /// took longer than its cycle and the catch-up: a hold the lap absorbs is
-    /// the budget doing its job. See
-    /// [`SnapshotRotation::laps_held`].
+    /// The laps the commitment held back are the same shortfall in another
+    /// unit, so they are [counted apart](Self::snapshot_laps_held).
     ///
     /// Counted rather than refused — see `crate::rotation`'s note. The count is
     /// per tick and not per shard: what an operator has to know is that the
@@ -2555,6 +2546,26 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             .iter()
             .flatten()
             .map(SnapshotRotation::laps_late)
+            .fold(0, u64::saturating_add)
+    }
+
+    /// Snapshot laps, over every shard's rotation, that the process's budget
+    /// held back for the deep groups other channels had in flight.
+    ///
+    /// A channel the budget could not take on beside those groups waits for
+    /// one to end. That is counted once, when the lap closes, and only if it
+    /// took longer than its cycle and the catch-up: a hold the lap absorbs is
+    /// the budget doing its job. A lap is counted here or as
+    /// [late](Self::snapshot_laps_late), never both. Non-zero means the budget
+    /// cannot carry the cycles beside the deep groups; raise it or lengthen
+    /// a cycle. See [`SnapshotRotation::laps_held`]. Carried on
+    /// `dz_publisher_snapshot_laps_held_total`.
+    #[must_use]
+    pub fn snapshot_laps_held(&self) -> u64 {
+        self.snapshots
+            .iter()
+            .flatten()
+            .map(SnapshotRotation::laps_held)
             .fold(0, u64::saturating_add)
     }
 

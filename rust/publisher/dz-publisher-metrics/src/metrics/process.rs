@@ -17,6 +17,7 @@ pub struct ProcessMetrics {
     tick_lateness_seconds: Histogram,
     snapshot_schedule_overruns_total: IntCounter,
     snapshot_laps_late_total: IntCounter,
+    snapshot_laps_held_total: IntCounter,
 }
 
 impl ProcessMetrics {
@@ -104,8 +105,7 @@ impl ProcessMetrics {
         let snapshot_schedule_overruns_total = IntCounter::with_opts(opts(
             "dz_publisher_snapshot_schedule_overruns_total",
             "Ticks that spent the publisher's periodic snapshot budget with a snapshot still due \
-             on a channel that could have sent it, and laps the budget held back past their \
-             cycle for the groups other channels had in flight. A proposed addition to the normative set, not \
+             on a channel that could have sent it. A proposed addition to the normative set, not \
              yet in the governing playbook: the configured snapshot cycles, over the books they \
              carry, want more snapshot bytes per second than the budget allows, so channels lap \
              more slowly than their cycle states. Any steady rate is a shortfall; raise the \
@@ -131,6 +131,19 @@ impl ProcessMetrics {
             .register(Box::new(snapshot_laps_late_total.clone()))
             .expect("static metric registration");
 
+        let snapshot_laps_held_total = IntCounter::with_opts(opts(
+            "dz_publisher_snapshot_laps_held_total",
+            "Periodic snapshot laps the publisher's snapshot budget held back past their cycle \
+             for the deep groups other channels had in flight. A proposed addition to the \
+             normative set, not yet in the governing playbook: the budget cannot take on a \
+             channel's rate beside those groups. Raise the budget or lengthen a cycle.",
+            labels,
+        ))
+        .expect("static metric definition");
+        registry
+            .register(Box::new(snapshot_laps_held_total.clone()))
+            .expect("static metric registration");
+
         Self {
             started: std::time::Instant::now(),
             build_info,
@@ -140,6 +153,7 @@ impl ProcessMetrics {
             tick_lateness_seconds,
             snapshot_schedule_overruns_total,
             snapshot_laps_late_total,
+            snapshot_laps_held_total,
         }
     }
 
@@ -185,6 +199,13 @@ impl ProcessMetrics {
     /// playbook carries.
     pub fn snapshot_laps_late(&self, laps: u64) {
         self.snapshot_laps_late_total.inc_by(laps);
+    }
+
+    /// Records `laps` periodic snapshot laps the snapshot budget held back
+    /// for the groups other channels had in flight. Counts a family this
+    /// crate proposes rather than one the playbook carries.
+    pub fn snapshot_laps_held(&self, laps: u64) {
+        self.snapshot_laps_held_total.inc_by(laps);
     }
 
     /// Records one process exit.

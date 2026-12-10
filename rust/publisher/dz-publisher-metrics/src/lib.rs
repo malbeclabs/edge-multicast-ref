@@ -53,10 +53,12 @@
 //!   [`IngressMetrics::claim_lost_to_newer_generation`].
 //! - `dz_publisher_tick_lateness_seconds` - see
 //!   [`ProcessMetrics::observe_tick_lateness`].
-//! - `dz_publisher_snapshot_schedule_overruns_total` and
-//!   `dz_publisher_snapshot_laps_late_total` - see
-//!   [`ProcessMetrics::snapshot_schedule_overrun`] and
-//!   [`ProcessMetrics::snapshot_laps_late`].
+//! - `dz_publisher_snapshot_schedule_overruns_total`,
+//!   `dz_publisher_snapshot_laps_late_total` and
+//!   `dz_publisher_snapshot_laps_held_total` - see
+//!   [`ProcessMetrics::snapshot_schedule_overrun`],
+//!   [`ProcessMetrics::snapshot_laps_late`] and
+//!   [`ProcessMetrics::snapshot_laps_held`].
 //! - `dz_publisher_snapshot_pass_seconds{feed, channel_id}`,
 //!   `dz_publisher_snapshot_cycle_seconds{feed, channel_id}` and
 //!   `dz_publisher_snapshot_last_pass_timestamp_seconds{feed, channel_id}` -

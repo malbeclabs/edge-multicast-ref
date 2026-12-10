@@ -64,8 +64,9 @@
 //! book with no group captured yet commits its channel's rate, so on the
 //! first lap after a start a channel of small books can wait on the deep
 //! groups in flight; that hold is not counted. A channel the commitment
-//! holds back is the budget's shortfall, counted as an overrun when it
-//! delays the lap past its cycle, not as that channel's late lap. A hold the
+//! holds back is the budget's shortfall, counted as a held lap
+//! ([`Publisher::snapshot_laps_held`](crate::Publisher::snapshot_laps_held))
+//! when it delays the lap past its cycle, not as that channel's late lap. A hold the
 //! lap absorbs is not counted.
 //!
 //! So over any window `W`, with every channel's rate within the budget, the

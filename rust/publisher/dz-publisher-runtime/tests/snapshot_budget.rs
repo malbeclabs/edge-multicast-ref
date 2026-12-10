@@ -1203,8 +1203,8 @@ fn mixed_adapter(per_shard: &[usize], orders: u64) -> FakeAdapter {
 /// cycle, and neither shortfall is counted.
 ///
 /// **The revert:** commit the small channel's full rate on every capture.
-/// It waits on every deep group and laps in about 18 s, with overruns and
-/// late laps that tell the operator to raise a rate that is not short.
+/// It waits on every deep group and laps in about 18 s, with held and late
+/// laps that tell the operator to raise a rate that is not short.
 #[test]
 fn a_channel_of_small_books_is_not_held_back_by_deep_groups_in_flight() {
     let mut feeds = depth_shards(&[15_800], Duration::from_secs(10), Some(1_600));
@@ -1226,6 +1226,7 @@ fn a_channel_of_small_books_is_not_held_back_by_deep_groups_in_flight() {
     );
     assert!((pass - 10.0).abs() <= 0.011, "a pass of {pass} s");
     assert_eq!(h.publisher.snapshot_schedule_overruns(), 0);
+    assert_eq!(h.publisher.snapshot_laps_held(), 0);
     assert_eq!(h.publisher.snapshot_laps_late(), 0);
 }
 
@@ -1233,10 +1234,10 @@ fn a_channel_of_small_books_is_not_held_back_by_deep_groups_in_flight() {
 /// on 10 s cycles: a few percent of the budget. When all five have a group
 /// in flight at once, their rates pass the budget, so the fifth waits a
 /// few milliseconds for one to end. That hold delays no lap, so it is not
-/// an overrun: every channel laps in its cycle and nothing is counted.
+/// a held lap: every channel laps in its cycle and nothing is counted.
 ///
 /// **The revert:** count every tick a hold falls on. Healthy channels count
-/// overruns that tell the operator to raise a budget they barely use.
+/// held laps that tell the operator to raise a budget they barely use.
 #[test]
 fn a_hold_that_delays_no_lap_is_not_an_overrun() {
     let feeds = order_shards(0, 5, Duration::from_secs(10));
@@ -1247,6 +1248,7 @@ fn a_hold_that_delays_no_lap_is_not_an_overrun() {
 
     step(&mut h, &adapter, 2_600);
     assert_eq!(h.publisher.snapshot_schedule_overruns(), 0);
+    assert_eq!(h.publisher.snapshot_laps_held(), 0);
     assert_eq!(h.publisher.snapshot_laps_late(), 0);
     for shard in 0..per_shard.len() {
         let pass = gauge(
@@ -1287,12 +1289,13 @@ fn a_short_rate_on_ticks_just_past_the_credit_window_is_still_late() {
 /// 2,500,000 bytes a second: two channels' rates fit beside each other, not
 /// three. The third waits on the commitment until a group ends, its laps
 /// take longer than the cycle and the catch-up, and that is the budget's
-/// shortfall, counted as overruns.
+/// shortfall, counted as held laps on their own counter, and never as late
+/// laps of the channels' own rates.
 ///
 /// **The revert:** never count a hold. The channels lap late with nothing
 /// counted against the budget.
 #[test]
-fn a_hold_that_delays_a_lap_is_an_overrun() {
+fn a_hold_that_delays_a_lap_is_a_held_lap() {
     let feeds = order_shards(0, 3, Duration::from_millis(500));
     let per_shard = [1; 3];
     let mut h = harness_publishing(&feeds, per_shard.iter().sum());
@@ -1302,10 +1305,11 @@ fn a_hold_that_delays_a_lap_is_an_overrun() {
     assert!(h.publisher.poll_listings(&mut adapter));
 
     step(&mut h, &adapter, 1_000);
-    let overruns = h.publisher.snapshot_schedule_overruns();
-    assert!(overruns > 0, "{overruns} overruns");
+    let held = h.publisher.snapshot_laps_held();
+    assert!(held > 0, "{held} held laps");
     assert_eq!(
-        gauge(&h, "dz_publisher_snapshot_schedule_overruns_total", &[]),
-        overruns as f64
+        gauge(&h, "dz_publisher_snapshot_laps_held_total", &[]),
+        held as f64
     );
+    assert_eq!(h.publisher.snapshot_laps_late(), 0);
 }

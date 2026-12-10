@@ -1089,11 +1089,12 @@ kind = "a-venue-tob"
   until repaid. Keep every channel's rate within the budget. The publisher
   states the budget at startup. A
   tick that runs out of budget with a snapshot still due is counted
-  (`dz_publisher_snapshot_schedule_overruns_total`), and so is a lap the
-  budget held back past its cycle for the deep groups other channels had in
-  flight; a lap a channel's
-  own rate held back past its cycle is counted separately
-  (`dz_publisher_snapshot_laps_late_total`). Each depth channel's last pass
+  (`dz_publisher_snapshot_schedule_overruns_total`). A lap the budget held
+  back past its cycle for the deep groups other channels had in flight is
+  counted on `dz_publisher_snapshot_laps_held_total`, and a lap a channel's
+  own rate held back past its cycle on
+  `dz_publisher_snapshot_laps_late_total`; a lap is counted on one of the
+  two, never both. Each depth channel's last pass
   is `dz_publisher_snapshot_pass_seconds`, its cycle
   `dz_publisher_snapshot_cycle_seconds`, and when its last pass closed
   `dz_publisher_snapshot_last_pass_timestamp_seconds`: alert on the pass

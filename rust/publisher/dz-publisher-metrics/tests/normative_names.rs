@@ -71,6 +71,7 @@ const PROPOSED_NAMES: &[&str] = &[
     "dz_publisher_tick_lateness_seconds",
     "dz_publisher_snapshot_schedule_overruns_total",
     "dz_publisher_snapshot_laps_late_total",
+    "dz_publisher_snapshot_laps_held_total",
     "dz_publisher_snapshot_pass_seconds",
     "dz_publisher_snapshot_cycle_seconds",
     "dz_publisher_snapshot_last_pass_timestamp_seconds",
