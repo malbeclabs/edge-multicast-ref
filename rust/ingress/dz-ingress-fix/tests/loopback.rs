@@ -65,7 +65,7 @@ use dz_ingress_core::{
 use dz_ingress_fix::framing::{self, msg_type, Body, Decoder, SOH};
 use dz_ingress_fix::{Connector, FixInput, SessionConfig, SessionConfigError, SocketConnector};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 
 const CONNECTION: ConnectionId = ConnectionId::new("mktdata");
 
@@ -311,12 +311,17 @@ async fn a_session_over_a_real_socket_logs_on_subscribes_and_delivers() {
 
 #[tokio::test]
 async fn a_socket_nothing_is_listening_on_is_a_connect_failure_with_its_reason() {
-    // The listener is dropped before anything connects, so loopback refuses
-    // rather than a name failing to resolve — which is the one connect failure
-    // this suite can produce deterministically.
-    let (address, _received) = serve(vec![]).await;
-    // Give the spawned task a moment to find no scripts and drop the listener.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // A port that is bound and never listened on, so loopback refuses rather
+    // than a name failing to resolve, which is the one connect failure this
+    // suite can produce deterministically. The socket holds the port for the
+    // whole test. A listener that was closed instead frees its port, and the
+    // other tests in this file, running in parallel and each binding
+    // `127.0.0.1:0`, can be handed that port before the connect, which then
+    // succeeds.
+    let held = TcpSocket::new_v4().expect("a loopback socket");
+    held.bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .expect("loopback is bindable without a privilege");
+    let address = held.local_addr().expect("a bound address");
 
     let mut input = input(address);
     let error = input
