@@ -2627,7 +2627,19 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             // on the slot, and an overrun only if it delays the lap. Asked of
             // the book the rotation would take next, since only its own last
             // group says whether it stays in flight.
-            if !busy {
+            //
+            // **Only of a rotation that is due.** `peek` walks the slots from
+            // the cursor to the next one on this shard, which for a channel
+            // with few or no published instruments is every slot in the
+            // process, and this runs for every shard on every call. A hold
+            // is only counted while an instrument is due, and a rotation that
+            // is not due takes nothing below, so the walk is spent for nothing
+            // until it is: a process with three empty channels among 92,000
+            // instruments spent a whole core on it.
+            let due_now = self.snapshots[shard]
+                .as_ref()
+                .is_some_and(|rotation| rotation.is_due(now_mono_ns));
+            if !busy && due_now {
                 let next = self.snapshots[shard].as_ref().and_then(|rotation| {
                     rotation.peek(
                         self.refdata.instruments(),
