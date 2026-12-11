@@ -831,9 +831,8 @@ const MBO_LAST_SEQ_BEFORE_DELTAS: u32 = 4243;
 /// order messages.
 fn order_lowering_at_the_vectors_sequence() -> OrderLowering {
     let mut orders = OrderLowering::new();
-    let handle = dz_adapter_core::InstrumentRef::from_admission(0);
     for _ in 0..MBO_LAST_SEQ_BEFORE_DELTAS {
-        orders.sequence_mut().stamp(handle);
+        orders.sequence_mut().stamp(INSTRUMENT_ID);
     }
     orders
 }

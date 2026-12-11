@@ -128,7 +128,7 @@ impl DepthLowering {
             source_id: inst.source_id.get(),
             side: side_byte(side),
             action: action_byte(qty_raw, presence),
-            per_instrument_seq: self.seq.stamp(instrument),
+            per_instrument_seq: self.seq.stamp(inst.instrument_id),
             price_raw,
             qty_raw,
             timestamp_ns: source_ts_ns,
@@ -188,7 +188,7 @@ impl DepthLowering {
             scope: wire_scope,
             // The same series as `LevelUpdate`, because both mutate the book
             // and their relative order is significant.
-            per_instrument_seq: self.seq.stamp(instrument),
+            per_instrument_seq: self.seq.stamp(inst.instrument_id),
             from_price_raw,
             timestamp_ns: source_ts_ns,
             // Informational, and not expressible at the boundary.

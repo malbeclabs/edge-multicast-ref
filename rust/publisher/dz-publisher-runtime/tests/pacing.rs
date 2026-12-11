@@ -1098,13 +1098,19 @@ fn an_exhausted_channel_ends_its_snapshot_in_flight_first() {
     let mut adapter = book_of(&["A-B"], DEEP);
     h.publisher.poll_listings(&mut adapter);
     let instrument = adapter.handles()[0];
+    let instrument_id = h
+        .publisher
+        .refdata()
+        .definition(instrument)
+        .expect("admitted")
+        .instrument_id;
     h.publisher.snapshot(&adapter, instrument).expect("a book");
     assert_eq!(h.snapshot().len(), PER_TICK, "the snapshot is in flight");
 
     h.publisher
         .order_lowering_mut()
         .sequence_mut()
-        .set_last(instrument, u32::MAX);
+        .set_last(instrument_id, u32::MAX);
     h.publisher.arrive(order_add(instrument, DEEP + 1, 1));
     let exit = h.publisher.tick().expect("the guard ends the process");
     let _ = h.publisher.shut_down(exit);

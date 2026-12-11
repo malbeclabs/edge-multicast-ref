@@ -41,9 +41,9 @@ use crate::seq::PerInstrumentSeq;
 /// delta and keep a book that no longer moves. The refusal is the runtime's
 /// to act on: the book cannot go on in this era.
 ///
-/// Both lowerings index their series by `InstrumentRef`, which one instrument
-/// table mints for the whole process, so one `OrderLowering` serves every
-/// shard as one `DepthLowering` does.
+/// Both lowerings index their series by the wire `Instrument ID`, which the
+/// reference-data owner recalls across delistings, so one `OrderLowering` serves
+/// every shard as one `DepthLowering` does.
 ///
 /// The instrument table arrives per call rather than being held, for the
 /// reason [`DepthLowering`](crate::DepthLowering) gives: rebuilding the
@@ -99,13 +99,9 @@ impl OrderLowering {
     /// choice, kept there. On this feed a repeated `u32::MAX` would be read
     /// as a duplicate on every later delta, and the book would stop on every
     /// subscriber with no gap to report it.
-    fn take_seq(
-        &mut self,
-        instrument: InstrumentRef,
-        instrument_id: u32,
-    ) -> Result<u32, OrderLoweringError> {
+    fn take_seq(&mut self, instrument_id: u32) -> Result<u32, OrderLoweringError> {
         self.seq
-            .try_stamp(instrument)
+            .try_stamp(instrument_id)
             .ok_or(OrderLoweringError::SequenceExhausted { instrument_id })
     }
 
@@ -160,7 +156,7 @@ impl OrderLowering {
 
         let price_raw = price_for(&inst, px, "price")?;
         let qty_raw = qty_for(&inst, qty, "qty")?;
-        let per_instrument_seq = self.take_seq(instrument, inst.instrument_id)?;
+        let per_instrument_seq = self.take_seq(inst.instrument_id)?;
 
         Ok(OrderAdd {
             instrument_id: inst.instrument_id,
@@ -195,7 +191,7 @@ impl OrderLowering {
         reason: CancelReason,
     ) -> Result<OrderCancel, OrderLoweringError> {
         let inst = *instruments.get(instrument)?;
-        let per_instrument_seq = self.take_seq(instrument, inst.instrument_id)?;
+        let per_instrument_seq = self.take_seq(inst.instrument_id)?;
 
         Ok(OrderCancel {
             instrument_id: inst.instrument_id,
@@ -235,7 +231,7 @@ impl OrderLowering {
 
         let exec_price_raw = price_for(&inst, px, "exec_price")?;
         let exec_qty_raw = qty_for(&inst, qty, "exec_qty")?;
-        let per_instrument_seq = self.take_seq(instrument, inst.instrument_id)?;
+        let per_instrument_seq = self.take_seq(inst.instrument_id)?;
 
         Ok(OrderExecute {
             instrument_id: inst.instrument_id,

@@ -1,6 +1,6 @@
 //! The per-instrument delta sequence, stamped here and nowhere else.
 
-use dz_adapter_core::InstrumentRef;
+use std::collections::BTreeMap;
 
 /// `Per-Instrument Seq` for every admitted instrument.
 ///
@@ -47,28 +47,35 @@ use dz_adapter_core::InstrumentRef;
 /// every subscriber as loss.
 #[derive(Debug, Clone, Default)]
 pub struct PerInstrumentSeq {
-    /// The last value stamped for each instrument, indexed by handle. Zero
-    /// means none yet, which is also what a snapshot declares for an instrument
-    /// with no deltas in this era — the same sentinel, and not a coincidence.
-    last: Vec<u32>,
+    /// The last value stamped for each instrument, keyed by wire `Instrument
+    /// ID`. Zero means none yet, which is also what a snapshot declares for an
+    /// instrument with no deltas in this era — the same sentinel, and not a
+    /// coincidence.
+    ///
+    /// Keyed by wire `Instrument ID` rather than [`InstrumentRef`](dz_adapter_core::InstrumentRef)
+    /// so an instrument that is delisted and later relisted under its recalled
+    /// ID continues its sequence in the same era instead of restarting at `1`.
+    last: BTreeMap<u32, u32>,
 }
 
 impl PerInstrumentSeq {
     /// A counter with every instrument at the start of an era.
     #[must_use]
     pub const fn new() -> Self {
-        Self { last: Vec::new() }
+        Self {
+            last: BTreeMap::new(),
+        }
     }
 
-    /// The next number for this instrument.
+    /// The next number for this wire `Instrument ID`.
     ///
     /// The first call after an era change returns `1`, and each subsequent call
     /// returns exactly one more. Called once per message that reaches the wire
     /// and never speculatively: a number consumed by a message that then failed
     /// to encode is a gap every subscriber reads as packet loss, so the caller
     /// takes it only once the message is known to be constructible.
-    pub fn stamp(&mut self, instrument: InstrumentRef) -> u32 {
-        let slot = self.slot(instrument);
+    pub fn stamp(&mut self, instrument_id: u32) -> u32 {
+        let slot = self.slot(instrument_id);
         // Saturating rather than wrapping: an instrument that has taken 2^32
         // deltas in one era is past what this field can express, and wrapping
         // would restate a number a subscriber already applied — read as a
@@ -79,8 +86,8 @@ impl PerInstrumentSeq {
         *slot
     }
 
-    /// The next number for this instrument, or `None` once the series has
-    /// stated `u32::MAX` in this era.
+    /// The next number for this wire `Instrument ID`, or `None` once the series
+    /// has stated `u32::MAX` in this era.
     ///
     /// For a feed that must refuse a delta rather than repeat a number. A
     /// repeated number is read by every subscriber as a duplicate, so each
@@ -88,14 +95,14 @@ impl PerInstrumentSeq {
     /// book would silently stop moving. `None` takes nothing and changes
     /// nothing, so every later call returns `None` too until
     /// [`end_era`](Self::end_era).
-    pub fn try_stamp(&mut self, instrument: InstrumentRef) -> Option<u32> {
-        let slot = self.slot(instrument);
+    pub fn try_stamp(&mut self, instrument_id: u32) -> Option<u32> {
+        let slot = self.slot(instrument_id);
         *slot = slot.checked_add(1)?;
         Some(*slot)
     }
 
-    /// Set the last number stamped for this instrument, so the next is one
-    /// more.
+    /// Set the last number stamped for this wire `Instrument ID`, so the next
+    /// is one more.
     ///
     /// For tests only. Production code must never call it, because it can
     /// rewind or jump a series, which is what this type exists to prevent.
@@ -106,22 +113,19 @@ impl PerInstrumentSeq {
     /// only [`stamp`](Self::stamp), [`try_stamp`](Self::try_stamp) and
     /// [`end_era`](Self::end_era) move it.
     #[doc(hidden)]
-    pub fn set_last(&mut self, instrument: InstrumentRef, last: u32) {
-        *self.slot(instrument) = last;
+    pub fn set_last(&mut self, instrument_id: u32, last: u32) {
+        *self.slot(instrument_id) = last;
     }
 
-    /// The last number stamped for this instrument, or `0` for none in this
-    /// era.
+    /// The last number stamped for this wire `Instrument ID`, or `0` for none
+    /// in this era.
     ///
     /// This is what a snapshot declares as its `Last Instrument Seq`, which is
     /// the value a subscriber initialises its own tracker to after applying the
     /// snapshot.
     #[must_use]
-    pub fn last(&self, instrument: InstrumentRef) -> u32 {
-        self.last
-            .get(instrument.index() as usize)
-            .copied()
-            .unwrap_or(0)
+    pub fn last(&self, instrument_id: u32) -> u32 {
+        self.last.get(&instrument_id).copied().unwrap_or(0)
     }
 
     /// End the era: every instrument's series restarts at `1`.
@@ -132,16 +136,8 @@ impl PerInstrumentSeq {
         self.last.clear();
     }
 
-    /// The slot for this instrument, grown to reach it.
-    ///
-    /// Handles are dense indices the instrument table minted, so growing to the
-    /// largest one seen is bounded by the admitted set rather than by anything
-    /// an adapter chooses.
-    fn slot(&mut self, instrument: InstrumentRef) -> &mut u32 {
-        let index = instrument.index() as usize;
-        if index >= self.last.len() {
-            self.last.resize(index + 1, 0);
-        }
-        &mut self.last[index]
+    /// The slot for this wire `Instrument ID`, initialised to `0` on first use.
+    fn slot(&mut self, instrument_id: u32) -> &mut u32 {
+        self.last.entry(instrument_id).or_insert(0)
     }
 }

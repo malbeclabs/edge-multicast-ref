@@ -162,6 +162,13 @@ fn an_order_event_on_a_shard_with_no_order_feed_is_unroutable_and_spends_nothing
     h.publisher.poll_listings(&mut adapter);
     let instrument = adapter.handles()[0];
 
+    let instrument_id = h
+        .publisher
+        .refdata()
+        .definition(instrument)
+        .expect("admitted")
+        .instrument_id;
+
     h.publisher.arrive(order_add(instrument, 101, 1));
 
     assert_eq!(h.publisher.unroutable(), 1);
@@ -169,7 +176,7 @@ fn an_order_event_on_a_shard_with_no_order_feed_is_unroutable_and_spends_nothing
         h.publisher
             .order_lowering_mut()
             .sequence_mut()
-            .last(instrument),
+            .last(instrument_id),
         0,
         "a number was spent on an order no feed carries"
     );
@@ -343,10 +350,16 @@ fn an_exhausted_order_sequence_ends_the_channel_and_the_process() {
     let mut adapter = FakeAdapter::new(&["A-B"]);
     h.publisher.poll_listings(&mut adapter);
     let instrument = adapter.handles()[0];
+    let instrument_id = h
+        .publisher
+        .refdata()
+        .definition(instrument)
+        .expect("admitted")
+        .instrument_id;
     h.publisher
         .order_lowering_mut()
         .sequence_mut()
-        .set_last(instrument, u32::MAX - 1);
+        .set_last(instrument_id, u32::MAX - 1);
 
     h.publisher.arrive(order_add(instrument, 101, 1));
     let mbo = h.mbo.clone().expect("a market-by-order feed");

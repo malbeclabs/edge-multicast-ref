@@ -173,7 +173,7 @@ impl OrderLowering {
         orders: &'b mut Vec<SnapshotOrder>,
     ) -> Result<OrderSnapshotFramer<'b>, LoweringError> {
         let inst = *instruments.get(instrument)?;
-        let last_instrument_seq = self.sequence().last(instrument);
+        let last_instrument_seq = self.sequence().last(inst.instrument_id);
         let snapshot_id = self.take_snapshot_id();
         orders.clear();
 
