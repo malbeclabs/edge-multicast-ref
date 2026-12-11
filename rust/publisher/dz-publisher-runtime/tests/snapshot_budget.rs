@@ -1364,3 +1364,34 @@ fn a_hold_that_delays_a_lap_is_a_held_lap() {
     );
     assert_eq!(h.publisher.snapshot_laps_late(), 0);
 }
+
+/// A process with empty channels beside a large one, as a catalog whose
+/// seasonal channels have nothing listed yet: the sports publisher ran 92,000
+/// instruments on 31 channels, three of them empty, and spent a whole core.
+///
+/// Every call for the next periodic snapshot used to peek at what each idle
+/// shard's rotation would take next, due or not, and for an empty channel
+/// that walks every slot in the process and finds nothing. At the large
+/// channel's rate that is tens of calls a tick, each walking the whole
+/// table once per empty channel.
+///
+/// A second of ticks, the large channel lapping at its cycle, has to take
+/// well under that second of wall time; the walk made it take several.
+///
+/// **The revert:** peek at a rotation that is not due, and this run takes
+/// seconds rather than milliseconds.
+#[test]
+fn empty_channels_beside_a_large_one_cost_the_snapshot_step_nothing() {
+    let sizes = [60_000, 0, 0, 0];
+    let (mut h, adapter) = composed(&sizes, Duration::from_secs(15), Some(20_000));
+    run(&mut h, &adapter, 20);
+    let began = std::time::Instant::now();
+    let held = run(&mut h, &adapter, 100);
+    let spent = began.elapsed();
+    let taken: usize = held.last().expect("ticks ran")[0];
+    assert!(taken >= 300, "the large channel lapped: {taken} snapshots");
+    assert!(
+        spent < Duration::from_secs(5),
+        "a second of ticks took {spent:?}"
+    );
+}
