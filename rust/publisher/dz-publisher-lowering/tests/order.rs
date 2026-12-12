@@ -360,7 +360,8 @@ fn order_messages_carry_their_instruments_source_id() {
 fn an_order_delta_past_the_last_number_is_refused_and_the_number_never_repeats() {
     let instruments = table();
     let mut lowering = OrderLowering::new();
-    lowering.sequence_mut().set_last(handle(), u32::MAX - 1);
+    let slot = instruments.series_slot(handle()).expect("held");
+    lowering.sequence_mut().set_last(slot, u32::MAX - 1);
 
     let last = add(&mut lowering, &instruments, handle(), "100.25").expect("one number is left");
     assert_eq!(last.per_instrument_seq, u32::MAX);
@@ -380,7 +381,7 @@ fn an_order_delta_past_the_last_number_is_refused_and_the_number_never_repeats()
         Err(exhausted)
     );
     assert_eq!(
-        lowering.sequence_mut().last(handle()),
+        lowering.sequence_mut().last(slot),
         u32::MAX,
         "a refusal stamps nothing and does not wrap the series"
     );
@@ -417,7 +418,9 @@ fn an_order_event_for_an_unheld_handle_is_unknown_and_spends_nothing() {
         Err(LoweringError::UnknownInstrument.into())
     );
     assert_eq!(
-        lowering.sequence_mut().last(forged),
+        lowering
+            .sequence_mut()
+            .last(instruments.series_slot(handle()).expect("held")),
         0,
         "a refused event for a handle nobody admitted must not grow its series"
     );
@@ -670,5 +673,46 @@ fn the_order_sequence_survives_a_snapshot_and_a_reset() {
             .per_instrument_seq,
         4,
         "the reset or its snapshot restarted the series"
+    );
+}
+
+#[test]
+fn a_recalled_instrument_id_continues_its_order_sequence() {
+    let mut instruments = InstrumentTable::new();
+    let first = instruments.admit(Instrument {
+        instrument_id: 41,
+        source_id: SourceId::new(1).expect("non-reserved"),
+        price_exponent: -2,
+        qty_exponent: 0,
+        quoted_per_contract: None,
+    });
+    let mut lowering = OrderLowering::new();
+
+    let o1 = add(&mut lowering, &instruments, first, "1.00").expect("lowers");
+    let o2 = cancel(&mut lowering, &instruments, first).expect("lowers");
+    assert_eq!((o1.per_instrument_seq, o2.per_instrument_seq), (1, 2));
+
+    instruments.withdraw(first);
+    let relisted = instruments.admit(Instrument {
+        instrument_id: 41,
+        source_id: SourceId::new(1).expect("non-reserved"),
+        price_exponent: -2,
+        qty_exponent: 0,
+        quoted_per_contract: None,
+    });
+    assert_ne!(relisted, first);
+
+    let mut buffer = Vec::new();
+    let snap = lowering
+        .open_snapshot(&instruments, relisted, 100, 1, &mut buffer)
+        .expect("held")
+        .finish()
+        .expect("empty");
+    assert_eq!(snap.begin.last_instrument_seq, 2);
+
+    let o3 = execute(&mut lowering, &instruments, relisted, "1").expect("lowers");
+    assert_eq!(
+        o3.per_instrument_seq, 3,
+        "a recalled Instrument ID must continue its per-instrument sequence in the same era"
     );
 }

@@ -118,7 +118,7 @@ impl DepthLowering {
         order_count: Option<u16>,
         presence: Presence,
     ) -> Result<LevelUpdate, LoweringError> {
-        let inst = *instruments.get(instrument)?;
+        let (inst, series_slot) = instruments.get_with_series(instrument)?;
 
         let price_raw = price_for(&inst, px, "price")?;
         let qty_raw = qty_for(&inst, qty, "qty")?;
@@ -128,7 +128,7 @@ impl DepthLowering {
             source_id: inst.source_id.get(),
             side: side_byte(side),
             action: action_byte(qty_raw, presence),
-            per_instrument_seq: self.seq.stamp(instrument),
+            per_instrument_seq: self.seq.stamp(series_slot),
             price_raw,
             qty_raw,
             timestamp_ns: source_ts_ns,
@@ -169,7 +169,7 @@ impl DepthLowering {
         source_ts_ns: u64,
         scope: ClearScope<'_>,
     ) -> Result<BookClear, LoweringError> {
-        let inst = *instruments.get(instrument)?;
+        let (inst, series_slot) = instruments.get_with_series(instrument)?;
 
         let (clear_side, wire_scope, from_price_raw) = match scope {
             ClearScope::EntireSide(side) => (side_clear_byte(side), SCOPE_ENTIRE_SIDE, 0),
@@ -188,7 +188,7 @@ impl DepthLowering {
             scope: wire_scope,
             // The same series as `LevelUpdate`, because both mutate the book
             // and their relative order is significant.
-            per_instrument_seq: self.seq.stamp(instrument),
+            per_instrument_seq: self.seq.stamp(series_slot),
             from_price_raw,
             timestamp_ns: source_ts_ns,
             // Informational, and not expressible at the boundary.

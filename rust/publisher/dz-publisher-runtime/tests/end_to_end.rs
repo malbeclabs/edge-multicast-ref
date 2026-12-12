@@ -288,11 +288,14 @@ fn an_event_no_enabled_feed_carries_is_dropped_without_spending_a_sequence_numbe
 
     // The counter the depth lowering carries has not moved, which is the thing
     // a depth feed would inherit.
+    let slot = h
+        .publisher
+        .refdata()
+        .instruments()
+        .series_slot(instrument)
+        .expect("admitted");
     assert_eq!(
-        h.publisher
-            .depth_lowering_mut()
-            .sequence_mut()
-            .last(instrument),
+        h.publisher.depth_lowering_mut().sequence_mut().last(slot),
         0
     );
 }

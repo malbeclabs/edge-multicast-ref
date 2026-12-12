@@ -183,8 +183,8 @@ impl DepthLowering {
         anchor_seq: u64,
         timestamp_ns: u64,
     ) -> Result<SnapshotFramer, LoweringError> {
-        let inst = *instruments.get(instrument)?;
-        let last_instrument_seq = self.sequence().last(instrument);
+        let (inst, series_slot) = instruments.get_with_series(instrument)?;
+        let last_instrument_seq = self.sequence().last(series_slot);
         let snapshot_id = self.take_snapshot_id();
 
         Ok(SnapshotFramer {
