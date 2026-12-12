@@ -286,19 +286,16 @@ fn an_event_no_enabled_feed_carries_is_dropped_without_spending_a_sequence_numbe
     assert_eq!(h.publisher.refusals().total(), 0, "not a lowering refusal");
     assert!(h.mktdata().datagrams().is_empty());
 
-    let instrument_id = h
-        .publisher
-        .refdata()
-        .definition(instrument)
-        .expect("admitted")
-        .instrument_id;
     // The counter the depth lowering carries has not moved, which is the thing
     // a depth feed would inherit.
+    let slot = h
+        .publisher
+        .refdata()
+        .instruments()
+        .series_slot(instrument)
+        .expect("admitted");
     assert_eq!(
-        h.publisher
-            .depth_lowering_mut()
-            .sequence_mut()
-            .last(instrument_id),
+        h.publisher.depth_lowering_mut().sequence_mut().last(slot),
         0
     );
 }

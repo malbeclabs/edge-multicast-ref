@@ -360,7 +360,8 @@ fn order_messages_carry_their_instruments_source_id() {
 fn an_order_delta_past_the_last_number_is_refused_and_the_number_never_repeats() {
     let instruments = table();
     let mut lowering = OrderLowering::new();
-    lowering.sequence_mut().set_last(41, u32::MAX - 1);
+    let slot = instruments.series_slot(handle()).expect("held");
+    lowering.sequence_mut().set_last(slot, u32::MAX - 1);
 
     let last = add(&mut lowering, &instruments, handle(), "100.25").expect("one number is left");
     assert_eq!(last.per_instrument_seq, u32::MAX);
@@ -380,7 +381,7 @@ fn an_order_delta_past_the_last_number_is_refused_and_the_number_never_repeats()
         Err(exhausted)
     );
     assert_eq!(
-        lowering.sequence_mut().last(41),
+        lowering.sequence_mut().last(slot),
         u32::MAX,
         "a refusal stamps nothing and does not wrap the series"
     );
@@ -417,7 +418,9 @@ fn an_order_event_for_an_unheld_handle_is_unknown_and_spends_nothing() {
         Err(LoweringError::UnknownInstrument.into())
     );
     assert_eq!(
-        lowering.sequence_mut().last(41),
+        lowering
+            .sequence_mut()
+            .last(instruments.series_slot(handle()).expect("held")),
         0,
         "a refused event for a handle nobody admitted must not grow its series"
     );

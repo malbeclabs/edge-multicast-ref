@@ -541,7 +541,9 @@ pub trait ListingSink {
     ///
     /// The runtime stops defining it and stops counting it in the manifest. It
     /// does not reuse its `Instrument ID`: a subscriber holding a book keyed on
-    /// one must never find it pointing at something else.
+    /// one must never find it pointing at something else. A relisted instrument
+    /// continues its book and its sequence, so an adapter whose book restarts
+    /// at a relist must clear it.
     fn delist(&mut self, instrument: InstrumentRef);
 
     /// State the strike of an instrument this sink admitted, for a contract

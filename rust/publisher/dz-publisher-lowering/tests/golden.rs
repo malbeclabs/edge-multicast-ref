@@ -829,10 +829,12 @@ const MBO_LAST_SEQ_BEFORE_DELTAS: u32 = 4243;
 /// An order lowering that has stamped `MBO_LAST_SEQ_BEFORE_DELTAS` numbers
 /// on the vectors' instrument, as a live one would have after that many
 /// order messages.
-fn order_lowering_at_the_vectors_sequence() -> OrderLowering {
+fn order_lowering_at_the_vectors_sequence(
+    slot: dz_publisher_lowering::SeriesSlot,
+) -> OrderLowering {
     let mut orders = OrderLowering::new();
     for _ in 0..MBO_LAST_SEQ_BEFORE_DELTAS {
-        orders.sequence_mut().stamp(INSTRUMENT_ID);
+        orders.sequence_mut().stamp(slot);
     }
     orders
 }
@@ -840,8 +842,9 @@ fn order_lowering_at_the_vectors_sequence() -> OrderLowering {
 #[test]
 fn normalized_order_events_lower_to_the_canonical_order_vectors() {
     let instruments = table();
-    let mut orders = order_lowering_at_the_vectors_sequence();
     let handle = dz_adapter_core::InstrumentRef::from_admission(0);
+    let mut orders =
+        order_lowering_at_the_vectors_sequence(instruments.series_slot(handle).expect("held"));
 
     // `side = 1` is ask; `order_flags = 9` is post-only and stop.
     let add = orders
@@ -979,8 +982,9 @@ fn a_pulled_order_snapshot_lowers_to_the_canonical_snapshot_vectors() {
     use dz_edge_mbo::MarketByOrder;
 
     let instruments = table();
-    let mut orders = order_lowering_at_the_vectors_sequence();
     let handle = dz_adapter_core::InstrumentRef::from_admission(0);
+    let mut orders =
+        order_lowering_at_the_vectors_sequence(instruments.series_slot(handle).expect("held"));
     let mut buffer = Vec::new();
 
     for _ in 0..76 {

@@ -1,6 +1,24 @@
 //! The per-instrument delta sequence, stamped here and nowhere else.
 
-use std::collections::BTreeMap;
+/// Dense index of one wire `Instrument ID`'s series.
+///
+/// Assigned once, when [`InstrumentTable`](crate::InstrumentTable) admits that
+/// ID, and reused when the same ID is admitted again. It is not the wire ID.
+/// Those are sparse, and a `Vec` indexed by one would not be bounded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeriesSlot(u32);
+
+impl SeriesSlot {
+    pub(crate) const fn from_index(index: u32) -> Self {
+        Self(index)
+    }
+
+    /// The index into the series `Vec`.
+    #[must_use]
+    pub const fn index(self) -> u32 {
+        self.0
+    }
+}
 
 /// `Per-Instrument Seq` for every admitted instrument.
 ///
@@ -47,46 +65,46 @@ use std::collections::BTreeMap;
 /// every subscriber as loss.
 #[derive(Debug, Clone, Default)]
 pub struct PerInstrumentSeq {
-    /// The last value stamped for each instrument, keyed by wire `Instrument
-    /// ID`. Zero means none yet, which is also what a snapshot declares for an
-    /// instrument with no deltas in this era — the same sentinel, and not a
+    /// The last value stamped for each instrument, indexed by the dense
+    /// [`SeriesSlot`] its wire `Instrument ID` was given at admission. Zero
+    /// means none yet, which is also what a snapshot declares for an
+    /// instrument with no deltas in this era: the same sentinel, and not a
     /// coincidence.
     ///
-    /// Keyed by wire `Instrument ID` rather than [`InstrumentRef`](dz_adapter_core::InstrumentRef)
-    /// so an instrument that is delisted and later relisted under its recalled
-    /// ID continues its sequence in the same era instead of restarting at `1`.
-    last: BTreeMap<u32, u32>,
+    /// The slot is reused when that ID is admitted again, so an instrument
+    /// that is delisted and later relisted under its recalled ID continues
+    /// its sequence in the same era instead of restarting at `1`. The wire
+    /// ID itself is not the index: it stays the reference-data owner's.
+    last: Vec<u32>,
 }
 
 impl PerInstrumentSeq {
     /// A counter with every instrument at the start of an era.
     #[must_use]
     pub const fn new() -> Self {
-        Self {
-            last: BTreeMap::new(),
-        }
+        Self { last: Vec::new() }
     }
 
-    /// The next number for this wire `Instrument ID`.
+    /// The next number for this series slot.
     ///
     /// The first call after an era change returns `1`, and each subsequent call
     /// returns exactly one more. Called once per message that reaches the wire
     /// and never speculatively: a number consumed by a message that then failed
     /// to encode is a gap every subscriber reads as packet loss, so the caller
     /// takes it only once the message is known to be constructible.
-    pub fn stamp(&mut self, instrument_id: u32) -> u32 {
-        let slot = self.slot(instrument_id);
+    pub fn stamp(&mut self, slot: SeriesSlot) -> u32 {
+        let cell = self.slot(slot);
         // Saturating rather than wrapping: an instrument that has taken 2^32
         // deltas in one era is past what this field can express, and wrapping
         // would restate a number a subscriber already applied — read as a
         // duplicate, and the delta silently discarded. Repeating the last
         // number instead is read as a duplicate too, but it stops climbing,
         // which is at least visible.
-        *slot = slot.saturating_add(1);
-        *slot
+        *cell = cell.saturating_add(1);
+        *cell
     }
 
-    /// The next number for this wire `Instrument ID`, or `None` once the series
+    /// The next number for this series slot, or `None` once the series
     /// has stated `u32::MAX` in this era.
     ///
     /// For a feed that must refuse a delta rather than repeat a number. A
@@ -95,13 +113,13 @@ impl PerInstrumentSeq {
     /// book would silently stop moving. `None` takes nothing and changes
     /// nothing, so every later call returns `None` too until
     /// [`end_era`](Self::end_era).
-    pub fn try_stamp(&mut self, instrument_id: u32) -> Option<u32> {
-        let slot = self.slot(instrument_id);
-        *slot = slot.checked_add(1)?;
-        Some(*slot)
+    pub fn try_stamp(&mut self, slot: SeriesSlot) -> Option<u32> {
+        let cell = self.slot(slot);
+        *cell = cell.checked_add(1)?;
+        Some(*cell)
     }
 
-    /// Set the last number stamped for this wire `Instrument ID`, so the next
+    /// Set the last number stamped for this series slot, so the next
     /// is one more.
     ///
     /// For tests only. Production code must never call it, because it can
@@ -113,19 +131,19 @@ impl PerInstrumentSeq {
     /// only [`stamp`](Self::stamp), [`try_stamp`](Self::try_stamp) and
     /// [`end_era`](Self::end_era) move it.
     #[doc(hidden)]
-    pub fn set_last(&mut self, instrument_id: u32, last: u32) {
-        *self.slot(instrument_id) = last;
+    pub fn set_last(&mut self, slot: SeriesSlot, last: u32) {
+        *self.slot(slot) = last;
     }
 
-    /// The last number stamped for this wire `Instrument ID`, or `0` for none
+    /// The last number stamped for this series slot, or `0` for none
     /// in this era.
     ///
     /// This is what a snapshot declares as its `Last Instrument Seq`, which is
     /// the value a subscriber initialises its own tracker to after applying the
     /// snapshot.
     #[must_use]
-    pub fn last(&self, instrument_id: u32) -> u32 {
-        self.last.get(&instrument_id).copied().unwrap_or(0)
+    pub fn last(&self, slot: SeriesSlot) -> u32 {
+        self.last.get(slot.index() as usize).copied().unwrap_or(0)
     }
 
     /// End the era: every instrument's series restarts at `1`.
@@ -136,8 +154,16 @@ impl PerInstrumentSeq {
         self.last.clear();
     }
 
-    /// The slot for this wire `Instrument ID`, initialised to `0` on first use.
-    fn slot(&mut self, instrument_id: u32) -> &mut u32 {
-        self.last.entry(instrument_id).or_insert(0)
+    /// The slot for this series index, grown to reach it.
+    ///
+    /// The index is a dense slot the instrument table assigned for one wire
+    /// `Instrument ID`, so growing to the largest one seen is bounded by the
+    /// admitted set rather than by anything an adapter chooses.
+    fn slot(&mut self, slot: SeriesSlot) -> &mut u32 {
+        let index = slot.index() as usize;
+        if index >= self.last.len() {
+            self.last.resize(index + 1, 0);
+        }
+        &mut self.last[index]
     }
 }
