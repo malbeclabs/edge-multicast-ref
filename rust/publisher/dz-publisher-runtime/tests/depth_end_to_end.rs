@@ -789,3 +789,78 @@ fn cycles_the_process_can_serve_are_not_counted() {
         assert!((60..=68).contains(&snapshots), "{snapshots}");
     }
 }
+
+#[test]
+fn a_relisted_instrument_continues_its_sequence_under_its_recalled_id() {
+    let mut h = harness(depth_feed());
+    let mut listed = FakeAdapter::new(&["A-B"]);
+    assert!(h.publisher.poll_listings(&mut listed));
+    let first = listed.handles()[0];
+    let first_id = h
+        .publisher
+        .refdata()
+        .definition(first)
+        .expect("admitted")
+        .instrument_id;
+
+    h.publisher.arrive(harness::level(
+        first,
+        1_700_000_000_000_000_001,
+        Side::Bid,
+        "100.00",
+        "1.000",
+        Presence::New,
+    ));
+    h.publisher
+        .arrive(harness::clear(first, 1_700_000_000_000_000_002));
+
+    // Delist A-B, then relist A-B so the registry recalls the same wire Instrument ID.
+    let mut delisted = FakeAdapter::new(&[]);
+    delisted.withdraw(first);
+    h.clock.advance(dz_publisher_runtime::LISTING_POLL);
+    assert!(h.publisher.poll_listings(&mut delisted));
+
+    let mut relisted_adapter = FakeAdapter::new(&["A-B"]);
+    h.clock.advance(dz_publisher_runtime::LISTING_POLL);
+    assert!(h.publisher.poll_listings(&mut relisted_adapter));
+    let relisted = relisted_adapter.handles()[0];
+    assert_ne!(relisted, first);
+    let recalled_id = h
+        .publisher
+        .refdata()
+        .definition(relisted)
+        .expect("relisted")
+        .instrument_id;
+    assert_eq!(recalled_id, first_id);
+
+    h.publisher
+        .arrive(harness::clear(relisted, 1_700_000_000_000_000_003));
+    h.publisher.arrive(harness::level(
+        relisted,
+        1_700_000_000_000_000_004,
+        Side::Ask,
+        "101.00",
+        "2.000",
+        Presence::New,
+    ));
+
+    let seqs: Vec<u32> = h
+        .mktdata()
+        .messages()
+        .iter()
+        .filter_map(|(type_id, bytes)| match *type_id {
+            0x40 => Some(
+                LevelUpdate::decode(bytes)
+                    .expect("valid")
+                    .per_instrument_seq,
+            ),
+            0x41 => Some(BookClear::decode(bytes).expect("valid").per_instrument_seq),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        seqs,
+        vec![1, 2, 3, 4],
+        "relisting under the recalled Instrument ID must continue the sequence without resetting to 1"
+    );
+}

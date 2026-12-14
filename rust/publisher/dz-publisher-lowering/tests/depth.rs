@@ -434,3 +434,51 @@ fn a_side_reaches_its_own_byte() {
         assert_eq!(level.side, expected, "{side:?}");
     }
 }
+
+#[test]
+fn a_recalled_instrument_id_continues_its_sequence() {
+    let mut instruments = InstrumentTable::new();
+    let first = instruments.admit(Instrument {
+        instrument_id: 41,
+        source_id: SourceId::new(1).expect("non-reserved"),
+        price_exponent: -2,
+        qty_exponent: 0,
+        quoted_per_contract: None,
+    });
+    let mut lowering = DepthLowering::new();
+
+    let d1 = lowering
+        .lower_level(
+            &instruments,
+            first,
+            1,
+            Side::Bid,
+            Scalar::text("0.41"),
+            Scalar::text("5"),
+            None,
+            Presence::New,
+        )
+        .expect("lowers");
+    let d2 = lowering
+        .lower_clear(&instruments, first, 2, ClearScope::BothSides)
+        .expect("lowers");
+    assert_eq!((d1.per_instrument_seq, d2.per_instrument_seq), (1, 2));
+
+    instruments.withdraw(first);
+    let relisted = instruments.admit(Instrument {
+        instrument_id: 41,
+        source_id: SourceId::new(1).expect("non-reserved"),
+        price_exponent: -2,
+        qty_exponent: 0,
+        quoted_per_contract: None,
+    });
+    assert_ne!(relisted, first);
+
+    let d3 = lowering
+        .lower_clear(&instruments, relisted, 3, ClearScope::BothSides)
+        .expect("lowers");
+    assert_eq!(
+        d3.per_instrument_seq, 3,
+        "a recalled Instrument ID must continue its per-instrument sequence in the same era"
+    );
+}

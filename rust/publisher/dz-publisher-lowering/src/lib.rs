@@ -100,7 +100,7 @@ pub use order::OrderLowering;
 pub use order_snapshot::{OrderSnapshot, OrderSnapshotFramer};
 pub use perp_stats::{lower_perp_stats, FieldRefusals, LoweredPerpStats};
 pub use scale::{price_at, price_for, qty_at, qty_for};
-pub use seq::PerInstrumentSeq;
+pub use seq::{PerInstrumentSeq, SeriesSlot};
 pub use snapshot::{Snapshot, SnapshotFramer};
 pub use source::SourceId;
 pub use tob::Lowering;

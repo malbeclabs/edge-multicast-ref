@@ -1,10 +1,13 @@
 //! What the lowering must know about an instrument, and how it resolves a
 //! handle to it.
 
+use std::collections::BTreeMap;
+
 use dz_adapter_core::InstrumentRef;
 
 use crate::contract::ContractSize;
 use crate::error::LoweringError;
+use crate::seq::SeriesSlot;
 use crate::source::SourceId;
 
 /// What lowering an event needs to know about an admitted instrument.
@@ -44,6 +47,16 @@ pub struct Instrument {
     pub quoted_per_contract: Option<ContractSize>,
 }
 
+/// One admitted instrument and the series slot of its wire `Instrument ID`.
+///
+/// The slot is not a field of [`Instrument`]: that value is what the
+/// reference-data owner publishes, and a series index is not part of it.
+#[derive(Debug, Clone, Copy)]
+struct Admitted {
+    instrument: Instrument,
+    series_slot: SeriesSlot,
+}
+
 /// `InstrumentRef` to [`Instrument`]: the runtime's own admitted set, as the
 /// lowering reads it.
 ///
@@ -62,7 +75,17 @@ pub struct Instrument {
 /// someone else.
 #[derive(Debug, Clone, Default)]
 pub struct InstrumentTable {
-    slots: Vec<Option<Instrument>>,
+    slots: Vec<Option<Admitted>>,
+    /// Wire `Instrument ID` to the dense series slot admit assigned it.
+    ///
+    /// Consulted only at admission and at a restatement, never on a delta.
+    /// A recalled ID finds the slot it already has, so the series continues;
+    /// a new ID takes the next index. The per-delta path indexes a `Vec` by
+    /// that slot. The order of this map is unused. It is a `BTreeMap` so
+    /// [`new`](Self::new) can stay `const`: `HashMap::new` is not.
+    series_by_id: BTreeMap<u32, SeriesSlot>,
+    /// The next dense series slot. One per distinct wire ID ever admitted.
+    next_series_slot: u32,
     /// How many slots are held, maintained by `admit` and `withdraw`.
     ///
     /// **Cached because [`len`](Self::len) is on a tick path.** The snapshot
@@ -81,8 +104,33 @@ impl InstrumentTable {
     pub const fn new() -> Self {
         Self {
             slots: Vec::new(),
+            series_by_id: BTreeMap::new(),
+            next_series_slot: 0,
             held: 0,
         }
+    }
+
+    /// The dense series slot for this wire ID, assigned on first use.
+    ///
+    /// A later admit of the same ID, including one after [`withdraw`](Self::withdraw),
+    /// returns the same slot. Withdrawal does not free it: the series has to
+    /// be there when the ID comes back. Growth is one slot per distinct ID
+    /// the table has admitted, which is the admitted set and not an index an
+    /// adapter chooses.
+    fn series_for(&mut self, instrument_id: u32) -> SeriesSlot {
+        if let Some(&slot) = self.series_by_id.get(&instrument_id) {
+            return slot;
+        }
+        let slot = SeriesSlot::from_index(self.next_series_slot);
+        // A `u32` slot bounds the map at 2^32 distinct IDs, the same ceiling
+        // as the handle. Reaching it is not a case a publisher can act on.
+        debug_assert!(
+            self.next_series_slot < u32::MAX,
+            "series slot space exhausted"
+        );
+        self.next_series_slot = self.next_series_slot.saturating_add(1);
+        self.series_by_id.insert(instrument_id, slot);
+        slot
     }
 
     /// Admit an instrument and mint the handle the adapter will carry for it.
@@ -90,8 +138,12 @@ impl InstrumentTable {
     /// **For the reference-data owner.** The handle is the index of the slot
     /// this instrument now owns for the lifetime of the table.
     pub fn admit(&mut self, instrument: Instrument) -> InstrumentRef {
+        let series_slot = self.series_for(instrument.instrument_id);
         let index = self.slots.len();
-        self.slots.push(Some(instrument));
+        self.slots.push(Some(Admitted {
+            instrument,
+            series_slot,
+        }));
         self.held += 1;
         // A `u32` handle bounds the table at 2^32 instruments. Reaching it
         // would take more admissions than a publisher process can hold
@@ -129,7 +181,36 @@ impl InstrumentTable {
         self.slots
             .get(instrument.index() as usize)
             .and_then(Option::as_ref)
+            .map(|admitted| &admitted.instrument)
             .ok_or(LoweringError::UnknownInstrument)
+    }
+
+    /// The instrument and the series slot of its wire `Instrument ID`.
+    ///
+    /// One index, for the delta and snapshot paths that stamp or read the
+    /// series. The slot is the one [`admit`](Self::admit) assigned, including
+    /// when this handle is a relist of an ID the table has seen before.
+    pub(crate) fn get_with_series(
+        &self,
+        instrument: InstrumentRef,
+    ) -> Result<(Instrument, SeriesSlot), LoweringError> {
+        self.slots
+            .get(instrument.index() as usize)
+            .and_then(Option::as_ref)
+            .map(|admitted| (admitted.instrument, admitted.series_slot))
+            .ok_or(LoweringError::UnknownInstrument)
+    }
+
+    /// The series slot of a handle the table currently holds.
+    ///
+    /// `None` for a handle never minted or already withdrawn. The slot for
+    /// that wire ID is kept and returned again if the ID is admitted later.
+    #[must_use]
+    pub fn series_slot(&self, instrument: InstrumentRef) -> Option<SeriesSlot> {
+        self.slots
+            .get(instrument.index() as usize)
+            .and_then(Option::as_ref)
+            .map(|admitted| admitted.series_slot)
     }
 
     /// Restate an admitted instrument in place, keeping its handle.
@@ -152,13 +233,18 @@ impl InstrumentTable {
     /// this is the right answer or a delist-and-relist is the reference-data
     /// owner's call.
     pub fn replace(&mut self, handle: InstrumentRef, instrument: Instrument) -> bool {
-        match self.slots.get_mut(handle.index() as usize) {
-            Some(slot @ Some(_)) => {
-                *slot = Some(instrument);
-                true
-            }
-            _ => false,
+        let index = handle.index() as usize;
+        if self.slots.get(index).and_then(Option::as_ref).is_none() {
+            return false;
         }
+        // The series follows the wire ID now on the entry, as a stamp does.
+        // An unchanged ID keeps its slot; a different one takes that ID's.
+        let series_slot = self.series_for(instrument.instrument_id);
+        self.slots[index] = Some(Admitted {
+            instrument,
+            series_slot,
+        });
+        true
     }
 
     /// How many instruments the table currently holds.

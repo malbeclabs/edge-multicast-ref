@@ -159,6 +159,29 @@ fn a_restated_instrument_keeps_the_handle_the_adapter_is_carrying() {
 }
 
 #[test]
+fn a_wire_id_keeps_one_dense_series_slot_across_a_relist() {
+    // Wire IDs are sparse. The series index is not: admit assigns the next
+    // slot, and a relist of the same ID gets that slot back rather than a new
+    // one. The per-delta path indexes by the slot, so the sequence continues.
+    let mut instruments = InstrumentTable::new();
+    let sparse = instruments.admit(instrument(4_000_000_003));
+    let other = instruments.admit(instrument(2));
+    let sparse_slot = instruments.series_slot(sparse).expect("held");
+    let other_slot = instruments.series_slot(other).expect("held");
+    assert_eq!(sparse_slot.index(), 0);
+    assert_eq!(other_slot.index(), 1);
+
+    instruments.withdraw(sparse);
+    assert_eq!(instruments.series_slot(sparse), None);
+    let relisted = instruments.admit(instrument(4_000_000_003));
+    assert_ne!(relisted, sparse);
+    assert_eq!(instruments.series_slot(relisted), Some(sparse_slot));
+
+    let third = instruments.admit(instrument(9));
+    assert_eq!(instruments.series_slot(third).expect("held").index(), 2);
+}
+
+#[test]
 fn a_publisher_can_admit_an_instrument_while_it_is_lowering() {
     // The property the table-as-argument shape exists for, asserted rather
     // than described: the reference-data owner needs the table mutably to
