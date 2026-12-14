@@ -1071,6 +1071,9 @@ fn a_poll_whose_flush_fails_faults_and_admits_nothing_after_it() {
     let clock = clock_at(START_NS);
     let mut registry = opened(store.clone(), &clock, None);
     registry.list(&spec("FIRST")).expect("admitted");
+    let seq = registry
+        .manifest_seq(DEFAULT_SHARD)
+        .expect("the default shard");
     store.break_flushes("input/output error");
     registry.poll(|listings| {
         listings
@@ -1078,6 +1081,11 @@ fn a_poll_whose_flush_fails_faults_and_admits_nothing_after_it() {
             .expect("the line is written; its flush is the poll's");
     });
     assert!(registry.fault().is_some(), "the poll's flush failed");
+    assert_eq!(
+        registry.manifest_seq(DEFAULT_SHARD),
+        Some(seq),
+        "the shard stays held: no manifest names the poll's set"
+    );
     assert!(registry.list(&spec("AFTER")).is_none(), "nothing further");
 }
 

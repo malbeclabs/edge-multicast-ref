@@ -1552,6 +1552,11 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
     }
 
     /// Advance every shard the poll changed, by one, and stop holding changes.
+    ///
+    /// Unless the poll's flush failed. Then the registry faults and every
+    /// changed shard stays held: its `Manifest Seq` does not move, so no
+    /// manifest names the set the poll's undurable IDs joined. The runtime
+    /// reads the fault before it sends anything else and ends the process.
     fn end_poll(&mut self) {
         self.polling = false;
         // Before any shard advances, so no manifest and no definition names an
@@ -1562,6 +1567,7 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
         if std::mem::take(&mut self.unflushed) {
             if let Err(error) = self.store.flush() {
                 self.fault = Some(error);
+                return;
             }
         }
         for shard in 0..self.sets.len() {

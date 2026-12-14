@@ -1790,6 +1790,13 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// configured.
     #[must_use]
     pub fn tick(&mut self) -> Option<Exit> {
+        // Before anything is sent, the backstop flush included: a registry that
+        // faulted may hold IDs a poll minted and could not make durable, and a
+        // definition, a manifest or a datagram naming one is what the fault
+        // exists to prevent.
+        if let Some(exit) = self.refdata_fault_exit() {
+            return Some(exit);
+        }
         // The backstop for a live datagram the input never drained on.
         self.flush_live();
         let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
@@ -3601,6 +3608,18 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
             }
         }
         self.metrics.book().set_instruments_published(published);
+    }
+
+    /// The consistency guard's exit when the reference-data registry has
+    /// faulted, and `None` while it has not.
+    ///
+    /// For a caller about to send: a listings poll whose flush failed leaves
+    /// the registry holding IDs that are not known to be durable, and nothing
+    /// may name them on the wire. [`tick`](Self::tick) reads it first.
+    pub fn refdata_fault_exit(&mut self) -> Option<Exit> {
+        self.refdata.fault()?;
+        self.check_consistency();
+        self.consistency.check()
     }
 
     /// Read the two states the publisher cannot recover from in place.
