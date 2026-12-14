@@ -7,6 +7,8 @@
 
 use std::time::Duration;
 
+use dz_adapter_core::DEFAULT_SHARD;
+
 use dz_adapter_core::{
     AssetClass, InstrumentRef, InstrumentSpec, ListingSink, MarketModel, PriceBound, Scalar,
     SettleType,
@@ -1029,4 +1031,77 @@ fn a_stated_record_holding_u32_max_is_refused_as_reserved() {
         StateRecord::load(&bytes).unwrap_err(),
         RecordError::ReservedId { line: 5 }
     );
+}
+
+#[test]
+fn a_poll_that_mints_many_ids_flushes_once_and_before_its_manifest_advances() {
+    // A flush each held the thread that sends every datagram for as long as
+    // the disk took, once per mint: a catalog refresh minting a few hundred
+    // IDs stopped the egress for seconds.
+    let store = MemoryStore::new();
+    let clock = clock_at(START_NS);
+    let mut registry = opened(store.clone(), &clock, None);
+    registry.list(&spec("FIRST")).expect("admitted");
+    let (appends, flushes) = (store.appends(), store.flushes());
+    let seq = registry
+        .manifest_seq(DEFAULT_SHARD)
+        .expect("the default shard");
+
+    // Five, under the eight this configuration admits.
+    let symbols: Vec<String> = (0..5).map(|n| format!("S{n:03}")).collect();
+    registry.poll(|listings| {
+        for symbol in &symbols {
+            listings.list(&spec(symbol)).expect("admitted");
+        }
+        assert_eq!(store.flushes(), flushes, "nothing flushed inside the poll");
+    });
+    assert_eq!(store.appends(), appends + symbols.len(), "a line each");
+    assert_eq!(store.flushes(), flushes + 1, "one flush for the poll");
+    assert_eq!(registry.manifest_seq(DEFAULT_SHARD), Some(seq + 1));
+    assert!(registry.fault().is_none());
+
+    // Outside a poll, a mint is flushed on its own, as it always was.
+    registry.list(&spec("AFTER")).expect("admitted");
+    assert_eq!(store.flushes(), flushes + 2);
+}
+
+#[test]
+fn a_poll_whose_flush_fails_faults_and_admits_nothing_after_it() {
+    let store = MemoryStore::new();
+    let clock = clock_at(START_NS);
+    let mut registry = opened(store.clone(), &clock, None);
+    registry.list(&spec("FIRST")).expect("admitted");
+    store.break_flushes("input/output error");
+    registry.poll(|listings| {
+        listings
+            .list(&spec("INSIDE"))
+            .expect("the line is written; its flush is the poll's");
+    });
+    assert!(registry.fault().is_some(), "the poll's flush failed");
+    assert!(registry.list(&spec("AFTER")).is_none(), "nothing further");
+}
+
+#[test]
+fn the_lines_one_poll_appends_to_a_file_read_back_after_a_restart() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let clock = clock_at(START_NS);
+    let ids: Vec<u32> = {
+        let mut registry = opened(FileStore::new(dir.path()), &clock, None);
+        registry.list(&spec("BASE")).expect("admitted");
+        let handles: Vec<InstrumentRef> = registry.poll(|listings| {
+            (0..6)
+                .map(|n| listings.list(&spec(&format!("P{n:02}"))).expect("admitted"))
+                .collect()
+        });
+        handles.iter().map(|h| id_of(&registry, *h)).collect()
+    };
+    let mut registry = opened(FileStore::new(dir.path()), &clock, None);
+    for (n, id) in ids.iter().enumerate() {
+        let handle = registry.list(&spec(&format!("P{n:02}"))).expect("admitted");
+        assert_eq!(
+            id_of(&registry, handle),
+            *id,
+            "the same ID after the restart"
+        );
+    }
 }

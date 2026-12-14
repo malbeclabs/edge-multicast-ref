@@ -598,6 +598,9 @@ pub struct Registry<S: StateStore, C: Clock> {
     /// Whether a [`poll`](Self::poll) is in progress, which is what holds a
     /// changed set's `Manifest Seq` until the poll ends.
     polling: bool,
+    /// Whether this poll appended a line it has not flushed yet. The poll's
+    /// end flushes it, before any shard advances.
+    unflushed: bool,
     phase: Phase,
     counts: Counts,
     /// Distinct shard names offered that this publisher has none of, in the
@@ -926,6 +929,7 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
             instruments: InstrumentTable::new(),
             sets,
             polling: false,
+            unflushed: false,
             phase: Phase::Seeding,
             counts: Counts::default(),
             unknown_shards: Vec::new(),
@@ -1550,6 +1554,16 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
     /// Advance every shard the poll changed, by one, and stop holding changes.
     fn end_poll(&mut self) {
         self.polling = false;
+        // Before any shard advances, so no manifest and no definition names an
+        // `Instrument ID` the record does not hold durably. One flush for the
+        // whole poll: a poll that mints a few hundred IDs paid a flush each, on
+        // the thread that sends every datagram, and a slow disk held that
+        // thread for seconds.
+        if std::mem::take(&mut self.unflushed) {
+            if let Err(error) = self.store.flush() {
+                self.fault = Some(error);
+            }
+        }
         for shard in 0..self.sets.len() {
             if std::mem::take(&mut self.sets[shard].changed) {
                 self.advance_manifest(shard);
@@ -1999,6 +2013,10 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
     /// **One appended line**, flushed, whatever the size of the record. The
     /// only exception is the first write a directory ever sees, which is a
     /// base, since a line has nothing to be appended to until one exists.
+    ///
+    /// During a [`poll`](Self::poll) the line is flushed at the poll's end
+    /// instead, with every other line the poll appended: nothing the poll
+    /// admits leaves before then.
     fn persist(
         &mut self,
         instrument_id: u32,
@@ -2021,7 +2039,13 @@ impl<S: StateStore, C: Clock> Registry<S, C> {
             } else {
                 encode_line(line_source_id, instrument_id, &symbol)
             };
-            self.store.append(&line).map(|()| self.appended += 1)
+            if self.polling {
+                self.unflushed = true;
+                self.store.append_unflushed(&line)
+            } else {
+                self.store.append(&line)
+            }
+            .map(|()| self.appended += 1)
         } else {
             self.write_base(
                 Some((instrument_id, source_id, key, symbol, next_id)),
