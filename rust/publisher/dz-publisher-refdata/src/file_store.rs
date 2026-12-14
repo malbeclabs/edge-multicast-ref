@@ -71,6 +71,9 @@ pub struct FileStore {
     claim: Option<Flock<File>>,
     /// The record, opened for appending, until the next `store` replaces it.
     appending: Option<File>,
+    /// Bytes appended through `append_unflushed` that no `sync_data` has
+    /// covered yet.
+    unflushed: bool,
 }
 
 impl FileStore {
@@ -82,6 +85,7 @@ impl FileStore {
             dir: state_dir.into(),
             claim: None,
             appending: None,
+            unflushed: false,
         }
     }
 
@@ -139,6 +143,9 @@ impl StateStore for FileStore {
     }
 
     fn store(&mut self, record: &[u8]) -> Result<(), StateError> {
+        // Flushed first, so a store that fails with the record as it was does
+        // not leave lines that were appended to it unflushed and forgotten.
+        self.flush()?;
         // Dropped before the rename, so no path through here leaves an append
         // handle on an inode the rename is about to unlink.
         self.appending = None;
@@ -155,6 +162,11 @@ impl StateStore for FileStore {
     }
 
     fn append(&mut self, bytes: &[u8]) -> Result<(), StateError> {
+        self.append_unflushed(bytes)?;
+        self.flush()
+    }
+
+    fn append_unflushed(&mut self, bytes: &[u8]) -> Result<(), StateError> {
         let file = match &mut self.appending {
             Some(file) => file,
             // No `create`: the first write to a directory is a `store`, so a
@@ -167,10 +179,24 @@ impl StateStore for FileStore {
                     .map_err(StateError::Write)?,
             ),
         };
-        file.write_all(bytes).map_err(StateError::Write)?;
+        // Marked before the write, so a write that lands part of the bytes
+        // and fails is still flushed by the next `flush`.
+        self.unflushed = true;
+        file.write_all(bytes).map_err(StateError::Write)
+    }
+
+    fn flush(&mut self) -> Result<(), StateError> {
+        if !self.unflushed {
+            return Ok(());
+        }
+        let Some(file) = &self.appending else {
+            return Ok(());
+        };
         // `sync_data` and not `sync_all`: the size is the one piece of metadata
         // an append changes, and `fdatasync` flushes it.
-        file.sync_data().map_err(StateError::Write)
+        file.sync_data().map_err(StateError::Write)?;
+        self.unflushed = false;
+        Ok(())
     }
 
     fn truncate(&mut self, len: usize) -> Result<(), StateError> {

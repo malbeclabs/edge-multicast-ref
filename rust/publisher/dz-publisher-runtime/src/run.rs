@@ -704,7 +704,12 @@ fn compose_and_run(
         publisher.poll_listings(&mut **held);
     }
 
-    let exit = if let Some(shared) = &threaded {
+    // The first poll's flush failed: end here, before any input runs and before
+    // anything names the IDs it minted.
+    let faulted = publisher.borrow_mut().refdata_fault_exit();
+    let exit = if let Some(exit) = faulted {
+        exit
+    } else if let Some(shared) = &threaded {
         crate::threaded::run(
             &runtime, &publisher, &adapter, shared, inputs, &clock, &observer, &config, &metrics,
         )?
@@ -1938,7 +1943,7 @@ impl Ticker {
                 .metrics()
                 .process()
                 .observe_tick_lateness(tick.late.as_secs_f64());
-            {
+            'held: {
                 let mut held = adapter.lock().unwrap_or_else(|held| held.into_inner());
                 // Live, on the publisher's own gate. A replay of a recording
                 // states `Now` or `Skip` from recorded time instead: see
@@ -1949,6 +1954,13 @@ impl Ticker {
                     }
                     Listings::Now => publisher.poll_listings_now(&mut **held),
                     Listings::Skip => {}
+                }
+                // A poll whose flush failed left IDs that are not known to be
+                // durable. Nothing below may send a snapshot or a recovery that
+                // names one: the tick reads the fault first and ends the
+                // process.
+                if publisher.refdata().fault().is_some() {
+                    break 'held;
                 }
                 // A shard name the venue offered that this document has no
                 // channel for. Named here rather than left to the exit report,

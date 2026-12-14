@@ -438,6 +438,9 @@ impl<S: dz_publisher_refdata::StateStore, K: dz_publisher_runtime::Clock + Clone
 pub struct Harness {
     pub publisher: Publisher<MemoryStore, ManualClock>,
     pub clock: ManualClock,
+    /// Another writer onto the registry's state directory, holding no claim:
+    /// how a test breaks a write after the publisher has started.
+    pub store: MemoryStore,
     pub metrics: Arc<PublisherMetrics>,
     /// The top-of-book feed's recorders on the **first** shard, when this
     /// publisher emits it. A one-shard publisher has no other, which is what
@@ -1307,7 +1310,7 @@ fn harness_built(
             identity: recalled_by,
             venue_keys: dz_publisher_refdata::VenueKeys::Symbol,
         },
-        store,
+        store.clone(),
         clock.clone(),
     )
     .expect("an empty memory store is a cold start");
@@ -1333,6 +1336,7 @@ fn harness_built(
     Harness {
         publisher,
         clock,
+        store,
         metrics,
         tob,
         mbp,

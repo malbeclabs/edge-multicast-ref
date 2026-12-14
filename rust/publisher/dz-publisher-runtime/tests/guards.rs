@@ -473,6 +473,42 @@ fn an_unpersistable_state_directory_fires_the_consistency_guard() {
 }
 
 #[test]
+fn a_poll_whose_flush_fails_ends_the_process_before_anything_names_its_ids() {
+    // A poll flushes the IDs it minted once, at its end. When that flush
+    // fails, the IDs are in the record and not known to be durable, so no
+    // manifest, definition or datagram may name them: the next tick ends the
+    // process before it sends anything.
+    let mut h = guarded();
+    let mut adapter = FakeAdapter::new(&["A-B"]);
+    h.publisher.poll_listings(&mut adapter);
+    assert_eq!(
+        adapter.handles().len(),
+        1,
+        "admitted while the disk was well"
+    );
+    assert!(h.publisher.tick().is_none());
+    let sent = (h.refdata().len(), h.mktdata().len());
+
+    h.store.break_flushes("input/output error");
+    let mut adapter = FakeAdapter::new(&["C-D"]);
+    h.clock.advance(Duration::from_secs(1));
+    h.publisher.poll_listings(&mut adapter);
+    assert_eq!(adapter.handles().len(), 1, "the poll ran and admitted");
+    h.clock.advance(Duration::from_secs(1));
+
+    let exit = h.publisher.tick().expect("the poll's flush failed");
+    match &exit {
+        Exit::ConsistencyGuard(Inconsistency::StateUnpersistable { .. }) => {}
+        other => panic!("expected an unpersistable state directory, got {other:?}"),
+    }
+    assert_eq!(
+        (h.refdata().len(), h.mktdata().len()),
+        sent,
+        "nothing was sent after the failed flush"
+    );
+}
+
+#[test]
 fn every_exit_this_crate_decides_maps_onto_a_reason_the_metrics_crate_defines() {
     // Three of the four normative values. The fourth, `panic`, is not a guard:
     // nothing here decides it, and an exit recorded under it is one a panic hook

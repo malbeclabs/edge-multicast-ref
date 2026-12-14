@@ -92,6 +92,36 @@ pub trait StateStore {
     /// [`store`](Self::store) is treated as.
     fn append(&mut self, bytes: &[u8]) -> Result<(), StateError>;
 
+    /// Add bytes to the end of the persisted record, leaving them to the next
+    /// [`flush`](Self::flush) to make durable.
+    ///
+    /// How a listings poll that mints many IDs pays for one flush rather than
+    /// one each: nothing a poll admits reaches the wire before the poll ends,
+    /// and the poll's end flushes. The bytes are in the record as far as a
+    /// later [`load`](Self::load) in this process is concerned; what waits is
+    /// only their survival of a power loss. The default appends and flushes at
+    /// once, which is always correct and only slower.
+    ///
+    /// # Errors
+    ///
+    /// [`StateError::Write`], treated as [`append`](Self::append)'s is.
+    fn append_unflushed(&mut self, bytes: &[u8]) -> Result<(), StateError> {
+        self.append(bytes)
+    }
+
+    /// Make every byte appended through
+    /// [`append_unflushed`](Self::append_unflushed) since the last flush
+    /// durable. Nothing to do when there are none.
+    ///
+    /// # Errors
+    ///
+    /// [`StateError::Write`]. The caller treats this as the fault a failed
+    /// [`append`](Self::append) is: the lines are in the record, and whether
+    /// they would survive a power loss is not known.
+    fn flush(&mut self) -> Result<(), StateError> {
+        Ok(())
+    }
+
     /// Cut the persisted record back to its first `len` bytes, durably.
     ///
     /// How a torn final line is taken off at open. Shortening a file needs no
@@ -176,6 +206,9 @@ struct Directory {
     flush_fails: Option<String>,
     stores: usize,
     appends: usize,
+    /// Appended and not yet flushed.
+    unflushed: bool,
+    flushes: usize,
 }
 
 impl MemoryStore {
@@ -195,6 +228,13 @@ impl MemoryStore {
     #[must_use]
     pub fn stores(&self) -> usize {
         self.lock().stores
+    }
+
+    /// How many times appended bytes have been flushed, by
+    /// [`append`](StateStore::append) or by [`flush`](StateStore::flush).
+    #[must_use]
+    pub fn flushes(&self) -> usize {
+        self.lock().flushes
     }
 
     /// How many times bytes have been appended to the record.
@@ -306,6 +346,35 @@ impl StateStore for MemoryStore {
         if let Some(message) = &directory.flush_fails {
             return Err(StateError::Write(std::io::Error::other(message.clone())));
         }
+        directory.flushes += 1;
+        directory.unflushed = false;
+        Ok(())
+    }
+
+    fn append_unflushed(&mut self, bytes: &[u8]) -> Result<(), StateError> {
+        let mut directory = self.lock();
+        if let Some(message) = &directory.write_fails {
+            return Err(StateError::Write(std::io::Error::other(message.clone())));
+        }
+        directory
+            .record
+            .get_or_insert_with(Vec::new)
+            .extend_from_slice(bytes);
+        directory.appends += 1;
+        directory.unflushed = true;
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), StateError> {
+        let mut directory = self.lock();
+        if !directory.unflushed {
+            return Ok(());
+        }
+        if let Some(message) = &directory.flush_fails {
+            return Err(StateError::Write(std::io::Error::other(message.clone())));
+        }
+        directory.flushes += 1;
+        directory.unflushed = false;
         Ok(())
     }
 
