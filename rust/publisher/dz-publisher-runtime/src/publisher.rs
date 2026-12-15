@@ -30,7 +30,7 @@
 //! | `Trade` with a liquidation | `0x04` and `0x08`, in one mktdata datagram | the same | the same | — | — |
 //! | `Level` | — | `0x40` on mktdata | — | — | — |
 //! | `Clear` | — | `0x41` on mktdata | — | — | — |
-//! | `OrderAdd`, `OrderCancel`, `OrderExecute` | — | — | `0x10`, `0x11`, `0x12` on mktdata | — | — |
+//! | `OrderAdd`, `OrderCancel`, `OrderExecute`, `OrderReduce` | — | — | `0x10`, `0x11`, `0x12`, `0x15` on mktdata | — | — |
 //! | `Intent` naming an instrument | — | — | — | `0x30` to `0x33` on mktdata, on that instrument's shard | — |
 //! | `Intent` naming none | — | — | — | `0x34` on mktdata, every shard, each with its shard's `Source ID` | — |
 //! | `PerpStats` | — | — | — | — | `0x30` on mktdata, packed, with no latency arrival |
@@ -1094,13 +1094,15 @@ impl SnapshotRefusals {
 ///
 /// # There is no series for these, and this is why the numbers are here instead
 ///
-/// `LoweringError::reason` keeps five reasons apart because an operator acts
+/// `LoweringError::reason` keeps six reasons apart because an operator acts
 /// differently on each: a value too precise for the exponent means the exponent
 /// is wrong for that instrument, a value that is not a decimal means the
 /// upstream changed its format, a value that does not fit means the field is too
 /// narrow, a contract size that does not divide means the size is wrong or the
-/// venue has started quoting on a finer grid than its own contract admits, and
-/// an unknown handle means the adapter is carrying one the table does not hold.
+/// venue has started quoting on a finer grid than its own contract admits, an
+/// unknown handle means the adapter is carrying one the table does not hold,
+/// and a zero where the wire requires more means the adapter stated an event
+/// the wire forbids, a reduction to nothing that should have been a cancel.
 ///
 /// The normative `dz_publisher_*` set has no family for any of them, and the set
 /// is closed by a governing playbook. Every candidate is worse than none:
@@ -1113,7 +1115,7 @@ impl SnapshotRefusals {
 /// has no reason for, and keeps the failure distinguishable in the error.
 ///
 /// The family now exists — `dz_publisher_lowering_refusals_total{reason}`, with
-/// exactly these five values — and every refusal reaches it. The counts stay
+/// exactly these six values — and every refusal reaches it. The counts stay
 /// because the exit report prints them, and because a number a process can read
 /// back out of itself is what makes a test able to assert one without scraping.
 ///
@@ -1135,6 +1137,9 @@ pub struct Refusals {
     pub malformed: u64,
     /// Exact, and past what the wire's integer can hold.
     pub overflow: u64,
+    /// Zero, where the specification requires more: an `OrderReduce`'s
+    /// `New Quantity`.
+    pub zero_quantity: u64,
 }
 
 impl Refusals {
@@ -1158,6 +1163,10 @@ impl Refusals {
                 self.inexact_contract += 1;
                 LoweringRefusalReason::InexactContract
             }
+            LoweringError::ZeroQuantity { .. } => {
+                self.zero_quantity += 1;
+                LoweringRefusalReason::ZeroQuantity
+            }
             LoweringError::Scale { source, .. } => match source {
                 ScaleError::TooPrecise { .. } => {
                     self.too_precise += 1;
@@ -1178,13 +1187,14 @@ impl Refusals {
 
     /// Every reason and its count, in the tokens `LoweringError::reason` uses.
     #[must_use]
-    pub const fn by_reason(&self) -> [(&'static str, u64); 5] {
+    pub const fn by_reason(&self) -> [(&'static str, u64); 6] {
         [
             ("unknown_instrument", self.unknown_instrument),
             ("inexact_contract", self.inexact_contract),
             ("too_precise", self.too_precise),
             ("malformed", self.malformed),
             ("overflow", self.overflow),
+            ("zero_quantity", self.zero_quantity),
         ]
     }
 
@@ -1195,6 +1205,7 @@ impl Refusals {
             + self.too_precise
             + self.malformed
             + self.overflow
+            + self.zero_quantity
     }
 }
 
@@ -3280,7 +3291,7 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// count its refusal and reset its instrument, or end the channel when
     /// its series has run out.
     ///
-    /// One body for the three order branches, which differ only in the
+    /// One body for the four order branches, which differ only in the
     /// message and the send it takes.
     ///
     /// # A refused order delta resets its instrument
@@ -3967,8 +3978,8 @@ const fn seconds(nanos: u64) -> f64 {
 /// last and a comment rather than as a lookup: a new variant is a decision
 /// somebody has to make here.
 ///
-/// The order events are that decision made. An add, a cancel and an execute
-/// each change a resting order, so each is a book update, and an execute
+/// The order events are that decision made. An add, a cancel, an execute and
+/// a reduce each change a resting order, so each is a book update, and an execute
 /// stays one although it fills: the trade it belongs to is its own
 /// [`Event::Trade`], which is the `trade` arrival. A trade with a liquidation
 /// is still one trade. No new value names an order event, because the family's
@@ -3989,6 +4000,7 @@ const fn event_kind(event: &Event<'_>) -> EventKind {
         | Event::OrderAdd { .. }
         | Event::OrderCancel { .. }
         | Event::OrderExecute { .. }
+        | Event::OrderReduce { .. }
         | Event::Intent(_) => EventKind::BookUpdate,
         Event::Trade { .. } => EventKind::Trade,
         // Named, and never observed: the branch records no arrival, because
@@ -4008,7 +4020,7 @@ const fn event_kind(event: &Event<'_>) -> EventKind {
 mod event_kind_tests {
     use dz_adapter_core::{
         Aggressor, CancelReason, Event, ExecFlags, InstrumentRef, LiquidatedSide, Liquidation,
-        LiquidationMethod, OrderFlags, Scalar, Side, TradeFlags,
+        LiquidationMethod, OrderFlags, ReduceFlags, Scalar, Side, TradeFlags,
     };
     use dz_publisher_metrics::EventKind;
 
@@ -4055,7 +4067,16 @@ mod event_kind_tests {
             trade_id: Some(11),
             flags: ExecFlags::NONE,
         };
-        for event in [add, cancel, execute] {
+        let reduce = Event::OrderReduce {
+            instrument: INSTRUMENT,
+            source_ts_ns: 4,
+            order_id: 7,
+            new_qty: qty,
+            flags: ReduceFlags {
+                position_lost: true,
+            },
+        };
+        for event in [add, cancel, execute, reduce] {
             assert_eq!(event_kind(&event), EventKind::BookUpdate, "{event:?}");
         }
 
@@ -4796,6 +4817,35 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
                     arrival,
                     EgressMessageType::OrderExecute,
                     |pipeline, execute| pipeline.send_order_execute(execute, now_mono, now_unix),
+                );
+            }
+
+            Event::OrderReduce {
+                instrument,
+                source_ts_ns,
+                order_id,
+                new_qty,
+                flags,
+            } => {
+                let Some(shard) = self.order_route(instrument) else {
+                    return;
+                };
+                let lowered = self.orders.lower_reduce(
+                    self.refdata.instruments(),
+                    instrument,
+                    source_ts_ns,
+                    order_id,
+                    new_qty,
+                    flags,
+                );
+                let arrival = self.arrival(source_ts_ns, kind);
+                self.send_order(
+                    instrument,
+                    shard,
+                    lowered,
+                    arrival,
+                    EgressMessageType::OrderReduce,
+                    |pipeline, reduce| pipeline.send_order_reduce(reduce, now_mono, now_unix),
                 );
             }
 

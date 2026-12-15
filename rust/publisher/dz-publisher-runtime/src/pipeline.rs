@@ -77,7 +77,7 @@ use dz_edge_core::{
     AppMessage, BatchBoundary, EndOfSession, Heartbeat, PortRole, ResetCount, DATAGRAM_HEADER_SIZE,
     MAX_DATAGRAM_SIZE,
 };
-use dz_edge_mbo::{MarketByOrder, OrderAdd, OrderCancel, OrderExecute, SnapshotOrder};
+use dz_edge_mbo::{MarketByOrder, OrderAdd, OrderCancel, OrderExecute, OrderReduce, SnapshotOrder};
 use dz_edge_mbp::{BookClear, InstrumentReset, LevelUpdate, MarketByPrice};
 use dz_edge_order_intent::OrderIntent;
 use dz_edge_perp_stats::{PerpStats, PerpStatsFeed};
@@ -1642,6 +1642,25 @@ impl FeedPipeline<MarketByOrder> {
         self.live_mktdata(
             execute,
             EgressMessageType::OrderExecute,
+            now_mono_ns,
+            send_ts_ns,
+        )
+    }
+
+    /// One `0x15 OrderReduce`, packed.
+    ///
+    /// # Errors
+    ///
+    /// As [`send_quote`](Self::send_quote).
+    pub fn send_order_reduce(
+        &mut self,
+        reduce: &OrderReduce,
+        now_mono_ns: u64,
+        send_ts_ns: u64,
+    ) -> Result<(), EgressError> {
+        self.live_mktdata(
+            reduce,
+            EgressMessageType::OrderReduce,
             now_mono_ns,
             send_ts_ns,
         )

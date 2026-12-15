@@ -37,8 +37,8 @@ use dz_adapter_core::InstrumentRef;
 ///
 /// On market by price, `LevelUpdate` and `BookClear` share one series,
 /// because both mutate the book and their relative order is significant. On
-/// market by order, `OrderAdd`, `OrderCancel` and `OrderExecute` share one, for
-/// the same reason. Nothing else takes a number: not `Trade`, `Liquidation`,
+/// market by order, `OrderAdd`, `OrderCancel`, `OrderExecute` and `OrderReduce`
+/// share one, for the same reason. Nothing else takes a number: not `Trade`, `Liquidation`,
 /// `BatchBoundary`, `InstrumentReset` or a snapshot.
 ///
 /// The two feeds' series are two values of this type, one in each lowering,

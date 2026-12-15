@@ -16,11 +16,11 @@ use dz_adapter_core::{
     Adapter, Aggressor, Event, EventSink, LiquidatedSide, Liquidation, LiquidationMethod,
     ListingSink, ParseError, Payload, Scalar, Strike, StrikeBound, TradeFlags,
 };
-use dz_edge_mbo::{OrderAdd, OrderCancel, OrderExecute};
+use dz_edge_mbo::{OrderAdd, OrderCancel, OrderExecute, OrderReduce, ReduceFlags};
 use dz_edge_refdata::InstrumentDefinition;
 use harness::{
-    harness_both, harness_with_orders, order_add, order_cancel, order_execute, quote, spec,
-    Arrive as _, FakeAdapter,
+    harness_both, harness_with_orders, order_add, order_cancel, order_execute, order_reduce, quote,
+    spec, Arrive as _, FakeAdapter,
 };
 
 const TYPE_DEFINITION: u8 = 0x02;
@@ -31,6 +31,7 @@ const TYPE_STRIKE: u8 = 0x09;
 const TYPE_ORDER_ADD: u8 = 0x10;
 const TYPE_ORDER_CANCEL: u8 = 0x11;
 const TYPE_ORDER_EXECUTE: u8 = 0x12;
+const TYPE_ORDER_REDUCE: u8 = 0x15;
 
 /// The trade the execute belongs to, with a cumulative volume and a
 /// liquidation, so every field a second lowering could get wrong is stated.
@@ -150,6 +151,94 @@ fn top_of_book_and_market_by_order_from_one_adapter_share_one_trade_value() {
     assert_eq!(seqs, [1, 2, 3, 4]);
 }
 
+/// A reduction goes out on the order feed as `0x15`, with the next number of
+/// the order series, its new quantity at the instrument's exponent and the
+/// venue's position-lost bit; and only there, not on top-of-book.
+///
+/// **The revert:** route `Event::OrderReduce` to the wildcard. It is counted
+/// unroutable, nothing goes out, and the cancel after it takes number 2.
+#[test]
+fn a_reduction_goes_out_on_the_order_feed_with_the_next_number() {
+    let mut h = harness_with_orders();
+    let mut adapter = FakeAdapter::new(&["A-B"]);
+    h.publisher.poll_listings(&mut adapter);
+    let instrument = adapter.handles()[0];
+
+    h.publisher.arrive(order_add(instrument, 101, 1));
+    h.publisher
+        .arrive(order_reduce(instrument, 101, 2, "1.500", true));
+    h.publisher
+        .arrive(order_reduce(instrument, 101, 3, "1.250", false));
+    h.publisher.arrive(order_cancel(instrument, 101, 4));
+
+    assert_eq!(h.publisher.unroutable(), 0);
+    let mbo = h.mbo.as_ref().expect("a market-by-order feed");
+    assert_eq!(
+        mbo.mktdata.type_ids(),
+        [
+            TYPE_ORDER_ADD,
+            TYPE_ORDER_REDUCE,
+            TYPE_ORDER_REDUCE,
+            TYPE_ORDER_CANCEL
+        ]
+    );
+    let tob = h.tob.as_ref().expect("a top-of-book feed");
+    assert!(
+        !tob.mktdata.type_ids().contains(&TYPE_ORDER_REDUCE),
+        "a reduction reached top-of-book"
+    );
+
+    let messages = mbo.mktdata.messages();
+    let added = OrderAdd::decode(&messages[0].1).expect("an add");
+    let lost = OrderReduce::decode(&messages[1].1).expect("a reduction");
+    let kept = OrderReduce::decode(&messages[2].1).expect("a reduction");
+    let cancelled = OrderCancel::decode(&messages[3].1).expect("a cancel");
+    assert_eq!(
+        [
+            added.per_instrument_seq,
+            lost.per_instrument_seq,
+            kept.per_instrument_seq,
+            cancelled.per_instrument_seq
+        ],
+        [1, 2, 3, 4]
+    );
+    assert_eq!(lost.order_id, 101);
+    assert_eq!(lost.timestamp_ns, 2);
+    assert_eq!(lost.instrument_id, added.instrument_id);
+    assert_eq!(lost.source_id, added.source_id);
+    assert_eq!(lost.reduce_flags, ReduceFlags::POSITION_LOST);
+    assert_eq!(kept.reduce_flags, ReduceFlags::NONE);
+    // The add's 2.500 rests at the same exponent as these: each reduction
+    // states what remains, below the one before.
+    assert!(added.qty_raw > lost.new_qty_raw && lost.new_qty_raw > kept.new_qty_raw);
+    assert_eq!(added.qty_raw * 3 / 5, lost.new_qty_raw, "1.500 of 2.500");
+    assert_eq!(added.qty_raw / 2, kept.new_qty_raw, "1.250 of 2.500");
+
+    // Counted and timed as reductions, not as any other order message.
+    let exposition = h.publisher.metrics().render();
+    let value = |family: &str| {
+        exposition
+            .lines()
+            .find(|line| {
+                line.starts_with(family)
+                    && line.contains("message_type=\"order_reduce\"")
+                    && !line.contains(",le=")
+            })
+            .and_then(|line| line.rsplit(' ').next())
+            .map(str::to_owned)
+    };
+    assert_eq!(
+        value("dz_publisher_egress_messages_total").as_deref(),
+        Some("2"),
+        "{exposition}"
+    );
+    assert_eq!(
+        value("dz_publisher_encode_duration_seconds_count").as_deref(),
+        Some("2"),
+        "{exposition}"
+    );
+}
+
 /// An order event on a shard with no market-by-order feed is counted as
 /// unroutable, and spends no number of the order feed's series.
 ///
@@ -163,8 +252,10 @@ fn an_order_event_on_a_shard_with_no_order_feed_is_unroutable_and_spends_nothing
     let instrument = adapter.handles()[0];
 
     h.publisher.arrive(order_add(instrument, 101, 1));
+    h.publisher
+        .arrive(order_reduce(instrument, 101, 2, "1.000", false));
 
-    assert_eq!(h.publisher.unroutable(), 1);
+    assert_eq!(h.publisher.unroutable(), 2);
     assert_eq!(
         h.publisher
             .order_lowering_mut()

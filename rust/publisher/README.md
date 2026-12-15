@@ -99,7 +99,7 @@ A shard carries top-of-book and at most one depth feed, market-by-price or marke
 
 | | What the runtime does |
 |---|---|
-| Order events | `OrderAdd`, `OrderCancel`, `OrderExecute` on the shard's order feed, packed. Routed before the lowering, so an event no order feed carries spends no `Per-Instrument Seq` |
+| Order events | `OrderAdd`, `OrderCancel`, `OrderExecute`, `OrderReduce` on the shard's order feed, packed. Routed before the lowering, so an event no order feed carries spends no `Per-Instrument Seq` |
 | A trade | one lowered value on top-of-book and the depth feed, whichever it is, with its liquidation in the same datagram on each |
 | A definition with a strike | alone: market-by-order carries no `StrikeInterval` |
 | A snapshot | `snapshot_orders` into a buffer the channel keeps, anchored at the last mktdata datagram sent; a heartbeat first when nothing has been sent in the era. Sent from the buffer at `snapshot_rate`: 10,000 orders are 371 datagrams, 47 ticks at the default |

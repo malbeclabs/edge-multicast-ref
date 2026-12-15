@@ -16,7 +16,8 @@ use dz_adapter_core::{
     ActionEntry, ActionTag, Adapter, Aggressor, CancelReason, CancelSchedule, ClearScope,
     ConnectionId, Event, EventSink, ExecFlags, Grouping, InstrumentRef, Intent, IntentKind,
     LiquidatedSide, Liquidation, LiquidationMethod, ListingSink, OrderFlags, OrderTerms, OrderType,
-    ParseError, Payload, PerpStats, Presence, Scalar, Side, SideUpdate, TimeInForce, TradeFlags,
+    ParseError, Payload, PerpStats, Presence, ReduceFlags, Scalar, Side, SideUpdate, TimeInForce,
+    TradeFlags,
 };
 
 fn instrument(index: u32) -> InstrumentRef {
@@ -283,6 +284,13 @@ fn push_carries_quotes_and_trades_with_fixed_scalars_only() {
         trade_id: Some(3),
         flags: ExecFlags::NONE,
     };
+    let reduce = Event::OrderReduce {
+        instrument: instrument(1),
+        source_ts_ns: 0,
+        order_id: 7,
+        new_qty: Scalar::fixed(1, 0),
+        flags: ReduceFlags::NONE,
+    };
     for refused in [
         level,
         clear,
@@ -291,6 +299,7 @@ fn push_carries_quotes_and_trades_with_fixed_scalars_only() {
         order_add(1, 100, 7),
         cancel,
         execute,
+        reduce,
     ] {
         assert!(
             matches!(carried(&refused), Err(ParseError::Schema { .. })),

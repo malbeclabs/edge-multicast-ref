@@ -62,6 +62,17 @@ pub enum LoweringError {
         #[source]
         source: ScaleError,
     },
+
+    /// A quantity the specification requires to be greater than zero is zero:
+    /// an `OrderReduce`'s `New Quantity`, where a decrease to zero is an
+    /// `OrderCancel`.
+    ///
+    /// Its own variant rather than a [`ScaleError`] case, because the value
+    /// scaled exactly and an operator does something different about it: the
+    /// adapter states an event the wire forbids, and the fix is in the
+    /// adapter, which should have emitted a cancel.
+    #[error("{field}: zero, where the specification requires more than zero")]
+    ZeroQuantity { field: &'static str },
 }
 
 impl LoweringError {
@@ -71,6 +82,7 @@ impl LoweringError {
         match self {
             Self::UnknownInstrument => "unknown_instrument",
             Self::InexactContract { .. } => "inexact_contract",
+            Self::ZeroQuantity { .. } => "zero_quantity",
             Self::Scale { source, .. } => match source {
                 ScaleError::TooPrecise { .. } => "too_precise",
                 ScaleError::Malformed => "malformed",
@@ -84,7 +96,9 @@ impl LoweringError {
     pub const fn field(self) -> Option<&'static str> {
         match self {
             Self::UnknownInstrument => None,
-            Self::InexactContract { field } | Self::Scale { field, .. } => Some(field),
+            Self::InexactContract { field }
+            | Self::ZeroQuantity { field }
+            | Self::Scale { field, .. } => Some(field),
         }
     }
 
@@ -100,7 +114,7 @@ impl LoweringError {
     }
 }
 
-/// Why an order add, cancel or execution was not lowered.
+/// Why an order add, cancel, execution or reduction was not lowered.
 ///
 /// A type of its own rather than a sixth [`LoweringError`] variant, because
 /// the sixth is not a refusal of one event. [`LoweringError`] is per-event:

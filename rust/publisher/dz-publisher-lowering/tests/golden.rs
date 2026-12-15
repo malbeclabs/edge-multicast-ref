@@ -815,11 +815,12 @@ fn the_manifest_states_the_event_these_vectors_were_lowered_from() {
 // directly, from events at the same exponents as the top-of-book vectors.
 // They join as one sequence: a snapshot declaring `Last Instrument Seq` 4243,
 // then an add (4244), a cancel (4245) and an execution (4246) of the order
-// the add rested, as one fill of `trade-v3.bin`'s trade. So the lowering is
-// driven to that point rather than given the numbers.
+// the add rested, as one fill of `trade-v3.bin`'s trade, and a reduction
+// (4247) of the bid the snapshot rests. So the lowering is driven to that
+// point rather than given the numbers.
 
-use dz_adapter_core::{CancelReason, ExecFlags, OrderFlags};
-use dz_edge_mbo::{OrderAdd, OrderCancel, OrderExecute};
+use dz_adapter_core::{CancelReason, ExecFlags, OrderFlags, ReduceFlags};
+use dz_edge_mbo::{OrderAdd, OrderCancel, OrderExecute, OrderReduce};
 use dz_publisher_lowering::OrderLowering;
 
 /// The `Last Instrument Seq` the codec's snapshot vector declares, which the
@@ -915,6 +916,29 @@ fn normalized_order_events_lower_to_the_canonical_order_vectors() {
         "the lowering no longer reproduces the cross-language vector"
     );
     assert_eq!(OrderExecute::decode(&bytes).expect("decodes"), execute);
+
+    // `reduce_flags = 1` is position-lost; `new_qty_raw = 4000` is what the
+    // snapshot's bid of 12500 keeps.
+    let reduce = orders
+        .lower_reduce(
+            &instruments,
+            handle,
+            1_700_000_000_000_000_013,
+            5_000_000_003,
+            Scalar::text("40.00"),
+            ReduceFlags {
+                position_lost: true,
+            },
+        )
+        .expect("the vector's values are exact at these exponents");
+    let mut bytes = [0u8; OrderReduce::SIZE];
+    reduce.encode_into(&mut bytes);
+    assert_eq!(
+        bytes.as_slice(),
+        golden("order-reduce-v3.bin").as_slice(),
+        "the lowering no longer reproduces the cross-language vector"
+    );
+    assert_eq!(OrderReduce::decode(&bytes).expect("decodes"), reduce);
 }
 
 #[test]

@@ -23,7 +23,7 @@
 use dz_adapter_core::{
     Adapter, AdapterError, Aggressor, CancelReason, ConnectionId, Desync, Event, EventSink,
     ExecFlags, InstrumentRef, ListingSink, OrderFlags, OrderSnapshotSink, ParseError, Payload,
-    RestingOrder, Scalar, Side, TradeFlags,
+    ReduceFlags, RestingOrder, Scalar, Side, TradeFlags,
 };
 
 /// How long a block stays open after its first payload.
@@ -51,6 +51,11 @@ enum Row {
     Cancel {
         order_id: u64,
     },
+    Reduce {
+        order_id: u64,
+        new_qty: i64,
+        position_lost: bool,
+    },
 }
 
 /// One order resting in the venue's book.
@@ -73,8 +78,12 @@ struct Held {
 }
 
 /// An adapter over a line format: `block <n> <ts_ns>`, then rows separated by
-/// `;`, each `add <id> <bid|ask> <px> <qty>`, `exec <id> <px> <qty> <trade>`
-/// or `cancel <id>`.
+/// `;`, each `add <id> <bid|ask> <px> <qty>`, `exec <id> <px> <qty> <trade>`,
+/// `cancel <id>` or `reduce <id> <new qty> <keep|lost>`.
+///
+/// The book is a `Vec` in queue order: an add goes to the back, and so does a
+/// reduction the venue says lost the order its place, so the snapshot writes
+/// each price's orders front first.
 struct OrderBook {
     instrument: InstrumentRef,
     /// The book as emitted: every order event this adapter has emitted is
@@ -133,6 +142,20 @@ impl OrderBook {
             "cancel" => Ok(Row::Cancel {
                 order_id: number("order id")? as u64,
             }),
+            "reduce" => {
+                let order_id = number("order id")? as u64;
+                let new_qty = number("new qty")?;
+                let position_lost = match text.split_whitespace().nth(3) {
+                    Some("keep") => false,
+                    Some("lost") => true,
+                    _ => return Err(ParseError::malformed("position")),
+                };
+                Ok(Row::Reduce {
+                    order_id,
+                    new_qty,
+                    position_lost,
+                })
+            }
             _ => Err(ParseError::schema("row")),
         }
     }
@@ -252,6 +275,38 @@ impl OrderBook {
                     reason: CancelReason::UserCancel,
                 });
             }
+            Row::Reduce {
+                order_id,
+                new_qty,
+                position_lost,
+            } => {
+                let Some(at) = self.book.iter().position(|o| o.order_id == order_id) else {
+                    // Diverged, as for an execute or a cancel.
+                    out.desynchronised(instrument, Desync::UpstreamGap);
+                    return;
+                };
+                if new_qty <= 0 || new_qty >= self.book[at].qty {
+                    // Not a decrease to more than zero, which is all a
+                    // reduction may state; the venue's own book disagrees
+                    // with this one.
+                    out.desynchronised(instrument, Desync::UpstreamGap);
+                    return;
+                }
+                let mut resting = self.book.remove(at);
+                resting.qty = new_qty;
+                if position_lost {
+                    self.book.push(resting);
+                } else {
+                    self.book.insert(at, resting);
+                }
+                out.event(Event::OrderReduce {
+                    instrument,
+                    source_ts_ns: ts_ns,
+                    order_id,
+                    new_qty: Scalar::fixed(new_qty, QTY_EXP),
+                    flags: ReduceFlags { position_lost },
+                });
+            }
         }
     }
 
@@ -368,6 +423,15 @@ impl EventSink for Emitted {
             } => format!("execute {order_id} trade {trade_id:?}"),
             Event::Trade { trade_id, .. } => format!("trade {trade_id:?}"),
             Event::OrderCancel { order_id, .. } => format!("cancel {order_id}"),
+            Event::OrderReduce {
+                order_id,
+                new_qty: Scalar::Fixed { mantissa, .. },
+                flags,
+                ..
+            } => format!(
+                "reduce {order_id} to {mantissa} lost {}",
+                flags.position_lost
+            ),
             other => format!("{other:?}"),
         };
         self.0.push(rendered);
@@ -611,4 +675,68 @@ fn an_execute_or_a_cancel_for_an_order_the_book_does_not_hold_desynchronises_the
         ]
     );
     assert_eq!(snapshot(&adapter), [(1, 5)]);
+}
+
+#[test]
+fn a_reduction_sets_the_new_quantity_and_moves_the_order_back_only_when_it_lost_its_place() {
+    const T0: u64 = 1_000_000_000;
+    let mut adapter = OrderBook::new();
+    let mut emitted = Emitted::default();
+
+    adapter
+        .on_payload(
+            &payload(
+                "block 1 900;add 1 bid 100 5;add 2 bid 100 6;add 3 bid 100 7",
+                T0,
+            ),
+            &mut emitted,
+        )
+        .expect("block 1 reads");
+    adapter.on_tick(T0 + GRACE_NS, &mut emitted);
+
+    // Order 1 keeps its place at the front; order 2 goes to the back.
+    let mut emitted = Emitted::default();
+    adapter
+        .on_payload(
+            &payload(
+                "block 2 1900;reduce 1 4 keep;reduce 2 1 lost",
+                T0 + GRACE_NS,
+            ),
+            &mut emitted,
+        )
+        .expect("block 2 reads");
+    adapter.on_tick(T0 + 2 * GRACE_NS, &mut emitted);
+    assert_eq!(
+        emitted.0,
+        [
+            "reduce 1 to 4 lost false",
+            "reduce 2 to 1 lost true",
+            "boundary Some(2) 1900",
+        ]
+    );
+    assert_eq!(snapshot(&adapter), [(1, 4), (3, 7), (2, 1)]);
+
+    // Not a decrease, to zero, and an order the book does not hold: none is
+    // emitted, and each says the book diverged.
+    let mut emitted = Emitted::default();
+    adapter
+        .on_payload(
+            &payload(
+                "block 3 2900;reduce 1 4 keep;reduce 3 0 keep;reduce 9 1 lost",
+                T0 + 2 * GRACE_NS,
+            ),
+            &mut emitted,
+        )
+        .expect("block 3 reads");
+    adapter.on_tick(T0 + 3 * GRACE_NS, &mut emitted);
+    assert_eq!(
+        emitted.0,
+        [
+            "desynchronised UpstreamGap",
+            "desynchronised UpstreamGap",
+            "desynchronised UpstreamGap",
+            "boundary Some(3) 2900",
+        ]
+    );
+    assert_eq!(snapshot(&adapter), [(1, 4), (3, 7), (2, 1)]);
 }

@@ -98,8 +98,8 @@ use core::num::{NonZeroU64, NonZeroU8};
 use dz_adapter_core::{
     ActionEntry, ActionTag, Aggressor, CancelReason, CancelSchedule, ClearScope, Event, ExecFlags,
     Grouping, InstrumentRef, Intent, IntentKind, LiquidatedSide, Liquidation, LiquidationMethod,
-    ModifyTarget, OrderFlags, OrderTerms, OrderType, PerpStats, Presence, Scalar, Side, SideUpdate,
-    Signer, TimeInForce, TradeFlags, TriggerRole,
+    ModifyTarget, OrderFlags, OrderTerms, OrderType, PerpStats, Presence, ReduceFlags, Scalar,
+    Side, SideUpdate, Signer, TimeInForce, TradeFlags, TriggerRole,
 };
 
 /// This encoding's version. Bumped when a body changes shape, never when a new
@@ -288,6 +288,23 @@ const KIND_INTENT_SCHEDULE_CANCEL: u8 = 15;
 /// both integers as `NonZero`, so a writer that sent one meant something the
 /// event cannot say. Absent is the tag.
 const KIND_PERP_STATS: u8 = 16;
+/// A resting order whose quantity decreased with no trade:
+/// [`Event::OrderReduce`].
+///
+/// ```text
+/// str     symbol
+/// u64     timestamp
+/// u64     order ID
+/// scalar  new quantity  what remains after the decrease
+/// u8      reduce flags  bit 0 position lost; bits 1 to 7 are malformed
+/// ```
+///
+/// A kind of its own, after the intent and perp-stats kinds, so a reader that
+/// predates it skips the record by its length. **Upgrade every publisher
+/// before any writer emits this kind**: one built before it skips every
+/// reduction, and its subscribers' books keep the quantity the reduction took
+/// off.
+const KIND_ORDER_REDUCE: u8 = 17;
 
 /// The width of a liquidated account, a signer and a vault.
 const ACCOUNT_LEN: usize = 20;
@@ -669,6 +686,18 @@ impl<'a> Reader<'a> {
         })
     }
 
+    fn reduce_flags(&mut self) -> Result<ReduceFlags, RecordError> {
+        let byte = self.u8()?;
+        if byte & 0xFE != 0 {
+            return Err(RecordError::Malformed {
+                detail: "a reduce flags byte sets a bit nobody defined",
+            });
+        }
+        Ok(ReduceFlags {
+            position_lost: byte & 0x01 != 0,
+        })
+    }
+
     fn cancel_reason(&mut self) -> Result<CancelReason, RecordError> {
         match self.u8()? {
             0 => Ok(CancelReason::Unknown),
@@ -959,7 +988,8 @@ pub fn decode<'a>(
         | KIND_CLEAR
         | KIND_ORDER_ADD
         | KIND_ORDER_CANCEL
-        | KIND_ORDER_EXECUTE => {
+        | KIND_ORDER_EXECUTE
+        | KIND_ORDER_REDUCE => {
             let symbol = r.str()?;
             let Some(instrument) = resolve(symbol) else {
                 return Ok(None);
@@ -1057,6 +1087,13 @@ fn event<'a>(
             aggressor: r.aggressor()?,
             trade_id: r.optional_u64()?,
             flags: r.exec_flags()?,
+        },
+        KIND_ORDER_REDUCE => Event::OrderReduce {
+            instrument,
+            source_ts_ns,
+            order_id: r.u64()?,
+            new_qty: r.scalar()?,
+            flags: r.reduce_flags()?,
         },
         found => return Err(RecordError::Kind { found }),
     };
@@ -1353,6 +1390,20 @@ impl RecordWriter {
                     byte |= 0x02;
                 }
                 self.body.push(byte);
+            }
+            Event::OrderReduce {
+                source_ts_ns,
+                order_id,
+                new_qty,
+                flags,
+                ..
+            } => {
+                self.body.push(KIND_ORDER_REDUCE);
+                self.str(symbol);
+                self.body.extend_from_slice(&source_ts_ns.to_le_bytes());
+                self.body.extend_from_slice(&order_id.to_le_bytes());
+                self.scalar(new_qty);
+                self.body.push(u8::from(flags.position_lost));
             }
             Event::Intent(intent) => self.intent(symbol, intent),
             Event::PerpStats { stats, .. } => self.perp_stats(symbol, stats),
