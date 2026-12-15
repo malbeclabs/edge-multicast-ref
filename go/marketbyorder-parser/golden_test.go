@@ -10,10 +10,10 @@ import (
 	"github.com/malbeclabs/edge-multicast-ref/go/internal/golden"
 )
 
-// The golden vectors are the cross-language contract. This parser reads twelve
+// The golden vectors are the cross-language contract. This parser reads thirteen
 // of them. Four of the five shared ones were transcribed by hand from the field
 // tables in edge-feed-spec rather than captured from an encoder, and the fifth,
-// snapshot-end-v3.bin, is written by the Rust market-by-price codec. The seven
+// snapshot-end-v3.bin, is written by the Rust market-by-price codec. The eight
 // market-by-order vectors were written field by field from this feed's tables
 // by dz-edge-mbo's generator, which never calls an encoder. The Rust crates
 // assert the same field values against all of them, and this side reads them
@@ -29,7 +29,7 @@ import (
 // asset_class and market_model both as 1, and contract_value, expiry_ns,
 // settle_type and price_bound all as 0, so a decoder exchanging either pair
 // passes. Separating them means changing a vector, which is a wire change. The
-// seven market-by-order vectors give every field within a message a distinct
+// eight market-by-order vectors give every field within a message a distinct
 // value, so none of them has this limit.
 //
 // Trade, InstrumentDefinition and ManifestSummary are byte-identical across the
@@ -165,7 +165,7 @@ type goldenVector struct {
 
 // goldenVectors is every vector this parser reads: the four the family shares,
 // snapshot-end-v3.bin, whose bytes this feed and market-by-price both send, and
-// the seven market-by-order vectors. The eleven it does not are read by
+// the eight market-by-order vectors. The eleven it does not are read by
 // go/marketbyprice-parser or go/topofbook-parser, and the market-by-price
 // parser's manifest test is what holds the corpus to having no vector nobody
 // reads.
@@ -312,6 +312,26 @@ func goldenVectors() []goldenVector {
 			},
 		},
 		{
+			file: "order-reduce-v3.bin", typeID: msgTypeOrderReduce, size: 40, flags: 0, schema: mboSchemaVersionV3,
+			rows: func(t *testing.T, body []byte) ([]goldenField, []goldenText) {
+				r, err := ParseOrderReduce(body)
+				if err != nil {
+					t.Fatalf("ParseOrderReduce: %v", err)
+				}
+				return []goldenField{
+					{Name: "instrument_id", Got: int64(r.InstrumentID), Want: 1},
+					{Name: "source_id", Got: int64(r.SourceID), Want: 2},
+					// Position-lost: the order goes to the back of its queue.
+					{Name: "reduce_flags", Got: int64(r.ReduceFlags), Want: 1},
+					{Name: "per_instrument_seq", Got: int64(r.PerInstrumentSeq), Want: 4247},
+					// The bid snapshot-order-v3.bin rests, decreased from 12500.
+					{Name: "order_id", Got: int64(r.OrderID), Want: 5000000003},
+					{Name: "timestamp_ns", Got: r.Timestamp.UnixNano(), Want: 1700000000000000013},
+					{Name: "new_qty_raw", Got: int64(r.NewQtyRaw), Want: 4000},
+				}, nil
+			},
+		},
+		{
 			file: "batch-boundary-v3.bin", typeID: msgTypeBatchBoundary, size: 16, flags: 0, schema: mboSchemaVersionV3,
 			rows: func(t *testing.T, body []byte) ([]goldenField, []goldenText) {
 				b, err := ParseBatchBoundary(body)
@@ -454,6 +474,8 @@ func TestGoldenOrderAdd(t *testing.T) { runGoldenVector(t, "order-add-v3.bin") }
 func TestGoldenOrderCancel(t *testing.T) { runGoldenVector(t, "order-cancel-v3.bin") }
 
 func TestGoldenOrderExecute(t *testing.T) { runGoldenVector(t, "order-execute-v3.bin") }
+
+func TestGoldenOrderReduce(t *testing.T) { runGoldenVector(t, "order-reduce-v3.bin") }
 
 func TestGoldenBatchBoundary(t *testing.T) { runGoldenVector(t, "batch-boundary-v3.bin") }
 

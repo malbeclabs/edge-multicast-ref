@@ -14,8 +14,8 @@ use dz_edge_core::{InstrumentReset, RESET_PUBLISHER_INCONSISTENCY, RESET_UNSPECI
 use dz_edge_mbo::{OrderAdd, SnapshotBegin, SnapshotOrder};
 use dz_publisher_runtime::SnapshotError;
 use harness::{
-    bid_level, depth_feed, harness, order_add, order_cancel, order_feed, Arrive as _, FakeAdapter,
-    Harness,
+    bid_level, depth_feed, harness, order_add, order_cancel, order_feed, order_reduce, Arrive as _,
+    FakeAdapter, Harness,
 };
 
 const TYPE_ORDER_ADD: u8 = 0x10;
@@ -382,6 +382,59 @@ fn a_refused_execution_resets_its_instrument_and_holds_it_until_recovery() {
     let messages = h.mktdata().messages();
     let resumed = OrderAdd::decode(&messages[3].1).expect("composed");
     assert_eq!((resumed.order_id, resumed.per_instrument_seq), (104, 3));
+}
+
+/// A reduction to zero is a cancel the adapter stated as a reduction, which
+/// the wire forbids. It is refused under its own reason, spends no number,
+/// and resets the instrument as any refused order delta does: subscribers
+/// still hold the order the adapter's book has changed.
+///
+/// **The revert:** lower a zero `New Quantity`. The push refuses it after the
+/// number is spent, so no reset goes out and the next delta is a gap.
+#[test]
+fn a_reduction_to_zero_is_refused_and_resets_its_instrument() {
+    let (mut h, instrument) = two_adds();
+
+    h.publisher
+        .event(order_reduce(instrument, 101, 3, "0.000", false));
+    h.publisher.drained();
+
+    assert_eq!(h.publisher.refusals().zero_quantity, 1);
+    assert_eq!(h.publisher.refusals().total(), 1);
+    assert!(h
+        .publisher
+        .refusals()
+        .by_reason()
+        .contains(&("zero_quantity", 1)));
+    assert!(h.publisher.is_held(instrument));
+    assert_eq!(
+        h.mktdata().type_ids(),
+        [TYPE_ORDER_ADD, TYPE_ORDER_ADD, TYPE_INSTRUMENT_RESET]
+    );
+    assert_eq!(reset_reasons(h.mktdata()), [RESET_PUBLISHER_INCONSISTENCY]);
+    let zero_quantity = h
+        .publisher
+        .metrics()
+        .render()
+        .lines()
+        .find(|line| {
+            line.starts_with("dz_publisher_lowering_refusals_total")
+                && line.contains("reason=\"zero_quantity\"")
+        })
+        .and_then(|line| line.rsplit(' ').next())
+        .map(str::to_owned);
+    assert_eq!(zero_quantity.as_deref(), Some("1"));
+
+    // The recovery declares the two adds' numbers, and the delta after it
+    // takes the next: the refusal spent none.
+    let adapter = FakeAdapter::new(&["A-B"]).with_orders(&[(102, Side::Bid, "100.25", "2.500")]);
+    assert!(h.publisher.recover_owed(&adapter).is_empty());
+    assert_eq!(begins(&h)[0].last_instrument_seq, 2);
+    h.publisher
+        .arrive(order_reduce(instrument, 102, 4, "1.000", true));
+    let messages = h.mktdata().messages();
+    let reduced = dz_edge_mbo::OrderReduce::decode(&messages[3].1).expect("a reduction");
+    assert_eq!((reduced.order_id, reduced.per_instrument_seq), (102, 3));
 }
 
 /// The reset a refused order delta causes says the publisher's own book

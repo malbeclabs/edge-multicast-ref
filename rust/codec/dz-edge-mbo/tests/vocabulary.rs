@@ -1,7 +1,7 @@
-//! The five value sets, held to the specification's tables and to the tables
+//! The six value sets, held to the specification's tables and to the tables
 //! the other feed crates already state for the same fields.
 
-use dz_edge_mbo::{Aggressor, CancelReason, ExecFlags, OrderFlags, Side};
+use dz_edge_mbo::{Aggressor, CancelReason, ExecFlags, OrderFlags, ReduceFlags, Side};
 
 /// For every byte, whether `assigned` takes it, and that the value it builds
 /// carries that byte. Against a list transcribed by hand, and against `ALL`,
@@ -103,6 +103,11 @@ fn no_named_flag_is_a_reserved_bit() {
         .fold(ExecFlags::NONE, |acc, flag| acc | *flag);
     assert_eq!(exec.get(), 0b0000_0011, "Exec Flags names bits 0 and 1");
     assert_eq!(exec.reserved_bits(), 0);
+    let reduce = ReduceFlags::ALL
+        .iter()
+        .fold(ReduceFlags::NONE, |acc, flag| acc | *flag);
+    assert_eq!(reduce.get(), 0b0000_0001, "Reduce Flags names bit 0");
+    assert_eq!(reduce.reserved_bits(), 0);
 
     // Each named flag is one bit, at its table position.
     assert_eq!(
@@ -125,7 +130,16 @@ fn no_named_flag_is_a_reserved_bit() {
         (ExecFlags::FULL_FILL.get(), ExecFlags::SELF_MATCH.get()),
         (1, 2)
     );
-    assert_eq!((OrderFlags::NONE.get(), ExecFlags::NONE.get()), (0, 0));
+    assert_eq!(ReduceFlags::ALL.map(ReduceFlags::get), [1 << 0]);
+    assert_eq!(ReduceFlags::POSITION_LOST.get(), 1);
+    assert_eq!(
+        (
+            OrderFlags::NONE.get(),
+            ExecFlags::NONE.get(),
+            ReduceFlags::NONE.get()
+        ),
+        (0, 0, 0)
+    );
 }
 
 #[test]
@@ -143,6 +157,11 @@ fn flags_combine_and_report_what_they_contain() {
     assert_eq!(exec.get(), 0b11);
     assert!(exec.contains(ExecFlags::SELF_MATCH));
     assert!(!ExecFlags::FULL_FILL.contains(ExecFlags::SELF_MATCH));
+
+    let reduce = ReduceFlags::NONE | ReduceFlags::POSITION_LOST;
+    assert_eq!(reduce, ReduceFlags::POSITION_LOST);
+    assert!(reduce.contains(ReduceFlags::POSITION_LOST));
+    assert!(!ReduceFlags::NONE.contains(ReduceFlags::POSITION_LOST));
 }
 #[test]
 fn an_unassigned_cancel_reason_reads_as_unknown() {

@@ -71,7 +71,7 @@ func (w *EventsWriter) Write(ev ChannelEvent, channelID uint8, instSymbol string
 		row["batch_ts"] = chTime(getTime(rec.Fields, "batch_ts"))
 		w.ch.Enqueue("events", row)
 
-	case "order_add", "order_cancel", "order_execute", "trade", "instrument_reset":
+	case "order_add", "order_cancel", "order_execute", "order_reduce", "trade", "instrument_reset":
 		row := buildEventRow(rec, channelID, instSymbol, now)
 		switch rec.Type {
 		case "order_add":
@@ -97,6 +97,14 @@ func (w *EventsWriter) Write(ev ChannelEvent, channelID uint8, instSymbol string
 			row["price"] = scalePrice(getInt64(rec.Fields, "exec_price_raw"), priceExp)
 			row["qty"] = scaleQty(getUint64(rec.Fields, "exec_qty_raw"), qtyExp)
 			row["trade_id"] = getUint64(rec.Fields, "trade_id")
+		case "order_reduce":
+			// qty is the remaining quantity after the decrease, not the
+			// amount taken off: the wire carries only the new quantity.
+			row["source_id"] = getUint16(rec.Fields, "source_id")
+			row["per_instrument_seq"] = getUint32(rec.Fields, "per_instrument_seq")
+			row["order_id"] = getUint64(rec.Fields, "order_id")
+			row["reduce_flags"] = getUint8(rec.Fields, "reduce_flags")
+			row["qty"] = scaleQty(getUint64(rec.Fields, "new_qty_raw"), qtyExp)
 		case "trade":
 			row["source_id"] = getUint16(rec.Fields, "source_id")
 			row["aggressor_side"] = getString(rec.Fields, "aggressor_side")

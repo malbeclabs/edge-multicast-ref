@@ -927,3 +927,45 @@ func TestClearShadows_DropsInFlightGroupsButKeepsTheLiveBook(t *testing.T) {
 		t.Errorf("the live book must be untouched: %d bids", len(inst.Bids))
 	}
 }
+
+// An order_reduce is a numbered delta: it sets the order's quantity and
+// advances the per-instrument seq, so the delta after it is not a gap.
+func TestShard_OrderReduceIsAppliedAsADelta(t *testing.T) {
+	s := newTestShard(t)
+	s.apply(sr("instrument_definition", "refdata", 1, 100, map[string]any{
+		"symbol": "BTC-USDT", "price_exponent": float64(-2), "qty_exponent": float64(-8),
+	}))
+	s.apply(sr("snapshot_begin", "snapshot", 1, 100, map[string]any{
+		"anchor_seq": float64(0), "total_orders": float64(0),
+		"snapshot_id": float64(1), "last_instrument_seq": float64(0),
+	}))
+	s.apply(sr("snapshot_end", "snapshot", 2, 100, map[string]any{
+		"anchor_seq": float64(0), "snapshot_id": float64(1),
+	}))
+	inst := s.instruments[instKey{0, 100}]
+
+	s.apply(sr("order_add", "mktdata", 10, 100, map[string]any{
+		"side": "bid", "order_flags": float64(0), "per_instrument_seq": float64(1),
+		"order_id": float64(1), "enter_ts": time.Unix(1700000000, 0).Format(time.RFC3339Nano),
+		"price_raw": float64(82446), "qty_raw": float64(3000),
+	}))
+	evs := s.apply(sr("order_reduce", "mktdata", 11, 100, map[string]any{
+		"reduce_flags": float64(1), "position_lost": true, "per_instrument_seq": float64(2),
+		"order_id": float64(1), "new_qty_raw": float64(1200),
+	}))
+	if len(evs) != 1 || evs[0].Kind != "applied_delta" {
+		t.Fatalf("expected one applied_delta, got %+v", evs)
+	}
+	if got := inst.Bids[1].Quantity; got != 1200 {
+		t.Errorf("quantity: got %d want 1200", got)
+	}
+	if inst.LastAppliedInstrumentSeq != 2 || inst.LastAppliedMktdataSeq != 11 {
+		t.Errorf("seqs: instrument %d mktdata %d, want 2 and 11", inst.LastAppliedInstrumentSeq, inst.LastAppliedMktdataSeq)
+	}
+	s.apply(sr("order_cancel", "mktdata", 12, 100, map[string]any{
+		"per_instrument_seq": float64(3), "order_id": float64(1),
+	}))
+	if inst.Status != StatusReady || len(inst.Bids) != 0 || inst.LastAppliedInstrumentSeq != 3 {
+		t.Errorf("the delta after the reduction: status %v bids %d seq %d", inst.Status, len(inst.Bids), inst.LastAppliedInstrumentSeq)
+	}
+}

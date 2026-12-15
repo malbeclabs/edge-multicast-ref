@@ -122,6 +122,18 @@ fn write_the_golden_vectors() {
         .u64(48, m.exec_qty_raw)
         .write("order-execute-v3.bin");
 
+    // 0x15 OrderReduce, 40 bytes, mktdata. 11 reserved.
+    let m = golden::canonical_order_reduce();
+    Message::new(0x15, 40, Port::Mktdata)
+        .u32(4, m.instrument_id)
+        .u16(8, m.source_id)
+        .u8(10, m.reduce_flags.get())
+        .u32(12, m.per_instrument_seq)
+        .u64(16, m.order_id)
+        .u64(24, m.timestamp_ns)
+        .u64(32, m.new_qty_raw)
+        .write("order-reduce-v3.bin");
+
     // 0x13 BatchBoundary, 16 bytes, mktdata.
     let m = golden::canonical_batch_boundary();
     Message::new(0x13, 16, Port::Mktdata)

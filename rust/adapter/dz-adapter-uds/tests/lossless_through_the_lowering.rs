@@ -16,7 +16,8 @@ use dz_adapter_core::{
     ClearScope, ConnectionId, Event, EventSink, ExecFlags, Grouping, InstrumentRef, InstrumentSpec,
     Intent, IntentKind, LiquidatedSide, Liquidation, LiquidationMethod, ListingSink, MarketModel,
     ModifyTarget, OrderFlags, OrderTerms, OrderType, Payload, PerpStats, Presence, PriceBound,
-    Scalar, SettleType, Side, SideUpdate, Signer, TimeInForce, TradeFlags, TriggerRole,
+    ReduceFlags, Scalar, SettleType, Side, SideUpdate, Signer, TimeInForce, TradeFlags,
+    TriggerRole,
 };
 use dz_adapter_uds::{decode, Record, RecordError, RecordWriter, UdsAdapter, UdsListing, VERSION};
 use dz_edge_core::AppMessage;
@@ -835,6 +836,35 @@ fn a_trade_with_a_liquidation_round_trips_and_a_plain_trade_keeps_its_bytes() {
     );
 }
 
+/// A reduction's record, pinned byte for byte: the kind number and the field
+/// order are what a writer in another language transcribes, and a round trip
+/// through this crate alone agrees with itself whatever they are.
+#[test]
+fn an_order_reduce_record_is_kind_17_byte_for_byte() {
+    let reduce = Event::OrderReduce {
+        instrument: handle(),
+        source_ts_ns: 3,
+        order_id: 0x0102_0304_0506_0708,
+        new_qty: Scalar::text("1.5"),
+        flags: ReduceFlags {
+            position_lost: true,
+        },
+    };
+    #[rustfmt::skip]
+    let pinned: [u8; 40] = [
+        36, 0, 0, 0,                                    // length
+        1,                                              // version
+        17,                                             // KIND_ORDER_REDUCE
+        9, 0, 69, 88, 65, 77, 80, 76, 69, 45, 49,       // symbol
+        3, 0, 0, 0, 0, 0, 0, 0,                         // source_ts_ns
+        8, 7, 6, 5, 4, 3, 2, 1,                         // order_id
+        0, 3, 0, 49, 46, 53,                            // new_qty, text "1.5"
+        1,                                              // flags: position lost
+    ];
+    assert_eq!(written(&reduce), pinned);
+    assert_eq!(read_back(&pinned), Ok(Some(Record::Event(reduce))));
+}
+
 #[test]
 fn a_liquidated_side_of_two_is_malformed() {
     let forced = trade_with(Some(Liquidation {
@@ -858,7 +888,7 @@ fn a_liquidated_side_of_two_is_malformed() {
 
 /// One of each order event, every field set to a value that is not its zero,
 /// in both scalar shapes.
-fn order_events() -> [Event<'static>; 5] {
+fn order_events() -> [Event<'static>; 7] {
     [
         Event::OrderAdd {
             instrument: handle(),
@@ -919,6 +949,23 @@ fn order_events() -> [Event<'static>; 5] {
             aggressor: Aggressor::Unknown,
             trade_id: None,
             flags: ExecFlags::NONE,
+        },
+        Event::OrderReduce {
+            instrument: handle(),
+            source_ts_ns: 15,
+            order_id: 0x1112_1314_1516_1718,
+            new_qty: Scalar::text("3.25"),
+            flags: ReduceFlags {
+                position_lost: true,
+            },
+        },
+        // The flag clear, and the other scalar shape.
+        Event::OrderReduce {
+            instrument: handle(),
+            source_ts_ns: 16,
+            order_id: 3,
+            new_qty: Scalar::fixed(150, QTY_EXPONENT),
+            flags: ReduceFlags::NONE,
         },
     ]
 }
@@ -999,7 +1046,7 @@ impl EventSink for Boundaries {
 
 #[test]
 fn a_boundary_record_reaches_the_sink_as_a_boundary() {
-    let [add, _, cancel, _, _] = order_events();
+    let [add, _, cancel, _, _, _, _] = order_events();
     let mut writer = RecordWriter::new();
     let mut stream = Vec::new();
     for event in [add, cancel] {
@@ -1030,7 +1077,7 @@ fn a_boundary_record_reaches_the_sink_as_a_boundary() {
 
 #[test]
 fn an_order_flags_byte_with_an_undefined_bit_is_malformed() {
-    let [add, _, _, execute, _] = order_events();
+    let [add, _, _, execute, _, reduce, _] = order_events();
 
     // The order flags byte is the last of an add's body.
     let mut bytes = written(&add);
@@ -1055,6 +1102,22 @@ fn an_order_flags_byte_with_an_undefined_bit_is_malformed() {
             detail: "an exec flags byte sets a bit nobody defined"
         })
     );
+
+    // And the reduce flags byte, the last of a reduction's body.
+    let bytes = written(&reduce);
+    let flags = bytes.len() - 1;
+    assert_eq!(bytes[flags], 0b1, "the setup finds the reduce flags");
+    for bit in 1..8 {
+        let mut bytes = bytes.clone();
+        bytes[flags] |= 1 << bit;
+        assert_eq!(
+            read_back(&bytes),
+            Err(RecordError::Malformed {
+                detail: "a reduce flags byte sets a bit nobody defined"
+            }),
+            "bit {bit}"
+        );
+    }
 
     // And a reason beyond `Other`'s 7.
     let mut bytes = written(&order_events()[2]);

@@ -57,7 +57,8 @@
 //! carries an order intent, which is a point event like a trade, not a delta.
 //! A
 //! [`Event::Level`] or [`Event::Clear`] is a delta, and so is each order event,
-//! [`Event::OrderAdd`], [`Event::OrderCancel`] and [`Event::OrderExecute`]. Two
+//! [`Event::OrderAdd`], [`Event::OrderCancel`], [`Event::OrderExecute`] and
+//! [`Event::OrderReduce`]. Two
 //! connections' deltas reordered on a queue corrupt a book while every
 //! per-connection check passes, which no first-copy floor can prevent, and no
 //! [`Order`] applies a delta exactly once and in order: a dropped add is a lost
@@ -426,7 +427,8 @@ pub struct DecodedIntent {
 /// [`ParseError::Schema`] for an [`Event::Level`] or an [`Event::Clear`]: a
 /// delta, and two connections' deltas reordered on a queue corrupt a book with
 /// every per-connection check passing. For an [`Event::OrderAdd`],
-/// [`Event::OrderCancel`] or [`Event::OrderExecute`], for the same reason: an
+/// [`Event::OrderCancel`], [`Event::OrderExecute`] or [`Event::OrderReduce`],
+/// for the same reason: an
 /// order event is a delta, and no [`Order`] applies one exactly once, in
 /// order. An adapter emits them from the loop half instead. For an
 /// [`Event::Intent`], whatever its kind: it borrows its struct, and an
@@ -487,11 +489,12 @@ pub fn carried(event: &Event<'_>) -> Result<InstrumentRef, ParseError> {
         Event::Level { .. } | Event::Clear { .. } => Err(ParseError::schema(
             "the threaded model carries no level or clear: each is a delta",
         )),
-        Event::OrderAdd { .. } | Event::OrderCancel { .. } | Event::OrderExecute { .. } => {
-            Err(ParseError::schema(
-                "the threaded model carries no order events: an order event is a delta",
-            ))
-        }
+        Event::OrderAdd { .. }
+        | Event::OrderCancel { .. }
+        | Event::OrderExecute { .. }
+        | Event::OrderReduce { .. } => Err(ParseError::schema(
+            "the threaded model carries no order events: an order event is a delta",
+        )),
         Event::Intent(_) => Err(ParseError::schema(
             "an order intent is pushed owned, with `push_intent`",
         )),

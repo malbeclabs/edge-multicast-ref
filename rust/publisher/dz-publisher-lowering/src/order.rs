@@ -1,14 +1,17 @@
-//! Market by order: a normalized order add, cancel or execution, lowered
-//! onto `0x10`, `0x11` and `0x12`.
+//! Market by order: a normalized order add, cancel, execution or reduction,
+//! lowered onto `0x10`, `0x11`, `0x12` and `0x15`.
 
 use dz_adapter_core::{
-    Aggressor, CancelReason, Desync, ExecFlags, InstrumentRef, OrderFlags, Scalar, Side, TradeFlags,
+    Aggressor, CancelReason, Desync, ExecFlags, InstrumentRef, OrderFlags, ReduceFlags, Scalar,
+    Side, TradeFlags,
 };
-use dz_edge_mbo::{InstrumentReset, OrderAdd, OrderCancel, OrderExecute};
+use dz_edge_mbo::{InstrumentReset, OrderAdd, OrderCancel, OrderExecute, OrderReduce};
 use dz_edge_tob::{Liquidation, Trade};
 
 use crate::error::{LoweringError, OrderLoweringError};
-use crate::flags::{cancel_reason, exec_flags, order_aggressor, order_flags, order_side};
+use crate::flags::{
+    cancel_reason, exec_flags, order_aggressor, order_flags, order_side, reduce_flags,
+};
 use crate::instrument::InstrumentTable;
 use crate::reset::reset_reason;
 use crate::scale::{price_for, qty_for};
@@ -18,8 +21,8 @@ use crate::seq::PerInstrumentSeq;
 ///
 /// # The sequence, and why it is not the depth feed's
 ///
-/// `OrderAdd`, `OrderCancel` and `OrderExecute` share one `Per-Instrument
-/// Seq` per instrument: dense from 1 in the era, one more per message. No
+/// `OrderAdd`, `OrderCancel`, `OrderExecute` and `OrderReduce` share one
+/// `Per-Instrument Seq` per instrument: dense from 1 in the era, one more per message. No
 /// other message takes a number. A trade, a liquidation, a batch boundary and
 /// a reset carry no such field. A snapshot reads the series and never writes
 /// it, and a reset leaves it as it is, so the recovery snapshot's `Last
@@ -248,6 +251,52 @@ impl OrderLowering {
             timestamp_ns: source_ts_ns,
             exec_price_raw,
             exec_qty_raw,
+        })
+    }
+
+    /// `Event::OrderReduce` to `0x15 OrderReduce`.
+    ///
+    /// `New Quantity` is the order's remaining quantity after the decrease,
+    /// scaled as an add's quantity is. `Reduce Flags` are the venue's
+    /// statement, never derived: see `Event::OrderReduce`.
+    ///
+    /// The lowering holds no order state, so it cannot check that `new_qty` is
+    /// below what the order rested. That is the venue's book to keep, as it
+    /// keeps whether an execution was a full fill. A zero needs no state, and
+    /// is refused.
+    ///
+    /// # Errors
+    ///
+    /// As [`lower_add`](Self::lower_add), with the scaled field named
+    /// `new_qty`, and [`LoweringError::ZeroQuantity`] naming `new_qty` for a
+    /// quantity of zero: a decrease to zero is an `OrderCancel`, and the
+    /// codec would refuse the message at the push after its number was spent.
+    /// Every refusal is made before the stamp.
+    pub fn lower_reduce(
+        &mut self,
+        instruments: &InstrumentTable,
+        instrument: InstrumentRef,
+        source_ts_ns: u64,
+        order_id: u64,
+        new_qty: Scalar<'_>,
+        flags: ReduceFlags,
+    ) -> Result<OrderReduce, OrderLoweringError> {
+        let inst = *instruments.get(instrument)?;
+
+        let new_qty_raw = qty_for(&inst, new_qty, "new_qty")?;
+        if new_qty_raw == 0 {
+            return Err(LoweringError::ZeroQuantity { field: "new_qty" }.into());
+        }
+        let per_instrument_seq = self.take_seq(instrument, inst.instrument_id)?;
+
+        Ok(OrderReduce {
+            instrument_id: inst.instrument_id,
+            source_id: inst.source_id.get(),
+            reduce_flags: reduce_flags(flags),
+            per_instrument_seq,
+            order_id,
+            timestamp_ns: source_ts_ns,
+            new_qty_raw,
         })
     }
 

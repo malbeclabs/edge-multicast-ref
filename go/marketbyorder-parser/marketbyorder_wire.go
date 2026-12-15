@@ -32,6 +32,7 @@ const (
 	msgTypeOrderExecute         uint8 = 0x12
 	msgTypeBatchBoundary        uint8 = 0x13
 	msgTypeInstrumentReset      uint8 = 0x14
+	msgTypeOrderReduce          uint8 = 0x15
 	msgTypeSnapshotBegin        uint8 = 0x20
 	msgTypeSnapshotOrder        uint8 = 0x21
 	msgTypeSnapshotEnd          uint8 = 0x22
@@ -387,6 +388,39 @@ func ParseOrderExecute(buf []byte) (OrderExecuteBody, error) {
 		Timestamp:        readTSNs(buf[28:36]),
 		ExecPriceRaw:     int64(binary.LittleEndian.Uint64(buf[36:44])),
 		ExecQtyRaw:       binary.LittleEndian.Uint64(buf[44:52]),
+	}, nil
+}
+
+// OrderReduceBody is the 36-byte body of an OrderReduce message: a decrease
+// in a resting order's quantity with no trade (market-by-order 3.6.0).
+type OrderReduceBody struct {
+	InstrumentID     uint32
+	SourceID         uint16
+	ReduceFlags      uint8
+	PerInstrumentSeq uint32
+	OrderID          uint64
+	Timestamp        time.Time
+	NewQtyRaw        uint64
+}
+
+// reduceFlagPositionLost is Reduce Flags bit 0: the matching engine moved the
+// order to the back of the queue at its price.
+const reduceFlagPositionLost uint8 = 0x01
+
+// ParseOrderReduce decodes an OrderReduce body. buf must be exactly 36 bytes.
+func ParseOrderReduce(buf []byte) (OrderReduceBody, error) {
+	if len(buf) != 36 {
+		return OrderReduceBody{}, fmt.Errorf("%w: expected 36 bytes for order_reduce body, got %d", errTruncated, len(buf))
+	}
+	return OrderReduceBody{
+		InstrumentID: binary.LittleEndian.Uint32(buf[0:4]),
+		SourceID:     binary.LittleEndian.Uint16(buf[4:6]),
+		ReduceFlags:  buf[6],
+		// byte 7 is reserved padding
+		PerInstrumentSeq: binary.LittleEndian.Uint32(buf[8:12]),
+		OrderID:          binary.LittleEndian.Uint64(buf[12:20]),
+		Timestamp:        readTSNs(buf[20:28]),
+		NewQtyRaw:        binary.LittleEndian.Uint64(buf[28:36]),
 	}, nil
 }
 

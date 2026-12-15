@@ -26,9 +26,11 @@
 //!   else, which is also the join key an offline re-lowering diffs on. Each
 //!   depth feed's lowering owns its own series: market by price stamps
 //!   `LevelUpdate` and `BookClear`, market by order stamps `OrderAdd`,
-//!   `OrderCancel` and `OrderExecute`, and nothing else takes a number. See
+//!   `OrderCancel`, `OrderExecute` and `OrderReduce`, and nothing else takes a
+//!   number. See
 //!   [`PerInstrumentSeq`] and [`OrderLowering`].
-//! - **Order flags, cancel reasons and execution flags**, from the boundary's
+//! - **Order flags, cancel reasons, execution flags and reduction flags**, from
+//!   the boundary's
 //!   booleans and enums, each through an exhaustive mapping to the codec's
 //!   constants, so a reserved bit has no input that reaches it.
 //! - **Trade qualifiers and the aggressor byte**, from the boundary's booleans

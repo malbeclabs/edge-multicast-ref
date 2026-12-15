@@ -306,10 +306,10 @@ pub enum FeedSpec {
     /// is byte-identical to top-of-book's, per the wire's cross-specification
     /// policy for `0x04`.
     MarketByPrice,
-    /// `dz-edge-mbo`: `OrderAdd`, `OrderCancel` and `OrderExecute` on mktdata,
-    /// its own three snapshot message types on the snapshot port role, and the
-    /// same `Trade` and `Liquidation` as the other two. A shard carries it or
-    /// market-by-price, never both.
+    /// `dz-edge-mbo`: `OrderAdd`, `OrderCancel`, `OrderExecute` and
+    /// `OrderReduce` on mktdata, its own three snapshot message types on the
+    /// snapshot port role, and the same `Trade` and `Liquidation` as the other
+    /// two. A shard carries it or market-by-price, never both.
     MarketByOrder,
     /// `dz-edge-order-intent`: the five intent messages on mktdata, and
     /// reference data on refdata. No snapshot port role: the feed carries

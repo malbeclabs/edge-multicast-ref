@@ -14,7 +14,7 @@ use dz_edge_core::{
 };
 use dz_edge_mbo::{
     Aggressor, CancelReason, ExecFlags, MarketByOrder, OrderAdd, OrderCancel, OrderExecute,
-    OrderFlags, Side, SnapshotBegin, SnapshotOrder, MAGIC_MBO,
+    OrderFlags, OrderReduce, ReduceFlags, Side, SnapshotBegin, SnapshotOrder, MAGIC_MBO,
 };
 
 const CHANNEL: u8 = 7;
@@ -67,12 +67,26 @@ fn trade() -> dz_edge_tob::Trade {
     }
 }
 
+/// What the execution left, 7,000, reduced to 4,000 with no trade, and the
+/// order sent to the back of its queue.
+fn order_reduce() -> OrderReduce {
+    OrderReduce {
+        instrument_id: 1,
+        source_id: 2,
+        reduce_flags: ReduceFlags::POSITION_LOST,
+        per_instrument_seq: 12,
+        order_id: 5_000_000_001,
+        timestamp_ns: 1_700_000_000_000_000_002,
+        new_qty_raw: 4_000,
+    }
+}
+
 fn order_cancel() -> OrderCancel {
     OrderCancel {
         instrument_id: 1,
         source_id: 2,
         reason: CancelReason::USER_CANCEL,
-        per_instrument_seq: 12,
+        per_instrument_seq: 13,
         order_id: 5_000_000_001,
         timestamp_ns: 1_700_000_000_000_000_002,
     }
@@ -84,7 +98,7 @@ fn snapshot_begin() -> SnapshotBegin {
         anchor_seq: 918_273_645,
         total_orders: 2,
         snapshot_id: 78,
-        last_instrument_seq: 12,
+        last_instrument_seq: 13,
         timestamp_ns: 1_700_000_000_000_000_005,
     }
 }
@@ -144,8 +158,8 @@ fn a_market_by_price_snapshot_begin_is_refused_by_a_market_by_order_datagram() {
 
 #[test]
 fn a_mktdata_datagram_walks_back_message_for_message() {
-    // Six bodies of six sizes, so a wrong SIZE on any one puts the walk at the
-    // wrong offset for everything after it.
+    // Seven bodies of seven sizes, so a wrong SIZE on any one puts the walk at
+    // the wrong offset for everything after it.
     let reset = InstrumentReset::anchored_at(1, RESET_UPSTREAM_GAP, 42, 1_700_000_000_000_000_003);
     let boundary = BatchBoundary {
         batch_id: 123_456,
@@ -156,14 +170,16 @@ fn a_mktdata_datagram_walks_back_message_for_message() {
     b.push(&order_execute())
         .expect("mktdata carries an execution");
     b.push(&trade()).expect("this feed carries Trade");
+    b.push(&order_reduce())
+        .expect("mktdata carries a reduction");
     b.push(&order_cancel()).expect("mktdata carries a cancel");
     b.push(&reset).expect("this feed carries InstrumentReset");
     b.push(&boundary).expect("this feed carries BatchBoundary");
-    let out = b.finish(1_700_000_000_000_000_009).expect("six messages");
+    let out = b.finish(1_700_000_000_000_000_009).expect("seven messages");
 
     let dg = Datagram::decode(&out, MAGIC_MBO).expect("a datagram this crate's feed built");
     let msgs: Vec<_> = dg.messages().collect();
-    assert_eq!(msgs.len(), 6, "every message is found, and only those");
+    assert_eq!(msgs.len(), 7, "every message is found, and only those");
     for m in &msgs {
         assert_eq!(flags(m.bytes), 0, "mktdata clears Flags bit 0");
     }
@@ -182,19 +198,25 @@ fn a_mktdata_datagram_walks_back_message_for_message() {
         dz_edge_tob::Trade::decode(msgs[2].bytes).expect("decodes"),
         trade()
     );
-    assert_eq!(msgs[3].type_id, OrderCancel::TYPE_ID);
+    assert_eq!(msgs[3].type_id, OrderReduce::TYPE_ID);
+    assert_eq!(msgs[3].bytes.len(), 40, "the walk takes OrderReduce's size");
     assert_eq!(
-        OrderCancel::decode(msgs[3].bytes).expect("decodes"),
+        OrderReduce::decode(msgs[3].bytes).expect("decodes"),
+        order_reduce()
+    );
+    assert_eq!(msgs[4].type_id, OrderCancel::TYPE_ID);
+    assert_eq!(
+        OrderCancel::decode(msgs[4].bytes).expect("decodes"),
         order_cancel()
     );
-    assert_eq!(msgs[4].type_id, InstrumentReset::TYPE_ID);
+    assert_eq!(msgs[5].type_id, InstrumentReset::TYPE_ID);
     assert_eq!(
-        InstrumentReset::decode(msgs[4].bytes).expect("decodes"),
+        InstrumentReset::decode(msgs[5].bytes).expect("decodes"),
         reset
     );
-    assert_eq!(msgs[5].type_id, BatchBoundary::TYPE_ID);
+    assert_eq!(msgs[6].type_id, BatchBoundary::TYPE_ID);
     assert_eq!(
-        BatchBoundary::decode(msgs[5].bytes).expect("decodes"),
+        BatchBoundary::decode(msgs[6].bytes).expect("decodes"),
         boundary
     );
 }
@@ -356,6 +378,7 @@ fn an_order_message_is_refused_on_snapshot() {
         b.push(&order_add()),
         b.push(&order_cancel()),
         b.push(&order_execute()),
+        b.push(&order_reduce()),
     ] {
         assert!(
             matches!(

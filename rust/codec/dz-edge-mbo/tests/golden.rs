@@ -3,7 +3,7 @@
 //! These bytes are the specification's meaning made concrete. They were
 //! written field by field from the specification's tables by
 //! `generate_golden.rs`, which never calls an encoder, so the encoder here is
-//! held to bytes it did not produce. `go/marketbyorder-parser` reads all seven
+//! held to bytes it did not produce. `go/marketbyorder-parser` reads all eight
 //! files with its own decoder and asserts the same field values, and
 //! `go/marketbyprice-parser` reads the two that feed shares. A layout change
 //! made on one side alone fails on the others. A change here is a wire change
@@ -13,14 +13,16 @@
 //! The canonical values join across files: `order-execute-v3.bin` carries
 //! `trade-v3.bin`'s `Trade ID`, `Instrument ID`, `Source ID`, buy
 //! `Aggressor Side`, price and quantity, and fully fills the ask
-//! `order-add-v3.bin` adds at that price and quantity.
+//! `order-add-v3.bin` adds at that price and quantity. `order-reduce-v3.bin`
+//! decreases the bid `snapshot-order-v3.bin` rests, with the next
+//! `Per-Instrument Seq` after the execution.
 
 use dz_edge_core::{
     AppMessage, BatchBoundary, InstrumentReset, PortRole, FLAG_SNAPSHOT, RESET_UPSTREAM_GAP,
 };
 use dz_edge_mbo::{
-    Aggressor, CancelReason, ExecFlags, OrderAdd, OrderCancel, OrderExecute, OrderFlags, Side,
-    SnapshotBegin, SnapshotOrder,
+    Aggressor, CancelReason, ExecFlags, OrderAdd, OrderCancel, OrderExecute, OrderFlags,
+    OrderReduce, ReduceFlags, Side, SnapshotBegin, SnapshotOrder,
 };
 use std::path::PathBuf;
 
@@ -70,6 +72,18 @@ pub fn canonical_order_execute() -> OrderExecute {
         timestamp_ns: 1_700_000_000_000_000_008,
         exec_price_raw: 10_000_000,
         exec_qty_raw: 500,
+    }
+}
+
+pub fn canonical_order_reduce() -> OrderReduce {
+    OrderReduce {
+        instrument_id: 1,
+        source_id: 2,
+        reduce_flags: ReduceFlags::POSITION_LOST,
+        per_instrument_seq: 4247,
+        order_id: 5_000_000_003,
+        timestamp_ns: 1_700_000_000_000_000_013,
+        new_qty_raw: 4_000,
     }
 }
 
@@ -152,6 +166,10 @@ fn the_encoder_reproduces_every_golden_vector() {
         golden("order-execute-v3.bin")
     );
     assert_eq!(
+        on_the_wire(&canonical_order_reduce()),
+        golden("order-reduce-v3.bin")
+    );
+    assert_eq!(
         on_the_wire(&canonical_batch_boundary()),
         golden("batch-boundary-v3.bin")
     );
@@ -186,6 +204,10 @@ fn the_decoder_reads_every_golden_vector_back() {
         canonical_order_execute()
     );
     assert_eq!(
+        OrderReduce::decode(&golden("order-reduce-v3.bin")).expect("decodes"),
+        canonical_order_reduce()
+    );
+    assert_eq!(
         BatchBoundary::decode(&golden("batch-boundary-v3.bin")).expect("decodes"),
         canonical_batch_boundary()
     );
@@ -211,6 +233,7 @@ fn every_canonical_value_is_one_the_push_accepts() {
         canonical_order_add().defect(),
         canonical_order_cancel().defect(),
         canonical_order_execute().defect(),
+        canonical_order_reduce().defect(),
         canonical_snapshot_order().defect(),
     ] {
         assert_eq!(defect, None);
@@ -236,6 +259,7 @@ fn every_snapshot_vector_carries_the_flag_its_port_requires() {
         "order-add-v3.bin",
         "order-cancel-v3.bin",
         "order-execute-v3.bin",
+        "order-reduce-v3.bin",
         "batch-boundary-v3.bin",
         "instrument-reset-v3.bin",
     ] {
@@ -253,6 +277,7 @@ fn every_golden_vector_is_exactly_its_messages_size() {
     assert_eq!(golden("order-add-v3.bin").len(), OrderAdd::SIZE);
     assert_eq!(golden("order-cancel-v3.bin").len(), OrderCancel::SIZE);
     assert_eq!(golden("order-execute-v3.bin").len(), OrderExecute::SIZE);
+    assert_eq!(golden("order-reduce-v3.bin").len(), OrderReduce::SIZE);
     assert_eq!(golden("batch-boundary-v3.bin").len(), BatchBoundary::SIZE);
     assert_eq!(
         golden("instrument-reset-v3.bin").len(),
@@ -398,6 +423,18 @@ pub fn order_execute_rows(m: &OrderExecute) -> Vec<(&'static str, i64)> {
     ]
 }
 
+pub fn order_reduce_rows(m: &OrderReduce) -> Vec<(&'static str, i64)> {
+    vec![
+        ("instrument_id", i64::from(m.instrument_id)),
+        ("source_id", i64::from(m.source_id)),
+        ("reduce_flags", i64::from(m.reduce_flags.get())),
+        ("per_instrument_seq", i64::from(m.per_instrument_seq)),
+        ("order_id", m.order_id as i64),
+        ("timestamp_ns", m.timestamp_ns as i64),
+        ("new_qty_raw", m.new_qty_raw as i64),
+    ]
+}
+
 pub fn batch_boundary_rows(m: &BatchBoundary) -> Vec<(&'static str, i64)> {
     vec![
         ("batch_id", i64::from(m.batch_id)),
@@ -447,6 +484,10 @@ fn the_manifest_states_every_canonical_value() {
     manifest_states::<OrderExecute>(
         "order-execute-v3.bin",
         &order_execute_rows(&canonical_order_execute()),
+    );
+    manifest_states::<OrderReduce>(
+        "order-reduce-v3.bin",
+        &order_reduce_rows(&canonical_order_reduce()),
     );
     manifest_states::<BatchBoundary>(
         "batch-boundary-v3.bin",
@@ -526,4 +567,32 @@ fn the_execution_joins_the_trade_vector() {
         execute.exec_qty_raw == add.qty_raw,
         "Exec Flags full-fill must agree with the fill taking the whole order"
     );
+}
+
+#[test]
+fn the_reduction_joins_the_snapshot_order_vector() {
+    // It decreases the bid the snapshot rests, which is still resting: the
+    // execution took the ask, and the cancel named another order.
+    let order = canonical_snapshot_order();
+    let reduce = canonical_order_reduce();
+    assert_eq!(reduce.order_id, order.order_id);
+    assert_ne!(reduce.order_id, canonical_order_add().order_id);
+    assert_ne!(reduce.order_id, canonical_order_cancel().order_id);
+    assert_eq!(
+        reduce.instrument_id,
+        canonical_snapshot_begin().instrument_id
+    );
+    // A decrease, to more than zero: the two rules a reduction keeps.
+    assert!(
+        reduce.new_qty_raw > 0 && reduce.new_qty_raw < order.qty_raw,
+        "New Quantity must be above zero and below what the order rests"
+    );
+    // The next delta of the instrument after the execution.
+    assert_eq!(
+        reduce.per_instrument_seq,
+        canonical_order_execute().per_instrument_seq + 1
+    );
+    // Both values of the one named bit are claims; the vector states the one
+    // that moves the order, so a decoder that drops the bit fails here.
+    assert!(reduce.reduce_flags.contains(ReduceFlags::POSITION_LOST));
 }

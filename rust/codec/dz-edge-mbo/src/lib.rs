@@ -2,8 +2,8 @@
 //!
 //! The second depth feed in these crates, and the one with the finest grain: a
 //! subscriber holds every resting order, keyed by `Order ID`, and its book
-//! exists only because it applied every add, cancel and execution in order.
-//! Each of those three carries a `Per-Instrument Seq` that starts at 1 in an
+//! exists only because it applied every add, cancel, execution and reduction
+//! in order. Each of those four carries a `Per-Instrument Seq` that starts at 1 in an
 //! era and adds exactly 1, so a subscriber can tell a missed delta from a
 //! quiet instrument.
 //!
@@ -29,14 +29,16 @@
 pub mod order_add;
 pub mod order_cancel;
 pub mod order_execute;
+pub mod order_reduce;
 pub mod snapshot;
 pub mod vocabulary;
 
 pub use order_add::OrderAdd;
 pub use order_cancel::OrderCancel;
 pub use order_execute::OrderExecute;
+pub use order_reduce::OrderReduce;
 pub use snapshot::{SnapshotBegin, SnapshotOrder};
-pub use vocabulary::{Aggressor, CancelReason, ExecFlags, OrderFlags, Side};
+pub use vocabulary::{Aggressor, CancelReason, ExecFlags, OrderFlags, ReduceFlags, Side};
 
 /// The payloads both depth feeds carry byte for byte, defined once in
 /// `dz-edge-core` and re-exported here so `dz_edge_mbo::InstrumentReset` and
@@ -160,6 +162,7 @@ impl dz_edge_core::Feed for MarketByOrder {
         0x12, // OrderExecute
         0x13, // BatchBoundary
         0x14, // InstrumentReset
+        0x15, // OrderReduce
         0x20, // SnapshotBegin
         0x21, // SnapshotOrder
         0x22, // SnapshotEnd
@@ -183,6 +186,7 @@ impl dz_edge_core::Feed for MarketByOrder {
         (0x12, 56),  // OrderExecute
         (0x13, 16),  // BatchBoundary
         (0x14, 28),  // InstrumentReset
+        (0x15, 40),  // OrderReduce
         (0x20, 36),  // SnapshotBegin
         (0x21, 44),  // SnapshotOrder
         (0x22, 20),  // SnapshotEnd

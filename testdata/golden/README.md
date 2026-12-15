@@ -52,7 +52,7 @@ the offset `market-by-order/spec.md` gives it, with its own little-endian writer
 and the `Flags` the table's port column implies, and it never calls an encoder.
 The encoder is then held to those bytes, so this is the hand-transcribed
 guarantee with the typing done once, in code a reviewer can read against the
-table. `go/marketbyorder-parser` reads all seven with its own decoder, written
+table. `go/marketbyorder-parser` reads all eight with its own decoder, written
 independently against the same specification. `batch-boundary-v3.bin` and
 `instrument-reset-v3.bin` are read a third time, by `go/marketbyprice-parser`:
 market-by-price carries both byte for byte. Each manifest entry names the spec
@@ -119,11 +119,12 @@ about the fixture rather than a value the lowering read.
 Who reads what is worth stating exactly, because a vector no suite reads and no
 document mentions is invisible rather than merely unbound — which is how the
 five `-from-event-` vectors below stayed bound in one language only. Every
-vector in the two tables is read by `go/marketbyprice-parser` except sixteen:
+vector in the two tables is read by `go/marketbyprice-parser` except seventeen:
 `quote-v3.bin`, which that feed has no message type for and which
-`go/topofbook-parser` reads; the five only market-by-order carries, which
+`go/topofbook-parser` reads; the six only market-by-order carries, which
 `go/marketbyorder-parser` reads: `order-add-v3.bin`, `order-cancel-v3.bin`,
-`order-execute-v3.bin`, `snapshot-begin-market-by-order-v3.bin` and
+`order-execute-v3.bin`, `order-reduce-v3.bin`,
+`snapshot-begin-market-by-order-v3.bin` and
 `snapshot-order-v3.bin`; the eight `order-intent-` files, which no Go
 parser reads and `dz-edge-order-intent` does; and the two `perp-stats-` files,
 which no Go parser reads and `dz-edge-perp-stats` does. That parser also reads the two depth payloads
@@ -153,6 +154,7 @@ than sitting unnoticed.
 | `order-add-v3.bin` | OrderAdd | `0x10` | 52 | 3 |
 | `order-cancel-v3.bin` | OrderCancel | `0x11` | 32 | 3 |
 | `order-execute-v3.bin` | OrderExecute | `0x12` | 56 | 3 |
+| `order-reduce-v3.bin` | OrderReduce | `0x15` | 40 | 3 |
 | `batch-boundary-v3.bin` | BatchBoundary | `0x13` | 16 | 3 |
 | `instrument-reset-v3.bin` | InstrumentReset | `0x14` | 28 | 3 |
 | `snapshot-begin-market-by-order-v3.bin` | SnapshotBegin | `0x20` | 36 | 3 |
@@ -175,7 +177,7 @@ duplicated here. `SnapshotEnd` is shared in the other direction: market-by-order
 sends the same 16-byte body under `0x22`, so `snapshot-end-v3.bin` is the
 market-by-order parser's vector as much as this feed's.
 
-The seven market-by-order vectors follow. `batch-boundary-v3.bin` and
+The eight market-by-order vectors follow. `batch-boundary-v3.bin` and
 `instrument-reset-v3.bin` are shared the same way: both depth feeds carry the
 two byte for byte, so they are one file each, read by both depth parsers.
 `SnapshotBegin` is the one Type ID with two layouts, 40 bytes in market-by-price
@@ -183,7 +185,9 @@ and 36 here, so `snapshot-begin-v3.bin` keeps naming market-by-price's and this
 feed's adds the feed's name. The canonical values join across files:
 `order-execute-v3.bin` carries `trade-v3.bin`'s `Trade ID`, `Instrument ID`,
 `Source ID`, buy `Aggressor Side`, price and quantity, and fully fills the ask
-`order-add-v3.bin` adds at that same price and quantity.
+`order-add-v3.bin` adds at that same price and quantity. `order-reduce-v3.bin`
+decreases the bid `snapshot-order-v3.bin` rests, with no trade, and sets
+position-lost; its `Per-Instrument Seq` is the one after the execution's.
 
 The eight order-intent vectors follow. `0x30` is also perp-stats'
 `PerpStats` at the same size, which the magic on the wire separates; these

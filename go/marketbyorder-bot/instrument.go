@@ -35,7 +35,7 @@ type RestingOrder struct {
 	Flags    uint8
 	EnterTS  time.Time
 	Price    int64  // raw, scale via Instrument.PriceExponent for display
-	Quantity uint64 // raw, decremented on partial fills
+	Quantity uint64 // raw, decremented on partial fills and set by reductions
 }
 
 // PendingSnapshot is the state held during SnapshotBegin..SnapshotEnd.
@@ -128,6 +128,38 @@ func (i *Instrument) applyExecToOrder(book map[uint64]*RestingOrder, o *RestingO
 	if o.Quantity == 0 {
 		delete(book, o.OrderID)
 	}
+}
+
+// ApplyOrderReduce sets the resting order's quantity to newQty, the remaining
+// quantity after a decrease with no trade (market-by-order 3.6.0).
+//
+// An OrderReduce for an order this book does not hold, or with a newQty that
+// is not below the order's remaining quantity, is discarded silently, as the
+// spec tells a subscriber to: both happen after a per-instrument gap, before
+// recovery. A newQty of 0 breaks a publisher rule (a decrease to zero is an
+// OrderCancel); the order is removed, the same consistency guard
+// ApplyOrderExecute applies when remaining quantity reaches 0.
+//
+// Reduce Flags bit 0 (position-lost) needs no action here: this book keys
+// orders by Order ID in maps and keeps no queue position, so there is no queue
+// to move the order to the back of.
+func (i *Instrument) ApplyOrderReduce(orderID uint64, newQty uint64) {
+	book := i.Bids
+	o, ok := book[orderID]
+	if !ok {
+		book = i.Asks
+		if o, ok = book[orderID]; !ok {
+			return
+		}
+	}
+	if newQty >= o.Quantity {
+		return
+	}
+	if newQty == 0 {
+		delete(book, orderID)
+		return
+	}
+	o.Quantity = newQty
 }
 
 // BeginSnapshot opens a new shadow PendingSnapshot without changing Status or

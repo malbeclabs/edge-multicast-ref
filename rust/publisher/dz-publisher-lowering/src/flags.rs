@@ -6,7 +6,7 @@
 //! reaches it.
 //!
 //! The boundary and the codec share several names (`Side`, `OrderFlags`,
-//! `CancelReason`, `ExecFlags`, `Aggressor`) for two kinds of type: the
+//! `CancelReason`, `ExecFlags`, `ReduceFlags`, `Aggressor`) for two kinds of type: the
 //! boundary's are Rust enums and booleans, the codec's are newtypes over the
 //! wire byte. The codec's are named through `wire::` here so the two cannot be
 //! read as one. Order-intent's (`Side`, `OrderType`, `TimeInForce`,
@@ -15,7 +15,7 @@
 
 use dz_adapter_core::{
     ActionTag, Aggressor, CancelReason, ExecFlags, Grouping, Intent, IntentKind, ModifyTarget,
-    OrderFlags, OrderTerms, OrderType, Side, TimeInForce, TriggerRole,
+    OrderFlags, OrderTerms, OrderType, ReduceFlags, Side, TimeInForce, TriggerRole,
 };
 use dz_edge_mbo as wire;
 use dz_edge_order_intent as intent_wire;
@@ -116,6 +116,19 @@ pub(crate) const fn exec_flags(flags: ExecFlags) -> wire::ExecFlags {
         byte = byte.union(wire::ExecFlags::SELF_MATCH);
     }
     byte
+}
+
+/// `Reduce Flags`, from the one boolean the boundary carries. Bits 1 to 7 are
+/// reserved, and no boolean reaches them.
+///
+/// `position_lost` is the venue's statement: only its matching engine knows
+/// whether the decrease sent the order to the back of its queue.
+pub(crate) const fn reduce_flags(flags: ReduceFlags) -> wire::ReduceFlags {
+    if flags.position_lost {
+        wire::ReduceFlags::POSITION_LOST
+    } else {
+        wire::ReduceFlags::NONE
+    }
 }
 
 /// Order-intent's `Side`. An unstated side is the wire's unknown, 2, never 0,

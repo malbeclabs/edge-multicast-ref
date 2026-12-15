@@ -2268,6 +2268,25 @@ pub fn order_execute(
     }
 }
 
+/// The venue decreased an order to `new_qty` with no trade, and said whether
+/// the order lost its place in the queue.
+#[must_use]
+pub fn order_reduce(
+    instrument: InstrumentRef,
+    order_id: u64,
+    source_ts_ns: u64,
+    new_qty: &'static str,
+    position_lost: bool,
+) -> dz_adapter_core::Event<'static> {
+    dz_adapter_core::Event::OrderReduce {
+        instrument,
+        source_ts_ns,
+        order_id,
+        new_qty: Scalar::text(new_qty),
+        flags: dz_adapter_core::ReduceFlags { position_lost },
+    }
+}
+
 /// One resting price level, with the venue's own presence hint.
 ///
 /// `qty` is the absolute aggregate resting quantity **after** the change and

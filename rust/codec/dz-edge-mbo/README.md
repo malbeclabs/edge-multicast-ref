@@ -1,6 +1,6 @@
 # dz-edge-mbo
 
-The Market-by-Order feed's wire format: the five messages only this feed has,
+The Market-by-Order feed's wire format: the six messages only this feed has,
 the feed itself, and the value sets its order messages carry.
 
 `Heartbeat` and `EndOfSession` belong to the family and live in
@@ -18,6 +18,7 @@ is the drift these crates exist to prevent.
 | `OrderAdd` | `0x10` | 52 | mktdata | this crate |
 | `OrderCancel` | `0x11` | 32 | mktdata | this crate |
 | `OrderExecute` | `0x12` | 56 | mktdata | this crate |
+| `OrderReduce` | `0x15` | 40 | mktdata | this crate |
 | `SnapshotBegin` | `0x20` | 36 | snapshot | this crate |
 | `SnapshotOrder` | `0x21` | 44 | snapshot | this crate |
 | `BatchBoundary` | `0x13` | 16 | mktdata | `dz-edge-core` |
@@ -38,10 +39,10 @@ a 40-byte `0x20` from an order datagram with `EncodeError::NotCarriedAtSize`.
 
 ## The value sets
 
-`Side`, `Aggressor`, `CancelReason`, `OrderFlags` and `ExecFlags` are newtypes
-over the wire byte with a private field. An encoder can only name a value from a
-constant, or from `assigned`, which returns `None` for a byte the table does not
-assign. The flag types combine with `|` and have no constructor that sets a
+`Side`, `Aggressor`, `CancelReason`, `OrderFlags`, `ExecFlags` and `ReduceFlags`
+are newtypes over the wire byte with a private field. An encoder can only name a
+value from a constant, or from `assigned`, which returns `None` for a byte the
+table does not assign. The flag types combine with `|` and have no constructor that sets a
 reserved bit. Each type has `ALL`, every value its table assigns, so a mirror of
 the table elsewhere can be held to it in both directions.
 
@@ -65,7 +66,10 @@ the push with `EncodeError::MalformedMessage`:
 - a `Cancel Reason` outside its table, on `OrderCancel`;
 - an `Aggressor Side` outside 0 to 2, or an `Exec Flags` bit 2 to 7, on
   `OrderExecute`;
-- a `Per-Instrument Seq` of 0 on any of the three deltas. The first delta of an
+- a `Reduce Flags` bit 1 to 7, or a `New Quantity` of 0, on `OrderReduce`. A
+  decrease to zero is an `OrderCancel`. That `New Quantity` is below the order's
+  remaining quantity takes the book to judge, so it is the lowering's check;
+- a `Per-Instrument Seq` of 0 on any of the four deltas. The first delta of an
   era is 1, so 0 is a delta built without its number, and every subscriber would
   read it as a gap.
 
@@ -82,10 +86,10 @@ venue's missing value into these is the lowering's job.
 
 ## Golden vectors
 
-Seven files in [`testdata/golden`](../../../testdata/golden) are this crate's.
+Eight files in [`testdata/golden`](../../../testdata/golden) are this crate's.
 They were written field by field from the specification's tables by
 `tests/generate_golden.rs`, which never calls an encoder, and this crate holds
-its encoder and decoder to them. `go/marketbyorder-parser` reads all seven with
+its encoder and decoder to them. `go/marketbyorder-parser` reads all eight with
 its own decoder, and `go/marketbyprice-parser` reads `batch-boundary-v3.bin` and
 `instrument-reset-v3.bin`, which its feed carries too.
 

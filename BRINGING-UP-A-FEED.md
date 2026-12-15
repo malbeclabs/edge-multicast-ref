@@ -153,8 +153,8 @@ Three rules that are easy to get wrong and expensive to get wrong:
   that runs one process per engine.
 
 **A market-by-order venue states order events.** `Event::OrderAdd`,
-`Event::OrderCancel` and `Event::OrderExecute` state each change its book makes
-to one order, with the venue's own `order_id`. Each variant's documentation
+`Event::OrderCancel`, `Event::OrderExecute` and `Event::OrderReduce` state each
+change its book makes to one order, with the venue's own `order_id`. Each variant's documentation
 names what may be left unstated and what that publishes: `source_ts_ns` 0, no
 time; `OrderFlags::NONE` and `ExecFlags::NONE`, every flag clear, since the
 wire cannot say a flag is unknown; `CancelReason::Unknown` and
@@ -164,7 +164,16 @@ price and quantity cannot be left out. `full_fill` is the venue's statement
 that its book removed the order, never derived from a quantity of zero: a book
 that keeps an order executed to zero until a later cancel says so by leaving it
 clear. A venue with a trade concept emits its `Event::Trade` beside the
-executions, with the same `trade_id`. Order events never cross the threaded
+executions, with the same `trade_id`. A decrease in an order's quantity with no
+trade is an `Event::OrderReduce` (market-by-order 3.6.0): `new_qty` is what
+remains, above zero and below what rested, and `position_lost` is the venue's
+statement that its engine moved the order to the back of its queue, which the
+venue's own book and its order snapshot must then reflect. A venue that cannot
+tell such a decrease from a fill sends an `Event::OrderExecute` with
+`trade_id: None` and `Aggressor::Unknown` instead, and says so in its feed's
+documentation. Subscribers' decoders must implement 3.6.0 before a venue
+sends a reduction: an older decoder skips it and loses the instrument's book
+to the gap until a snapshot. Order events never cross the threaded
 queue: a decoder that pushes one has the payload counted as a parse error, so
 a threaded venue emits them from its loop half.
 

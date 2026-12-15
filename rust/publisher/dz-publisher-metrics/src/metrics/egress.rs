@@ -6,8 +6,8 @@ use prometheus::{GaugeVec, HistogramVec, IntCounterVec, IntGaugeVec, Registry};
 use crate::buckets::{
     messages_per_datagram_buckets, CANCELS_BY_CLIENT_ID_PER_DATAGRAM, INTENT_CANCELS_PER_DATAGRAM,
     ORDER_CANCELS_PER_DATAGRAM, ORDER_EXECUTES_PER_DATAGRAM, ORDER_MODIFIES_PER_DATAGRAM,
-    ORDER_NEWS_PER_DATAGRAM, PERP_STATS_PER_DATAGRAM, QUOTES_PER_DATAGRAM,
-    SNAPSHOT_ORDERS_PER_DATAGRAM, TRADES_PER_DATAGRAM,
+    ORDER_NEWS_PER_DATAGRAM, ORDER_REDUCES_PER_DATAGRAM, PERP_STATS_PER_DATAGRAM,
+    QUOTES_PER_DATAGRAM, SNAPSHOT_ORDERS_PER_DATAGRAM, TRADES_PER_DATAGRAM,
 };
 use crate::labels::{channel_id_label, EgressErrorReason, EgressMessageType, SourceIdLabels};
 use crate::opts::{histogram_opts, opts};
@@ -194,7 +194,8 @@ impl EgressMetrics {
                      datagram is not observed. The bounds mark single-type capacity: a \
                      mktdata datagram of one message type is full at {QUOTES_PER_DATAGRAM} \
                      quotes, {TRADES_PER_DATAGRAM} trades or order adds, \
-                     {ORDER_EXECUTES_PER_DATAGRAM} order executes or \
+                     {ORDER_EXECUTES_PER_DATAGRAM} order executes, \
+                     {ORDER_REDUCES_PER_DATAGRAM} order reductions or \
                      {ORDER_CANCELS_PER_DATAGRAM} order cancels, and a snapshot datagram at \
                      {SNAPSHOT_ORDERS_PER_DATAGRAM} snapshot orders. On order-intent, a mktdata \
                      datagram of one message type is full at {ORDER_NEWS_PER_DATAGRAM} order \

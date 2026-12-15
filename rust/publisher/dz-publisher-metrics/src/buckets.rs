@@ -74,6 +74,13 @@ pub const ORDER_EXECUTES_PER_DATAGRAM: usize = (dz_edge_core::MAX_DATAGRAM_SIZE
     - dz_edge_core::DATAGRAM_HEADER_SIZE)
     / <dz_edge_mbo::OrderExecute as dz_edge_core::AppMessage>::SIZE;
 
+/// Market-by-order `OrderReduce`s in a full datagram, as for
+/// [`QUOTES_PER_DATAGRAM`]. Between a cancel's capacity and a snapshot
+/// order's, and on no other bound, so it needs one of its own.
+pub const ORDER_REDUCES_PER_DATAGRAM: usize = (dz_edge_core::MAX_DATAGRAM_SIZE
+    - dz_edge_core::DATAGRAM_HEADER_SIZE)
+    / <dz_edge_mbo::OrderReduce as dz_edge_core::AppMessage>::SIZE;
+
 /// Order-intent `OrderNew`s in a full datagram, as for
 /// [`QUOTES_PER_DATAGRAM`].
 pub const ORDER_NEWS_PER_DATAGRAM: usize = (dz_edge_core::MAX_DATAGRAM_SIZE
@@ -113,8 +120,8 @@ pub const PERP_STATS_PER_DATAGRAM: usize = (dz_edge_core::MAX_DATAGRAM_SIZE
 /// A coarse ladder, and then each capacity and one below it as a bound of its
 /// own: a full datagram of quotes is `le=Q` less `le=Q-1`, and a full one of
 /// trades `le=T` less `le=T-1`, so a full datagram can be told from a nearly
-/// full one. The order feed adds its snapshot orders, its cancels and its
-/// executes, the order-intent feed each of its message sizes, and perp-stats
+/// full one. The order feed adds its snapshot orders, its cancels, its
+/// executes and its reductions, the order-intent feed each of its message sizes, and perp-stats
 /// its one. Sorted and deduplicated, because two capacities may land next to
 /// each other, or on one another, as an `OrderAdd`'s does on a `Trade`'s and
 /// a `PerpStats`' on an `OrderNew`'s.
@@ -131,6 +138,7 @@ pub fn messages_per_datagram_buckets() -> Vec<f64> {
         SNAPSHOT_ORDERS_PER_DATAGRAM,
         ORDER_CANCELS_PER_DATAGRAM,
         ORDER_EXECUTES_PER_DATAGRAM,
+        ORDER_REDUCES_PER_DATAGRAM,
         ORDER_NEWS_PER_DATAGRAM,
         ORDER_MODIFIES_PER_DATAGRAM,
         CANCELS_BY_CLIENT_ID_PER_DATAGRAM,

@@ -19,8 +19,8 @@ use common::{
 };
 use dz_adapter_core::{
     Adapter, Aggressor, AssetClass, CancelReason, Event, EventSink, ExecFlags, InstrumentRef,
-    InstrumentSpec, ListingSink, MarketModel, OrderFlags, ParseError, Payload, PriceBound, Scalar,
-    SettleType, Side, DEFAULT_SHARD,
+    InstrumentSpec, ListingSink, MarketModel, OrderFlags, ParseError, Payload, PriceBound,
+    ReduceFlags, Scalar, SettleType, Side, DEFAULT_SHARD,
 };
 use dz_edge_core::{
     BatchBoundary, ChannelSequence, DatagramBuilder, PortRole, ResetCount, SnapshotEnd,
@@ -28,8 +28,8 @@ use dz_edge_core::{
 };
 use dz_edge_mbo::{
     Aggressor as WireAggressor, CancelReason as WireCancelReason, ExecFlags as WireExecFlags,
-    MarketByOrder, OrderAdd, OrderCancel, OrderExecute, OrderFlags as WireOrderFlags,
-    Side as WireSide, SnapshotBegin, SnapshotOrder, MAGIC_MBO,
+    MarketByOrder, OrderAdd, OrderCancel, OrderExecute, OrderFlags as WireOrderFlags, OrderReduce,
+    ReduceFlags as WireReduceFlags, Side as WireSide, SnapshotBegin, SnapshotOrder, MAGIC_MBO,
 };
 use dz_edge_tob::{LiquidatedSide, Liquidation, LiquidationFlags, LiquidationMethod, Trade};
 use dz_recorder_core::RecvTsKind;
@@ -125,6 +125,17 @@ fn mktdata() -> OwnedDatagram {
             })
             .expect("carried");
         builder
+            .push(&OrderReduce {
+                instrument_id: INSTRUMENT,
+                source_id: SOURCE_ID,
+                reduce_flags: WireReduceFlags::POSITION_LOST,
+                per_instrument_seq: 4,
+                order_id: 500,
+                timestamp_ns: 4,
+                new_qty_raw: 1,
+            })
+            .expect("carried");
+        builder
             .push_pair(
                 &trade(),
                 &Liquidation {
@@ -156,7 +167,7 @@ fn snapshot() -> OwnedDatagram {
                 anchor_seq: ANCHOR_SEQ,
                 total_orders: 1,
                 snapshot_id: SNAPSHOT,
-                last_instrument_seq: 3,
+                last_instrument_seq: 4,
                 timestamp_ns: 6,
             })
             .expect("carried");
@@ -190,9 +201,9 @@ fn market_by_order_messages_are_counted_not_decoded() {
         .expect("the log does not fail");
 
     let skipped = capture.skipped();
-    // The three order messages, the liquidation, the batch boundary and the
-    // snapshot order: six Type IDs this walk has no decoder for.
-    assert_eq!(skipped.unknown_type, 6, "{skipped:?}");
+    // The four order messages, the liquidation, the batch boundary and the
+    // snapshot order: seven Type IDs this walk has no decoder for.
+    assert_eq!(skipped.unknown_type, 7, "{skipped:?}");
     // `0x20` is market by price's 40-byte `SnapshotBegin` to this walk, so the
     // order feed's 36-byte one is read as a message that does not decode.
     assert_eq!(skipped.undecodable, 1, "{skipped:?}");
@@ -300,6 +311,13 @@ impl Adapter for OrderLines {
                 trade_id: None,
                 flags: ExecFlags::NONE,
             },
+            "or" => Event::OrderReduce {
+                instrument,
+                source_ts_ns,
+                order_id: 500,
+                new_qty: Scalar::text("1"),
+                flags: ReduceFlags::NONE,
+            },
             _ => return Err(ParseError::schema("unknown upstream record type")),
         };
         out.event(event);
@@ -317,7 +335,7 @@ fn order_events_are_counted_not_lowered() {
     let source_id = capture.source_id().expect("the definitions state one");
 
     let mut adapter = OrderLines { handle: None };
-    let mut upstream = payloads(&["oa AAA 1", "oe AAA 2", "oc AAA 3"]);
+    let mut upstream = payloads(&["oa AAA 1", "oe AAA 2", "or AAA 3", "oc AAA 4"]);
     let re_lowered = relower(
         &mut adapter,
         &mut upstream,
@@ -327,8 +345,8 @@ fn order_events_are_counted_not_lowered() {
     )
     .expect("the payload archive is complete");
 
-    assert_eq!(re_lowered.events(), 3);
-    assert_eq!(re_lowered.events_not_lowerable(), 3);
+    assert_eq!(re_lowered.events(), 4);
+    assert_eq!(re_lowered.events_not_lowerable(), 4);
     assert!(re_lowered.messages().is_empty());
     assert!(re_lowered.refusals().is_empty());
 }

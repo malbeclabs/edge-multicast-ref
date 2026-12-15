@@ -8,7 +8,7 @@ The DoubleZero Edge wire format. One crate for what every feed shares, one per f
 | [`dz-edge-tob`](dz-edge-tob/) | Top-of-Book: `Quote` (`0x03`), `Trade` (`0x04`), `Liquidation` (`0x08`) |
 | [`dz-edge-refdata`](dz-edge-refdata/) | Reference data: `InstrumentDefinition` (`0x02`), `ManifestSummary` (`0x07`), `StrikeInterval` (`0x09`) |
 | [`dz-edge-mbp`](dz-edge-mbp/) | Market-by-Price, the first depth feed: `LevelUpdate` (`0x40`), `BookClear` (`0x41`), `SnapshotBegin` (`0x20`, 40 bytes), `SnapshotLevel` (`0x42`); re-exports core's `BatchBoundary`, `InstrumentReset` and `SnapshotEnd` |
-| [`dz-edge-mbo`](dz-edge-mbo/) | Market-by-Order: `OrderAdd` (`0x10`), `OrderCancel` (`0x11`), `OrderExecute` (`0x12`), `SnapshotBegin` (`0x20`, 36 bytes), `SnapshotOrder` (`0x21`), and the typed value sets they carry; re-exports the same three from core |
+| [`dz-edge-mbo`](dz-edge-mbo/) | Market-by-Order: `OrderAdd` (`0x10`), `OrderCancel` (`0x11`), `OrderExecute` (`0x12`), `OrderReduce` (`0x15`), `SnapshotBegin` (`0x20`, 36 bytes), `SnapshotOrder` (`0x21`), and the typed value sets they carry; re-exports the same three from core |
 | [`dz-edge-order-intent`](dz-edge-order-intent/) | Order-intent: `OrderNew` (`0x30`), `OrderCancel` (`0x31`), `OrderCancelByClientId` (`0x32`), `OrderModify` (`0x33`), `ScheduleCancel` (`0x34`), and the typed value sets they carry. No snapshot port and no `EndOfSession` |
 | [`dz-edge-perp-stats`](dz-edge-perp-stats/) | Perp-stats: `PerpStats` (`0x30`), and `RATE_EXPONENT` and `NOTIONAL_EXPONENT`, the two scales the protocol fixes. No snapshot port |
 

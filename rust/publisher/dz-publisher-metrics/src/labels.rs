@@ -327,17 +327,22 @@ pub enum LoweringRefusalReason {
     Malformed,
     /// Exact, and past what the wire's integer can hold.
     Overflow,
+    /// A quantity the specification requires to be above zero is zero: an
+    /// `OrderReduce`'s `New Quantity`, where a decrease to zero is an
+    /// `OrderCancel`. The adapter states an event the wire forbids.
+    ZeroQuantity,
 }
 
 impl LoweringRefusalReason {
     /// Every variant, in no particular order. Used to pre-create every
     /// child series of this closed-label family at construction.
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::UnknownInstrument,
         Self::InexactContract,
         Self::TooPrecise,
         Self::Malformed,
         Self::Overflow,
+        Self::ZeroQuantity,
     ];
 
     #[must_use]
@@ -348,6 +353,7 @@ impl LoweringRefusalReason {
             Self::TooPrecise => "too_precise",
             Self::Malformed => "malformed",
             Self::Overflow => "overflow",
+            Self::ZeroQuantity => "zero_quantity",
         }
     }
 }
@@ -524,6 +530,9 @@ pub enum EgressMessageType {
     OrderCancel,
     /// `0x12`, market-by-order: a resting order was hit.
     OrderExecute,
+    /// `0x15`, market-by-order: a resting order's quantity decreased with no
+    /// trade.
+    OrderReduce,
     /// `0x13`, the end of one upstream batch, on a depth feed's mktdata port.
     BatchBoundary,
     InstrumentDefinition,
@@ -561,7 +570,7 @@ pub enum EgressMessageType {
 impl EgressMessageType {
     /// Every variant, in no particular order. Used to pre-create every
     /// child series of this closed-label family at construction.
-    pub(crate) const ALL: [Self; 25] = [
+    pub(crate) const ALL: [Self; 26] = [
         Self::Heartbeat,
         Self::EndOfSession,
         Self::Quote,
@@ -570,6 +579,7 @@ impl EgressMessageType {
         Self::OrderAdd,
         Self::OrderCancel,
         Self::OrderExecute,
+        Self::OrderReduce,
         Self::BatchBoundary,
         Self::InstrumentDefinition,
         Self::ManifestSummary,
@@ -600,6 +610,7 @@ impl EgressMessageType {
             Self::OrderAdd => "order_add",
             Self::OrderCancel => "order_cancel",
             Self::OrderExecute => "order_execute",
+            Self::OrderReduce => "order_reduce",
             Self::BatchBoundary => "batch_boundary",
             Self::InstrumentDefinition => "instrument_definition",
             Self::ManifestSummary => "manifest_summary",
@@ -641,6 +652,7 @@ impl EgressMessageType {
             | Self::OrderAdd
             | Self::OrderCancel
             | Self::OrderExecute
+            | Self::OrderReduce
             | Self::BatchBoundary
             | Self::LevelUpdate
             | Self::BookClear
@@ -720,7 +732,7 @@ mod tests {
     #[test]
     fn port_roles_match_the_codec() {
         use dz_edge_core::{AppMessage, BatchBoundary, EndOfSession, Heartbeat};
-        use dz_edge_mbo::{OrderAdd, OrderCancel, OrderExecute, SnapshotOrder};
+        use dz_edge_mbo::{OrderAdd, OrderCancel, OrderExecute, OrderReduce, SnapshotOrder};
         use dz_edge_mbp::{
             BookClear, InstrumentReset, LevelUpdate, SnapshotBegin, SnapshotEnd, SnapshotLevel,
         };
@@ -744,6 +756,7 @@ mod tests {
         check::<OrderAdd>(EgressMessageType::OrderAdd);
         check::<OrderCancel>(EgressMessageType::OrderCancel);
         check::<OrderExecute>(EgressMessageType::OrderExecute);
+        check::<OrderReduce>(EgressMessageType::OrderReduce);
         check::<BatchBoundary>(EgressMessageType::BatchBoundary);
         check::<InstrumentDefinition>(EgressMessageType::InstrumentDefinition);
         check::<ManifestSummary>(EgressMessageType::ManifestSummary);
@@ -781,7 +794,7 @@ mod tests {
         // with no entry here would be pre-created nowhere, silently.
         assert_eq!(
             EgressMessageType::ALL.len(),
-            25,
+            26,
             "a new message type needs a port-role entry and a line in this test"
         );
     }

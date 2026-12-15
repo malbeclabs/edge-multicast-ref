@@ -6,7 +6,7 @@
 //! added to without the others.
 
 use dz_edge_core::{AppMessage, EndOfSession, Feed as WireFeed, Heartbeat, PortRole};
-use dz_edge_mbo::{MarketByOrder, OrderAdd, OrderCancel, OrderExecute, SnapshotOrder};
+use dz_edge_mbo::{MarketByOrder, OrderAdd, OrderCancel, OrderExecute, OrderReduce, SnapshotOrder};
 use dz_edge_mbp::{
     BookClear, LevelUpdate, MarketByPrice, SnapshotBegin, SnapshotEnd, SnapshotLevel,
 };
@@ -206,6 +206,7 @@ fn each_specifications_port_roles_are_the_union_its_message_types_declare() {
         OrderAdd::PORT_ROLES,
         OrderCancel::PORT_ROLES,
         OrderExecute::PORT_ROLES,
+        OrderReduce::PORT_ROLES,
         InstrumentDefinition::PORT_ROLES,
         ManifestSummary::PORT_ROLES,
         dz_edge_mbo::SnapshotBegin::PORT_ROLES,

@@ -17,10 +17,10 @@ use crate::scalar::Scalar;
 /// publisher deliberately runs two that are not converged. What crosses this
 /// boundary is the outcome.
 ///
-/// The three order events keep that rule at a finer grain. An
-/// [`OrderAdd`](Self::OrderAdd), [`OrderCancel`](Self::OrderCancel) or
-/// [`OrderExecute`](Self::OrderExecute) states a change the venue's own book
-/// has already made to one order, and the venue's book is still the one that
+/// The four order events keep that rule at a finer grain. An
+/// [`OrderAdd`](Self::OrderAdd), [`OrderCancel`](Self::OrderCancel),
+/// [`OrderExecute`](Self::OrderExecute) or [`OrderReduce`](Self::OrderReduce)
+/// states a change the venue's own book has already made to one order, and the venue's book is still the one that
 /// decides it: whether an order executed to zero still rests, and how a
 /// trade's executions group, are the venue's to say.
 ///
@@ -229,6 +229,42 @@ pub enum Event<'a> {
         /// [`Event::Trade`]'s `trade_id` states.
         trade_id: Option<u64>,
         flags: ExecFlags,
+    },
+
+    /// A resting order's quantity decreased, and no trade occurred: a user
+    /// decreased its size, or the venue decreased a reduce-only order to fit
+    /// the position. The wire's `OrderReduce`, market-by-order 3.6.0.
+    ///
+    /// **`new_qty` is what remains, never the amount taken off.** It must be
+    /// greater than zero and less than the order's remaining quantity before
+    /// the decrease. A decrease to zero is an [`Event::OrderCancel`], and an
+    /// increase is an [`Event::OrderCancel`] then an [`Event::OrderAdd`]. The
+    /// lowering refuses a zero; the publisher's book refuses one that is not a
+    /// decrease.
+    ///
+    /// **`flags.position_lost` is the venue's statement, never derived.** Only
+    /// the venue's matching engine knows whether the decrease sent the order to
+    /// the back of its queue, and the specification requires the bit set when
+    /// it did and clear when it did not.
+    ///
+    /// **A venue that cannot tell a decrease with no trade from a fill** sends
+    /// [`Event::OrderExecute`] with `trade_id` `None` and
+    /// [`Aggressor::Unknown`] instead, and states that in its feed's
+    /// documentation, as the specification requires.
+    ///
+    /// **What a venue may leave unstated.** `source_ts_ns` may be 0, which
+    /// publishes 0. `flags` may be [`ReduceFlags::NONE`], which claims the
+    /// order kept its queue position. The order ID and the new quantity cannot
+    /// be left out.
+    OrderReduce {
+        instrument: InstrumentRef,
+        /// When the decrease happened, in the venue's time.
+        source_ts_ns: u64,
+        /// The resting order whose quantity decreased.
+        order_id: u64,
+        /// The order's remaining quantity after the decrease.
+        new_qty: Scalar<'a>,
+        flags: ReduceFlags,
     },
 
     /// An order intent: one entry of a signed action the venue observed before
@@ -517,6 +553,23 @@ impl ExecFlags {
     };
 }
 
+/// The reduction qualifiers the market-by-order specification defines.
+///
+/// A boolean rather than a byte, for the reason [`OrderFlags`] gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct ReduceFlags {
+    /// The venue's matching engine moved the order to the back of the queue
+    /// at its price. Stated by the venue: see [`Event::OrderReduce`].
+    pub position_lost: bool,
+}
+
+impl ReduceFlags {
+    /// No qualifier set: the order keeps its queue position.
+    pub const NONE: Self = Self {
+        position_lost: false,
+    };
+}
+
 /// What a venue knows about whether a level existed before this update.
 ///
 /// The wire's `Action` is derived from this and from the quantity, above this
@@ -756,6 +809,13 @@ mod tests {
     fn order_and_exec_flags_default_to_none() {
         assert_eq!(OrderFlags::default(), OrderFlags::NONE);
         assert_eq!(ExecFlags::default(), ExecFlags::NONE);
+        assert_eq!(ReduceFlags::default(), ReduceFlags::NONE);
+        assert_eq!(
+            ReduceFlags::NONE,
+            ReduceFlags {
+                position_lost: false
+            }
+        );
     }
 
     #[test]

@@ -1,19 +1,19 @@
 //! Order events, lowered onto the market-by-order feed.
 //!
-//! A subscriber's order book exists only because it applied every add, cancel
-//! and execution in order, and `Per-Instrument Seq` is how it knows it did.
+//! A subscriber's order book exists only because it applied every add, cancel,
+//! execution and reduction in order, and `Per-Instrument Seq` is how it knows it did.
 //! So most of what is pinned here is about that number: which messages take
 //! one, that a refusal takes none, and that nothing else moves it.
 
 use dz_adapter_core::{
     Aggressor, CancelReason, Desync, ExecFlags, InstrumentRef, LiquidatedSide, Liquidation,
-    LiquidationMethod, OrderFlags, Presence, Scalar, Side, TradeFlags,
+    LiquidationMethod, OrderFlags, Presence, ReduceFlags, Scalar, Side, TradeFlags,
 };
 use dz_edge_core::fixed_point::ScaleError;
 use dz_edge_core::{
     AppMessage, InstrumentReset, RESET_UNSPECIFIED, RESET_UPSTREAM_GAP, RESET_VENUE_RESYNC,
 };
-use dz_edge_mbo::{OrderAdd, OrderCancel, OrderExecute};
+use dz_edge_mbo::{OrderAdd, OrderCancel, OrderExecute, OrderReduce};
 use dz_publisher_lowering::{
     lower_batch_boundary, DepthLowering, Instrument, InstrumentTable, LoweringError, OrderLowering,
     OrderLoweringError, SourceId,
@@ -85,6 +85,22 @@ fn execute(
     )
 }
 
+fn reduce(
+    lowering: &mut OrderLowering,
+    instruments: &InstrumentTable,
+    instrument: InstrumentRef,
+    new_qty: &str,
+) -> Result<OrderReduce, OrderLoweringError> {
+    lowering.lower_reduce(
+        instruments,
+        instrument,
+        1_703,
+        9_001,
+        Scalar::text(new_qty),
+        ReduceFlags::NONE,
+    )
+}
+
 /// The per-event refusal inside an order lowering's error, or a panic for an
 /// exhausted sequence, which none of these tests expects.
 fn refusal(error: OrderLoweringError) -> LoweringError {
@@ -150,6 +166,72 @@ fn a_refused_order_event_spends_no_number() {
         third.per_instrument_seq, 3,
         "the refused execution must not have taken a number"
     );
+
+    // A reduction to zero is a cancel stated as a reduction: refused before
+    // the stamp, under its own reason, and so is one that does not scale.
+    let refused = refusal(
+        reduce(&mut lowering, &instruments, handle(), "0").expect_err("a reduction to zero"),
+    );
+    assert_eq!(refused, LoweringError::ZeroQuantity { field: "new_qty" });
+    assert_eq!(refused.reason(), "zero_quantity");
+    assert_eq!(refused.field(), Some("new_qty"));
+    let refused =
+        refusal(reduce(&mut lowering, &instruments, handle(), "0.5").expect_err("too precise"));
+    assert!(
+        matches!(
+            refused,
+            LoweringError::Scale {
+                field: "new_qty",
+                source: ScaleError::TooPrecise { .. },
+            }
+        ),
+        "{refused:?}"
+    );
+
+    let fourth = reduce(&mut lowering, &instruments, handle(), "2").expect("lowers");
+    assert_eq!(
+        fourth.per_instrument_seq, 4,
+        "the refused reductions must not have taken a number"
+    );
+}
+
+#[test]
+fn a_reduction_lowers_every_field_and_its_flag() {
+    let instruments = table();
+    let mut lowering = OrderLowering::new();
+
+    for (flags, byte) in [
+        (ReduceFlags::NONE, 0),
+        (
+            ReduceFlags {
+                position_lost: true,
+            },
+            1,
+        ),
+    ] {
+        let lowered = lowering
+            .lower_reduce(
+                &instruments,
+                handle(),
+                1_700_000_000_000_000_123,
+                0x0102_0304_0506_0708,
+                Scalar::fixed(25, 1),
+                flags,
+            )
+            .expect("lowers");
+        let (bytes, decoded) = round_trip(&lowered, OrderReduce::decode);
+        assert_eq!(bytes[0], 0x15, "{flags:?}");
+        assert_eq!(decoded.reduce_flags.get(), byte, "{flags:?}");
+        assert_eq!(decoded.reduce_flags.reserved_bits(), 0, "{flags:?}");
+        assert_eq!(decoded.defect(), None, "{flags:?}");
+        assert_eq!(decoded.instrument_id, 41);
+        assert_eq!(decoded.source_id, 7);
+        assert_eq!(decoded.order_id, 0x0102_0304_0506_0708);
+        assert_eq!(decoded.timestamp_ns, 1_700_000_000_000_000_123);
+        // 25 at exponent 1 is 250 at the instrument's exponent 0: scaled, as
+        // an add's quantity is, and the remaining quantity, not a delta.
+        assert_eq!(decoded.new_qty_raw, 250);
+    }
 }
 
 #[test]
@@ -335,6 +417,11 @@ fn order_messages_carry_their_instruments_source_id() {
         let added = add(&mut lowering, &instruments, instrument, "1.00").expect("lowers");
         let cancelled = cancel(&mut lowering, &instruments, instrument).expect("lowers");
         let executed = execute(&mut lowering, &instruments, instrument, "1").expect("lowers");
+        let reduced = reduce(&mut lowering, &instruments, instrument, "1").expect("lowers");
+        assert_eq!(
+            (reduced.instrument_id, reduced.source_id),
+            (instrument_id, source_id)
+        );
         assert_eq!(
             (added.instrument_id, added.source_id),
             (instrument_id, source_id)
@@ -380,6 +467,10 @@ fn an_order_delta_past_the_last_number_is_refused_and_the_number_never_repeats()
         Err(exhausted)
     );
     assert_eq!(
+        reduce(&mut lowering, &instruments, handle(), "1"),
+        Err(exhausted)
+    );
+    assert_eq!(
         lowering.sequence_mut().last(handle()),
         u32::MAX,
         "a refusal stamps nothing and does not wrap the series"
@@ -414,6 +505,10 @@ fn an_order_event_for_an_unheld_handle_is_unknown_and_spends_nothing() {
     );
     assert_eq!(
         execute(&mut lowering, &instruments, forged, "1"),
+        Err(LoweringError::UnknownInstrument.into())
+    );
+    assert_eq!(
+        reduce(&mut lowering, &instruments, forged, "1"),
         Err(LoweringError::UnknownInstrument.into())
     );
     assert_eq!(
@@ -525,6 +620,12 @@ fn only_order_messages_advance_the_sequence() {
         cancelled.per_instrument_seq, 2,
         "a trade, a liquidation, a boundary or a reset took a number"
     );
+    // A reduction is a delta: it takes the next number, and the delta after
+    // it the one after.
+    let reduced = reduce(&mut lowering, &instruments, handle(), "1").expect("lowers");
+    assert_eq!(reduced.per_instrument_seq, 3);
+    let executed = execute(&mut lowering, &instruments, handle(), "1").expect("lowers");
+    assert_eq!(executed.per_instrument_seq, 4);
 
     // The reset is the depth feed's, byte for byte: one message, one reason
     // mapping, on both depth feeds.
