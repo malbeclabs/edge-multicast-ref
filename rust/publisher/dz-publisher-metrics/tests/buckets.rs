@@ -3,8 +3,9 @@ use dz_publisher_metrics::{
     messages_per_datagram_buckets, PublisherMetrics, PublisherMetricsConfig,
     CANCELS_BY_CLIENT_ID_PER_DATAGRAM, INGRESS_BATCH_SIZE_BUCKETS, INTENT_CANCELS_PER_DATAGRAM,
     LATENCY_BUCKETS, ORDER_CANCELS_PER_DATAGRAM, ORDER_EXECUTES_PER_DATAGRAM,
-    ORDER_MODIFIES_PER_DATAGRAM, ORDER_NEWS_PER_DATAGRAM, PERP_STATS_PER_DATAGRAM,
-    QUOTES_PER_DATAGRAM, SNAPSHOT_ORDERS_PER_DATAGRAM, TICK_LATENESS_BUCKETS, TRADES_PER_DATAGRAM,
+    ORDER_MODIFIES_PER_DATAGRAM, ORDER_NEWS_PER_DATAGRAM, ORDER_REDUCES_PER_DATAGRAM,
+    PERP_STATS_PER_DATAGRAM, QUOTES_PER_DATAGRAM, SNAPSHOT_ORDERS_PER_DATAGRAM,
+    TICK_LATENESS_BUCKETS, TRADES_PER_DATAGRAM,
 };
 
 #[test]
@@ -81,6 +82,9 @@ fn a_full_datagram_of_either_kind_has_a_bucket_of_its_own() {
 /// An order execute fills a datagram at 21, one above the quotes' 20, so it
 /// has its bound too. An order add fills one at 23, the trades' bound.
 ///
+/// An order reduction of 40 bytes fills one at 30, which no other capacity
+/// lands on, so 29 and 30 are bounds of its own.
+///
 /// **The revert:** state `SNAPSHOT_ORDERS_PER_DATAGRAM` as 27 and set
 /// `SnapshotOrder::SIZE` to 45. The derivation gives 26, and the constant
 /// stays at 27.
@@ -104,9 +108,14 @@ fn a_full_datagram_of_snapshot_orders_has_a_bound_of_its_own() {
         room / <dz_edge_mbo::OrderAdd as AppMessage>::SIZE,
         "an order add is bounded by the trades' capacity"
     );
+    assert_eq!(
+        ORDER_REDUCES_PER_DATAGRAM,
+        room / <dz_edge_mbo::OrderReduce as AppMessage>::SIZE
+    );
+    assert_eq!(ORDER_REDUCES_PER_DATAGRAM, 30, "1,208 bytes over 40");
 
     let buckets = messages_per_datagram_buckets();
-    for bound in [26.0, 27.0, 36.0, 37.0, 20.0, 21.0, 22.0, 23.0] {
+    for bound in [26.0, 27.0, 29.0, 30.0, 36.0, 37.0, 20.0, 21.0, 22.0, 23.0] {
         assert!(buckets.contains(&bound), "{bound} in {buckets:?}");
     }
     for pair in buckets.windows(2) {

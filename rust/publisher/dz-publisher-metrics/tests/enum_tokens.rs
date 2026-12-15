@@ -57,6 +57,10 @@ fn lowering_refusal_reason_tokens() {
     assert_eq!(LoweringRefusalReason::TooPrecise.as_str(), "too_precise");
     assert_eq!(LoweringRefusalReason::Malformed.as_str(), "malformed");
     assert_eq!(LoweringRefusalReason::Overflow.as_str(), "overflow");
+    assert_eq!(
+        LoweringRefusalReason::ZeroQuantity.as_str(),
+        "zero_quantity"
+    );
 }
 
 #[test]

@@ -101,6 +101,7 @@ fn every_closed_label_family_renders_zero_at_construction() {
         "too_precise",
         "malformed",
         "overflow",
+        "zero_quantity",
     ] {
         assert_zero(
             &rendered,
@@ -616,6 +617,7 @@ fn egress_message_types_are_precreated_only_on_the_port_roles_that_permit_them()
         "order_add",
         "order_cancel",
         "order_execute",
+        "order_reduce",
         "batch_boundary",
         "order_new",
         "order_cancel_by_order_id",
@@ -698,6 +700,7 @@ fn every_message_type_is_precreated_on_its_own_port_only() {
         "order_add",
         "order_cancel",
         "order_execute",
+        "order_reduce",
         "batch_boundary",
         "order_new",
         "order_cancel_by_order_id",
@@ -731,6 +734,7 @@ fn every_egress_message_type_precreates_an_encode_duration_series() {
         "order_add",
         "order_cancel",
         "order_execute",
+        "order_reduce",
         "batch_boundary",
         "order_new",
         "order_cancel_by_order_id",
