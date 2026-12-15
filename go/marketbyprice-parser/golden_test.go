@@ -648,7 +648,7 @@ func TestGoldenManifestStatesWhatTheseCasesAssert(t *testing.T) {
 // goldenVectorsReadElsewhere names the vectors the manifest carries that this
 // parser has no message type for, and the suite that reads each.
 //
-// This parser decodes eighteen of the thirty-four, which makes it the one
+// This parser decodes eighteen of the thirty-five, which makes it the one
 // place a vector nobody reads can be noticed at all. That is what the list is
 // for: a vector no suite reads and no document mentions is invisible rather
 // than merely unbound, and it stays that way until someone counts the files by
@@ -658,6 +658,7 @@ var goldenVectorsReadElsewhere = map[string]string{
 	"order-add-v3.bin":                      "go/marketbyorder-parser's TestGoldenOrderAdd; market-by-price carries no OrderAdd",
 	"order-cancel-v3.bin":                   "go/marketbyorder-parser's TestGoldenOrderCancel; market-by-price carries no OrderCancel",
 	"order-execute-v3.bin":                  "go/marketbyorder-parser's TestGoldenOrderExecute; market-by-price carries no OrderExecute",
+	"order-reduce-v3.bin":                   "go/marketbyorder-parser's TestGoldenOrderReduce; market-by-price carries no OrderReduce",
 	"snapshot-begin-market-by-order-v3.bin": "go/marketbyorder-parser's TestGoldenSnapshotBeginMarketByOrder; this feed's SnapshotBegin is 40 bytes, not 36",
 	"snapshot-order-v3.bin":                 "go/marketbyorder-parser's TestGoldenSnapshotOrder; market-by-price carries no SnapshotOrder",
 

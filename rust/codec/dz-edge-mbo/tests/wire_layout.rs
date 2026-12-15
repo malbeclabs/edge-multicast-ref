@@ -12,7 +12,7 @@ use dz_edge_core::{
 };
 use dz_edge_mbo::{
     Aggressor, CancelReason, ExecFlags, MarketByOrder, OrderAdd, OrderCancel, OrderExecute,
-    OrderFlags, Side, SnapshotBegin, SnapshotOrder, MAGIC_MBO,
+    OrderFlags, OrderReduce, ReduceFlags, Side, SnapshotBegin, SnapshotOrder, MAGIC_MBO,
 };
 
 /// Asymmetric on purpose: every field holds a different value, so a
@@ -55,6 +55,18 @@ fn order_execute() -> OrderExecute {
         timestamp_ns: 0x3132_3334_3536_3738,
         exec_price_raw: -0x4142_4344_4546_4748,
         exec_qty_raw: 0x5152_5354_5556_5758,
+    }
+}
+
+fn order_reduce() -> OrderReduce {
+    OrderReduce {
+        instrument_id: 0x0102_0304,
+        source_id: 0x0506,
+        reduce_flags: ReduceFlags::POSITION_LOST,
+        per_instrument_seq: 0x0708_090A,
+        order_id: 0x1112_1314_1516_1718,
+        timestamp_ns: 0x2122_2324_2526_2728,
+        new_qty_raw: 0x3132_3334_3536_3738,
     }
 }
 
@@ -133,6 +145,7 @@ fn the_feeds_tables_are_the_specifications() {
         (0x12, 56),
         (0x13, 16),
         (0x14, 28),
+        (0x15, 40),
         (0x20, 36),
         (0x21, 44),
         (0x22, 20),
@@ -198,6 +211,50 @@ fn an_order_execute_puts_every_field_where_the_spec_says() {
         0x5152_5354_5556_5758,
         "offset 48: Exec Quantity"
     );
+}
+
+#[test]
+fn an_order_reduce_puts_every_field_where_the_spec_says() {
+    let buf = encoded(&order_reduce());
+    assert_eq!(buf.len(), 40, "the specification's length");
+    assert_eq!(buf[0], 0x15, "offset 0: Type");
+    assert_eq!(buf[1], 40, "offset 1: Length");
+    assert_eq!(
+        u16_at(&buf, 2),
+        0,
+        "offset 2: Flags, cleared by the encoder"
+    );
+    assert_eq!(u32_at(&buf, 4), 0x0102_0304, "offset 4: Instrument ID");
+    assert_eq!(u16_at(&buf, 8), 0x0506, "offset 8: Source ID");
+    assert_eq!(buf[10], 1, "offset 10: Reduce Flags, position-lost");
+    assert_eq!(buf[11], 0, "offset 11: Reserved");
+    assert_eq!(
+        u32_at(&buf, 12),
+        0x0708_090A,
+        "offset 12: Per-Instrument Seq"
+    );
+    assert_eq!(
+        u64_at(&buf, 16),
+        0x1112_1314_1516_1718,
+        "offset 16: Order ID"
+    );
+    assert_eq!(
+        u64_at(&buf, 24),
+        0x2122_2324_2526_2728,
+        "offset 24: Timestamp"
+    );
+    assert_eq!(
+        u64_at(&buf, 32),
+        0x3132_3334_3536_3738,
+        "offset 32: New Quantity"
+    );
+
+    // The flag clear is a claim too: the order kept its place in the queue.
+    let kept = encoded(&OrderReduce {
+        reduce_flags: ReduceFlags::NONE,
+        ..order_reduce()
+    });
+    assert_eq!(kept[10], 0, "offset 10: Reduce Flags, position kept");
 }
 
 #[test]
@@ -359,6 +416,7 @@ fn every_reserved_byte_is_written_as_zero_over_a_dirty_buffer() {
         "OrderAdd 48-51"
     );
     assert_eq!(encoded(&order_cancel())[11], 0, "OrderCancel 11");
+    assert_eq!(encoded(&order_reduce())[11], 0, "OrderReduce 11");
     assert_eq!(
         &encoded(&snapshot_order())[18..20],
         &[0, 0],
@@ -379,6 +437,13 @@ fn a_non_zero_reserved_byte_decodes_to_the_same_message() {
     assert_eq!(
         OrderCancel::decode(&cancel).expect("decodes"),
         order_cancel()
+    );
+
+    let mut reduce = encoded(&order_reduce());
+    reduce[11] = 0xA5;
+    assert_eq!(
+        OrderReduce::decode(&reduce).expect("decodes"),
+        order_reduce()
     );
 
     let mut order = encoded(&snapshot_order());
@@ -408,6 +473,10 @@ fn each_message_round_trips_through_its_own_bytes() {
         order_execute()
     );
     assert_eq!(
+        OrderReduce::decode(&encoded(&order_reduce())).expect("decodes"),
+        order_reduce()
+    );
+    assert_eq!(
         SnapshotBegin::decode(&encoded(&snapshot_begin())).expect("decodes"),
         snapshot_begin()
     );
@@ -432,6 +501,19 @@ fn each_message_round_trips_through_its_own_bytes() {
     assert_eq!(
         OrderExecute::decode(&encoded(&execute)).expect("decodes"),
         execute
+    );
+    let reduce = OrderReduce {
+        instrument_id: u32::MAX,
+        source_id: u16::MAX,
+        per_instrument_seq: u32::MAX,
+        order_id: u64::MAX,
+        timestamp_ns: u64::MAX,
+        new_qty_raw: u64::MAX,
+        ..order_reduce()
+    };
+    assert_eq!(
+        OrderReduce::decode(&encoded(&reduce)).expect("decodes"),
+        reduce
     );
 }
 
@@ -477,6 +559,7 @@ fn each_message_refuses_a_short_buffer_another_type_id_and_another_length() {
     refuses_framing(&order_add(), OrderAdd::decode);
     refuses_framing(&order_cancel(), OrderCancel::decode);
     refuses_framing(&order_execute(), OrderExecute::decode);
+    refuses_framing(&order_reduce(), OrderReduce::decode);
     refuses_framing(&snapshot_begin(), SnapshotBegin::decode);
     refuses_framing(&snapshot_order(), SnapshotOrder::decode);
 }
@@ -551,6 +634,15 @@ fn an_unassigned_byte_survives_decode_and_is_refused_at_the_push() {
     assert!(execute.defect().is_some_and(|d| d.contains("Exec Flags")));
     refused_at_the_push(&execute);
 
+    for bit in 1..8 {
+        let mut bytes = encoded(&order_reduce());
+        bytes[10] = 1 << bit;
+        let reduce = OrderReduce::decode(&bytes).expect("decodes");
+        assert_eq!(reduce.reduce_flags.reserved_bits(), 1 << bit);
+        assert!(reduce.defect().is_some_and(|d| d.contains("Reduce Flags")));
+        refused_at_the_push(&reduce);
+    }
+
     let mut bytes = encoded(&order_cancel());
     bytes[10] = 7;
     let cancel = OrderCancel::decode(&bytes).expect("decodes");
@@ -576,6 +668,12 @@ fn an_unassigned_byte_survives_decode_and_is_refused_at_the_push() {
     b.push(&order_add()).expect("a valid add");
     b.push(&order_cancel()).expect("a valid cancel");
     b.push(&order_execute()).expect("a valid execution");
+    b.push(&order_reduce()).expect("a valid reduction");
+    b.push(&OrderReduce {
+        reduce_flags: ReduceFlags::NONE,
+        ..order_reduce()
+    })
+    .expect("a reduction that keeps its place");
     let mut b = builder(PortRole::Snapshot);
     b.push(&snapshot_begin()).expect("a valid begin");
     b.push(&snapshot_order()).expect("a valid order");
@@ -597,8 +695,17 @@ fn a_delta_numbered_zero_is_refused_at_the_push() {
         per_instrument_seq: 0,
         ..order_execute()
     };
+    let reduce = OrderReduce {
+        per_instrument_seq: 0,
+        ..order_reduce()
+    };
     let mut b = builder(PortRole::Mktdata);
-    for refused in [b.push(&add), b.push(&cancel), b.push(&execute)] {
+    for refused in [
+        b.push(&add),
+        b.push(&cancel),
+        b.push(&execute),
+        b.push(&reduce),
+    ] {
         assert!(
             matches!(refused, Err(EncodeError::MalformedMessage { what, .. }) if what.contains("Per-Instrument Seq")),
             "{refused:?}"
@@ -608,12 +715,40 @@ fn a_delta_numbered_zero_is_refused_at_the_push() {
 }
 
 #[test]
+fn a_reduction_to_zero_is_refused_at_the_push() {
+    // A decrease to zero is an OrderCancel. Sent as a reduction, it leaves an
+    // order of no quantity resting in every subscriber's book.
+    let reduce = OrderReduce {
+        new_qty_raw: 0,
+        ..order_reduce()
+    };
+    assert!(reduce.defect().is_some_and(|d| d.contains("New Quantity")));
+    let mut b = builder(PortRole::Mktdata);
+    assert!(
+        matches!(b.push(&reduce), Err(EncodeError::MalformedMessage { what, .. }) if what.contains("New Quantity")),
+    );
+    assert!(b.is_empty());
+    // It still decodes, as every body that breaks a publisher rule does.
+    assert_eq!(
+        OrderReduce::decode(&encoded(&reduce)).expect("decodes"),
+        reduce
+    );
+    // One is the least a reduction can leave.
+    let one = OrderReduce {
+        new_qty_raw: 1,
+        ..order_reduce()
+    };
+    assert_eq!(one.defect(), None);
+}
+
+#[test]
 fn the_messages_carry_the_port_roles_the_spec_gives_them() {
     // The builder refuses a message on a role it does not list, so this is
     // what keeps a delta off the snapshot port and a snapshot off mktdata.
     assert_eq!(OrderAdd::PORT_ROLES, &[PortRole::Mktdata]);
     assert_eq!(OrderCancel::PORT_ROLES, &[PortRole::Mktdata]);
     assert_eq!(OrderExecute::PORT_ROLES, &[PortRole::Mktdata]);
+    assert_eq!(OrderReduce::PORT_ROLES, &[PortRole::Mktdata]);
     assert_eq!(SnapshotBegin::PORT_ROLES, &[PortRole::Snapshot]);
     assert_eq!(SnapshotOrder::PORT_ROLES, &[PortRole::Snapshot]);
 }
@@ -631,6 +766,7 @@ fn no_message_stamps_a_channel_id_over_its_own_body() {
     unchanged(&order_add());
     unchanged(&order_cancel());
     unchanged(&order_execute());
+    unchanged(&order_reduce());
     unchanged(&snapshot_begin());
     unchanged(&snapshot_order());
 }

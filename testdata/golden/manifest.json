@@ -305,6 +305,26 @@
       "flags_on_wire": 0
     },
     {
+      "file": "order-reduce-v3.bin",
+      "message": "OrderReduce",
+      "type_id": "0x15",
+      "size": 40,
+      "schema_version": 3,
+      "feed": "market-by-order",
+      "spec_revision": "edge-feed-spec 71dd8082faeddc639fbf80b53843f026dc9898d6 (2026-12-14); market-by-order 3.6.0",
+      "note": "Transcribed from the specification's field table. reduce_flags 1 is position-lost: the order goes to the back of its queue. order_id is the bid snapshot-order-v3.bin rests, and new_qty_raw 4000 is below the 12500 it rests and above zero. per_instrument_seq is the one after order-execute-v3.bin's. Byte 11 is reserved and zero.",
+      "fields": {
+        "instrument_id": 1,
+        "source_id": 2,
+        "reduce_flags": 1,
+        "per_instrument_seq": 4247,
+        "order_id": 5000000003,
+        "timestamp_ns": 1700000000000000013,
+        "new_qty_raw": 4000
+      },
+      "flags_on_wire": 0
+    },
+    {
       "file": "batch-boundary-v3.bin",
       "message": "BatchBoundary",
       "type_id": "0x13",

@@ -1,4 +1,4 @@
-//! The five value sets of this feed's order messages, each a type an encoder
+//! The six value sets of this feed's order messages, each a type an encoder
 //! can only fill from the specification's table.
 //!
 //! Each is a newtype over its wire byte with a private field, and not a Rust
@@ -336,6 +336,69 @@ impl ExecFlags {
 }
 
 impl BitOr for ExecFlags {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        self.union(other)
+    }
+}
+
+/// `OrderReduce` `Reduce Flags` (`market-by-order/spec.md`, the Reduce Flags
+/// table): one named bit, and bits 1 to 7 reserved.
+///
+/// No absent value. [`Self::NONE`] states that the order kept its queue
+/// position, which is a claim and not an absence.
+///
+/// No public constructor sets a reserved bit, as with [`OrderFlags`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ReduceFlags(u8);
+
+impl ReduceFlags {
+    /// Every flag clear: the order keeps its queue position.
+    pub const NONE: Self = Self(0);
+    /// Bit 0: the matching engine moved the order to the back of the queue at
+    /// its price.
+    pub const POSITION_LOST: Self = Self(1 << 0);
+    /// Every named bit, for a mirror to be held to.
+    pub const ALL: [Self; 1] = [Self::POSITION_LOST];
+    /// The bits the table names.
+    const NAMED: u8 = 0b0000_0001;
+
+    /// Both sets of flags. `const`, so a lowering that maps one flag at a time
+    /// can stay a `const fn`; `|` is the same.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Whether every bit of `other` is set here.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// The byte on the wire.
+    #[must_use]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+
+    /// The reserved bits that are set, as a byte. Zero for every value built
+    /// from the constants; a decoded one may say otherwise, and the message's
+    /// `defect` names it.
+    #[must_use]
+    pub const fn reserved_bits(self) -> u8 {
+        self.0 & !Self::NAMED
+    }
+
+    /// Whatever byte arrived, for a decoder. Crate-private, so only a decode
+    /// can build a value the table does not assign.
+    pub(crate) const fn from_wire(byte: u8) -> Self {
+        Self(byte)
+    }
+}
+
+impl BitOr for ReduceFlags {
     type Output = Self;
 
     fn bitor(self, other: Self) -> Self {

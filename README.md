@@ -43,7 +43,7 @@ Crates a publisher depends on from its own repository — by git tag, which [REL
 | [`dz-edge-tob`](rust/codec/dz-edge-tob/) | Top-of-Book: `Quote`, `Trade` |
 | [`dz-edge-refdata`](rust/codec/dz-edge-refdata/) | Reference data: `InstrumentDefinition`, `ManifestSummary`, `StrikeInterval` |
 | [`dz-edge-mbp`](rust/codec/dz-edge-mbp/) | Market-by-Price, the first depth feed: `LevelUpdate`, `BookClear`, and the snapshot messages |
-| [`dz-edge-mbo`](rust/codec/dz-edge-mbo/) | Market-by-Order: `OrderAdd`, `OrderCancel`, `OrderExecute`, and the snapshot messages |
+| [`dz-edge-mbo`](rust/codec/dz-edge-mbo/) | Market-by-Order: `OrderAdd`, `OrderCancel`, `OrderExecute`, `OrderReduce`, and the snapshot messages |
 | [`dz-edge-order-intent`](rust/codec/dz-edge-order-intent/) | Order-intent: `OrderNew`, `OrderCancel`, `OrderCancelByClientId`, `OrderModify`, `ScheduleCancel` |
 | [`dz-edge-perp-stats`](rust/codec/dz-edge-perp-stats/) | Perp-stats: `PerpStats`, and the fixed rate and notional exponents |
 | [`dz-publisher-metrics`](rust/publisher/dz-publisher-metrics/) | The normative `dz_publisher_*` Prometheus set |
