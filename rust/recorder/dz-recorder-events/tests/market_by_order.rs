@@ -23,7 +23,7 @@ use dz_edge_core::{
 };
 use dz_edge_mbo::{
     Aggressor, CancelReason, ExecFlags, MarketByOrder, OrderAdd, OrderCancel, OrderExecute,
-    OrderFlags, Side, SnapshotBegin, SnapshotOrder, MAGIC_MBO,
+    OrderFlags, OrderReduce, ReduceFlags, Side, SnapshotBegin, SnapshotOrder, MAGIC_MBO,
 };
 use dz_edge_refdata::ManifestSummary;
 use dz_edge_tob::{LiquidatedSide, Liquidation, LiquidationFlags, LiquidationMethod, Trade};
@@ -102,6 +102,17 @@ fn mktdata() -> OwnedDatagram {
             })
             .expect("carried");
         builder
+            .push(&OrderReduce {
+                instrument_id: AAA,
+                source_id: SOURCE_ID,
+                reduce_flags: ReduceFlags::POSITION_LOST,
+                per_instrument_seq: 4,
+                order_id: 500,
+                timestamp_ns: 4,
+                new_qty_raw: 1,
+            })
+            .expect("carried");
+        builder
             .push_pair(
                 &Trade {
                     instrument_id: AAA,
@@ -144,7 +155,7 @@ fn snapshot() -> OwnedDatagram {
                 anchor_seq: ANCHOR_SEQ,
                 total_orders: 1,
                 snapshot_id: SNAPSHOT,
-                last_instrument_seq: 3,
+                last_instrument_seq: 4,
                 timestamp_ns: 6,
             })
             .expect("carried");

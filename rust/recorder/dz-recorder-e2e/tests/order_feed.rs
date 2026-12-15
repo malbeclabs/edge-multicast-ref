@@ -44,7 +44,7 @@ use std::time::Duration;
 use common::{record_joined_as, Recorded, EGRESS_PORT, JOIN_INTERFACE, JOIN_SOURCE};
 use dz_adapter_core::{Adapter, ConnectionId, Payload};
 use dz_edge_core::{BatchBoundary, Datagram, DatagramHeader, Feed, PortRole};
-use dz_edge_mbo::{MarketByOrder, OrderAdd, OrderCancel, OrderExecute, MAGIC_MBO};
+use dz_edge_mbo::{MarketByOrder, OrderAdd, OrderCancel, OrderExecute, OrderReduce, MAGIC_MBO};
 use dz_publisher_refdata::MemoryStore;
 use dz_publisher_runtime::run::{Listings, Snapshots, Tick, Ticker, TICK};
 use dz_publisher_runtime::{Exit, ManualClock, Publisher};
@@ -66,6 +66,7 @@ const TYPE_TRADE: u8 = 0x04;
 const TYPE_ORDER_ADD: u8 = 0x10;
 const TYPE_ORDER_CANCEL: u8 = 0x11;
 const TYPE_ORDER_EXECUTE: u8 = 0x12;
+const TYPE_ORDER_REDUCE: u8 = 0x15;
 const TYPE_BATCH_BOUNDARY: u8 = 0x13;
 const TYPE_SNAPSHOT_BEGIN: u8 = 0x20;
 const TYPE_SNAPSHOT_ORDER: u8 = 0x21;
@@ -255,6 +256,10 @@ fn stamped(type_id: u8, bytes: &[u8]) -> Option<(u32, u32)> {
         TYPE_ORDER_EXECUTE => {
             let execute = OrderExecute::decode(bytes).expect("an execute");
             Some((execute.instrument_id, execute.per_instrument_seq))
+        }
+        TYPE_ORDER_REDUCE => {
+            let reduce = OrderReduce::decode(bytes).expect("a reduction");
+            Some((reduce.instrument_id, reduce.per_instrument_seq))
         }
         _ => None,
     }
@@ -789,10 +794,15 @@ fn a_restart_starts_every_series_again() {
 fn order_events_are_counted_not_lowerable_and_order_messages_unknown() {
     let recording = batched();
     let archive = recording.archive();
-    let order_messages = [TYPE_ORDER_ADD, TYPE_ORDER_CANCEL, TYPE_ORDER_EXECUTE]
-        .iter()
-        .map(|type_id| recording.count(PortRole::Mktdata, *type_id))
-        .sum::<u64>();
+    let order_messages = [
+        TYPE_ORDER_ADD,
+        TYPE_ORDER_CANCEL,
+        TYPE_ORDER_EXECUTE,
+        TYPE_ORDER_REDUCE,
+    ]
+    .iter()
+    .map(|type_id| recording.count(PortRole::Mktdata, *type_id))
+    .sum::<u64>();
     let trades = recording.count(PortRole::Mktdata, TYPE_TRADE);
     let begins = recording.count(PortRole::Snapshot, TYPE_SNAPSHOT_BEGIN);
     let ends = recording.count(PortRole::Snapshot, TYPE_SNAPSHOT_END);
