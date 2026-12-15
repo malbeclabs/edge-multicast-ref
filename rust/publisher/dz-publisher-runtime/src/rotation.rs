@@ -187,6 +187,11 @@ pub struct SnapshotRotation {
     /// not a count of instruments: a handle is its slot for the lifetime of the
     /// table, so this walks holes and skips them.
     cursor: u32,
+    /// Where the walk in progress ends: the table's slot count when the
+    /// cursor last stood at slot 0. A slot admitted since lies beyond it, so
+    /// the instrument it holds joins the next walk rather than this one. See
+    /// [`step`].
+    walk_end: u32,
     /// Monotonic. `None` until the first pass is scheduled, which happens on the
     /// first call rather than at construction so that a publisher does not owe a
     /// snapshot for the instant it started.
@@ -247,6 +252,7 @@ impl SnapshotRotation {
         Self {
             cycle_ns: cycle.as_nanos() as u64,
             cursor: 0,
+            walk_end: 0,
             next_due_ns: None,
             lap_started: false,
             waiting_since_ns: None,
@@ -458,9 +464,15 @@ impl SnapshotRotation {
         on_shard: impl Fn(InstrumentRef) -> bool,
     ) -> Option<InstrumentRef> {
         let slots = u32::try_from(instruments.slots()).unwrap_or(u32::MAX);
-        (0..slots)
-            .map(|offset| InstrumentRef::from_admission((self.cursor + offset) % slots))
-            .find(|candidate| instruments.holds(*candidate) && on_shard(*candidate))
+        let (mut cursor, mut walk_end) = (self.cursor, self.walk_end);
+        for _ in 0..walk_bound(slots) {
+            let candidate;
+            (candidate, cursor, walk_end) = step(cursor, walk_end, slots);
+            if instruments.holds(candidate) && on_shard(candidate) {
+                return Some(candidate);
+            }
+        }
+        None
     }
 
     /// The cycle this rotation was configured with.
@@ -538,12 +550,12 @@ impl SnapshotRotation {
                 .saturating_add(now_ns.saturating_sub(since).saturating_sub(gaps));
         }
 
-        // At most one pass over the slots. A table of nothing but holes cannot
-        // be walked into progress, and an unbounded search for a held slot
-        // would be a tick that never returns.
-        for _ in 0..slots {
-            let candidate = InstrumentRef::from_admission(self.cursor);
-            self.cursor = (self.cursor + 1) % slots;
+        // At most the rest of this walk and one whole walk after it. A table
+        // of nothing but holes cannot be walked into progress, and an
+        // unbounded search for a held slot would be a tick that never returns.
+        for _ in 0..walk_bound(slots) {
+            let candidate;
+            (candidate, self.cursor, self.walk_end) = step(self.cursor, self.walk_end, slots);
             let taken = instruments.holds(candidate) && on_shard(candidate);
             if taken {
                 self.took(now_ns);
@@ -557,6 +569,41 @@ impl SnapshotRotation {
         }
         None
     }
+}
+
+/// One step of a walk over `slots` slots: the slot at `cursor`, and the cursor
+/// and walk end after it.
+///
+/// **A walk covers the slots the table held when it began.** Admission appends
+/// a slot, so a walk bounded by the table's current length would take every
+/// instrument a set change adds before it wraps, ahead of the instruments the
+/// walk wraps to. Those last had a snapshot a lap ago, and the additions push
+/// the next one out by as many ticks as there are: a channel of 94 that gains
+/// 21 near the end of a walk snapshots the instruments after the wrap about
+/// 3 s past a 15 s cycle. Bounded by where it began, the walk wraps on schedule
+/// and the additions are the last slots of the next one: snapshotted within
+/// the cycle after the one in progress, which is what the specification asks
+/// of a set change (Session Lifecycle, item 6), while every instrument already
+/// in the lap keeps its own cycle.
+///
+/// The end is taken afresh whenever the cursor stands at slot 0, so the walk
+/// that begins there covers every slot admitted until then.
+fn step(cursor: u32, walk_end: u32, slots: u32) -> (InstrumentRef, u32, u32) {
+    let walk_end = if cursor == 0 {
+        slots
+    } else {
+        walk_end.min(slots)
+    };
+    let next = cursor + 1;
+    let next = if next >= walk_end { 0 } else { next };
+    (InstrumentRef::from_admission(cursor), next, walk_end)
+}
+
+/// The most slots a search for the next instrument steps over: what is left of
+/// the walk in progress and one whole walk after it, which visits every slot
+/// the table holds.
+const fn walk_bound(slots: u32) -> u64 {
+    2 * slots as u64
 }
 
 #[cfg(test)]
@@ -765,6 +812,55 @@ mod tests {
             [Some(0), Some(1), Some(2), Some(0), Some(1), Some(2)],
             "the rotation covers the set in order and laps"
         );
+    }
+
+    #[test]
+    fn an_instrument_admitted_mid_walk_joins_the_next_and_delays_none_already_in_it() {
+        // Four instruments on a 4 s cycle, one a second. Two are taken, then a
+        // set change admits two more. Walked to the table's new end, the walk
+        // would take 2, 3, 4 and 5 before it wrapped, and instrument 0, taken
+        // at the first second, would wait for four others where its cycle
+        // allows three.
+        let mut table = table(4);
+        let mut rotation = SnapshotRotation::new(Duration::from_secs(4));
+        assert_eq!(due(&mut rotation, 0, &table), None);
+        let mut taken = Vec::new();
+        let mut at = 0;
+        for _ in 0..2 {
+            at += 1_000_000_000;
+            taken.push(due(&mut rotation, at, &table).map(InstrumentRef::index));
+        }
+        table.admit(instrument(4));
+        table.admit(instrument(5));
+        // Six now share the cycle, so the tick is two thirds of a second and
+        // every call a second apart finds one due.
+        for _ in 0..8 {
+            at += 1_000_000_000;
+            taken.push(due(&mut rotation, at, &table).map(InstrumentRef::index));
+        }
+        assert_eq!(
+            taken,
+            [0, 1, 2, 3, 0, 1, 2, 3, 4, 5].map(Some),
+            "the walk in progress ends where it began, and the additions close the next"
+        );
+    }
+
+    #[test]
+    fn peek_names_what_due_takes_across_a_walk_and_an_admission() {
+        let mut table = table(3);
+        let mut rotation = SnapshotRotation::new(Duration::from_secs(3));
+        assert_eq!(due(&mut rotation, 0, &table), None);
+        assert_eq!(
+            due(&mut rotation, 1_000_000_000, &table).map(InstrumentRef::index),
+            Some(0)
+        );
+        table.admit(instrument(3));
+        let mut at = 1_000_000_000;
+        for _ in 0..6 {
+            at += 1_000_000_000;
+            let peeked = rotation.peek(&table, |_| true);
+            assert_eq!(due(&mut rotation, at, &table), peeked);
+        }
     }
 
     #[test]

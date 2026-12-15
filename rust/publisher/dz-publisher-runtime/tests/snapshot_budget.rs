@@ -836,8 +836,13 @@ fn a_rotation_whose_instruments_are_all_held_is_not_an_overrun() {
 ///   than the cycle is expected across the refresh: the withdrawn
 ///   instruments ahead of the cursor are no longer walked, and the rest are
 ///   walked at the new count's shorter tick.)
-/// - A withdrawn instrument is never snapshotted after it left, and a listed
-///   one within a cycle of the refresh.
+/// - A withdrawn instrument is never snapshotted after it left. A listed one
+///   is snapshotted by the end of the walk after the one the refresh fell
+///   in, so within two cycles of the refresh, which is the next snapshot
+///   cycle the specification asks a set change to be in (Session Lifecycle,
+///   item 6). Not sooner than the walk in progress wraps: the walk ends at
+///   the slots it began with, so an addition delays none of the instruments
+///   it wraps to.
 /// - From the first full lap after the refresh, every instrument's interval
 ///   is its cycle within a tick, and the pass gauge reads the cycle.
 ///
@@ -904,11 +909,19 @@ fn a_catalog_refresh_mid_lap_keeps_the_cursor_and_the_intervals() {
             "withdrawn {id} snapshotted on {ticks:?}, refreshed at {refresh_tick}"
         );
     }
+    // The walk the refresh fell in wraps at the first snapshot after the
+    // refresh of the instrument in the table's first slot.
+    let first_id = id_of(&h, first_handles[0]);
+    let wrap = on[&first_id]
+        .iter()
+        .copied()
+        .find(|tick| *tick >= refresh_tick)
+        .expect("the walk in progress wraps");
     for id in &listed_ids {
         let ticks = on.get(id).expect("a listed instrument is snapshotted");
         assert!(
-            ticks[0] <= refresh_tick + cycle_ticks + 1,
-            "listed {id} first on {}",
+            ticks[0] > wrap && ticks[0] <= refresh_tick + 2 * cycle_ticks + 1,
+            "listed {id} first on {}, the walk wrapped on {wrap}, refreshed at {refresh_tick}",
             ticks[0]
         );
     }
