@@ -3,18 +3,18 @@
 This guide walks you from nothing to a live Hyperliquid market-data feed delivered
 over [DoubleZero](https://doublezero.xyz) Edge.
 
-The Hyperliquid feed is published as UDP multicast over DoubleZero on two groups:
-**`tiredsolid`** carries the book data (Top-of-Book and Market-by-Order) and
-**`tiredsolid-intent`** carries the order-intent feed. Both are available on
-**testnet** and **mainnet-beta**. This guide targets the mainnet-beta Hyperliquid
-publishers. See [Channel details](#channel-details-mainnet-beta) below for the exact
-multicast addresses, ports, source ID, and channel ID.
+The Hyperliquid feed is published as UDP multicast over DoubleZero, one group per
+product and feed: Top-of-Book & Trades (`edge-hyper-*-tob`) and Market-by-Order
+(`edge-hyper-*-mbo`) for native perpetuals, the xyz, io and para DEX perpetuals, and
+spot. The order-intent feed has its own group, **`tiredsolid-intent`**. This guide
+targets mainnet-beta. See [Channel details](#channel-details-mainnet-beta) below for
+the exact multicast addresses, ports, source IDs, and channel ID.
 
 There are two steps that are yours and one that we do for you:
 
 1. Connect your host to DoubleZero (you).
 2. Get an access pass for each receiving IP (we grant it during beta).
-3. Subscribe to the `tiredsolid` group and read the feed (you).
+3. Subscribe to the groups you want and read the feed (you).
 
 ## Before you start
 
@@ -54,67 +54,63 @@ List the multicast groups available on your network:
 doublezero multicast group list
 ```
 
-Look for the group with code **`tiredsolid`**. That is the Hyperliquid feed, on both
-testnet and mainnet-beta. Note the code; you will use it in Steps 3 and 4.
+The Hyperliquid groups have codes that start with **`edge-hyper-`**. Note the codes
+you want; you will use them in Steps 3 and 4.
+
+The [feed registry](https://get.doublezero.xyz/feeds/doublezero-edge-feeds-latest.json)
+lists every group with its address and ports. It is the source of truth if this page
+and the registry differ.
 
 ### Channel details (mainnet-beta)
 
-Several publishers share the `tiredsolid` group. They use the same multicast
-address but **distinct ports**, so you select a specific publisher by the ports
-you bind. All mainnet-beta publishers use `source_id=1` for Top-of-Book and
-Market-by-Order datagrams. Market-by-Order datagrams use `channel_id=1`.
+| Product | Top-of-Book group | TOB mktdata / refdata | Market-by-Order group | MBO mktdata / refdata / snapshot | Source ID |
+|---------|-------------------|-----------------------|-----------------------|----------------------------------|-----------|
+| Native perpetuals | `edge-hyper-hl-tob` → `233.84.178.27` | `20000` / `20001` | `edge-hyper-hl-mbo` → `233.84.178.28` | `20010` / `20011` / `20012` | `1` |
+| xyz DEX perpetuals (`xyz:`) | `edge-hyper-xyz-tob` → `233.84.178.29` | `20100` / `20101` | `edge-hyper-xyz-mbo` → `233.84.178.30` | `20110` / `20111` / `20112` | `7` |
+| io DEX perpetuals | `edge-hyper-io-tob` → `233.84.178.38` | `20200` / `20201` | `edge-hyper-io-mbo` → `233.84.178.39` | `20210` / `20211` / `20212` | `11` |
+| para DEX perpetuals | `edge-hyper-para-tob` → `233.84.178.40` | `20300` / `20301` | `edge-hyper-para-mbo` → `233.84.178.41` | `20310` / `20311` / `20312` | `12` |
+| Spot | `edge-hyper-spot-tob` → `233.84.178.42` | `20400` / `20401` | `edge-hyper-spot-mbo` → `233.84.178.43` | `20410` / `20411` / `20412` | `13` |
 
-| Property | Value |
-|----------|-------|
-| Multicast group | `tiredsolid` → `233.84.178.15` |
-| Source ID | `1` |
-| Market-by-Order channel ID | `1` |
+Market-by-Order datagrams carry `channel_id=1`. A Market-by-Order group carries the
+product's trades too, as copies of the ones on its Top-of-Book group.
 
-Available mainnet-beta port sets. Each set is one publisher carrying both
-Top-of-Book (TOB) and Market-by-Order (MBO) on the ports shown:
+A group can have more than one publisher, all on the same ports. They carry the same
+data and race each other: the first copy of each update to reach you is the fastest. Tell them
+apart by the datagram's source IP. On Market-by-Order, keep one book per source IP and
+never apply one publisher's deltas to another publisher's book: each has its own
+sequence numbers and book state.
 
-| Port set | TOB mktdata | TOB refdata | MBO mktdata | MBO refdata | MBO snapshot |
-|----------|-------------|-------------|-------------|-------------|--------------|
-| A | `9601` | `9602` | `10601` | `10602` | `10603` |
-| B | `9801` | `9802` | `10801` | `10802` | `10803` |
-| C | `9101` | `9102` | `10101` | `10102` | `10103` |
-| D | `9901` | `9902` | `10901` | `10902` | `10903` |
-| E | `9501` | `9502` | `10501` | `10502` | `10503` |
-| F | `9001` | `9002` | `10001` | `10002` | `10003` |
-| G | `9301` | `9302` | `10301` | `10302` | `10303` |
-| H | `9701` | `9702` | `10701` | `10702` | `10703` |
-| I | `9201` | `9202` | `10201` | `10202` | `10203` |
-| J | `9401` | `9402` | `10401` | `10402` | `10403` |
+The feeds send Schema Version `1` today. A move to Schema Version `3` is announced to
+subscribers with a date, ahead of time.
 
-To receive one publisher specifically, bind to its ports above on `233.84.178.15`.
 Top-of-Book & Trades follows the
 [top-of-book spec](https://github.com/malbeclabs/edge-feed-spec/blob/main/top-of-book/spec.md).
 Market-by-Order follows the
 [market-by-order spec](https://github.com/malbeclabs/edge-feed-spec/blob/main/market-by-order/spec.md).
 
+> The `tiredsolid` group (`233.84.178.15`) that earlier versions of this page named
+> carries none of our publishers now. Move to the groups above.
+
 #### Order-intent feed
 
 The order-intent feed publishes pre-consensus order flow on a **separate group**,
-`tiredsolid-intent` → `233.84.178.19`. Datagrams carry `source_id=1`. Select a
-publisher by binding its ports on `233.84.178.19`:
+`tiredsolid-intent` → `233.84.178.19`. Datagrams carry `source_id=1`. Bind
+these ports on `233.84.178.19`:
 
 | Property | Value |
 |----------|-------|
 | Multicast group | `tiredsolid-intent` → `233.84.178.19` |
 | Source ID | `1` |
 
-| Port set | OI mktdata | OI refdata |
-|----------|------------|------------|
-| A | `11001` | `11002` |
-| B | `11201` | `11202` |
+| OI mktdata | OI refdata |
+|------------|------------|
+| `11301` | `11302` |
 
 Order-intent follows the
 [order-intent spec](https://github.com/malbeclabs/edge-feed-spec/blob/main/order-intent/spec.md).
-Access to `tiredsolid-intent` is granted separately from `tiredsolid`; request it the
-same way (Step 3), naming the `tiredsolid-intent` group.
+Access to `tiredsolid-intent` is granted separately; request it the same way (Step 3),
+naming the `tiredsolid-intent` group.
 
-> On **testnet**, the `tiredsolid` group resolves to `233.84.178.6`. Ports and source ID
-> are per-host; confirm the values for the publisher you target.
 
 ## Step 3: Get an access pass for each receiving IP
 
@@ -123,7 +119,7 @@ Multicast access is gated by an **access pass** tied to your identity and a spec
 pass per IP you intend to receive the feed on.
 
 During the beta, the **DoubleZero Foundation creates the access pass and adds you to the
-`tiredsolid` subscriber allow list manually**. Send us, for each receiving IP:
+subscriber allow list of each group you name manually**. Send us, for each receiving IP:
 
 - the **public IP** you will receive on, and
 - your **DoubleZero identity public key** (the pubkey of the keypair you onboarded with).
@@ -137,9 +133,9 @@ doublezero access-pass set \
   --client-ip <YOUR_IP> \
   --user-payer <YOUR_IDENTITY_PUBKEY>
 
-# Add you to the tiredsolid subscriber allow list
+# Add you to a group's subscriber allow list, once per group
 doublezero multicast group allowlist subscriber add \
-  --code tiredsolid \
+  --code edge-hyper-hl-tob \
   --user-payer <YOUR_IDENTITY_PUBKEY> \
   --client-ip <YOUR_IP>
 ```
@@ -148,10 +144,11 @@ Repeat for every IP. We will confirm once your passes are active.
 
 ## Step 4: Subscribe and receive
 
-With your access pass in place, subscribe to the group:
+With your access pass in place, subscribe to the groups, for example native
+perpetuals:
 
 ```bash
-doublezero connect multicast subscriber tiredsolid
+doublezero connect multicast subscriber edge-hyper-hl-tob edge-hyper-hl-mbo
 ```
 
 Confirm the feed is arriving on the tunnel interface:
@@ -160,8 +157,8 @@ Confirm the feed is arriving on the tunnel interface:
 # Tunnel is up
 ip a s doublezero1
 
-# Packets are flowing (Top-of-Book mktdata for port set A)
-sudo tcpdump -ni doublezero1 host 233.84.178.15 and udp port 9101
+# Packets are flowing (native perpetuals Top-of-Book mktdata)
+sudo tcpdump -ni doublezero1 host 233.84.178.27 and udp port 20000
 ```
 
 ## Step 5: Decode the feed
@@ -193,9 +190,10 @@ mind:
 
 - Each datagram is at most **1,232 bytes**, which leaves room for the GRE headers
   used in last-mile delivery.
-- Select a publisher by binding to its ports on `233.84.178.15` (see
-  [Channel details](#channel-details-mainnet-beta)). Datagrams carry **`source_id=1`**;
-  Market-by-Order datagrams carry **`channel_id=1`**.
+- Bind the ports of the group you read (see
+  [Channel details](#channel-details-mainnet-beta)), and tell publishers apart by
+  source IP. Each product has its own **`source_id`**; Market-by-Order datagrams carry
+  **`channel_id=1`**.
 
 ## Getting help
 
