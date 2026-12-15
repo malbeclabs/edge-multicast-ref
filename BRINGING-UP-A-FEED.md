@@ -282,13 +282,13 @@ one, but the two lines that matter here:
 
 ```toml
 [workspace.dependencies]
-dz-adapter-core = { git = "https://github.com/malbeclabs/edge-multicast-ref", tag = "v0.11.3" }
-dz-publisher-runtime = { git = "https://github.com/malbeclabs/edge-multicast-ref", tag = "v0.11.3" }
-dz-ingress-core = { git = "https://github.com/malbeclabs/edge-multicast-ref", tag = "v0.11.3", features = ["websocket"] }
+dz-adapter-core = { git = "https://github.com/malbeclabs/edge-multicast-ref", tag = "v0.12.0" }
+dz-publisher-runtime = { git = "https://github.com/malbeclabs/edge-multicast-ref", tag = "v0.12.0" }
+dz-ingress-core = { git = "https://github.com/malbeclabs/edge-multicast-ref", tag = "v0.12.0", features = ["websocket"] }
 # or, for a venue whose feed arrives over a session:
-dz-ingress-fix = { git = "https://github.com/malbeclabs/edge-multicast-ref", tag = "v0.11.3" }
+dz-ingress-fix = { git = "https://github.com/malbeclabs/edge-multicast-ref", tag = "v0.12.0" }
 # or, for a venue whose own node writes its feed to local files:
-dz-venue-composition = { git = "https://github.com/malbeclabs/edge-multicast-ref", tag = "v0.11.3", features = ["filetail"] }
+dz-venue-composition = { git = "https://github.com/malbeclabs/edge-multicast-ref", tag = "v0.12.0", features = ["filetail"] }
 ```
 
 **Every crate from the same tag, pinned in one place.** Two tags in one graph
