@@ -207,3 +207,56 @@ func TestEndSnapshotCompleteCommits(t *testing.T) {
 		t.Fatal("commit must set seqs from the snapshot")
 	}
 }
+
+func TestInstrument_OrderReduceSetsTheNewQuantity(t *testing.T) {
+	inst := NewInstrument(100, "BTC-USDT", -2, -8)
+	inst.Status = StatusReady
+	enter := time.Unix(1700000000, 0)
+	inst.ApplyOrderAdd(1, 0, 0, enter, 82446, 1000)
+	inst.ApplyOrderAdd(2, 1, 0, enter, 82480, 800)
+
+	// New Quantity is what remains, not what was taken off.
+	inst.ApplyOrderReduce(1, 600)
+	if got := inst.Bids[1].Quantity; got != 600 {
+		t.Errorf("bid reduce: got %d want 600", got)
+	}
+	inst.ApplyOrderReduce(2, 300)
+	if got := inst.Asks[2].Quantity; got != 300 {
+		t.Errorf("ask reduce: got %d want 300", got)
+	}
+	// A reduction is not an execution: the order stays, at its price.
+	if inst.Bids[1].Price != 82446 || inst.Asks[2].Price != 82480 {
+		t.Errorf("prices moved: bid %d ask %d", inst.Bids[1].Price, inst.Asks[2].Price)
+	}
+}
+
+func TestInstrument_OrderReduceThatIsNotADecreaseIsDiscarded(t *testing.T) {
+	inst := NewInstrument(100, "BTC-USDT", -2, -8)
+	inst.Status = StatusReady
+	enter := time.Unix(1700000000, 0)
+	inst.ApplyOrderAdd(1, 0, 0, enter, 82446, 1000)
+
+	// Equal to and above the remaining quantity: discarded silently.
+	inst.ApplyOrderReduce(1, 1000)
+	inst.ApplyOrderReduce(1, 5000)
+	if got := inst.Bids[1].Quantity; got != 1000 {
+		t.Errorf("got %d want 1000 unchanged", got)
+	}
+	// An Order ID the book does not hold: no order appears.
+	inst.ApplyOrderReduce(999, 10)
+	if len(inst.Bids) != 1 || len(inst.Asks) != 0 {
+		t.Errorf("unknown order changed the book: bids=%d asks=%d", len(inst.Bids), len(inst.Asks))
+	}
+}
+
+func TestInstrument_OrderReduceToZeroRemoves(t *testing.T) {
+	// A publisher rule broken (a decrease to zero is an OrderCancel); the book
+	// removes the order rather than rest one of no quantity.
+	inst := NewInstrument(100, "BTC-USDT", -2, -8)
+	inst.Status = StatusReady
+	inst.ApplyOrderAdd(1, 1, 0, time.Unix(1700000000, 0), 82480, 500)
+	inst.ApplyOrderReduce(1, 0)
+	if _, ok := inst.Asks[1]; ok {
+		t.Error("expected order removed on a reduction to 0")
+	}
+}

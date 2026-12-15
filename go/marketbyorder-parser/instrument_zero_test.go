@@ -57,6 +57,7 @@ func TestInstrumentZeroIsAnInstrument(t *testing.T) {
 		{"order_add", msgTypeOrderAdd, 48},
 		{"order_cancel", msgTypeOrderCancel, 28},
 		{"order_execute", msgTypeOrderExecute, 52},
+		{"order_reduce", msgTypeOrderReduce, 36},
 		{"instrument_reset", msgTypeInstrumentReset, 24},
 		{"snapshot_begin", msgTypeSnapshotBegin, 32},
 		{"snapshot_end", msgTypeSnapshotEnd, 16},

@@ -178,7 +178,7 @@ func (s *Shard) apply(rec Record) []ChannelEvent {
 		return s.applySnapshotOrder(rec)
 	case "snapshot_end":
 		return s.applySnapshotEnd(k, rec)
-	case "order_add", "order_cancel", "order_execute":
+	case "order_add", "order_cancel", "order_execute", "order_reduce":
 		return s.applyDelta(k, rec)
 	case "instrument_reset":
 		return s.applyInstrumentReset(k, rec)
@@ -353,6 +353,8 @@ func (s *Shard) applyOne(inst *Instrument, rec Record) ChannelEvent {
 		inst.ApplyOrderCancel(toUint64(rec.Fields["order_id"]))
 	case "order_execute":
 		inst.ApplyOrderExecute(toUint64(rec.Fields["order_id"]), toUint8(rec.Fields["exec_flags"]), toUint64(rec.Fields["exec_qty_raw"]))
+	case "order_reduce":
+		inst.ApplyOrderReduce(toUint64(rec.Fields["order_id"]), toUint64(rec.Fields["new_qty_raw"]))
 	}
 	inst.LastAppliedMktdataSeq = rec.SequenceNumber
 	inst.LastAppliedInstrumentSeq = toUint32(rec.Fields["per_instrument_seq"])

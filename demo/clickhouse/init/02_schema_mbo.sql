@@ -55,6 +55,9 @@ CREATE TABLE IF NOT EXISTS marketbyorder.events (
     enter_ts               Nullable(DateTime64(9)),
 
     exec_flags             UInt8 DEFAULT 0,
+    -- OrderReduce's Reduce Flags; bit 0 is position-lost. An order_reduce row's
+    -- qty is the order's remaining quantity after the decrease.
+    reduce_flags           UInt8 DEFAULT 0,
     trade_id               Nullable(UInt64),
     aggressor_side         LowCardinality(String) DEFAULT '',
 

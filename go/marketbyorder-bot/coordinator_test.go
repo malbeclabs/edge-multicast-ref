@@ -764,3 +764,18 @@ func TestDispatch_OrderOfAReplacedGroupIsDroppedNotRoutedByItsOldID(t *testing.T
 		t.Errorf("snapshot_order_dropped_total = %v, want 1 for an order no open group can place", got)
 	}
 }
+
+func TestCoordinator_RoutesOrderReduceByMod(t *testing.T) {
+	c, inboxes := newCoordWithCapture(4)
+	c.Dispatch(Record{Type: "order_reduce", ChannelID: 0, InstrumentID: instrumentID(7), ResetCount: 1,
+		Timestamp: time.Unix(1700000000, 0), Fields: map[string]any{}})
+	// 7 % 4 == 3
+	select {
+	case m := <-inboxes[3]:
+		if m.kind != msgRecord || m.rec.Type != "order_reduce" {
+			t.Fatalf("wrong msg on shard 3: %+v", m)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected order_reduce on shard 3")
+	}
+}

@@ -196,3 +196,38 @@ func TestEventsWriter_InstrumentTiedKindKeepsIdentity(t *testing.T) {
 		t.Errorf("instrument_id: got %#v want 11", row["instrument_id"])
 	}
 }
+
+func TestEventsWriter_OrderReduceRowCarriesTheNewQuantityAndFlags(t *testing.T) {
+	st := newTableStub()
+	w := NewEventsWriter(st)
+
+	w.Write(ChannelEvent{
+		Kind:         "applied_delta",
+		InstrumentID: 11,
+		Record: Record{
+			Type: "order_reduce", Port: "mktdata", InstrumentID: instrumentID(11),
+			Fields: map[string]any{
+				"source_id": float64(3), "per_instrument_seq": float64(9),
+				"order_id": float64(5), "reduce_flags": float64(1),
+				"new_qty_raw": float64(250),
+			},
+		},
+	}, 0, "BTC-USDT", -2, -2)
+
+	row := st.only(t, "events")
+	if row["kind"] != "order_reduce" {
+		t.Errorf("kind: got %#v", row["kind"])
+	}
+	if row["order_id"] != uint64(5) || row["per_instrument_seq"] != uint32(9) || row["source_id"] != uint16(3) {
+		t.Errorf("identity: %#v", row)
+	}
+	if row["reduce_flags"] != uint8(1) {
+		t.Errorf("reduce_flags: got %#v want 1", row["reduce_flags"])
+	}
+	if row["qty"] != 2.5 {
+		t.Errorf("qty: got %#v want 2.5, the new quantity at qty exponent -2", row["qty"])
+	}
+	if _, ok := row["price"]; ok {
+		t.Errorf("a reduction carries no price: %#v", row["price"])
+	}
+}

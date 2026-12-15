@@ -267,6 +267,67 @@ func TestParseOrderExecute(t *testing.T) {
 	}
 }
 
+func TestParseOrderReduce(t *testing.T) {
+	ts := time.Unix(1700000015, 0)
+	buf := make([]byte, 36)
+	binary.LittleEndian.PutUint32(buf[0:4], 100)
+	binary.LittleEndian.PutUint16(buf[4:6], 1)
+	buf[6] = 1    // position-lost
+	buf[7] = 0xA5 // reserved: ignored
+	binary.LittleEndian.PutUint32(buf[8:12], 45)
+	binary.LittleEndian.PutUint64(buf[12:20], 999)
+	binary.LittleEndian.PutUint64(buf[20:28], uint64(ts.UnixNano()))
+	binary.LittleEndian.PutUint64(buf[28:36], 60)
+
+	body, err := ParseOrderReduce(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body.InstrumentID != 100 || body.SourceID != 1 || body.ReduceFlags != 1 ||
+		body.PerInstrumentSeq != 45 || body.OrderID != 999 || !body.Timestamp.Equal(ts) ||
+		body.NewQtyRaw != 60 {
+		t.Errorf("body: %+v", body)
+	}
+	if _, err := ParseOrderReduce(buf[:35]); err == nil {
+		t.Error("a 35-byte body decoded")
+	}
+}
+
+// An OrderReduce record states the new quantity and whether the order lost
+// its place, so a reader of the JSON lines can rebuild queue order.
+func TestOrderReduceRecord(t *testing.T) {
+	for _, tc := range []struct {
+		flags uint8
+		lost  bool
+	}{{0x00, false}, {0x01, true}, {0xFE, false}} {
+		body := make([]byte, 36)
+		binary.LittleEndian.PutUint32(body[0:4], 7)
+		body[6] = tc.flags
+		binary.LittleEndian.PutUint32(body[8:12], 3)
+		binary.LittleEndian.PutUint64(body[12:20], 42)
+		binary.LittleEndian.PutUint64(body[28:36], 250)
+		datagram := buildSingleMessageDatagram(t, msgTypeOrderReduce, uint8(messageHeaderSize+len(body)), body)
+		recs, err := (&marketByOrderParser{}).ParseDatagram("mktdata", datagram)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(recs) != 1 {
+			t.Fatalf("flags %#x: got %d records, want 1", tc.flags, len(recs))
+		}
+		r := recs[0]
+		if r.Type != "order_reduce" || !namesInstrument(r.InstrumentID, 7) {
+			t.Fatalf("flags %#x: record %+v", tc.flags, r)
+		}
+		if r.Fields["new_qty_raw"] != uint64(250) || r.Fields["order_id"] != uint64(42) ||
+			r.Fields["per_instrument_seq"] != uint32(3) {
+			t.Errorf("flags %#x: fields %+v", tc.flags, r.Fields)
+		}
+		if r.Fields["position_lost"] != tc.lost {
+			t.Errorf("flags %#x: position_lost = %v, want %v", tc.flags, r.Fields["position_lost"], tc.lost)
+		}
+	}
+}
+
 func TestParseBatchBoundary(t *testing.T) {
 	ts := time.Unix(1700000013, 0)
 	buf := make([]byte, 12)

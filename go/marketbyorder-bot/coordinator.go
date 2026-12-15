@@ -96,7 +96,7 @@ func (c *Coordinator) Dispatch(rec Record) {
 	c.seqLast[rec.Port] = rec.SequenceNumber
 
 	switch rec.Type {
-	case "order_add", "order_cancel", "order_execute",
+	case "order_add", "order_cancel", "order_execute", "order_reduce",
 		"instrument_definition", "instrument_reset", "trade":
 		c.routeInstrument(rec)
 

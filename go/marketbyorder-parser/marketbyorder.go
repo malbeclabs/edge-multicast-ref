@@ -200,6 +200,25 @@ func (p *marketByOrderParser) decodeMessage(port string, hdr DatagramHeader, mh 
 		}
 		return base, true, nil
 
+	case msgTypeOrderReduce:
+		b, err := ParseOrderReduce(body)
+		if err != nil {
+			return Record{}, false, err
+		}
+		base.Type = "order_reduce"
+		base.InstrumentID = instrumentID(b.InstrumentID)
+		base.SourceTSNS = tsNS(b.Timestamp)
+		base.Fields = map[string]any{
+			"source_id":          b.SourceID,
+			"reduce_flags":       b.ReduceFlags,
+			"position_lost":      b.ReduceFlags&reduceFlagPositionLost != 0,
+			"per_instrument_seq": b.PerInstrumentSeq,
+			"order_id":           b.OrderID,
+			"timestamp":          b.Timestamp,
+			"new_qty_raw":        b.NewQtyRaw,
+		}
+		return base, true, nil
+
 	case msgTypeBatchBoundary:
 		b, err := ParseBatchBoundary(body)
 		if err != nil {
