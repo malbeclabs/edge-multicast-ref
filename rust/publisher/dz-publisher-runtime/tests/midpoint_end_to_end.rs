@@ -1,4 +1,5 @@
-//! A VWAP, from an adapter's event to the midpoint feed's ports.
+//! A VWAP and a stated midpoint, from an adapter's event to the midpoint
+//! feed's ports.
 //!
 //! Expected values are transcribed from the midpoint specification and the
 //! harness instrument's exponents (price -2, quantity -3), not read off the
@@ -11,7 +12,8 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use dz_adapter_core::{
-    Adapter, Event, EventSink, InstrumentRef, ListingSink, ParseError, Payload, Scalar, Strike,
+    Adapter, Event, EventSink, InstrumentRef, ListingSink, MidpointQuality, ParseError, Payload,
+    Scalar, Strike,
 };
 use dz_edge_midpoint::Midpoint;
 use dz_edge_refdata::InstrumentDefinition;
@@ -21,7 +23,9 @@ const MIDPOINT: u8 = 0x03;
 const DEFINITION: u8 = 0x02;
 const STRIKE: u8 = 0x09;
 const METHOD_VWAP: u8 = 5;
+const METHOD_CROSS_BOOK_WEIGHTED_MID: u8 = 6;
 const QUALITY_STALE: u8 = 0x01;
+const QUALITY_CROSSED_OR_LOCKED: u8 = 0x04;
 const QUALITY_SYNTHETIC: u8 = 0x08;
 
 fn vwap(instrument: InstrumentRef, volume: &'static str, stale: bool) -> Event<'static> {
@@ -105,6 +109,44 @@ fn a_vwap_reaches_the_midpoint_feed_as_a_midpoint() {
         assert_eq!(*sequence, index as u64);
         assert_eq!(*era, MID_ERA);
     }
+    assert_eq!(h.publisher.refusals().total(), 0);
+    assert_eq!(h.publisher.unroutable(), 0);
+}
+
+#[test]
+fn a_stated_midpoint_reaches_the_midpoint_feed_as_stated() {
+    let mut h = harness(midpoint_feed());
+    let mut adapter = FakeAdapter::new(&["A-B"]);
+    h.publisher.poll_listings(&mut adapter);
+    let instrument = adapter.handles()[0];
+
+    h.publisher.arrive(Event::Midpoint {
+        instrument,
+        method: METHOD_CROSS_BOOK_WEIGHTED_MID,
+        input_ts_ns: 1_700_000_000_000_000_001,
+        compute_ts_ns: 1_700_000_000_000_000_009,
+        px: Scalar::text("100.25"),
+        window_ms: 0,
+        volume: Scalar::fixed(0, 0),
+        quality: MidpointQuality {
+            crossed_or_locked: true,
+            ..MidpointQuality::NONE
+        },
+    });
+    lap(&mut h);
+
+    let sent = midpoints(&h);
+    assert_eq!(sent.len(), 1);
+    let m = sent[0];
+    assert_eq!(m.instrument_id, 1);
+    assert_eq!(m.source_id, SOURCE_ID);
+    assert_eq!(m.method, METHOD_CROSS_BOOK_WEIGHTED_MID);
+    assert_eq!(m.quality_flags, QUALITY_CROSSED_OR_LOCKED);
+    assert_eq!(m.input_timestamp_ns, 1_700_000_000_000_000_001);
+    assert_eq!(m.compute_timestamp_ns, 1_700_000_000_000_000_009);
+    assert_eq!(m.price, 10_025);
+    assert_eq!(m.window_ms, 0);
+    assert_eq!(m.volume, 0);
     assert_eq!(h.publisher.refusals().total(), 0);
     assert_eq!(h.publisher.unroutable(), 0);
 }

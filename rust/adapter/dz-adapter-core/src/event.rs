@@ -111,6 +111,30 @@ pub enum Event<'a> {
         /// The inputs have not updated within the adapter's freshness window.
         stale: bool,
     },
+
+    /// A derived price that the adapter states in full, for any midpoint
+    /// method.
+    ///
+    /// The lowering writes each field as stated and derives nothing. The
+    /// codec refuses a message that breaks a rule of the specification at the
+    /// push, so a book method with a window or a volume never reaches the
+    /// wire. A book method states a `window_ms` of zero and a zero `volume`.
+    Midpoint {
+        instrument: InstrumentRef,
+        /// A `METHOD_*` value from the midpoint codec.
+        method: u8,
+        /// A venue timestamp, in nanoseconds. Book method: the newest book
+        /// state used. VWAP: the end of the window.
+        input_ts_ns: u64,
+        /// When the price was computed, in nanoseconds.
+        compute_ts_ns: u64,
+        px: Scalar<'a>,
+        /// VWAP: the window length in milliseconds. Otherwise zero.
+        window_ms: u32,
+        /// VWAP: the sum of trade quantity in the window. Otherwise zero.
+        volume: Scalar<'a>,
+        quality: MidpointQuality,
+    },
 }
 
 /// One side of a two-sided quote: what rests there, or that nothing does.
@@ -204,6 +228,30 @@ impl TradeFlags {
         block: false,
         sweep: false,
         cross: false,
+    };
+}
+
+/// The `Quality Flags` of a midpoint, as booleans for the reason
+/// [`TradeFlags`] gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct MidpointQuality {
+    /// The inputs have not updated within the adapter's freshness window.
+    pub stale: bool,
+    /// Book methods only. A book had liquidity on one side.
+    pub one_sided: bool,
+    /// Book methods only. A book had `bid >= ask`.
+    pub crossed_or_locked: bool,
+    /// The price was not derived from the current inputs.
+    pub synthetic: bool,
+}
+
+impl MidpointQuality {
+    /// No flag set.
+    pub const NONE: Self = Self {
+        stale: false,
+        one_sided: false,
+        crossed_or_locked: false,
+        synthetic: false,
     };
 }
 

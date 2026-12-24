@@ -4,9 +4,9 @@ use dz_edge_core::{
 };
 use dz_edge_midpoint::{
     is_book_method, is_trade_method, Midpoint, MidpointFeed, MidpointRuleError, MAGIC_MIDPOINT,
-    METHOD_BBO_MID, METHOD_CUSTOM, METHOD_LAST_TRADE_FALLBACK, METHOD_MICRO_PRICE, METHOD_UNKNOWN,
-    METHOD_VWAP, METHOD_WEIGHTED_MID, QUALITY_CROSSED_OR_LOCKED, QUALITY_ONE_SIDED, QUALITY_STALE,
-    QUALITY_SYNTHETIC,
+    METHOD_BBO_MID, METHOD_CROSS_BOOK_WEIGHTED_MID, METHOD_CUSTOM, METHOD_LAST_TRADE_FALLBACK,
+    METHOD_MICRO_PRICE, METHOD_UNKNOWN, METHOD_VWAP, METHOD_WEIGHTED_MID,
+    QUALITY_CROSSED_OR_LOCKED, QUALITY_ONE_SIDED, QUALITY_STALE, QUALITY_SYNTHETIC,
 };
 
 #[test]
@@ -36,9 +36,10 @@ fn method_and_quality_values_match_the_spec() {
             METHOD_WEIGHTED_MID,
             METHOD_LAST_TRADE_FALLBACK,
             METHOD_VWAP,
+            METHOD_CROSS_BOOK_WEIGHTED_MID,
             METHOD_CUSTOM,
         ],
-        [0, 1, 2, 3, 4, 5, 255]
+        [0, 1, 2, 3, 4, 5, 6, 255]
     );
     assert_eq!(
         [
@@ -56,7 +57,7 @@ fn every_method_value_has_one_classification_at_most() {
     for m in 0..=u8::MAX {
         assert!(!(is_book_method(m) && is_trade_method(m)), "method {m}");
     }
-    assert_eq!((0..=u8::MAX).filter(|m| is_book_method(*m)).count(), 3);
+    assert_eq!((0..=u8::MAX).filter(|m| is_book_method(*m)).count(), 4);
     assert_eq!((0..=u8::MAX).filter(|m| is_trade_method(*m)).count(), 2);
 }
 
