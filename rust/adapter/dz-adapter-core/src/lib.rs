@@ -124,7 +124,9 @@ pub mod timestamp;
 pub use adapter::Adapter;
 pub use depth::DepthBound;
 pub use error::{AdapterError, ParseError};
-pub use event::{Aggressor, ClearScope, Desync, Event, Presence, Side, SideUpdate, TradeFlags};
+pub use event::{
+    Aggressor, ClearScope, Desync, Event, MidpointQuality, Presence, Side, SideUpdate, TradeFlags,
+};
 pub use instrument::{
     AssetClass, InstrumentRef, InstrumentSpec, MarketModel, PriceBound, SettleType,
 };

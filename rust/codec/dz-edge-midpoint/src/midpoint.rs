@@ -12,6 +12,9 @@ pub const METHOD_WEIGHTED_MID: u8 = 3;
 pub const METHOD_LAST_TRADE_FALLBACK: u8 = 4;
 /// Trade: `Σ(trade_price × trade_qty) / Σ trade_qty` over the window.
 pub const METHOD_VWAP: u8 = 5;
+/// Book: `Σ(w_e × mid_e) / Σ w_e` over the mids of the books that feed an
+/// aggregated book. Only under a Source ID the registry assigns to one.
+pub const METHOD_CROSS_BOOK_WEIGHTED_MID: u8 = 6;
 /// Publisher-specific, documented out of band.
 pub const METHOD_CUSTOM: u8 = 255;
 
@@ -29,7 +32,7 @@ pub const QUALITY_SYNTHETIC: u8 = 0x08;
 pub const fn is_book_method(method: u8) -> bool {
     matches!(
         method,
-        METHOD_BBO_MID | METHOD_MICRO_PRICE | METHOD_WEIGHTED_MID
+        METHOD_BBO_MID | METHOD_MICRO_PRICE | METHOD_WEIGHTED_MID | METHOD_CROSS_BOOK_WEIGHTED_MID
     )
 }
 
