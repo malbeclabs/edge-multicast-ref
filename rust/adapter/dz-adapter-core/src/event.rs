@@ -123,8 +123,10 @@ pub enum Event<'a> {
         instrument: InstrumentRef,
         /// A `METHOD_*` value from the midpoint codec.
         method: u8,
-        /// A venue timestamp, in nanoseconds. Book method: the newest book
-        /// state used. VWAP: the end of the window.
+        /// When the input was observed, in nanoseconds. Book method: the
+        /// newest book state used. VWAP: the end of the window. Under an
+        /// aggregated book or aggregated trades, on the clock that the
+        /// registry section states.
         input_ts_ns: u64,
         /// When the price was computed, in nanoseconds.
         compute_ts_ns: u64,
