@@ -40,6 +40,11 @@ worth doing when the spec text is next open.
 **`midpoint-v3.bin` was transcribed from the field table in `midpoint/spec.md`
 3.0.0**, not captured from an encoder. `dz-edge-midpoint` asserts it. No Go
 decoder carries the midpoint feed yet, so it is bound in Rust only.
+`midpoint-method-6-v3.bin` was transcribed the same way, from the field table at
+midpoint `3.2.0` (edge-feed-spec#177): method `6`, Cross-Book Weighted Mid, a
+book method, so `Window` and `Volume` are `0`, under Source ID `16`, an
+aggregated book. `dz-edge-midpoint` asserts it, and `dz-publisher-lowering`
+reproduces it from the fields of `Event::Midpoint`.
 
 **A codec vector is the message on the wire, not the encoder's output.** The
 three snapshot vectors carry `Flags` bit 0, which the builder stamps at push —

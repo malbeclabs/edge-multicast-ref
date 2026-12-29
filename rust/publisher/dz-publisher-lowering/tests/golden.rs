@@ -19,7 +19,7 @@
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 
-use dz_adapter_core::{Aggressor, Scalar, SideUpdate, TradeFlags};
+use dz_adapter_core::{Aggressor, MidpointQuality, Scalar, SideUpdate, TradeFlags};
 use dz_edge_core::AppMessage;
 use dz_edge_midpoint::Midpoint;
 use dz_edge_tob::{Quote, Trade};
@@ -167,6 +167,44 @@ fn a_normalized_vwap_lowers_to_the_canonical_midpoint_vector() {
     assert_eq!(
         bytes.as_slice(),
         golden("midpoint-v3.bin").as_slice(),
+        "the lowering no longer reproduces the cross-language vector"
+    );
+    assert_eq!(
+        Midpoint::decode(&bytes).expect("the canonical bytes decode"),
+        midpoint
+    );
+}
+
+#[test]
+fn a_cross_book_weighted_mid_lowers_to_the_method_6_vector() {
+    // `Event::Midpoint` states every field. The vector's Source ID is `16`, the
+    // aggregated book that edge-feed-spec#177 assigns, so this lowering is not
+    // the one the other vectors share. Only the stale bit is set.
+    let instruments = table();
+    let lowering = MidpointLowering::new(SourceId::new(16).expect("16 is in the production range"));
+
+    let midpoint = lowering
+        .lower_midpoint(
+            &instruments,
+            dz_adapter_core::InstrumentRef::from_admission(0),
+            dz_edge_midpoint::METHOD_CROSS_BOOK_WEIGHTED_MID,
+            1_766_570_400_250_000_000,
+            1_766_570_400_250_120_000,
+            Scalar::text("4329.5000"),
+            0,
+            Scalar::text("0.00"),
+            MidpointQuality {
+                stale: true,
+                ..MidpointQuality::NONE
+            },
+        )
+        .expect("the vector's values are exact at these exponents");
+
+    let mut bytes = [0u8; Midpoint::SIZE];
+    midpoint.encode_into(&mut bytes);
+    assert_eq!(
+        bytes.as_slice(),
+        golden("midpoint-method-6-v3.bin").as_slice(),
         "the lowering no longer reproduces the cross-language vector"
     );
     assert_eq!(

@@ -1,9 +1,13 @@
-//! Midpoint: a normalized VWAP, lowered onto `0x03 Midpoint`.
+//! Midpoint: a normalized VWAP or a stated midpoint, lowered onto
+//! `0x03 Midpoint`.
 
 use core::num::NonZeroU32;
 
-use dz_adapter_core::{InstrumentRef, Scalar};
-use dz_edge_midpoint::{Midpoint, METHOD_VWAP, QUALITY_STALE, QUALITY_SYNTHETIC};
+use dz_adapter_core::{InstrumentRef, MidpointQuality, Scalar};
+use dz_edge_midpoint::{
+    Midpoint, METHOD_VWAP, QUALITY_CROSSED_OR_LOCKED, QUALITY_ONE_SIDED, QUALITY_STALE,
+    QUALITY_SYNTHETIC,
+};
 
 use crate::error::LoweringError;
 use crate::instrument::InstrumentTable;
@@ -75,6 +79,56 @@ impl MidpointLowering {
             compute_timestamp_ns: compute_ts_ns,
             price,
             window_ms: window_ms.get(),
+            volume,
+        })
+    }
+
+    /// `Event::Midpoint` to `0x03 Midpoint`, every field as stated.
+    ///
+    /// Nothing is derived and nothing is checked here: `DatagramBuilder::push`
+    /// refuses what [`Midpoint::check`] refuses, and the egress counts it.
+    ///
+    /// # Errors
+    ///
+    /// As [`lower_vwap`](Self::lower_vwap).
+    // The parameters are exactly the fields of `Event::Midpoint`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lower_midpoint(
+        &self,
+        instruments: &InstrumentTable,
+        instrument: InstrumentRef,
+        method: u8,
+        input_ts_ns: u64,
+        compute_ts_ns: u64,
+        px: Scalar<'_>,
+        window_ms: u32,
+        volume: Scalar<'_>,
+        quality: MidpointQuality,
+    ) -> Result<Midpoint, LoweringError> {
+        let inst = instruments.get(instrument)?;
+
+        let price = price_for(inst, px, "price")?;
+        let volume = qty_for(inst, volume, "volume")?;
+
+        let quality_flags = [
+            (quality.stale, QUALITY_STALE),
+            (quality.one_sided, QUALITY_ONE_SIDED),
+            (quality.crossed_or_locked, QUALITY_CROSSED_OR_LOCKED),
+            (quality.synthetic, QUALITY_SYNTHETIC),
+        ]
+        .into_iter()
+        .filter(|(set, _)| *set)
+        .fold(0, |flags, (_, bit)| flags | bit);
+
+        Ok(Midpoint {
+            instrument_id: inst.instrument_id,
+            source_id: self.source_id.get(),
+            method,
+            quality_flags,
+            input_timestamp_ns: input_ts_ns,
+            compute_timestamp_ns: compute_ts_ns,
+            price,
+            window_ms,
             volume,
         })
     }

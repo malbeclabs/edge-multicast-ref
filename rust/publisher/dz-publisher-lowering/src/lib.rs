@@ -44,7 +44,7 @@
 //! # Scope
 //!
 //! Top-of-book (`0x03`, `0x04`), market by price (`0x40`, `0x41`, and the
-//! three snapshot messages) and midpoint (`0x03`, VWAP only) are here.
+//! three snapshot messages) and midpoint (`0x03`) are here.
 //! Market-by-order follows its codec crate.
 
 #![forbid(unsafe_code)]

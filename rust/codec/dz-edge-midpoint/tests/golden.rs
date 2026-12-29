@@ -1,11 +1,12 @@
 //! Golden vectors: the cross-language contract.
 //!
 //! `midpoint-v3.bin` was transcribed from the field table in
-//! `midpoint/spec.md` 3.0.0, not captured from this encoder. A change here is a
-//! wire change and must be justified against edge-feed-spec.
+//! `midpoint/spec.md` 3.0.0, and `midpoint-method-6-v3.bin` from the same table
+//! at 3.2.0, neither captured from this encoder. A change here is a wire change
+//! and must be justified against edge-feed-spec.
 
 use dz_edge_core::{AppMessage, PortRole, FLAG_SNAPSHOT, SCHEMA_VERSION};
-use dz_edge_midpoint::Midpoint;
+use dz_edge_midpoint::{Midpoint, METHOD_CROSS_BOOK_WEIGHTED_MID};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -50,6 +51,43 @@ fn the_golden_vector_decodes_back_to_its_values() {
 #[test]
 fn the_canonical_midpoint_is_conformant() {
     assert_eq!(canonical_midpoint().check(), Ok(()));
+}
+
+/// The canonical method 6 Midpoint: a book method, so `Window` and `Volume`
+/// are `0`. Its Source ID is `16`, the aggregated book that edge-feed-spec#177
+/// assigns, because method 6 is sent only under an aggregated book's ID.
+fn canonical_cross_book_weighted_mid() -> Midpoint {
+    Midpoint {
+        instrument_id: 1,
+        source_id: 16,
+        method: METHOD_CROSS_BOOK_WEIGHTED_MID,
+        quality_flags: 0x01,
+        input_timestamp_ns: 1_766_570_400_250_000_000,
+        compute_timestamp_ns: 1_766_570_400_250_120_000,
+        price: 43_295_000,
+        window_ms: 0,
+        volume: 0,
+    }
+}
+
+#[test]
+fn the_method_6_midpoint_matches_its_golden_vector() {
+    let mut b = [0u8; Midpoint::SIZE];
+    canonical_cross_book_weighted_mid().encode_into(&mut b);
+    assert_eq!(b.to_vec(), golden("midpoint-method-6-v3.bin"));
+}
+
+#[test]
+fn the_method_6_golden_vector_decodes_back_to_its_values() {
+    assert_eq!(
+        Midpoint::decode(&golden("midpoint-method-6-v3.bin")).unwrap(),
+        canonical_cross_book_weighted_mid()
+    );
+}
+
+#[test]
+fn the_canonical_method_6_midpoint_is_conformant() {
+    assert_eq!(canonical_cross_book_weighted_mid().check(), Ok(()));
 }
 
 // ---------------------------------------------------------------------------
@@ -147,5 +185,14 @@ fn the_manifest_states_the_canonical_midpoint() {
         "midpoint-v3.bin",
         SCHEMA_VERSION,
         &midpoint_rows(&canonical_midpoint()),
+    );
+}
+
+#[test]
+fn the_manifest_states_the_canonical_method_6_midpoint() {
+    manifest_states::<Midpoint>(
+        "midpoint-method-6-v3.bin",
+        SCHEMA_VERSION,
+        &midpoint_rows(&canonical_cross_book_weighted_mid()),
     );
 }

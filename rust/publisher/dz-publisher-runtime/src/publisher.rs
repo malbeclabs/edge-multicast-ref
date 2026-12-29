@@ -70,7 +70,7 @@ use dz_adapter_core::{
 };
 use dz_edge_core::fixed_point::ScaleError;
 use dz_edge_mbp::MarketByPrice;
-use dz_edge_midpoint::MidpointFeed;
+use dz_edge_midpoint::{Midpoint, MidpointFeed};
 use dz_edge_refdata::ManifestSummary;
 use dz_edge_tob::TopOfBook;
 use dz_publisher_lowering::{
@@ -1865,6 +1865,48 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
         }
     }
 
+    /// Send one lowered midpoint, or count why it was refused.
+    ///
+    /// Sent one per datagram: a midpoint send path never packs.
+    fn publish_midpoint(
+        &mut self,
+        shard: Option<usize>,
+        lowered: Result<Midpoint, LoweringError>,
+        input_ts_ns: u64,
+        kind: EventKind,
+        now_mono: u64,
+        now_unix: u64,
+    ) {
+        let midpoint = match lowered {
+            Ok(midpoint) => midpoint,
+            Err(error) => {
+                self.refusals.record(error, &self.metrics);
+                return;
+            }
+        };
+        let Some(pipeline) = shard.and_then(|shard| self.feeds.midpoint_on_mut(shard)) else {
+            self.unroutable += 1;
+            return;
+        };
+        let channel_id = pipeline.channel_id();
+        let sent = timed(&self.metrics, EgressMessageType::Midpoint, || {
+            pipeline.send_midpoint(&midpoint, now_mono, now_unix)
+        });
+        let reached_wire = !pipeline.mktdata_route_down();
+        if sent.is_ok() {
+            self.published(channel_id, reached_wire, now_mono, now_unix);
+            let arrival = self.arrival(input_ts_ns, kind).filter(|_| reached_wire);
+            if let Some(arrival) = arrival {
+                observe_arrival_latency(
+                    &self.metrics,
+                    self.venue_timestamp_kind,
+                    arrival,
+                    now_unix,
+                );
+            }
+        }
+    }
+
     /// Send every packed live datagram.
     ///
     /// Market-by-price on every shard, and top-of-book where it packs, which
@@ -2050,7 +2092,7 @@ const fn event_kind(event: &Event<'_>) -> EventKind {
         Event::Quote { .. } | Event::Level { .. } | Event::Clear { .. } => EventKind::BookUpdate,
         Event::Trade { .. } => EventKind::Trade,
         // A derived price, and not an execution.
-        Event::Vwap { .. } => EventKind::BookUpdate,
+        Event::Vwap { .. } | Event::Midpoint { .. } => EventKind::BookUpdate,
         // A new feed's message is a book update until somebody decides
         // otherwise, which is the safer default: the alternative labels it a
         // trade and puts it in a panel counting executions.
@@ -2584,36 +2626,36 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
                     volume,
                     stale,
                 );
-                match lowered {
-                    // Sent one per datagram: a midpoint send path never packs.
-                    Ok(midpoint) => {
-                        let Some(pipeline) =
-                            shard.and_then(|shard| self.feeds.midpoint_on_mut(shard))
-                        else {
-                            self.unroutable += 1;
-                            return;
-                        };
-                        let channel_id = pipeline.channel_id();
-                        let sent = timed(&self.metrics, EgressMessageType::Midpoint, || {
-                            pipeline.send_midpoint(&midpoint, now_mono, now_unix)
-                        });
-                        let reached_wire = !pipeline.mktdata_route_down();
-                        if sent.is_ok() {
-                            self.published(channel_id, reached_wire, now_mono, now_unix);
-                            let arrival =
-                                self.arrival(window_end_ns, kind).filter(|_| reached_wire);
-                            if let Some(arrival) = arrival {
-                                observe_arrival_latency(
-                                    &self.metrics,
-                                    self.venue_timestamp_kind,
-                                    arrival,
-                                    now_unix,
-                                );
-                            }
-                        }
-                    }
-                    Err(error) => self.refusals.record(error, &self.metrics),
+                self.publish_midpoint(shard, lowered, window_end_ns, kind, now_mono, now_unix);
+            }
+
+            Event::Midpoint {
+                instrument,
+                method,
+                input_ts_ns,
+                compute_ts_ns,
+                px,
+                window_ms,
+                volume,
+                quality,
+            } => {
+                let shard = self.shard_of(instrument);
+                if !self.midpoint_carries(shard) {
+                    self.unroutable += 1;
+                    return;
                 }
+                let lowered = self.midpoint.lower_midpoint(
+                    self.refdata.instruments(),
+                    instrument,
+                    method,
+                    input_ts_ns,
+                    compute_ts_ns,
+                    px,
+                    window_ms,
+                    volume,
+                    quality,
+                );
+                self.publish_midpoint(shard, lowered, input_ts_ns, kind, now_mono, now_unix);
             }
 
             // A variant a later boundary release adds — the market-by-order

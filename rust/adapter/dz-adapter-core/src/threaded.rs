@@ -40,8 +40,8 @@
 //!
 //! # No deltas, and no text
 //!
-//! [`DecodedSink::push`] carries [`Event::Quote`], [`Event::Trade`] and
-//! [`Event::Vwap`]. A
+//! [`DecodedSink::push`] carries [`Event::Quote`], [`Event::Trade`],
+//! [`Event::Vwap`] and [`Event::Midpoint`]. A
 //! [`Event::Level`] or [`Event::Clear`] is a delta, and two connections' deltas
 //! reordered on a queue corrupt a book while every per-connection check passes,
 //! which no first-copy floor can prevent. A [`Scalar::Text`] is the expensive
@@ -323,8 +323,8 @@ pub struct Decoded {
 /// [`ParseError::Schema`] for an [`Event::Level`] or an [`Event::Clear`]: a
 /// delta, and two connections' deltas reordered on a queue corrupt a book with
 /// every per-connection check passing. And for a [`Scalar::Text`] anywhere in a
-/// quote, a trade or a VWAP: the decode stage exists to parse the decimal, and
-/// a text scalar is that work handed back to the loop.
+/// quote, a trade, a VWAP or a midpoint: the decode stage exists to parse the
+/// decimal, and a text scalar is that work handed back to the loop.
 pub fn carried(event: &Event<'_>) -> Result<InstrumentRef, ParseError> {
     fn text(scalar: Scalar<'_>) -> bool {
         matches!(scalar, Scalar::Text(_))
@@ -364,6 +364,12 @@ pub fn carried(event: &Event<'_>) -> Result<InstrumentRef, ParseError> {
             }
         }
         Event::Vwap {
+            instrument,
+            px,
+            volume,
+            ..
+        }
+        | Event::Midpoint {
             instrument,
             px,
             volume,
