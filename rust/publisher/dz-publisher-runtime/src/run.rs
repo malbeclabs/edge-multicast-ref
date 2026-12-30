@@ -1296,9 +1296,12 @@ fn open_ports(
             feed.send_buffer_bytes,
         )?;
         let send_buffer = transmitter.send_buffer();
-        metrics
-            .egress()
-            .set_send_buffer(port_role, feed.spec.as_str(), send_buffer.effective);
+        metrics.egress().set_send_buffer(
+            port_role,
+            feed.spec.as_str(),
+            feed.shard.as_str(),
+            send_buffer.effective,
+        );
         eprintln!(
             "dz-publisher-runtime: {}",
             send_buffer_line(feed, port_role, send_buffer)
@@ -3547,6 +3550,7 @@ mod tests {
                 source_id: 1,
                 feed: "top-of-book",
                 channel_id: 0,
+                shard: "default",
             }],
             ingress_message_types: &["A-B"],
         })
@@ -4629,6 +4633,7 @@ mod tests {
                 source_id: 41,
                 feed: "top-of-book",
                 channel_id: 3,
+                shard: "default",
             }],
             ingress_message_types: &[],
         }));
@@ -4712,5 +4717,56 @@ mod tests {
             send_buffer_line(feed, PortRole::Refdata, default).contains("kernel default"),
             "the line says no size was asked for"
         );
+    }
+
+    /// Two shards of one feed set two gauge series through the real open
+    /// path, each with its own block's request.
+    ///
+    /// Both requests are under any stock `wmem_max`, so both are granted whole
+    /// and differ on the read-back.
+    ///
+    /// **The revert:** set the gauge without the block's shard. Both sockets
+    /// then land on one series, and the second open overwrites the first.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn two_shards_of_one_feed_reach_the_gauge_apart() {
+        let mut config = crate::config::Document::parse(&document(
+            &state_dir_that_cannot_be_created("send-buffer-shards"),
+        ))
+        .expect("the document is valid")
+        .resolve()
+        .expect("and it resolves");
+        let mut beta = config.feeds[0].clone();
+        beta.shard = crate::config::ShardName::new("beta").expect("a valid name");
+        config.feeds[0].send_buffer_bytes = std::num::NonZeroU32::new(64 * 1024);
+        beta.send_buffer_bytes = std::num::NonZeroU32::new(96 * 1024);
+        config.feeds.push(beta);
+        let channels = config.channels();
+        let metrics = Arc::new(PublisherMetrics::new(&PublisherMetricsConfig {
+            venue: "a-venue",
+            source_ids: &[41],
+            port_roles: &[PortRole::Mktdata, PortRole::Refdata],
+            connections: &[],
+            channels: &channels,
+            ingress_message_types: &[],
+        }));
+
+        for feed in &config.feeds {
+            let _ports =
+                open_ports(feed, &config, &metrics, &LoopbackRoute).expect("loopback sockets open");
+        }
+
+        let rendered = metrics.render();
+        for (shard, bytes) in [("default", 2 * 64 * 1024), ("beta", 2 * 96 * 1024)] {
+            let line = rendered
+                .lines()
+                .find(|line| {
+                    line.starts_with("dz_publisher_egress_send_buffer_bytes{")
+                        && line.contains("port_role=\"mktdata\"")
+                        && line.contains(&format!("shard=\"{shard}\""))
+                })
+                .unwrap_or_else(|| panic!("no {shard} gauge in:\n{rendered}"));
+            assert!(line.ends_with(&format!(" {bytes}")), "{line}");
+        }
     }
 }

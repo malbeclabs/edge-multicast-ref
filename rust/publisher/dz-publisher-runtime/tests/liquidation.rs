@@ -36,6 +36,7 @@ fn pipeline<F: EmittedFeed>(
             source_id: feed.source_id.get(),
             feed: feed.spec.as_str(),
             channel_id: feed.channel_id,
+            shard: feed.shard.as_str(),
         }],
         ingress_message_types: &[],
     }));

@@ -1462,13 +1462,14 @@ impl Config {
     /// a second list read off them would be in a different order; nothing
     /// needs one.
     #[must_use]
-    pub fn channels(&self) -> Vec<ChannelLabels<'static>> {
+    pub fn channels(&self) -> Vec<ChannelLabels<'_>> {
         self.feeds
             .iter()
             .map(|feed| ChannelLabels {
                 source_id: feed.source_id.get(),
                 feed: feed.spec.as_str(),
                 channel_id: feed.channel_id,
+                shard: feed.shard.as_str(),
             })
             .collect()
     }

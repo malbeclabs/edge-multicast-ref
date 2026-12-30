@@ -387,6 +387,7 @@ fn the_readme_rules_match_with_several_source_ids() {
         source_id,
         feed,
         channel_id,
+        shard: "default",
     };
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
@@ -469,6 +470,7 @@ fn labelled<'a>(channels: &[(&'a str, u8)]) -> Vec<dz_publisher_metrics::Channel
             source_id: 1,
             feed,
             channel_id,
+            shard: "default",
         })
         .collect()
 }

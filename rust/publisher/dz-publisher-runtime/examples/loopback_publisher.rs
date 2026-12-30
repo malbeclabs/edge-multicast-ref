@@ -163,6 +163,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             source_id: source_id.get(),
             feed: feed.spec.as_str(),
             channel_id: feed.channel_id,
+            shard: feed.shard.as_str(),
         })
         .collect();
     let metrics = Arc::new(PublisherMetrics::new(&PublisherMetricsConfig {

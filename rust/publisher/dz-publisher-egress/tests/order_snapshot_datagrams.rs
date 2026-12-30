@@ -52,6 +52,7 @@ fn metrics() -> Arc<PublisherMetrics> {
             source_id: common::SOURCE_ID,
             feed: MarketByOrder::NAME,
             channel_id: CHANNEL_ID,
+            shard: "default",
         }],
         ingress_message_types: &[],
     }))

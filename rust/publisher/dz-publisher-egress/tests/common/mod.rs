@@ -399,6 +399,7 @@ pub fn metrics(port_roles: &[PortRole], channel_ids: &[u8]) -> Arc<PublisherMetr
             source_id: SOURCE_ID,
             feed: TestFeed::NAME,
             channel_id,
+            shard: "default",
         })
         .collect();
     Arc::new(PublisherMetrics::new(&PublisherMetricsConfig {

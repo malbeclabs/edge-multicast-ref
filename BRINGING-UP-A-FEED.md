@@ -1120,8 +1120,9 @@ kind = "a-venue-tob"
   caps the request at `net.core.wmem_max` without an error, so raise that
   sysctl on the host to at least the request. The publisher reads the size
   back at open, logs it once per socket, warns naming `net.core.wmem_max`
-  when it is short, and exports it as `dz_publisher_egress_send_buffer_bytes`.
-  Linux reports twice what it grants, so a whole grant of 4 MiB reads 8 MiB.
+  when it is short, and exports it as
+  `dz_publisher_egress_send_buffer_bytes`, one series per shard. Linux
+  reports twice what it grants, so a whole grant of 4 MiB reads 8 MiB.
   Refused at 0 and above 1,073,741,823.
 - **Addresses in examples are documentation ranges** (RFC 5737 and
   MCAST-TEST-NET). `scripts/check-public-repo-rules.sh` enforces that for code

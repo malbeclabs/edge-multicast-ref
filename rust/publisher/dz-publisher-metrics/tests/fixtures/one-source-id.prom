@@ -175,11 +175,11 @@ dz_publisher_egress_messages_total{message_type="snapshot_level",port_role="snap
 dz_publisher_egress_messages_total{message_type="snapshot_order",port_role="snapshot",source_id="7",venue="test-venue"} 0
 dz_publisher_egress_messages_total{message_type="strike_interval",port_role="refdata",source_id="7",venue="test-venue"} 0
 dz_publisher_egress_messages_total{message_type="trade",port_role="mktdata",source_id="7",venue="test-venue"} 0
-dz_publisher_egress_send_buffer_bytes{feed="market-by-price",port_role="mktdata",source_id="7",venue="test-venue"} 0
-dz_publisher_egress_send_buffer_bytes{feed="market-by-price",port_role="refdata",source_id="7",venue="test-venue"} 0
-dz_publisher_egress_send_buffer_bytes{feed="market-by-price",port_role="snapshot",source_id="7",venue="test-venue"} 0
-dz_publisher_egress_send_buffer_bytes{feed="top-of-book",port_role="mktdata",source_id="7",venue="test-venue"} 0
-dz_publisher_egress_send_buffer_bytes{feed="top-of-book",port_role="refdata",source_id="7",venue="test-venue"} 0
+dz_publisher_egress_send_buffer_bytes{feed="market-by-price",port_role="mktdata",shard="default",source_id="7",venue="test-venue"} 0
+dz_publisher_egress_send_buffer_bytes{feed="market-by-price",port_role="refdata",shard="default",source_id="7",venue="test-venue"} 0
+dz_publisher_egress_send_buffer_bytes{feed="market-by-price",port_role="snapshot",shard="default",source_id="7",venue="test-venue"} 0
+dz_publisher_egress_send_buffer_bytes{feed="top-of-book",port_role="mktdata",shard="default",source_id="7",venue="test-venue"} 0
+dz_publisher_egress_send_buffer_bytes{feed="top-of-book",port_role="refdata",shard="default",source_id="7",venue="test-venue"} 0
 dz_publisher_egress_sequence_current{channel_id="0",feed="market-by-price",port_role="mktdata",source_id="7",venue="test-venue"} 0
 dz_publisher_egress_sequence_current{channel_id="0",feed="market-by-price",port_role="refdata",source_id="7",venue="test-venue"} 0
 dz_publisher_egress_sequence_current{channel_id="0",feed="market-by-price",port_role="snapshot",source_id="7",venue="test-venue"} 0

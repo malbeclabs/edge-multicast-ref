@@ -103,6 +103,7 @@ fn the_proposed_feed_label_is_on_exactly_its_five_families() {
             source_id: 7,
             feed: "top-of-book",
             channel_id: 1,
+            shard: "default",
         }],
         ingress_message_types: &[],
     });
@@ -142,6 +143,7 @@ fn with_several_source_ids_the_label_is_on_exactly_its_six_families() {
         source_id,
         feed: "top-of-book",
         channel_id: 1,
+        shard: "default",
     };
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
@@ -211,7 +213,7 @@ fn touch_every_family(m: &PublisherMetrics) {
         EgressErrorReason::SocketError,
     );
     m.egress()
-        .set_send_buffer(PortRole::Mktdata, "top-of-book", 425_984);
+        .set_send_buffer(PortRole::Mktdata, "top-of-book", "default", 425_984);
     m.egress()
         .set_sequence(7, PortRole::Mktdata, "top-of-book", 1, 1);
     m.egress()
@@ -307,11 +309,13 @@ fn every_proposed_family_says_in_its_help_that_it_is_a_proposal() {
                 source_id: 7,
                 feed: "top-of-book",
                 channel_id: 1,
+                shard: "default",
             },
             dz_publisher_metrics::ChannelLabels {
                 source_id: 7,
                 feed: "market-by-price",
                 channel_id: 2,
+                shard: "default",
             },
         ],
         ingress_message_types: &[],

@@ -26,6 +26,7 @@ fn metrics() -> Arc<PublisherMetrics> {
             source_id: harness::SOURCE_ID,
             feed: "top-of-book",
             channel_id: harness::CHANNEL_ID,
+            shard: "default",
         }],
         ingress_message_types: &["quote"],
     }))

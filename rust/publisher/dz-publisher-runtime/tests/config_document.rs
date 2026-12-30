@@ -2992,7 +2992,7 @@ fn two_shards_of_one_specification_sharing_a_channel_id_are_refused_naming_both_
 
 /// `Config::channels` as `(feed, Channel ID)` pairs, which is what these
 /// documents state and these assertions compare.
-fn feed_channels(config: &dz_publisher_runtime::Config) -> Vec<(&'static str, u8)> {
+fn feed_channels(config: &dz_publisher_runtime::Config) -> Vec<(&str, u8)> {
     config
         .channels()
         .iter()

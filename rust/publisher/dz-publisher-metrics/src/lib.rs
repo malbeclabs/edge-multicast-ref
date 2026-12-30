@@ -65,7 +65,7 @@
 //!   see [`ChannelMetrics::set_snapshot_pass`],
 //!   [`ChannelMetrics::set_snapshot_cycle`] and
 //!   [`ChannelMetrics::set_snapshot_last_pass`].
-//! - `dz_publisher_egress_send_buffer_bytes{port_role, feed}` - see
+//! - `dz_publisher_egress_send_buffer_bytes{port_role, feed, shard}` - see
 //!   [`EgressMetrics::set_send_buffer`].
 //! - `feed` on the normative `dz_publisher_egress_errors_total`, which says
 //!   which feed's socket lost a datagram - see [`EgressMetrics::error`].
@@ -139,6 +139,13 @@ pub struct ChannelLabels<'a> {
     /// The codec's `Feed::NAME`.
     pub feed: &'a str,
     pub channel_id: u8,
+    /// The block's shard name, as the document states it, or the default
+    /// shard's token for a document that names none.
+    ///
+    /// Labels only `dz_publisher_egress_send_buffer_bytes`: each block opens
+    /// its own sockets with its own `send_buffer_bytes`, and a gauge shared by
+    /// two shards would show whichever opened last.
+    pub shard: &'a str,
 }
 
 /// What one publisher process operates: the identity that labels every

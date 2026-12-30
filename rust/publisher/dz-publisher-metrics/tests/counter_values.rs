@@ -41,6 +41,7 @@ fn a_sequence_number_beyond_i64_saturates_rather_than_wrapping() {
             source_id: 1,
             feed: "top-of-book",
             channel_id: 1,
+            shard: "default",
         }],
         ingress_message_types: &[],
     });
