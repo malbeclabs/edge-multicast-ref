@@ -61,8 +61,8 @@ const KERNEL_REPORTS: u64 = if cfg!(target_os = "linux") { 2 } else { 1 };
 /// The sysctl that caps an unprivileged send buffer request on this kernel.
 ///
 /// Linux caps a request at it without an error. macOS and the BSDs refuse a
-/// request above it with `ENOBUFS`, and the socket keeps its default; see
-/// [`KernelSocket::open`].
+/// request above 8/9 of it with `ENOBUFS`, and the socket keeps its default;
+/// see [`KernelSocket::open`].
 pub const SEND_BUFFER_CAP: &str = if cfg!(target_os = "linux") {
     "net.core.wmem_max"
 } else {
@@ -115,8 +115,10 @@ impl SendBuffer {
 /// What a failed `SO_SNDBUF` request means, on a kernel that is or is not
 /// Linux.
 ///
-/// macOS and the BSDs refuse a request above `kern.ipc.maxsockbuf` with
-/// `ENOBUFS` and leave the socket on its default. That is the same outcome as
+/// macOS and the BSDs refuse a request above 8/9 of `kern.ipc.maxsockbuf`
+/// with `ENOBUFS` and leave the socket on its default. The kernel checks it
+/// against `kern.ipc.maxsockbuf * MCLBYTES / (MSIZE + MCLBYTES)`, which with
+/// 2048-byte clusters and 256-byte mbufs is 8/9. That is the same outcome as
 /// Linux's silent cap, a smaller buffer than asked for, so it is treated the
 /// same: the socket opens, the read-back shows the default, and
 /// [`SendBuffer::is_short`] flags it. Linux never returns `ENOBUFS` here, so
@@ -178,7 +180,7 @@ impl KernelSocket {
     /// kernel default. A request above [`MAX_SEND_BUFFER_BYTES`] is clamped to
     /// it. A request the kernel caps is not an error: it opens, and
     /// [`Self::send_buffer`] says what it got. Linux caps it at
-    /// `net.core.wmem_max`. macOS and the BSDs refuse one above
+    /// `net.core.wmem_max`. macOS and the BSDs refuse one above 8/9 of
     /// `kern.ipc.maxsockbuf` with `ENOBUFS`, and that opens too, on the
     /// default.
     pub fn open(

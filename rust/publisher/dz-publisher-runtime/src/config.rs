@@ -506,9 +506,10 @@ pub struct FeedSection {
     /// size is read back at open, logged once per socket, and exported as
     /// `dz_publisher_egress_send_buffer_bytes`. A capped request is a warning
     /// naming `wmem_max`, not a refusal: the publisher still runs, on the
-    /// buffer it was given. On macOS and the BSDs a request above
+    /// buffer it was given. On macOS and the BSDs a request above 8/9 of
     /// `kern.ipc.maxsockbuf` is refused by the kernel, and the socket opens on
-    /// the default with the same warning, naming that sysctl.
+    /// the default with the same warning, naming that sysctl and 9/8 of the
+    /// request as the size to raise it to.
     ///
     /// A request that leaves the socket below the kernel default is a warning
     /// too: it shrinks the buffer, the opposite of what the key is for, and it
