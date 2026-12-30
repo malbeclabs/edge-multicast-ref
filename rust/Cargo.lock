@@ -499,6 +499,7 @@ dependencies = [
  "dz-edge-refdata",
  "dz-edge-tob",
  "dz-ingress-core",
+ "dz-ingress-filetail",
  "dz-publisher-egress",
  "dz-publisher-lowering",
  "dz-publisher-metrics",

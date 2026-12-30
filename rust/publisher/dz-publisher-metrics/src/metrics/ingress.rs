@@ -22,6 +22,7 @@ pub struct IngressMetrics {
     queue_depth: IntGauge,
     batch_size: Histogram,
     queue_wait_seconds: Histogram,
+    record_waits_total: IntCounterVec,
     message_types: HashSet<String>,
 }
 
@@ -299,6 +300,31 @@ impl IngressMetrics {
             .register(Box::new(queue_wait_seconds.clone()))
             .expect("static metric registration");
 
+        let record_waits_total = IntCounterVec::new(
+            opts(
+                "dz_publisher_ingress_record_waits_total",
+                "Times a connection stopped receiving because its venue records in flight, pushed \
+                 by its decoder and not yet applied by the publisher loop, reached the bound, by \
+                 connection. A proposed addition to the normative set, not yet in the governing \
+                 playbook: a venue record names a slot of the venue's own storage, so the bound \
+                 keeps that storage a fixed size, and a connection at it waits as it waits on a \
+                 full queue. A steady rate is a loop that cannot keep up with that connection. \
+                 Always 0 for a publisher whose venue pushes no record.",
+                labels,
+            ),
+            &["connection"],
+        )
+        .expect("static metric definition");
+        registry
+            .register(Box::new(record_waits_total.clone()))
+            .expect("static metric registration");
+        // Pre-created at 0 for every declared connection, as
+        // `connection_state` is: a rate over a series that appears only at
+        // its first wait misses that wait.
+        for connection in connections {
+            record_waits_total.with_label_values(&[connection]);
+        }
+
         Self {
             messages_total,
             bytes_total,
@@ -314,6 +340,7 @@ impl IngressMetrics {
             queue_depth,
             batch_size,
             queue_wait_seconds,
+            record_waits_total,
             message_types: message_types.iter().map(|t| (*t).to_string()).collect(),
         }
     }
@@ -450,5 +477,17 @@ impl IngressMetrics {
     /// the playbook carries.
     pub fn observe_queue_wait(&self, seconds: f64) {
         self.queue_wait_seconds.observe(seconds);
+    }
+
+    /// Records one wait by `connection` at the bound on its venue records in
+    /// flight: it stopped receiving until the loop applied some.
+    ///
+    /// Counted by a publisher running the threaded input model, once per
+    /// wait rather than per wake. Counts the family this crate proposes
+    /// rather than one the playbook carries.
+    pub fn record_wait(&self, connection: &str) {
+        self.record_waits_total
+            .with_label_values(&[connection])
+            .inc();
     }
 }

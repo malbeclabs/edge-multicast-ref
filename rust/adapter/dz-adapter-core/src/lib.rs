@@ -121,7 +121,7 @@
 //! configuration, checks every stated ID, stores it, and publishes it. The
 //! method is defaulted, so no implementor breaks.
 //!
-//! # What breaks an implementor: [`DecodedSink::push_intent`]
+//! # What breaks an implementor: [`DecodedSink::push_intent`] and [`DecodedSink::push_record`]
 //!
 //! The threaded model's sink gained a **required** method, so an order intent
 //! can cross the queue owned. A decoder *calls* `DecodedSink`, so a threaded
@@ -131,6 +131,11 @@
 //! failure a compile error is better than: the error is where the sink's
 //! decision is due. [`ThreadedAdapter::on_decoded_intent`] is defaulted to
 //! forward, as `on_decoded` is, and the tag message names the break.
+//!
+//! [`DecodedSink::push_record`] is required for the same reason: a venue's
+//! [`Record`] crosses the queue as a token, and a sink that dropped one by
+//! default would hide it. [`ThreadedAdapter::on_record`] is defaulted to
+//! drop, since an adapter that pushes no record never sees one.
 //!
 //! # A second input model: [`threaded`]
 //!
@@ -180,8 +185,8 @@ pub use sink::{
 };
 pub use strike::{Strike, StrikeBound};
 pub use threaded::{
-    Admission, Claim, ClaimTable, CounterGenerations, Decoded, DecodedIntent, DecodedSink, Decoder,
-    Order, ThreadedAdapter,
+    Admission, Claim, ClaimTable, CounterGenerations, Decoded, DecodedIntent, DecodedRecord,
+    DecodedSink, Decoder, Order, Record, RecordRefused, ThreadedAdapter,
 };
 pub use tick::{RecordedTicks, RECORDED_TICK_TAIL, TICK_INTERVAL};
 pub use timestamp::VenueTimestampKind;

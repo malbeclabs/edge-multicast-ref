@@ -50,11 +50,12 @@
 //! recovery, and forgets claims by the venue's stated time. The runtime
 //! applies every intent it is handed, under [`Order::None`].
 //!
-//! # Quotes, trades and order intents, and no text
+//! # Quotes, trades, order intents and venue records, and no text
 //!
 //! [`DecodedSink::push`] carries [`Event::Quote`] and [`Event::Trade`], a
 //! trade's liquidation with it, as one event. [`DecodedSink::push_intent`]
 //! carries an order intent, which is a point event like a trade, not a delta.
+//! [`DecodedSink::push_record`] carries a venue's own [`Record`]: see below.
 //! A
 //! [`Event::Level`] or [`Event::Clear`] is a delta, and so is each order event,
 //! [`Event::OrderAdd`], [`Event::OrderCancel`], [`Event::OrderExecute`] and
@@ -76,12 +77,35 @@
 //! at its push: the event or the intent is dropped and the payload is counted
 //! as a parse error. See [`carried`] and [`carried_intent`].
 //!
+//! # A venue record, for events that come out of state on the loop
+//!
+//! A venue that joins rows across connections has no event to push from a
+//! decode: its events exist only once the join has run. So its decoder
+//! decodes each row into storage of its own, such as a ring per connection,
+//! and pushes a [`Record`], a token naming the row.
+//! [`ThreadedAdapter::on_record`] gets it on the loop, in its connection's
+//! push order among that connection's events and intents, with no dedupe,
+//! and may emit any event there, a delta included: nothing reorders what the
+//! loop emits.
+//!
+//! **A record is valid only until `on_record` returns.** Then its slot is
+//! the decoder's again, and a row the loop still needs is moved out first.
+//! The runtime makes the slot safe to reuse with a bound: when `decode`
+//! starts, fewer than [`RECORDS_IN_FLIGHT`] of its connection's records are
+//! pushed and not yet applied, and one payload pushes at most
+//! [`RECORDS_PER_PAYLOAD`]. So `RECORDS_IN_FLIGHT - 1 + RECORDS_PER_PAYLOAD`
+//! slots per connection cover the worst case, and `RECORDS_IN_FLIGHT` cover
+//! a decoder that pushes one record per payload. A decoder finishes writing
+//! a slot, and drops any guard on it, before it pushes: under [`Inline`],
+//! `push_record` runs `on_record` at once.
+//!
 //! # A threaded adapter is also an inline one
 //!
 //! [`on_payload`] runs a decode and then `on_decoded` in place, through the
-//! same [`Dedupe`], and `on_decoded_intent` for each intent, with no dedupe,
-//! as the loop calls it. [`Inline`] keeps a decoder per connection for it. An
-//! implementation's [`Adapter::on_payload`] calls it, so the recorder's
+//! same [`Dedupe`], and `on_decoded_intent` for each intent and `on_record`
+//! for each record, with no dedupe, as the loop calls them. [`Inline`] keeps
+//! a decoder per connection for it. An implementation's
+//! [`Adapter::on_payload`] calls it, so the recorder's
 //! re-lowering, a test and a single-connection deployment drive the same code
 //! serially and replay stays a diff:
 //!
@@ -200,8 +224,8 @@ use crate::sink::EventSink;
 /// # Connection callbacks are ordered against a connection's events
 ///
 /// [`Adapter::on_disconnected`] runs on the publisher loop, behind everything
-/// its connection pushed: by the time it is called, every event and intent
-/// of that session has been applied or dropped by the dedupe. A reconnect
+/// its connection pushed: by the time it is called, every event, intent and
+/// record of that session has been applied or dropped by the dedupe. A reconnect
 /// waits until the loop has taken all of it, so [`Adapter::on_connected`],
 /// which still runs on the connection's task because it writes upstream,
 /// comes after that `on_disconnected` and before any event of the new
@@ -258,6 +282,31 @@ pub trait ThreadedAdapter: Adapter {
     /// for an intent the adapter holds and releases later.
     fn on_decoded_intent(&mut self, decoded: &DecodedIntent, out: &mut dyn EventSink) {
         out.event(Event::Intent(&decoded.intent));
+    }
+
+    /// One venue record, on the publisher loop, in its connection's push
+    /// order.
+    ///
+    /// Defaulted to drop: an adapter whose decoders push no record never
+    /// sees one. Called for every record a decoder pushed, with no dedupe,
+    /// interleaved with `on_decoded` and `on_decoded_intent` in the order
+    /// the decoder pushed them. Never after its connection's
+    /// `on_disconnected`, as for an event. **The record is valid only until
+    /// this returns**: its slot is the decoder's again after, so a row the
+    /// adapter still needs, such as one a join waits on, is moved out here.
+    /// See the module documentation.
+    ///
+    /// May emit any event, a delta included, as `on_decoded` and `on_tick`
+    /// may. `out` is scoped to `decoded`'s own payload, and the rule
+    /// [`on_decoded`](Self::on_decoded) states for an event held from an
+    /// earlier payload holds here too. An
+    /// [`EventSink::upstream_message`] here is counted on
+    /// `dz_publisher_ingress_messages_total` under `decoded.connection`, so
+    /// a venue that knows a row's type only from its own state counts the
+    /// row here rather than in `decode`. A row is counted in one place or
+    /// the other.
+    fn on_record(&mut self, decoded: &DecodedRecord, out: &mut dyn EventSink) {
+        let _ = (decoded, out);
     }
 }
 
@@ -336,6 +385,23 @@ pub trait DecodedSink {
     /// intent without a word, so a sink outside this workspace states what it
     /// does with one.
     fn push_intent(&mut self, intent: Intent<'static>, order: Order);
+
+    /// Push a venue record. The loop calls [`ThreadedAdapter::on_record`]
+    /// for it, in this connection's push order, with no dedupe.
+    ///
+    /// # Errors
+    ///
+    /// [`RecordRefused`] past [`RECORDS_PER_PAYLOAD`] records in one
+    /// payload. The refused record is not queued, and the records the payload
+    /// pushed before it stay queued and are applied. The decoder returns the
+    /// refusal as its payload's [`ParseError`], with `?`, and the payload is
+    /// counted as one parse error. So a venue's storage advances its write
+    /// index only on `Ok`, or it gets ahead of the tokens.
+    ///
+    /// Not defaulted: a default could only drop the record, and a sink that
+    /// drops without a word is a test that passes for the wrong reason. A
+    /// test sink that never sees one can `unreachable!()`.
+    fn push_record(&mut self, record: Record) -> Result<(), RecordRefused>;
 
     /// A copy dropped by a lost claim, before it was fully decoded.
     ///
@@ -418,6 +484,78 @@ pub struct DecodedIntent {
     pub connection: ConnectionId,
     /// [`Payload::recv_ts_ns`] of the payload it was decoded from.
     pub recv_ts_ns: u64,
+}
+
+/// A venue's own decoded record, by reference: the venue keeps what it
+/// decoded, and the runtime carries this token to the loop.
+///
+/// The venue chooses what the token means. The intended use is an index into
+/// storage the decoder fills and the loop reads, such as a ring per
+/// connection whose slots keep their capacity. Nothing in it is checked.
+/// See the module documentation for how long the row it names is valid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Record(pub u64);
+
+/// A record and where it came from, as the publisher loop applies it.
+///
+/// Public fields, and not `#[non_exhaustive]`, for the reason [`Decoded`]
+/// has them: a venue's own tests build one to drive
+/// [`ThreadedAdapter::on_record`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodedRecord {
+    /// The venue's token.
+    pub record: Record,
+    /// The connection that delivered it.
+    pub connection: ConnectionId,
+    /// [`Payload::recv_ts_ns`] of the payload it was decoded from.
+    pub recv_ts_ns: u64,
+}
+
+/// A connection receives only while fewer than this many of its records are
+/// pushed and not yet applied.
+///
+/// Checked before each receive, so when [`Decoder::decode`] starts at most
+/// `RECORDS_IN_FLIGHT - 1` of its connection's records are in flight. A
+/// connection at the bound waits, as it waits on a full queue: it stops
+/// reading and the transport pushes back. 4,096 is about 110 ms of the
+/// busiest file the Hyperliquid book publisher tails, at its recorded peak
+/// hour. A constant, as the runtime's queue depth is: a bound that is
+/// backpressure and not loss decides how long a burst may be, not whether
+/// anything is dropped.
+pub const RECORDS_IN_FLIGHT: usize = 4_096;
+
+/// The most records one payload may push. The next is refused with
+/// [`RecordRefused`].
+///
+/// Far above one row per payload, the case every transport here has, and far
+/// below [`RECORDS_IN_FLIGHT`]. A transport that needs more raises it in a
+/// release.
+pub const RECORDS_PER_PAYLOAD: usize = 64;
+
+/// Why [`DecodedSink::push_record`] refused a record: its payload had
+/// already pushed [`RECORDS_PER_PAYLOAD`].
+///
+/// A decoder returns it as its payload's [`ParseError`], with `?`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordRefused;
+
+impl RecordRefused {
+    const DETAIL: &'static str = "a payload pushes at most `RECORDS_PER_PAYLOAD` records";
+}
+
+impl std::fmt::Display for RecordRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(Self::DETAIL)
+    }
+}
+
+impl std::error::Error for RecordRefused {}
+
+impl From<RecordRefused> for ParseError {
+    /// A schema error, as every other refusal at a push is.
+    fn from(_: RecordRefused) -> Self {
+        Self::schema(RecordRefused::DETAIL)
+    }
 }
 
 /// The instrument a pushed event belongs to, or why `push` refuses it.
@@ -993,14 +1131,20 @@ impl Dedupe {
 /// with no dedupe, as on the loop, in push order among the events. Fed the
 /// same payloads in the same order, it emits what the threaded path emits.
 ///
+/// Every record it pushes reaches [`ThreadedAdapter::on_record`] at once,
+/// while `decode` is still on the stack, so its slot is read before the next
+/// is written. Past [`RECORDS_PER_PAYLOAD`] in the payload a record is
+/// refused, as the runtime refuses it.
+///
 /// A duplicate is dropped here and not counted: [`EventSink`] has no method
 /// for one. The threaded runtime counts both stages.
 ///
 /// # Errors
 ///
 /// The decoder's [`ParseError`]; or, when it pushed an event [`carried`]
-/// refuses or an intent [`carried_intent`] refuses, the first such refusal.
-/// What was pushed before or after a refused one is still applied.
+/// refuses, an intent [`carried_intent`] refuses or a record past the cap,
+/// the first such refusal. What was pushed before or after a refused one is
+/// still applied.
 pub fn on_payload<A: ThreadedAdapter + ?Sized>(
     adapter: &mut A,
     decoder: &mut dyn Decoder,
@@ -1014,6 +1158,7 @@ pub fn on_payload<A: ThreadedAdapter + ?Sized>(
         out,
         connection: payload.connection,
         recv_ts_ns: payload.recv_ts_ns,
+        records: 0,
         refused: None,
     };
     decoder.decode(payload, &mut sink)?;
@@ -1027,6 +1172,8 @@ struct InPlace<'a, A: ThreadedAdapter + ?Sized> {
     out: &'a mut dyn EventSink,
     connection: ConnectionId,
     recv_ts_ns: u64,
+    /// Records this payload has pushed, against [`RECORDS_PER_PAYLOAD`].
+    records: usize,
     refused: Option<ParseError>,
 }
 
@@ -1069,6 +1216,24 @@ impl<A: ThreadedAdapter + ?Sized> DecodedSink for InPlace<'_, A> {
             recv_ts_ns: self.recv_ts_ns,
         };
         self.adapter.on_decoded_intent(&decoded, self.out);
+    }
+
+    /// The loop's code path, serially: [`ThreadedAdapter::on_record`] at
+    /// once, with no dedupe, after the cap the runtime applies at the
+    /// connection.
+    fn push_record(&mut self, record: Record) -> Result<(), RecordRefused> {
+        if self.records >= RECORDS_PER_PAYLOAD {
+            self.refused.get_or_insert(RecordRefused.into());
+            return Err(RecordRefused);
+        }
+        self.records += 1;
+        let decoded = DecodedRecord {
+            record,
+            connection: self.connection,
+            recv_ts_ns: self.recv_ts_ns,
+        };
+        self.adapter.on_record(&decoded, self.out);
+        Ok(())
     }
 
     fn duplicate(&mut self) {}

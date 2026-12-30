@@ -12,16 +12,16 @@ mod harness;
 mod claimed_actions;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use dz_adapter_core::threaded::Inline;
+use dz_adapter_core::threaded::{Inline, RECORDS_IN_FLIGHT, RECORDS_PER_PAYLOAD};
 use dz_adapter_core::{
-    ActionEntry, ActionTag, Adapter, Aggressor, ClaimTable, ConnectionId, DecodedSink, Decoder,
-    Event, EventSink, Grouping, InstrumentRef, Intent, IntentKind, ListingSink, Order, OrderTerms,
-    OrderType, ParseError, Payload, Scalar, Side, SideUpdate, ThreadedAdapter, TimeInForce,
-    TradeFlags,
+    ActionEntry, ActionTag, Adapter, Aggressor, ClaimTable, ConnectionId, DecodedRecord,
+    DecodedSink, Decoder, Event, EventSink, Grouping, InstrumentRef, Intent, IntentKind,
+    ListingSink, Order, OrderFlags, OrderTerms, OrderType, ParseError, Payload, Record, Scalar,
+    Side, SideUpdate, ThreadedAdapter, TimeInForce, TradeFlags,
 };
 use dz_edge_core::PortRole;
 use dz_ingress_core::{
@@ -1658,6 +1658,8 @@ enum Ending {
 struct Seen {
     connects: AtomicUsize,
     shutdowns: AtomicUsize,
+    /// Payloads delivered, across every session.
+    received: AtomicUsize,
 }
 
 /// A transport whose every connect starts the next scripted session.
@@ -1736,6 +1738,7 @@ impl Input for Sessions {
         Box::pin(async move {
             if let Some(payload) = self.payloads.pop_front() {
                 self.current = payload;
+                self.seen.received.fetch_add(1, Ordering::SeqCst);
                 return Ok(Received::Payload {
                     bytes: &self.current,
                     ts_ns: None,
@@ -2432,4 +2435,520 @@ async fn a_connection_waiting_to_reconnect_goes_on_once_the_loop_is_gone() {
         "the reconnect waited on a loop that is gone"
     );
     connections.stop().await;
+}
+
+/// One connection's store of rows: a ring of slots its decoder writes and the
+/// loop reads back by the slot a record names.
+struct Ring(Box<[AtomicU64]>);
+
+impl Ring {
+    fn new(slots: usize) -> Arc<Self> {
+        Arc::new(Self((0..slots).map(|_| AtomicU64::new(u64::MAX)).collect()))
+    }
+}
+
+/// A venue that joins rows on the loop, as the Hyperliquid book publisher
+/// does: each connection's decoder writes a row into its own [`Ring`] and
+/// pushes the slot as a [`Record`], and `on_record` reads the row back.
+/// Payloads are space-separated row numbers, each connection's counting up
+/// from 0, so `on_record` knows the row its connection is due next. It logs
+/// `a 3` for each row read, or `a slot 2 holds 9, due 3` for a slot written
+/// over before the loop read it. With `emit`, it publishes each row as a
+/// quote and an order add on its connection's instrument, `a` on 0 and `b`
+/// on 1. With `count`, it names each row's message type, `m`.
+struct Rows {
+    inline: Option<Inline>,
+    rings: [Arc<Ring>; 2],
+    due: [u64; 2],
+    log: Arc<Mutex<Vec<String>>>,
+    emit: bool,
+    count: bool,
+}
+
+impl Rows {
+    fn new(slots: usize) -> (Self, Arc<Mutex<Vec<String>>>) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        (
+            Self {
+                inline: None,
+                rings: [Ring::new(slots), Ring::new(slots)],
+                due: [0, 0],
+                log: Arc::clone(&log),
+                emit: false,
+                count: false,
+            },
+            log,
+        )
+    }
+
+    fn side(conn: ConnectionId) -> usize {
+        usize::from(conn.as_str() != "a")
+    }
+}
+
+struct RowsDecoder {
+    ring: Arc<Ring>,
+    /// The next row's place in the ring, counted from 0 and taken modulo its
+    /// length. Advanced only on a push the sink took.
+    next: usize,
+}
+
+impl Decoder for RowsDecoder {
+    fn decode(
+        &mut self,
+        payload: &Payload<'_>,
+        out: &mut dyn DecodedSink,
+    ) -> Result<(), ParseError> {
+        let text =
+            std::str::from_utf8(payload.bytes).map_err(|_| ParseError::malformed("utf-8"))?;
+        for row in text.split(' ') {
+            let row = row.parse().map_err(|_| ParseError::malformed("row"))?;
+            let slot = self.next % self.ring.0.len();
+            self.ring.0[slot].store(row, Ordering::Relaxed);
+            out.push_record(Record(slot as u64))?;
+            self.next += 1;
+        }
+        Ok(())
+    }
+}
+
+/// The quote and the order add [`Rows`] publishes for `row` on `side`'s
+/// instrument, at the harness's exponents.
+fn row_events(side: usize, row: u64) -> [Event<'static>; 2] {
+    let instrument = InstrumentRef::from_admission(side as u32);
+    let px = Scalar::fixed(10_000 + row as i64, -2);
+    let qty = Scalar::fixed(1_000, -3);
+    [
+        Event::Quote {
+            instrument,
+            source_ts_ns: 1_700_000_000_000_000_000 + row,
+            bid: SideUpdate::Present {
+                px,
+                qty,
+                source_count: None,
+            },
+            ask: SideUpdate::Gone,
+            venue_update_id: Some(row),
+        },
+        Event::OrderAdd {
+            instrument,
+            source_ts_ns: 1_700_000_000_000_000_000 + row,
+            order_id: row + 1,
+            side: Side::Bid,
+            px,
+            qty,
+            flags: OrderFlags::NONE,
+        },
+    ]
+}
+
+impl ThreadedAdapter for Rows {
+    fn decoder(&self, conn: ConnectionId, _claims: ClaimTable) -> Box<dyn Decoder> {
+        Box::new(RowsDecoder {
+            ring: Arc::clone(&self.rings[Self::side(conn)]),
+            next: 0,
+        })
+    }
+
+    fn on_record(&mut self, decoded: &DecodedRecord, out: &mut dyn EventSink) {
+        let side = Self::side(decoded.connection);
+        let slot = decoded.record.0 as usize;
+        let row = self.rings[side].0[slot].load(Ordering::Relaxed);
+        let due = self.due[side];
+        self.due[side] = due + 1;
+        let entry = if row == due {
+            format!("{} {row}", decoded.connection)
+        } else {
+            format!("{} slot {slot} holds {row}, due {due}", decoded.connection)
+        };
+        self.log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(entry);
+        if self.count {
+            out.upstream_message("m");
+        }
+        if self.emit {
+            for event in row_events(side, row) {
+                out.event(event);
+            }
+        }
+    }
+}
+
+impl Adapter for Rows {
+    fn message_types(&self) -> &[&'static str] {
+        &["m"]
+    }
+
+    fn poll_listings(&mut self, _out: &mut dyn ListingSink) {}
+
+    fn on_payload(
+        &mut self,
+        payload: &Payload<'_>,
+        out: &mut dyn EventSink,
+    ) -> Result<(), ParseError> {
+        let mut inline = self.inline.take().unwrap_or_default();
+        let result = inline.on_payload(self, payload, out);
+        self.inline = Some(inline);
+        result
+    }
+}
+
+/// What reached the publisher from [`Rows`] with `emit`: `(instrument, 'q',
+/// row)` for a quote and `(instrument, 'o', row)` for an order add.
+#[derive(Default)]
+struct Published(Vec<(u32, char, u64)>);
+
+impl EventSink for Published {
+    fn upstream_message(&mut self, _message_type: &'static str) {}
+
+    fn event(&mut self, event: Event<'_>) {
+        self.0.push(match event {
+            Event::Quote {
+                instrument,
+                venue_update_id: Some(row),
+                ..
+            } => (instrument.index(), 'q', row),
+            Event::OrderAdd {
+                instrument,
+                order_id,
+                ..
+            } => (instrument.index(), 'o', order_id - 1),
+            other => panic!("the venue emits no {other:?}"),
+        });
+    }
+}
+
+/// Payloads of one row each, `first` up to but not including `end`.
+fn one_row_each(first: usize, end: usize) -> Vec<String> {
+    (first..end).map(|row| row.to_string()).collect()
+}
+
+/// Payloads of `per` rows each, counting up from 0, `payloads` of them.
+fn rows_of(per: usize, payloads: usize) -> Vec<String> {
+    (0..payloads)
+        .map(|p| {
+            (p * per..(p + 1) * per)
+                .map(|row| row.to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect()
+}
+
+fn refs(payloads: &[String]) -> Vec<&str> {
+    payloads.iter().map(String::as_str).collect()
+}
+
+/// What [`Rows`] logs for `name`'s rows `0..rows`, all read in order.
+fn read_in_order(name: &str, rows: usize) -> Vec<String> {
+    (0..rows).map(|row| format!("{name} {row}")).collect()
+}
+
+/// The value of `family`'s series whose labels include `label`, if it has
+/// one.
+fn series(metrics: &PublisherMetrics, family: &str, label: &str) -> Option<f64> {
+    metrics
+        .render()
+        .lines()
+        .find(|line| line.starts_with(&format!("{family}{{")) && line.contains(label))
+        .and_then(|line| line.rsplit(' ').next())
+        .and_then(|value| value.parse().ok())
+}
+
+fn shared(adapter: impl ThreadedAdapter + 'static) -> SharedThreadedAdapter {
+    Arc::new(Mutex::new(Box::new(adapter)))
+}
+
+#[tokio::test(start_paused = true)]
+async fn records_from_two_connections_publish_in_each_connections_push_order() {
+    // Two connections share a queue of two, so their records interleave on
+    // it, and each ring has eight slots, so the tokens repeat. `on_record`
+    // publishes a quote and a market-by-order add for each row. Each
+    // connection's rows reach the publisher in the order its decoder pushed
+    // them, every one of them: no dedupe judges a record, so a token seen
+    // before is not a duplicate.
+    let (mut rows, log) = Rows::new(8);
+    rows.emit = true;
+    let adapter = shared(rows);
+    let metrics = metrics();
+    let a = rows_of(2, 12);
+    let b = rows_of(3, 7);
+    let (input_a, _) = Sessions::new("a", &[(&refs(&a), Ending::Last)]);
+    let (input_b, _) = Sessions::new("b", &[(&refs(&b), Ending::Last)]);
+    let (mut connections, mut drain) = spawn_here(vec![input_a, input_b], &adapter, &metrics, 2);
+    let mut out = Published::default();
+    apply_until(&mut drain, &adapter, &mut out, || out_len(&log) == 24 + 21).await;
+    let mut logged_a = logged(&log);
+    logged_a.retain(|entry| entry.starts_with("a "));
+    assert_eq!(logged_a, read_in_order("a", 24));
+    let per_instrument = |instrument: u32| -> Vec<(char, u64)> {
+        out.0
+            .iter()
+            .filter(|(index, _, _)| *index == instrument)
+            .map(|(_, kind, row)| (*kind, *row))
+            .collect()
+    };
+    let pushed = |rows: u64| -> Vec<(char, u64)> {
+        (0..rows).flat_map(|row| [('q', row), ('o', row)]).collect()
+    };
+    assert_eq!(per_instrument(0), pushed(24));
+    assert_eq!(per_instrument(1), pushed(21));
+    connections.stop().await;
+}
+
+fn out_len(log: &Mutex<Vec<String>>) -> usize {
+    log.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_on_record_names_is_counted_under_the_records_connection() {
+    // The decoder names no message type; `on_record` names each row's, as a
+    // venue that knows the type only from loop state does. Each is counted
+    // on `dz_publisher_ingress_messages_total` under the connection that
+    // pushed the record.
+    let (mut rows, log) = Rows::new(16);
+    rows.count = true;
+    let adapter = shared(rows);
+    let metrics = metrics();
+    let a = rows_of(1, 3);
+    let b = rows_of(5, 1);
+    let (input_a, _) = Sessions::new("a", &[(&refs(&a), Ending::Last)]);
+    let (input_b, _) = Sessions::new("b", &[(&refs(&b), Ending::Last)]);
+    let (mut connections, mut drain) = spawn_here(
+        vec![input_a, input_b],
+        &adapter,
+        &metrics,
+        threaded::QUEUE_DEPTH,
+    );
+    let mut out = Published::default();
+    apply_until(&mut drain, &adapter, &mut out, || out_len(&log) == 8).await;
+    let messages = |connection: &str| {
+        series(
+            &metrics,
+            "dz_publisher_ingress_messages_total",
+            &format!("connection=\"{connection}\",message_type=\"m\""),
+        )
+    };
+    assert_eq!(messages("a"), Some(3.0));
+    assert_eq!(messages("b"), Some(5.0));
+    connections.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_record_past_the_per_payload_cap_is_refused_and_its_payload_is_one_parse_error() {
+    // One more record than the cap in one payload, then one more payload.
+    // The first `RECORDS_PER_PAYLOAD` are applied, the next is refused and
+    // never queued, so its row is pushed again by the next payload, and the
+    // payload is counted as one schema parse error.
+    let (rows, log) = Rows::new(2 * RECORDS_PER_PAYLOAD);
+    let adapter = shared(rows);
+    let metrics = metrics();
+    let over = (0..=RECORDS_PER_PAYLOAD)
+        .map(|row| row.to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let again = RECORDS_PER_PAYLOAD.to_string();
+    let (input, _) = Sessions::new("a", &[(&[over.as_str(), again.as_str()], Ending::Last)]);
+    let (mut connections, mut drain) =
+        spawn_here(vec![input], &adapter, &metrics, threaded::QUEUE_DEPTH);
+    settle().await;
+    let mut out = Published::default();
+    apply_until(&mut drain, &adapter, &mut out, || {
+        out_len(&log) == RECORDS_PER_PAYLOAD + 1
+    })
+    .await;
+    settle().await;
+    assert_eq!(drain.queued(), 0, "the refused record was queued");
+    assert_eq!(logged(&log), read_in_order("a", RECORDS_PER_PAYLOAD + 1));
+    assert_eq!(
+        series(
+            &metrics,
+            "dz_publisher_ingress_parse_errors_total",
+            "reason=\"schema\""
+        ),
+        Some(1.0)
+    );
+    connections.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connection_at_the_record_bound_stops_receiving_until_the_loop_applies() {
+    // One row a payload into a ring of `RECORDS_IN_FLIGHT` slots, with the
+    // loop held. The connection reads until that many records are in
+    // flight, then waits, and the wait is counted under its name. The loop
+    // applies one batch, and it reads exactly that many more. Every row is
+    // read in order.
+    let (rows, log) = Rows::new(RECORDS_IN_FLIGHT);
+    let adapter = shared(rows);
+    let metrics = metrics();
+    let total = RECORDS_IN_FLIGHT + 2 * threaded::BATCH;
+    let payloads = one_row_each(0, total);
+    let (input, seen) = Sessions::new("a", &[(&refs(&payloads), Ending::Last)]);
+    let (mut connections, mut drain) =
+        spawn_here(vec![input], &adapter, &metrics, threaded::QUEUE_DEPTH);
+    let waits = || {
+        series(
+            &metrics,
+            "dz_publisher_ingress_record_waits_total",
+            "connection=\"a\"",
+        )
+    };
+    assert_eq!(waits(), Some(0.0), "a wait before the bound");
+    settle().await;
+    assert_eq!(
+        seen.received.load(Ordering::SeqCst),
+        RECORDS_IN_FLIGHT,
+        "the connection read past the bound"
+    );
+    assert_eq!(waits(), Some(1.0));
+
+    let mut out = Published::default();
+    assert_eq!(drain.recv().await, threaded::BATCH);
+    drain.apply(&adapter, &mut out);
+    settle().await;
+    assert_eq!(
+        seen.received.load(Ordering::SeqCst),
+        RECORDS_IN_FLIGHT + threaded::BATCH
+    );
+    assert_eq!(waits(), Some(2.0));
+
+    apply_until(&mut drain, &adapter, &mut out, || out_len(&log) == total).await;
+    assert_eq!(logged(&log), read_in_order("a", total));
+    connections.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn records_several_to_a_payload_cross_the_bound_mid_payload_and_all_apply_in_order() {
+    // `RECORDS_PER_PAYLOAD` rows a payload into a ring of exactly the worst
+    // case, `RECORDS_IN_FLIGHT - 1 + RECORDS_PER_PAYLOAD`. The connection
+    // stops at the bound, never past it before a decode, so no slot is
+    // written over a row the loop has not read.
+    let (rows, log) = Rows::new(RECORDS_IN_FLIGHT - 1 + RECORDS_PER_PAYLOAD);
+    let adapter = shared(rows);
+    let metrics = metrics();
+    let payloads = rows_of(
+        RECORDS_PER_PAYLOAD,
+        RECORDS_IN_FLIGHT / RECORDS_PER_PAYLOAD + 6,
+    );
+    let total = payloads.len() * RECORDS_PER_PAYLOAD;
+    let (input, seen) = Sessions::new("a", &[(&refs(&payloads), Ending::Last)]);
+    let (mut connections, mut drain) =
+        spawn_here(vec![input], &adapter, &metrics, threaded::QUEUE_DEPTH);
+    settle().await;
+    assert_eq!(
+        seen.received.load(Ordering::SeqCst),
+        RECORDS_IN_FLIGHT / RECORDS_PER_PAYLOAD,
+        "a decode started with the bound reached"
+    );
+    let mut out = Published::default();
+    apply_until(&mut drain, &adapter, &mut out, || out_len(&log) == total).await;
+    assert_eq!(logged(&log), read_in_order("a", total));
+    connections.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ring_of_records_in_flight_wraps_and_no_slot_is_written_before_the_loop_reads_it() {
+    // A ring of `RECORDS_IN_FLIGHT` slots and more than twice that many
+    // rows, with the connection at the bound throughout. The loop takes each
+    // batch off the queue and lets the connection run before it applies the
+    // batch: the slots those records name are still the loop's, so the
+    // connection must not read until `on_record` has returned for them.
+    let (rows, log) = Rows::new(RECORDS_IN_FLIGHT);
+    let adapter = shared(rows);
+    let metrics = metrics();
+    let total = 2 * RECORDS_IN_FLIGHT + 3 * threaded::BATCH;
+    let payloads = one_row_each(0, total);
+    let (input, seen) = Sessions::new("a", &[(&refs(&payloads), Ending::Last)]);
+    let (mut connections, mut drain) =
+        spawn_here(vec![input], &adapter, &metrics, threaded::QUEUE_DEPTH);
+    let mut out = Published::default();
+    settle().await;
+    while out_len(&log) < total {
+        assert!(drain.recv().await > 0, "the connection let go");
+        settle().await;
+        assert!(
+            seen.received.load(Ordering::SeqCst) <= out_len(&log) + RECORDS_IN_FLIGHT,
+            "the connection read past the bound while the loop held a batch"
+        );
+        drain.apply(&adapter, &mut out);
+        settle().await;
+    }
+    assert_eq!(logged(&log), read_in_order("a", total));
+    connections.stop().await;
+}
+
+/// A publisher of top-of-book and market-by-order, with the two instruments
+/// [`Rows`] publishes on.
+fn rows_publisher() -> harness::Harness {
+    let mut h = harness::harness_with_orders();
+    let mut listings = harness::FakeAdapter::new(&["A-B", "C-D"]);
+    h.publisher.poll_listings(&mut listings);
+    h
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_inline_and_threaded_models_publish_the_same_record_messages() {
+    // One recording of one connection, once through `Inline` and once
+    // through the threaded runtime, each into its own composed publisher of
+    // top-of-book and market-by-order. `on_record` publishes a quote and an
+    // order add for each row, so both feeds carry the same messages in the
+    // same order, from each Type ID on. The datagram headers are not
+    // compared, for the reason the intent parity test gives.
+    let recording = [
+        "0 1 2",
+        "3",
+        "4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20",
+        "21",
+    ];
+    let mut inline = rows_publisher();
+    let (mut rows, _) = Rows::new(4);
+    rows.emit = true;
+    for bytes in recording {
+        rows.on_payload(
+            &Payload {
+                bytes: bytes.as_bytes(),
+                recv_ts_ns: 1_700_000_000_000_000_000,
+                connection: ConnectionId::new("a"),
+            },
+            &mut inline.publisher,
+        )
+        .expect("parses");
+    }
+    inline.publisher.drained();
+
+    let mut threaded = rows_publisher();
+    threaded.publisher.send_live_per_batch();
+    let (mut rows, log) = Rows::new(64);
+    rows.emit = true;
+    let adapter = shared(rows);
+    let metrics = metrics();
+    let (input, _) = Sessions::new("a", &[(&recording, Ending::Last)]);
+    let (mut connections, mut drain) =
+        spawn_here(vec![input], &adapter, &metrics, threaded::QUEUE_DEPTH);
+    settle().await;
+    let held = connections.stop().await;
+    assert_eq!(
+        drain
+            .finish(
+                held,
+                &adapter,
+                &mut threaded.publisher,
+                threaded::DRAIN_DEADLINE
+            )
+            .await,
+        0
+    );
+    assert_eq!(logged(&log), read_in_order("a", 22));
+
+    let messages = |h: &harness::Harness| {
+        let tob = h.tob.as_ref().expect("a top-of-book feed");
+        let mbo = h.mbo.as_ref().expect("a market-by-order feed");
+        (tob.mktdata.messages(), mbo.mktdata.messages())
+    };
+    let (inline_tob, inline_mbo) = messages(&inline);
+    assert_eq!(inline_tob.len(), 22);
+    assert_eq!(inline_mbo.len(), 22);
+    assert_eq!(messages(&threaded), (inline_tob, inline_mbo));
 }

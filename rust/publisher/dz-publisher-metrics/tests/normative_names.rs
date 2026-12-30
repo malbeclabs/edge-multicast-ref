@@ -68,6 +68,7 @@ const PROPOSED_NAMES: &[&str] = &[
     "dz_publisher_egress_messages_per_datagram",
     "dz_publisher_ingress_late_identities_total",
     "dz_publisher_ingress_claims_lost_to_newer_generation_total",
+    "dz_publisher_ingress_record_waits_total",
     "dz_publisher_tick_lateness_seconds",
     "dz_publisher_snapshot_schedule_overruns_total",
     "dz_publisher_snapshot_laps_late_total",
@@ -175,6 +176,7 @@ fn touch_every_family(m: &PublisherMetrics) {
     m.ingress().observe_queue_wait(0.000_1);
     m.ingress().late_identity();
     m.ingress().claim_lost_to_newer_generation();
+    m.ingress().record_wait("primary");
     m.egress().messages_in_datagram(PortRole::Mktdata, 3);
 
     m.lowering()
@@ -286,12 +288,14 @@ fn every_proposed_family_says_in_its_help_that_it_is_a_proposal() {
     // `dz_publisher_channel_last_published_timestamp_seconds` is keyed on the
     // declared set the way the manifest gauges are. A depth channel is declared
     // too, because the snapshot pass, cycle and last-pass gauges are
-    // pre-created only for a feed with a snapshot rotation.
+    // pre-created only for a feed with a snapshot rotation. A connection is
+    // declared for the same reason: `dz_publisher_ingress_record_waits_total`
+    // is keyed on the declared connections.
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
         source_ids: &[7],
         port_roles: &[PortRole::Mktdata],
-        connections: &[],
+        connections: &["primary"],
         channels: &[
             dz_publisher_metrics::ChannelLabels {
                 source_id: 7,
