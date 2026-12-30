@@ -51,7 +51,13 @@ pub fn serve(metrics: Arc<PublisherMetrics>, addr: SocketAddr) -> io::Result<Met
     let server = Arc::new(server);
 
     let worker_server = Arc::clone(&server);
-    let handle = std::thread::spawn(move || {
+    // Both threads are named. On Linux an unnamed thread takes its
+    // creator's name, and the caller of `serve` is the loop, so an unnamed
+    // accept thread would be counted as the loop by any CPU reading taken
+    // per thread name. The request threads would take `dz-metrics` from
+    // the accept thread anyway; naming them keeps that from resting on
+    // who creates them.
+    let handle = spawn_named(move || {
         for request in worker_server.incoming_requests() {
             // `url()` carries the query string, so an exact comparison
             // would 404 a scrape config that appends one - a confusing
@@ -85,7 +91,7 @@ pub fn serve(metrics: Arc<PublisherMetrics>, addr: SocketAddr) -> io::Result<Met
             // stalled peer costs one thread until its socket times out,
             // and this endpoint is bound to a non-public interface serving
             // one scraper every few seconds.
-            std::thread::spawn(move || {
+            spawn_named(move || {
                 let response = if is_metrics {
                     Response::from_string(metrics.render()).boxed()
                 } else {
@@ -100,4 +106,19 @@ pub fn serve(metrics: Arc<PublisherMetrics>, addr: SocketAddr) -> io::Result<Met
         server,
         handle: Some(handle),
     })
+}
+
+/// The name both of this endpoint's threads carry.
+const THREAD_NAME: &str = "dz-metrics";
+
+/// `std::thread::spawn` with the thread named [`THREAD_NAME`]. It panics
+/// where `std::thread::spawn` would, so naming changes nothing else.
+fn spawn_named<F>(f: F) -> JoinHandle<()>
+where
+    F: FnOnce() + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name(THREAD_NAME.into())
+        .spawn(f)
+        .expect("failed to spawn thread")
 }
