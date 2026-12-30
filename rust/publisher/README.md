@@ -20,6 +20,7 @@ A fleet dashboard only works if every publisher emits the same names, so publish
 | Decimal and contract scaling | `-lowering` | The conversion has distinct failure modes and each is a different operator action; a venue doing it inline reports none of them |
 | `Update Flags`, `Action`, `Per-Instrument Seq` | `-lowering` | Each is derived, and two of them are bytes a venue was allowed to author and got wrong |
 | `Sequence Number`, `Reset Count`, the datagram | `-egress` | Per channel instance, persisted across restarts, and capped by the specification |
+| The socket: source IP address, non-blocking sends, `[[feed]] send_buffer_bytes` | `-egress` | A full buffer is a counted loss, never a wait, so the buffer is the burst a socket absorbs. The size is read back at open, because Linux caps it at `net.core.wmem_max` without an error |
 | Config, guards, shutdown, `EndOfSession` where the feed carries it | `-runtime` | Spec-timed, and the venue's `main` is one call into it |
 
 ## The shard and the channel instance

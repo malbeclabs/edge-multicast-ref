@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use prometheus::{GaugeVec, Registry};
 
+use super::DEPTH_FEEDS;
 use crate::labels::{channel_id_label, SourceIdLabels};
 use crate::opts::opts;
 use crate::ChannelLabels;
@@ -90,9 +91,6 @@ pub struct ChannelMetrics {
     snapshot_last_pass_timestamp_seconds: GaugeVec,
     source_ids: SourceIdLabels,
 }
-
-/// The feeds that carry a snapshot rotation, as the codec names them.
-const DEPTH_FEEDS: [&str; 2] = ["market-by-price", "market-by-order"];
 
 impl ChannelMetrics {
     /// `channels` is every `[[feed]]` block's channel this publisher sends on,

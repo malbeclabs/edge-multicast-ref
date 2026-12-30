@@ -15,3 +15,6 @@ pub use latency::LatencyMetrics;
 pub use lowering::LoweringMetrics;
 pub use process::ProcessMetrics;
 pub use refdata::RefdataMetrics;
+
+/// The feeds that carry a snapshot port role, as the codec names them.
+pub(crate) const DEPTH_FEEDS: [&str; 2] = ["market-by-price", "market-by-order"];

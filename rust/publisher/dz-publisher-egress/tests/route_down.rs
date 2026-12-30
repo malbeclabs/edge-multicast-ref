@@ -6,12 +6,12 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dz_edge_core::PortRole;
+use dz_edge_core::{Feed, PortRole};
 use dz_publisher_egress::{
     DatagramSink, EgressEndpoint, FailureScope, MulticastTransmitter, RouteState, SinkError, Tee,
 };
 
-use common::{doc_source, metrics, sample, FakeSink, FakeSocket, Verdict};
+use common::{doc_source, metrics, sample, FakeSink, FakeSocket, TestFeed, Verdict};
 
 #[test]
 fn a_member_whose_route_is_down_stays_in_the_fan_out_and_takes_the_next_datagram_when_it_returns() {
@@ -22,7 +22,7 @@ fn a_member_whose_route_is_down_stays_in_the_fan_out_and_takes_the_next_datagram
     let sink = FakeSink::essential("mktdata");
     sink.script([Verdict::RouteDown, Verdict::RouteDown]);
 
-    let mut fan_out = Tee::new(PortRole::Mktdata, Arc::clone(&metrics));
+    let mut fan_out = Tee::new(TestFeed::NAME, PortRole::Mktdata, Arc::clone(&metrics));
     fan_out.add(sink.boxed());
 
     fan_out.send(b"lost").expect("absorbed");
@@ -159,7 +159,7 @@ fn a_member_the_transmitter_gave_up_on_is_reported_as_given_up_not_back() {
     let metrics = metrics(&[PortRole::Mktdata], &[7]);
     let sink = FakeSink::essential("mktdata");
     sink.script([Verdict::RouteDown, Verdict::Broken]);
-    let mut fan_out = Tee::new(PortRole::Mktdata, Arc::clone(&metrics));
+    let mut fan_out = Tee::new(TestFeed::NAME, PortRole::Mktdata, Arc::clone(&metrics));
     fan_out.add(sink.boxed());
 
     fan_out.send(b"a").expect("absorbed");
@@ -179,7 +179,7 @@ fn a_full_buffer_during_an_outage_says_nothing_about_the_route() {
     let metrics = metrics(&[PortRole::Mktdata], &[7]);
     let sink = FakeSink::essential("mktdata");
     sink.script([Verdict::RouteDown, Verdict::WouldBlock]);
-    let mut fan_out = Tee::new(PortRole::Mktdata, Arc::clone(&metrics));
+    let mut fan_out = Tee::new(TestFeed::NAME, PortRole::Mktdata, Arc::clone(&metrics));
     fan_out.add(sink.boxed());
 
     fan_out.send(b"a").expect("absorbed");
@@ -197,7 +197,7 @@ fn only_an_essential_member_without_a_route_is_an_essential_route_down() {
     let metrics = metrics(&[PortRole::Mktdata], &[7]);
     let copy = FakeSink::new("mktdata");
     copy.always(Verdict::RouteDown);
-    let mut fan_out = Tee::new(PortRole::Mktdata, Arc::clone(&metrics));
+    let mut fan_out = Tee::new(TestFeed::NAME, PortRole::Mktdata, Arc::clone(&metrics));
     fan_out.add(FakeSink::essential("mktdata").boxed());
     fan_out.add(copy.boxed());
 
@@ -218,7 +218,7 @@ fn a_fan_out_whose_transmitter_has_no_route_did_not_reach_the_wire() {
     let metrics = metrics(&[PortRole::Mktdata], &[7]);
     let sink = FakeSink::essential("mktdata");
     sink.script([Verdict::RouteDown]);
-    let mut fan_out = Tee::new(PortRole::Mktdata, Arc::clone(&metrics));
+    let mut fan_out = Tee::new(TestFeed::NAME, PortRole::Mktdata, Arc::clone(&metrics));
     fan_out.add(sink.boxed());
 
     fan_out.send(b"a").expect("absorbed");

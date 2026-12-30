@@ -110,6 +110,7 @@ pub fn feeds(form: Form, to: Destinations) -> Vec<Feed> {
         // configure; a cycle here would be refused at load.
         snapshot_cycle: None,
         snapshot_rate: None,
+        send_buffer_bytes: None,
         heartbeat_interval: Duration::from_secs(1),
         definition_cycle: Duration::from_secs(1),
         manifest_cadence: Duration::from_millis(200),

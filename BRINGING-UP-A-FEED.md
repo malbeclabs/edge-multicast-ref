@@ -645,6 +645,7 @@ refdata_port = 41001
 # snapshot_port = 41002     # depth feeds only
 # snapshot_cycle = "5s"     # depth feeds only: one full rotation of the book
 # snapshot_rate = 800       # depth feeds only: snapshot datagrams per second
+# send_buffer_bytes = 4194304 # each socket's SO_SNDBUF; absent is the kernel default
 heartbeat_interval = "1s"
 definition_cycle = "30s"
 manifest_cadence = "5s"
@@ -1109,6 +1110,19 @@ kind = "a-venue-tob"
   `dz_publisher_snapshot_last_pass_timestamp_seconds`: alert on the pass
   above `1.1 x` the cycle, and on the last pass older than that, which is a
   rotation that has stopped. The metrics crate's README has both rules.
+- **`send_buffer_bytes` sizes the bursts a socket absorbs.** The sockets are
+  non-blocking, so a full send buffer loses the datagram and counts it on
+  `dz_publisher_egress_errors_total{reason="send_would_block"}`, labelled with
+  the feed; it never waits. The kernel default, about 208 KiB, loses
+  datagrams in ordinary bursts: a gap until the next snapshot on a depth
+  feed, and lost for good on order-intent, which has no snapshot. The key
+  applies to every socket of its block: mktdata, refdata and snapshot. Linux
+  caps the request at `net.core.wmem_max` without an error, so raise that
+  sysctl on the host to at least the request. The publisher reads the size
+  back at open, logs it once per socket, warns naming `net.core.wmem_max`
+  when it is short, and exports it as `dz_publisher_egress_send_buffer_bytes`.
+  Linux reports twice what it grants, so a whole grant of 4 MiB reads 8 MiB.
+  Refused at 0 and above 1,073,741,823.
 - **Addresses in examples are documentation ranges** (RFC 5737 and
   MCAST-TEST-NET). `scripts/check-public-repo-rules.sh` enforces that for code
   in this repository, and it is the same habit worth keeping in a config

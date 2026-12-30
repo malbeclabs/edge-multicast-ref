@@ -78,9 +78,10 @@ impl PortOpener for Transmitters {
                 role,
                 FailureScope::Process,
                 &KernelRoute,
+                feed.send_buffer_bytes,
             )?;
             let endpoint = transmitter.endpoint();
-            let mut fan_out = Tee::new(role, Arc::clone(&self.metrics));
+            let mut fan_out = Tee::new(feed.spec.as_str(), role, Arc::clone(&self.metrics));
             fan_out.add(Box::new(transmitter));
             Ok(Port {
                 endpoint,

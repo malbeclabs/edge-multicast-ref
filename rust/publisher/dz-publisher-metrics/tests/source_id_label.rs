@@ -145,6 +145,10 @@ fn two_source_ids_on_one_channel_id_are_two_series_and_process_families_carry_ne
 /// With one `Source ID`, every sample but uptime is the line `main` rendered
 /// at 7b99f45 for the same configuration and the same setters, read from a
 /// fixture captured there. Uptime is left out because it is the clock.
+///
+/// Two families differ from that capture, on purpose: `errors_total` gained
+/// `feed`, and `send_buffer_bytes` is new. Their lines were re-captured with
+/// that change, and every other line is still 7b99f45's.
 #[test]
 fn one_source_id_renders_as_before() {
     let channel = |feed, channel_id| ChannelLabels {

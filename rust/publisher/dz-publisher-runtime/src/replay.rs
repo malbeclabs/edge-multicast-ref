@@ -3137,6 +3137,7 @@ mod replay_tests {
         let on_a_host = |per_payload| {
             let feed = crate::config::Feed {
                 snapshot_rate: std::num::NonZeroU32::new(10),
+                send_buffer_bytes: None,
                 ..order_feed_with_rotation(Duration::from_millis(100))
             };
             let h = harness(feed);

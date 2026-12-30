@@ -1961,6 +1961,74 @@ fn a_zero_rate_and_a_rate_without_a_snapshot_port_are_refused() {
 }
 
 // ---------------------------------------------------------------------------
+// `[[feed]] send_buffer_bytes`: the send buffer of each socket a block opens.
+// ---------------------------------------------------------------------------
+
+/// A stated size resolves, on any feed, and an absent one is the kernel
+/// default. Zero is refused with its own error, and so is a size above what
+/// the kernel acts on.
+///
+/// **The revert:** drop the zero arm. Zero is then refused as too large,
+/// which names a bound that has nothing to do with it.
+#[test]
+fn a_send_buffer_resolves_and_zero_and_too_large_are_refused() {
+    let resolve = |feed: String| {
+        Document::parse(&Doc::valid().feed(feed).render())
+            .expect("parses")
+            .resolve()
+    };
+
+    let config = resolve(format!(
+        "{}send_buffer_bytes = 4194304\n",
+        Doc::valid().feed
+    ))
+    .expect("resolvable");
+    assert_eq!(
+        config.feeds[0]
+            .send_buffer_bytes
+            .map(std::num::NonZeroU32::get),
+        Some(4_194_304)
+    );
+    let config = resolve(format!(
+        "{}send_buffer_bytes = 8388608\n",
+        Doc::depth_feed_block()
+    ))
+    .expect("a depth feed takes it too");
+    assert_eq!(
+        config.feeds[0]
+            .send_buffer_bytes
+            .map(std::num::NonZeroU32::get),
+        Some(8_388_608)
+    );
+    let config = resolve(Doc::valid().feed).expect("resolvable");
+    assert_eq!(config.feeds[0].send_buffer_bytes, None);
+
+    let error = resolve(format!("{}send_buffer_bytes = 0\n", Doc::valid().feed)).unwrap_err();
+    assert!(matches!(error, StartupError::ZeroSendBuffer), "{error}");
+
+    let max = dz_publisher_egress::MAX_SEND_BUFFER_BYTES;
+    let config = resolve(format!("{}send_buffer_bytes = {max}\n", Doc::valid().feed))
+        .expect("the bound itself is taken");
+    assert_eq!(
+        config.feeds[0]
+            .send_buffer_bytes
+            .map(std::num::NonZeroU32::get),
+        Some(max)
+    );
+    for above in [u64::from(max) + 1, u64::from(u32::MAX) + 1] {
+        let error = resolve(format!(
+            "{}send_buffer_bytes = {above}\n",
+            Doc::valid().feed
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(error, StartupError::SendBufferTooLarge { bytes, max: stated } if bytes == above && stated == max),
+            "{error}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // `[egress] snapshot_budget`: the process's periodic snapshot bytes a second.
 // ---------------------------------------------------------------------------
 

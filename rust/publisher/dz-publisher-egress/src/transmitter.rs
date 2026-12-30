@@ -3,10 +3,11 @@
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
-use std::num::NonZeroU8;
+use std::num::{NonZeroU32, NonZeroU8};
 use std::time::{Duration, Instant};
 
 use dz_edge_core::{PortRole, MAX_DATAGRAM_SIZE};
+use nix::sys::socket::{getsockopt, setsockopt, sockopt::SndBuf};
 
 use crate::error::SinkError;
 use crate::instance::EgressEndpoint;
@@ -42,9 +43,51 @@ pub trait DatagramSocket {
     fn send(&self, datagram: &[u8]) -> Result<(), SinkError>;
 }
 
+/// The largest send buffer request a socket is opened with, in bytes.
+///
+/// Half of `i32::MAX`. `SO_SNDBUF` takes a C `int`, and Linux clamps a request
+/// to this before it doubles it, so the doubled size fits the `int` the kernel
+/// keeps it in. A larger request would not buy a larger buffer, and one above
+/// `i32::MAX` would wrap negative on the way in.
+pub const MAX_SEND_BUFFER_BYTES: u32 = i32::MAX.unsigned_abs() / 2;
+
+/// How many times the request the kernel reports when it grants it whole.
+///
+/// Linux doubles the request to leave room for its own bookkeeping, and
+/// reports the doubled value. Other kernels report what was asked.
+const KERNEL_REPORTS: u64 = if cfg!(target_os = "linux") { 2 } else { 1 };
+
+/// What a socket's send buffer came to: what was asked for, and what the
+/// kernel holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SendBuffer {
+    /// The request, or `None` for the kernel default.
+    pub requested: Option<NonZeroU32>,
+    /// `SO_SNDBUF` as read back after the open. On Linux it is twice the
+    /// request, capped at twice `net.core.wmem_max`.
+    pub effective: usize,
+}
+
+impl SendBuffer {
+    /// Whether the kernel granted less than the request.
+    ///
+    /// **The rule:** short when the read-back is below what the kernel reports
+    /// for a whole grant, which on Linux is twice the request. So a request of
+    /// 4 MiB reading back 8 MiB is whole, and one reading back 4 MiB was capped
+    /// at a `net.core.wmem_max` of 2 MiB. The default is never short: nothing
+    /// was asked for.
+    #[must_use]
+    pub fn is_short(&self) -> bool {
+        self.requested.is_some_and(|requested| {
+            let whole = u64::from(requested.get()) * KERNEL_REPORTS;
+            u64::try_from(self.effective).is_ok_and(|effective| effective < whole)
+        })
+    }
+}
+
 /// A real UDP socket, opened under the discipline the design settled on.
 ///
-/// Four decisions, all made here so that nothing above can unmake them:
+/// Five decisions, all made here so that nothing above can unmake them:
 ///
 /// - **Bound to the route-derived source address.** The channel instance a
 ///   subscriber tracks is keyed on that address, so it is pinned by the bind
@@ -59,8 +102,17 @@ pub trait DatagramSocket {
 ///   publish loop: the datagram already has a number, and the messages queueing
 ///   behind a blocked send are for every other instrument this publisher
 ///   serves.
+/// - **The send buffer is the operator's, and read back.** Non-blocking makes
+///   the buffer's size the size of a burst this socket can absorb, and the
+///   kernel default, about 208 KiB, is 35 to 50 ms of order-intent at its peak.
+///   A stated size is applied with `SO_SNDBUF`; an unstated one leaves the
+///   default, as before the option existed. Either way the size is read back,
+///   because Linux caps a request at `net.core.wmem_max` without an error, and
+///   a host nobody tuned would otherwise run on a fraction of what its document
+///   says. See [`SendBuffer`].
 pub struct KernelSocket {
     socket: UdpSocket,
+    send_buffer: SendBuffer,
 }
 
 impl KernelSocket {
@@ -68,18 +120,40 @@ impl KernelSocket {
     ///
     /// # Errors
     ///
-    /// The bind, the TTL, or the connect. A bind that fails because the source
-    /// address does not exist is the tunnel-address-moved failure, and it is
-    /// reported here rather than survived: the address is re-derived by opening
-    /// a new socket, which is a decision for whatever supervises this
-    /// publisher.
+    /// The bind, the TTL, the send buffer, or the connect. A bind that fails
+    /// because the source address does not exist is the tunnel-address-moved
+    /// failure, and it is reported here rather than survived: the address is
+    /// re-derived by opening a new socket, which is a decision for whatever
+    /// supervises this publisher.
     ///
     /// `ttl` is a [`NonZeroU8`] because a hop count of zero is accepted by
     /// `set_multicast_ttl_v4` and carried by no interface. See
     /// [`EgressPolicy::ttl`].
-    pub fn open(source: Ipv4Addr, destination: SocketAddrV4, ttl: NonZeroU8) -> io::Result<Self> {
+    ///
+    /// `send_buffer` is the `SO_SNDBUF` request in bytes, `None` for the
+    /// kernel default. A request above [`MAX_SEND_BUFFER_BYTES`] is clamped to
+    /// it. A request the kernel caps is not an error: it opens, and
+    /// [`Self::send_buffer`] says what it got.
+    pub fn open(
+        source: Ipv4Addr,
+        destination: SocketAddrV4,
+        ttl: NonZeroU8,
+        send_buffer: Option<NonZeroU32>,
+    ) -> io::Result<Self> {
         let socket = UdpSocket::bind(SocketAddrV4::new(source, 0))?;
         socket.set_multicast_ttl_v4(u32::from(ttl.get()))?;
+        if let Some(requested) = send_buffer {
+            let bytes = usize::try_from(requested.get().min(MAX_SEND_BUFFER_BYTES))
+                .map_err(io::Error::other)?;
+            setsockopt(&socket, SndBuf, &bytes)?;
+        }
+        // Read back rather than assumed: the kernel caps the request at
+        // `net.core.wmem_max` and says nothing, so the request is not evidence
+        // of the size.
+        let send_buffer = SendBuffer {
+            requested: send_buffer,
+            effective: getsockopt(&socket, SndBuf)?,
+        };
         // Left at the kernel default, which is on. A subscriber co-located
         // with the publisher — a health checker, a local parser — receives the
         // group through it, and disabling it would make a publisher that is
@@ -87,7 +161,17 @@ impl KernelSocket {
         // Stated rather than omitted, so that it reads as a decision.
         socket.set_nonblocking(true)?;
         socket.connect(destination)?;
-        Ok(Self { socket })
+        Ok(Self {
+            socket,
+            send_buffer,
+        })
+    }
+
+    /// The send buffer this socket was opened with, as the kernel reported it
+    /// at the open.
+    #[must_use]
+    pub const fn send_buffer(&self) -> SendBuffer {
+        self.send_buffer
     }
 }
 
@@ -193,6 +277,9 @@ impl MulticastTransmitter<KernelSocket> {
     /// endpoint the sequencer will key on is taken from the address that was
     /// actually bound.
     ///
+    /// `send_buffer` is the feed's `SO_SNDBUF` request; see
+    /// [`KernelSocket::open`].
+    ///
     /// # Errors
     ///
     /// [`OpenError`]: the source address was refused, or the socket would not
@@ -204,9 +291,10 @@ impl MulticastTransmitter<KernelSocket> {
         port_role: PortRole,
         scope: FailureScope,
         route: &dyn RouteLookup,
+        send_buffer: Option<NonZeroU32>,
     ) -> Result<Self, OpenError> {
         let source = policy.resolve_source(destination, route)?;
-        let socket = KernelSocket::open(source, destination, policy.ttl)
+        let socket = KernelSocket::open(source, destination, policy.ttl, send_buffer)
             .map_err(|source| OpenError::Socket { source })?;
         Ok(Self::new(
             name,
@@ -214,6 +302,13 @@ impl MulticastTransmitter<KernelSocket> {
             EgressEndpoint::new(port_role, source, destination.port()),
             scope,
         ))
+    }
+
+    /// The send buffer the socket was opened with; see
+    /// [`KernelSocket::send_buffer`].
+    #[must_use]
+    pub const fn send_buffer(&self) -> SendBuffer {
+        self.socket.send_buffer()
     }
 }
 
@@ -351,6 +446,7 @@ mod tests {
                 PortRole::Mktdata,
                 FailureScope::Process,
                 &LoopbackRoute,
+                None,
             )
             .expect("a loopback source and a documentation group");
 
@@ -364,5 +460,109 @@ mod tests {
                 "the socket holds the hop count the policy stated"
             );
         }
+    }
+
+    /// A documentation group the loopback route resolves, for the send buffer
+    /// tests: nothing is sent and nothing is joined.
+    fn open_on_loopback(send_buffer: Option<NonZeroU32>) -> KernelSocket {
+        KernelSocket::open(
+            Ipv4Addr::LOCALHOST,
+            SocketAddrV4::new(Ipv4Addr::new(233, 252, 0, 9), 41_004),
+            DEFAULT_TTL,
+            send_buffer,
+        )
+        .expect("a loopback source and a documentation group")
+    }
+
+    /// `net.core.wmem_max`, which caps an unprivileged `SO_SNDBUF` request.
+    #[cfg(target_os = "linux")]
+    fn wmem_max() -> u32 {
+        std::fs::read_to_string("/proc/sys/net/core/wmem_max")
+            .expect("Linux states wmem_max")
+            .trim()
+            .parse()
+            .expect("a byte count")
+    }
+
+    /// A stated send buffer is the one the socket holds, read back off the
+    /// kernel.
+    ///
+    /// 64 KiB, under the stock `wmem_max` of 208 KiB, so any host grants it
+    /// whole. Its read-back is 128 KiB, and a socket that kept the stock
+    /// default reads back 208 KiB, so the equality tells the two apart.
+    ///
+    /// **The revert:** skip the `setsockopt`. The read-back is the default.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stated_send_buffer_is_the_one_the_socket_holds() {
+        let requested = NonZeroU32::new(64 * 1024).expect("not zero");
+        assert!(
+            requested.get() <= wmem_max(),
+            "this host's wmem_max is below 64 KiB"
+        );
+
+        let send_buffer = open_on_loopback(Some(requested)).send_buffer();
+
+        let asked = usize::try_from(requested.get()).expect("fits");
+        assert!(send_buffer.effective >= asked, "{send_buffer:?}");
+        assert_eq!(
+            send_buffer.effective,
+            2 * asked,
+            "Linux reports twice a request it grants whole"
+        );
+        assert!(!send_buffer.is_short(), "{send_buffer:?}");
+    }
+
+    /// With no size stated, the socket keeps the kernel default: the same size
+    /// a plain socket opened beside it reads back.
+    ///
+    /// **The revert:** set a size when none is stated. The two differ.
+    #[test]
+    fn with_no_send_buffer_stated_the_socket_keeps_the_kernel_default() {
+        let plain =
+            UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("a loopback socket");
+        let default: usize = getsockopt(&plain, SndBuf).expect("the kernel reports its default");
+
+        let send_buffer = open_on_loopback(None).send_buffer();
+
+        assert_eq!(
+            send_buffer,
+            SendBuffer {
+                requested: None,
+                effective: default,
+            }
+        );
+        assert!(!send_buffer.is_short(), "nothing was asked for");
+    }
+
+    /// A request above `wmem_max` opens, on the capped size, and says it is
+    /// short.
+    ///
+    /// The request is read off this host, a MiB above its `wmem_max`, so the
+    /// test holds on a stock host and on a tuned one alike.
+    ///
+    /// **The revert:** report the request as the effective size instead of
+    /// the read-back. It is then neither the capped size nor short.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_request_above_wmem_max_opens_on_the_capped_size() {
+        let cap = wmem_max();
+        let Some(above) = cap
+            .checked_add(1024 * 1024)
+            .filter(|above| *above <= MAX_SEND_BUFFER_BYTES)
+        else {
+            eprintln!("wmem_max {cap} leaves no request above it to make");
+            return;
+        };
+        let requested = NonZeroU32::new(above).expect("not zero");
+
+        let send_buffer = open_on_loopback(Some(requested)).send_buffer();
+
+        assert_eq!(
+            send_buffer.effective,
+            2 * usize::try_from(cap).expect("fits"),
+            "Linux caps the request at wmem_max and reports twice that"
+        );
+        assert!(send_buffer.is_short(), "{send_buffer:?}");
     }
 }

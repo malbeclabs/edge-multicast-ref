@@ -63,7 +63,8 @@ use dz_edge_perp_stats::PerpStatsFeed;
 use dz_edge_tob::TopOfBook;
 use dz_ingress_core::Input;
 use dz_publisher_egress::{
-    EraStore, FailureScope, KernelRoute, MulticastTransmitter, ReferenceStream, RouteState, Tee,
+    EraStore, FailureScope, KernelRoute, MulticastTransmitter, ReferenceStream, RouteLookup,
+    RouteState, SendBuffer, Tee,
 };
 use dz_publisher_lowering::LoweringError;
 use dz_publisher_metrics::{PublisherMetrics, PublisherMetricsConfig};
@@ -1266,11 +1267,22 @@ pub fn compose_feeds(
 /// one, so a depth feed with no snapshot port is a feed whose subscribers
 /// diverge one gap at a time and never recover. That is exactly why
 /// `snapshot_port` is required for a depth feed rather than optional.
+///
+/// # Every socket states its send buffer once
+///
+/// `[[feed]] send_buffer_bytes` reaches every port role's socket, and what the
+/// kernel made of it is read back, logged and set on
+/// `dz_publisher_egress_send_buffer_bytes` here, at open. A request the host
+/// capped is a warning and not a refusal: the publisher runs on the buffer it
+/// got, and the operator is told which sysctl to raise.
+///
+/// `route` is a trait object so a test can open real sockets on loopback; the
+/// runtime passes [`KernelRoute`].
 fn open_ports(
     feed: &Feed,
     config: &Config,
     metrics: &Arc<PublisherMetrics>,
-    route: &KernelRoute,
+    route: &dyn RouteLookup,
 ) -> Result<Ports, StartupError> {
     let open = |name: &'static str, port_role: PortRole, dst_port: u16| {
         let destination = SocketAddrV4::new(feed.group, dst_port);
@@ -1281,9 +1293,21 @@ fn open_ports(
             port_role,
             FailureScope::Process,
             route,
+            feed.send_buffer_bytes,
         )?;
+        let send_buffer = transmitter.send_buffer();
+        metrics
+            .egress()
+            .set_send_buffer(port_role, feed.spec.as_str(), send_buffer.effective);
+        eprintln!(
+            "dz-publisher-runtime: {}",
+            send_buffer_line(feed, port_role, send_buffer)
+        );
+        if let Some(line) = short_send_buffer_line(feed, port_role, send_buffer) {
+            eprintln!("dz-publisher-runtime: {line}");
+        }
         let endpoint = transmitter.endpoint();
-        let mut sink = Tee::new(port_role, Arc::clone(metrics));
+        let mut sink = Tee::new(feed.spec.as_str(), port_role, Arc::clone(metrics));
         sink.add(Box::new(transmitter));
         // `[adapter.tee]` adds a second member to this fan-out, and to this
         // rather than as a second transmitter: it darkens nothing when it
@@ -1333,6 +1357,50 @@ fn open_ports(
             None => None,
         },
     })
+}
+
+/// The line every socket earns at open: the send buffer the kernel reports,
+/// and what was asked for.
+fn send_buffer_line(feed: &Feed, port_role: PortRole, send_buffer: SendBuffer) -> String {
+    let requested = match send_buffer.requested {
+        Some(bytes) => format!("`send_buffer_bytes` {bytes}"),
+        None => "no `send_buffer_bytes`, so the kernel default".to_owned(),
+    };
+    format!(
+        "`{}` on shard `{}`, {}: send buffer {} bytes as the kernel reports it, for {requested}",
+        feed.spec.as_str(),
+        feed.shard,
+        port_role.as_str(),
+        send_buffer.effective
+    )
+}
+
+/// The warning a socket earns when the kernel granted less than the request,
+/// and `None` when it granted all of it. See [`SendBuffer::is_short`] for the
+/// rule.
+///
+/// **It names `net.core.wmem_max`**, because that is the only thing that caps
+/// an unprivileged request on Linux, and the line exists so the operator can
+/// raise it without reading the kernel's source to learn which.
+fn short_send_buffer_line(
+    feed: &Feed,
+    port_role: PortRole,
+    send_buffer: SendBuffer,
+) -> Option<String> {
+    if !send_buffer.is_short() {
+        return None;
+    }
+    let requested = send_buffer.requested?;
+    Some(format!(
+        "warning: `{}` on shard `{}`, {}: the kernel reports a send buffer of {} bytes for \
+         `send_buffer_bytes` {requested}, which is short of the request: `net.core.wmem_max` \
+         caps it, and Linux reports twice what it grants. Raise `net.core.wmem_max` to at least \
+         {requested}, or this socket drops the bursts the request was sized for",
+        feed.spec.as_str(),
+        feed.shard,
+        port_role.as_str(),
+        send_buffer.effective
+    ))
 }
 
 /// The line an offer on an unknown shard name earns.
@@ -4505,5 +4573,144 @@ mod tests {
             }
             std::task::Poll::Pending => panic!("the primary gave up"),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // `[[feed]] send_buffer_bytes`, at the sockets
+    // -----------------------------------------------------------------------
+
+    /// A route that resolves the loopback address, so `open_ports` opens real
+    /// sockets with no route to a multicast group.
+    struct LoopbackRoute;
+
+    impl RouteLookup for LoopbackRoute {
+        fn source_for(&self, _destination: SocketAddrV4) -> std::io::Result<std::net::Ipv4Addr> {
+            Ok(std::net::Ipv4Addr::LOCALHOST)
+        }
+    }
+
+    /// The gauge carries what the kernel granted, not what the document asked
+    /// for, on every socket of the feed.
+    ///
+    /// The request is a MiB above this host's `net.core.wmem_max`, read off
+    /// the host, so it is capped on a stock host and on a tuned one alike. The
+    /// sockets are real and on loopback: nothing is sent and nothing joined.
+    ///
+    /// **The revert:** report the request as the effective size instead of
+    /// the read-back. The gauge then shows the request.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_capped_send_buffer_reaches_the_gauge_capped() {
+        let wmem_max: u32 = std::fs::read_to_string("/proc/sys/net/core/wmem_max")
+            .expect("Linux states wmem_max")
+            .trim()
+            .parse()
+            .expect("a byte count");
+        let Some(above) = wmem_max
+            .checked_add(1024 * 1024)
+            .filter(|above| *above <= dz_publisher_egress::MAX_SEND_BUFFER_BYTES)
+        else {
+            eprintln!("wmem_max {wmem_max} leaves no request above it to make");
+            return;
+        };
+        let mut config = crate::config::Document::parse(&document(
+            &state_dir_that_cannot_be_created("send-buffer"),
+        ))
+        .expect("the document is valid")
+        .resolve()
+        .expect("and it resolves");
+        config.feeds[0].send_buffer_bytes = std::num::NonZeroU32::new(above);
+        let metrics = Arc::new(PublisherMetrics::new(&PublisherMetricsConfig {
+            venue: "a-venue",
+            source_ids: &[41],
+            port_roles: &[PortRole::Mktdata, PortRole::Refdata],
+            connections: &[],
+            channels: &[dz_publisher_metrics::ChannelLabels {
+                source_id: 41,
+                feed: "top-of-book",
+                channel_id: 3,
+            }],
+            ingress_message_types: &[],
+        }));
+
+        let _ports = open_ports(&config.feeds[0], &config, &metrics, &LoopbackRoute)
+            .expect("loopback sockets open, capped or not");
+
+        let rendered = metrics.render();
+        let capped = 2 * u64::from(wmem_max);
+        for port_role in ["mktdata", "refdata"] {
+            let line = rendered
+                .lines()
+                .find(|line| {
+                    line.starts_with("dz_publisher_egress_send_buffer_bytes{")
+                        && line.contains("feed=\"top-of-book\"")
+                        && line.contains(&format!("port_role=\"{port_role}\""))
+                })
+                .unwrap_or_else(|| panic!("no {port_role} gauge in:\n{rendered}"));
+            assert!(
+                line.ends_with(&format!(" {capped}")),
+                "Linux reports twice wmem_max for a capped request: {line}"
+            );
+        }
+    }
+
+    /// Every socket states its size once, and a capped one is a warning that
+    /// names `net.core.wmem_max` and the size to raise it to. A whole grant
+    /// and the default earn no warning.
+    ///
+    /// **The revert:** compare the read-back with the request rather than with
+    /// twice it. A whole grant on Linux, which reads back twice the request,
+    /// still passes, and the capped one here, which reads back more than the
+    /// request and less than twice it, earns no warning.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_capped_send_buffer_earns_a_warning_naming_wmem_max() {
+        let config = crate::config::Document::parse(&document(&state_dir_that_cannot_be_created(
+            "send-buffer-line",
+        )))
+        .expect("the document is valid")
+        .resolve()
+        .expect("and it resolves");
+        let feed = &config.feeds[0];
+        let requested = std::num::NonZeroU32::new(4_194_304);
+
+        let capped = SendBuffer {
+            requested,
+            effective: 6_291_456,
+        };
+        let warning = short_send_buffer_line(feed, PortRole::Mktdata, capped)
+            .expect("6 MiB read back is 3 MiB granted, short of 4 MiB");
+        for part in [
+            "`net.core.wmem_max`",
+            "4194304",
+            "6291456",
+            "mktdata",
+            "top-of-book",
+        ] {
+            assert!(warning.contains(part), "{part} in: {warning}");
+        }
+        let line = send_buffer_line(feed, PortRole::Mktdata, capped);
+        assert!(
+            line.contains("6291456") && line.contains("`send_buffer_bytes` 4194304"),
+            "{line}"
+        );
+
+        let whole = SendBuffer {
+            requested,
+            effective: 8_388_608,
+        };
+        assert_eq!(short_send_buffer_line(feed, PortRole::Mktdata, whole), None);
+        let default = SendBuffer {
+            requested: None,
+            effective: 212_992,
+        };
+        assert_eq!(
+            short_send_buffer_line(feed, PortRole::Refdata, default),
+            None
+        );
+        assert!(
+            send_buffer_line(feed, PortRole::Refdata, default).contains("kernel default"),
+            "the line says no size was asked for"
+        );
     }
 }

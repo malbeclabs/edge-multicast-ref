@@ -105,8 +105,8 @@ pub trait DatagramSink {
 
 /// Every datagram to several sinks.
 ///
-/// One `Tee` serves one port role, because that is the granularity the metric
-/// families are labelled at and because its members all carry the same
+/// One `Tee` serves one feed's port role, because that is the granularity the
+/// error family is labelled at and because its members all carry the same
 /// numbered series.
 ///
 /// # A member's failure never ends a send
@@ -135,6 +135,8 @@ pub trait DatagramSink {
 /// The one outcome that *is* returned is a `Tee` with nothing live left, which
 /// is not a member's failure but the absence of any destination at all.
 pub struct Tee {
+    /// The codec's `Feed::NAME` for the feed whose datagrams this fans out.
+    feed: &'static str,
     port_role: PortRole,
     metrics: Arc<PublisherMetrics>,
     members: Vec<Member>,
@@ -168,12 +170,14 @@ pub enum RouteState {
 }
 
 impl Tee {
-    /// An empty fan-out for one port role. `port_role` is the label every
-    /// failure this fan-out absorbs is counted under, so it must be the role
-    /// its members actually serve.
+    /// An empty fan-out for one feed's port role. `feed` and `port_role` are
+    /// the labels every failure this fan-out absorbs is counted under, so they
+    /// must be the feed and the role its members actually serve. `feed` is
+    /// the codec's `Feed::NAME`, which is what the composer counts under too.
     #[must_use]
-    pub fn new(port_role: PortRole, metrics: Arc<PublisherMetrics>) -> Self {
+    pub fn new(feed: &'static str, port_role: PortRole, metrics: Arc<PublisherMetrics>) -> Self {
         Self {
+            feed,
             port_role,
             metrics,
             members: Vec::new(),
@@ -314,7 +318,9 @@ impl DatagramSink for Tee {
                         member.route_down = true;
                     }
                     member.failures += 1;
-                    self.metrics.egress().error(self.port_role, error.reason());
+                    self.metrics
+                        .egress()
+                        .error(self.port_role, self.feed, error.reason());
                     if !error.is_transient() {
                         member.live = false;
                         member.gave_up = std::mem::take(&mut member.route_down);

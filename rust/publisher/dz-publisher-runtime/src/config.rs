@@ -46,7 +46,7 @@ use dz_edge_order_intent::OrderIntent;
 use dz_edge_perp_stats::PerpStatsFeed;
 use dz_edge_tob::TopOfBook;
 use dz_ingress_core::{IngressConfig, Kind, Policy, PolicyOverrides};
-use dz_publisher_egress::{EgressPolicy, Ipv4Prefix};
+use dz_publisher_egress::{EgressPolicy, Ipv4Prefix, MAX_SEND_BUFFER_BYTES};
 use dz_publisher_lowering::SourceId;
 use dz_publisher_metrics::ChannelLabels;
 use dz_publisher_refdata::{IdAllocation, Identity, SelectionPolicy, VenueKeys};
@@ -487,6 +487,34 @@ pub struct FeedSection {
     /// [`StartupError::SnapshotRateWithoutPort`].
     #[serde(default)]
     pub snapshot_rate: Option<u32>,
+
+    /// The send buffer of every socket this block opens, in bytes: its mktdata
+    /// and refdata ports, and its snapshot port on a depth feed. Optional:
+    /// absent leaves the kernel default, as before the key existed.
+    ///
+    /// # Why the key exists
+    ///
+    /// The sockets are non-blocking, so a full buffer is a datagram lost and
+    /// counted, never a wait. The kernel default, about 208 KiB, makes that
+    /// loss happen in ordinary bursts: a publisher on it lost bursts of a few
+    /// hundred market-by-order datagrams, each a gap until the next snapshot,
+    /// and order-intent, which has no snapshot, for good.
+    ///
+    /// # What the host does to it
+    ///
+    /// Linux caps the request at `net.core.wmem_max` without an error, so the
+    /// size is read back at open, logged once per socket, and exported as
+    /// `dz_publisher_egress_send_buffer_bytes`. A capped request is a warning
+    /// naming `wmem_max`, not a refusal: the publisher still runs, on the
+    /// buffer it was given.
+    ///
+    /// Refused at 0, which Linux raises to its floor of a few KiB, so a
+    /// socket that drops nearly every burst, and above
+    /// [`MAX_SEND_BUFFER_BYTES`](dz_publisher_egress::MAX_SEND_BUFFER_BYTES),
+    /// which the kernel would clamp. See [`StartupError::ZeroSendBuffer`] and
+    /// [`StartupError::SendBufferTooLarge`].
+    #[serde(default)]
+    pub send_buffer_bytes: Option<u64>,
 
     #[serde(default = "default_heartbeat", deserialize_with = "de_duration")]
     pub heartbeat_interval: Duration,
@@ -1055,6 +1083,11 @@ pub struct Feed {
     /// stated on a feed with no snapshot port role. See
     /// [`FeedSection::snapshot_rate`].
     pub snapshot_rate: Option<NonZeroU32>,
+    /// The `SO_SNDBUF` request for every socket of this block; `None` for the
+    /// kernel default. Never above
+    /// [`MAX_SEND_BUFFER_BYTES`](dz_publisher_egress::MAX_SEND_BUFFER_BYTES).
+    /// See [`FeedSection::send_buffer_bytes`].
+    pub send_buffer_bytes: Option<NonZeroU32>,
     pub heartbeat_interval: Duration,
     /// The publisher-wide value, which every feed carries identically: it paces
     /// one reference-data registry. Either the one an enabled `[[feed]]` block
@@ -1730,6 +1763,22 @@ impl FeedSection {
             }
             Some(rate) => Some(NonZeroU32::new(rate).ok_or(StartupError::ZeroSnapshotRate)?),
         };
+        // Zero first, with its own message: it is not a large request, and
+        // naming the bound would send an operator the wrong way.
+        let send_buffer_bytes = match self.send_buffer_bytes {
+            None => None,
+            Some(0) => return Err(StartupError::ZeroSendBuffer),
+            Some(bytes) => Some(
+                u32::try_from(bytes)
+                    .ok()
+                    .filter(|bytes| *bytes <= MAX_SEND_BUFFER_BYTES)
+                    .and_then(NonZeroU32::new)
+                    .ok_or(StartupError::SendBufferTooLarge {
+                        bytes,
+                        max: MAX_SEND_BUFFER_BYTES,
+                    })?,
+            ),
+        };
 
         // `definition_cycle` and `idle_guard` are not here: they are checked
         // once, across every enabled block, by `one_stated`.
@@ -1758,6 +1807,7 @@ impl FeedSection {
             snapshot_port: self.snapshot_port,
             snapshot_cycle: self.snapshot_cycle,
             snapshot_rate,
+            send_buffer_bytes,
             heartbeat_interval: self.heartbeat_interval,
             definition_cycle,
             manifest_cadence: self.manifest_cadence,
