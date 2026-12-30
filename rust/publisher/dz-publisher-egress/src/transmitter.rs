@@ -7,6 +7,7 @@ use std::num::{NonZeroU32, NonZeroU8};
 use std::time::{Duration, Instant};
 
 use dz_edge_core::{PortRole, MAX_DATAGRAM_SIZE};
+use nix::errno::Errno;
 use nix::sys::socket::{getsockopt, setsockopt, sockopt::SndBuf};
 
 use crate::error::SinkError;
@@ -57,6 +58,17 @@ pub const MAX_SEND_BUFFER_BYTES: u32 = i32::MAX.unsigned_abs() / 2;
 /// reports the doubled value. Other kernels report what was asked.
 const KERNEL_REPORTS: u64 = if cfg!(target_os = "linux") { 2 } else { 1 };
 
+/// The sysctl that caps an unprivileged send buffer request on this kernel.
+///
+/// Linux caps a request at it without an error. macOS and the BSDs refuse a
+/// request above it with `ENOBUFS`, and the socket keeps its default; see
+/// [`KernelSocket::open`].
+pub const SEND_BUFFER_CAP: &str = if cfg!(target_os = "linux") {
+    "net.core.wmem_max"
+} else {
+    "kern.ipc.maxsockbuf"
+};
+
 /// What a socket's send buffer came to: what was asked for, and what the
 /// kernel holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +78,9 @@ pub struct SendBuffer {
     /// `SO_SNDBUF` as read back after the open. On Linux it is twice the
     /// request, capped at twice `net.core.wmem_max`.
     pub effective: usize,
+    /// `SO_SNDBUF` as read back before any request: what a plain socket gets
+    /// on this host. On Linux that is `net.core.wmem_default`.
+    pub default: usize,
 }
 
 impl SendBuffer {
@@ -82,6 +97,34 @@ impl SendBuffer {
             let whole = u64::from(requested.get()) * KERNEL_REPORTS;
             u64::try_from(self.effective).is_ok_and(|effective| effective < whole)
         })
+    }
+
+    /// Whether the request left the socket with less than a plain socket gets.
+    ///
+    /// A request below the kernel default shrinks the buffer, which is the
+    /// opposite of what the key is for, and Linux raises anything below its
+    /// floor, about 2 KiB of request, to the same few KiB. A size meant in KiB
+    /// or MiB and written as bytes lands here. The default is never below
+    /// itself: nothing was asked for.
+    #[must_use]
+    pub fn is_below_default(&self) -> bool {
+        self.requested.is_some() && self.effective < self.default
+    }
+}
+
+/// What a failed `SO_SNDBUF` request means, on a kernel that is or is not
+/// Linux.
+///
+/// macOS and the BSDs refuse a request above `kern.ipc.maxsockbuf` with
+/// `ENOBUFS` and leave the socket on its default. That is the same outcome as
+/// Linux's silent cap, a smaller buffer than asked for, so it is treated the
+/// same: the socket opens, the read-back shows the default, and
+/// [`SendBuffer::is_short`] flags it. Linux never returns `ENOBUFS` here, so
+/// on Linux it stays an error, as any other failure does everywhere.
+fn send_buffer_set(result: nix::Result<()>, linux: bool) -> io::Result<()> {
+    match result {
+        Err(Errno::ENOBUFS) if !linux => Ok(()),
+        other => other.map_err(io::Error::from),
     }
 }
 
@@ -109,7 +152,8 @@ impl SendBuffer {
 ///   default, as before the option existed. Either way the size is read back,
 ///   because Linux caps a request at `net.core.wmem_max` without an error, and
 ///   a host nobody tuned would otherwise run on a fraction of what its document
-///   says. See [`SendBuffer`].
+///   says. The default is read first, so a request that shrinks the buffer can
+///   be told apart. See [`SendBuffer`].
 pub struct KernelSocket {
     socket: UdpSocket,
     send_buffer: SendBuffer,
@@ -133,7 +177,10 @@ impl KernelSocket {
     /// `send_buffer` is the `SO_SNDBUF` request in bytes, `None` for the
     /// kernel default. A request above [`MAX_SEND_BUFFER_BYTES`] is clamped to
     /// it. A request the kernel caps is not an error: it opens, and
-    /// [`Self::send_buffer`] says what it got.
+    /// [`Self::send_buffer`] says what it got. Linux caps it at
+    /// `net.core.wmem_max`. macOS and the BSDs refuse one above
+    /// `kern.ipc.maxsockbuf` with `ENOBUFS`, and that opens too, on the
+    /// default.
     pub fn open(
         source: Ipv4Addr,
         destination: SocketAddrV4,
@@ -142,10 +189,15 @@ impl KernelSocket {
     ) -> io::Result<Self> {
         let socket = UdpSocket::bind(SocketAddrV4::new(source, 0))?;
         socket.set_multicast_ttl_v4(u32::from(ttl.get()))?;
+        // Read before the request, so a request below it can be named.
+        let default = getsockopt(&socket, SndBuf)?;
         if let Some(requested) = send_buffer {
             let bytes = usize::try_from(requested.get().min(MAX_SEND_BUFFER_BYTES))
                 .map_err(io::Error::other)?;
-            setsockopt(&socket, SndBuf, &bytes)?;
+            send_buffer_set(
+                setsockopt(&socket, SndBuf, &bytes),
+                cfg!(target_os = "linux"),
+            )?;
         }
         // Read back rather than assumed: the kernel caps the request at
         // `net.core.wmem_max` and says nothing, so the request is not evidence
@@ -153,6 +205,7 @@ impl KernelSocket {
         let send_buffer = SendBuffer {
             requested: send_buffer,
             effective: getsockopt(&socket, SndBuf)?,
+            default,
         };
         // Left at the kernel default, which is on. A subscriber co-located
         // with the publisher — a health checker, a local parser — receives the
@@ -474,14 +527,18 @@ mod tests {
         .expect("a loopback source and a documentation group")
     }
 
-    /// `net.core.wmem_max`, which caps an unprivileged `SO_SNDBUF` request.
+    /// `net.core.wmem_max`, which caps an unprivileged `SO_SNDBUF` request,
+    /// or `None` where `/proc` does not have it.
+    ///
+    /// A container with its own network namespace may not: many kernels
+    /// register the file for the initial namespace only.
     #[cfg(target_os = "linux")]
-    fn wmem_max() -> u32 {
-        std::fs::read_to_string("/proc/sys/net/core/wmem_max")
-            .expect("Linux states wmem_max")
-            .trim()
-            .parse()
-            .expect("a byte count")
+    fn wmem_max() -> Option<u32> {
+        match std::fs::read_to_string("/proc/sys/net/core/wmem_max") {
+            Ok(text) => Some(text.trim().parse().expect("a byte count")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => panic!("reading wmem_max: {error}"),
+        }
     }
 
     /// A stated send buffer is the one the socket holds, read back off the
@@ -496,10 +553,12 @@ mod tests {
     #[test]
     fn a_stated_send_buffer_is_the_one_the_socket_holds() {
         let requested = NonZeroU32::new(64 * 1024).expect("not zero");
-        assert!(
-            requested.get() <= wmem_max(),
-            "this host's wmem_max is below 64 KiB"
-        );
+        if let Some(cap) = wmem_max() {
+            assert!(
+                requested.get() <= cap,
+                "this host's wmem_max is below 64 KiB"
+            );
+        }
 
         let send_buffer = open_on_loopback(Some(requested)).send_buffer();
 
@@ -530,9 +589,50 @@ mod tests {
             SendBuffer {
                 requested: None,
                 effective: default,
+                default,
             }
         );
         assert!(!send_buffer.is_short(), "nothing was asked for");
+        assert!(!send_buffer.is_below_default(), "nothing was asked for");
+    }
+
+    /// A request below the kernel default leaves the socket smaller than a
+    /// plain one, and says so.
+    ///
+    /// 4 KiB is below Linux's floor, so the kernel raises it to a few KiB, and
+    /// it is below any stock default. It is the size a document gets when
+    /// `4096` was meant as KiB.
+    ///
+    /// **The revert:** read the default after the request rather than
+    /// before. The default is then the shrunken size, and nothing is below it.
+    #[test]
+    fn a_request_below_the_default_says_it_shrank_the_buffer() {
+        let plain =
+            UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("a loopback socket");
+        let default: usize = getsockopt(&plain, SndBuf).expect("the kernel reports its default");
+
+        let send_buffer = open_on_loopback(NonZeroU32::new(4096)).send_buffer();
+
+        assert_eq!(send_buffer.default, default, "{send_buffer:?}");
+        assert!(send_buffer.effective < default, "{send_buffer:?}");
+        assert!(send_buffer.is_below_default(), "{send_buffer:?}");
+    }
+
+    /// `ENOBUFS` from the request is the kernel default kept on macOS and the
+    /// BSDs, and an error on Linux, which never returns it for a large
+    /// request. Any other failure is an error everywhere.
+    ///
+    /// Run on Linux by naming the kernel, since a Linux host cannot be made to
+    /// return `ENOBUFS` here.
+    ///
+    /// **The revert:** drop the `ENOBUFS` case. The request then fails the
+    /// open on macOS and the BSDs.
+    #[test]
+    fn enobufs_from_the_request_keeps_the_default_off_linux() {
+        assert!(send_buffer_set(Err(Errno::ENOBUFS), false).is_ok());
+        assert!(send_buffer_set(Err(Errno::ENOBUFS), true).is_err());
+        assert!(send_buffer_set(Err(Errno::EINVAL), false).is_err());
+        assert!(send_buffer_set(Ok(()), true).is_ok());
     }
 
     /// A request above `wmem_max` opens, on the capped size, and says it is
@@ -546,7 +646,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_request_above_wmem_max_opens_on_the_capped_size() {
-        let cap = wmem_max();
+        let Some(cap) = wmem_max() else {
+            eprintln!("no /proc/sys/net/core/wmem_max in this network namespace");
+            return;
+        };
         let Some(above) = cap
             .checked_add(1024 * 1024)
             .filter(|above| *above <= MAX_SEND_BUFFER_BYTES)

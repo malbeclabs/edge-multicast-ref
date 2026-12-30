@@ -64,7 +64,7 @@ use dz_edge_tob::TopOfBook;
 use dz_ingress_core::Input;
 use dz_publisher_egress::{
     EraStore, FailureScope, KernelRoute, MulticastTransmitter, ReferenceStream, RouteLookup,
-    RouteState, SendBuffer, Tee,
+    RouteState, SendBuffer, Tee, SEND_BUFFER_CAP,
 };
 use dz_publisher_lowering::LoweringError;
 use dz_publisher_metrics::{PublisherMetrics, PublisherMetricsConfig};
@@ -1309,6 +1309,9 @@ fn open_ports(
         if let Some(line) = short_send_buffer_line(feed, port_role, send_buffer) {
             eprintln!("dz-publisher-runtime: {line}");
         }
+        if let Some(line) = below_default_send_buffer_line(feed, port_role, send_buffer) {
+            eprintln!("dz-publisher-runtime: {line}");
+        }
         let endpoint = transmitter.endpoint();
         let mut sink = Tee::new(feed.spec.as_str(), port_role, Arc::clone(metrics));
         sink.add(Box::new(transmitter));
@@ -1382,9 +1385,11 @@ fn send_buffer_line(feed: &Feed, port_role: PortRole, send_buffer: SendBuffer) -
 /// and `None` when it granted all of it. See [`SendBuffer::is_short`] for the
 /// rule.
 ///
-/// **It names `net.core.wmem_max`**, because that is the only thing that caps
-/// an unprivileged request on Linux, and the line exists so the operator can
-/// raise it without reading the kernel's source to learn which.
+/// **It names the sysctl**, `net.core.wmem_max` on Linux, because that is the
+/// only thing that caps an unprivileged request, and the line exists so the
+/// operator can raise it without reading the kernel's code to learn which.
+/// On macOS and the BSDs it names `kern.ipc.maxsockbuf`; see
+/// [`SEND_BUFFER_CAP`].
 fn short_send_buffer_line(
     feed: &Feed,
     port_role: PortRole,
@@ -1394,15 +1399,47 @@ fn short_send_buffer_line(
         return None;
     }
     let requested = send_buffer.requested?;
+    let reports = if cfg!(target_os = "linux") {
+        ", and Linux reports twice what it grants"
+    } else {
+        ""
+    };
     Some(format!(
         "warning: `{}` on shard `{}`, {}: the kernel reports a send buffer of {} bytes for \
-         `send_buffer_bytes` {requested}, which is short of the request: `net.core.wmem_max` \
-         caps it, and Linux reports twice what it grants. Raise `net.core.wmem_max` to at least \
-         {requested}, or this socket drops the bursts the request was sized for",
+         `send_buffer_bytes` {requested}, which is short of the request: `{SEND_BUFFER_CAP}` \
+         caps it{reports}. Raise `{SEND_BUFFER_CAP}` to at least {requested}, or this socket \
+         drops the bursts the request was sized for",
         feed.spec.as_str(),
         feed.shard,
         port_role.as_str(),
         send_buffer.effective
+    ))
+}
+
+/// The warning a socket earns when its request left it smaller than a plain
+/// socket, and `None` otherwise. See [`SendBuffer::is_below_default`].
+///
+/// A warning and not a refusal: a small buffer may be what an operator meant,
+/// and the line says what it costs. Most often it is a size meant in KiB or
+/// MiB and written as bytes.
+fn below_default_send_buffer_line(
+    feed: &Feed,
+    port_role: PortRole,
+    send_buffer: SendBuffer,
+) -> Option<String> {
+    if !send_buffer.is_below_default() {
+        return None;
+    }
+    let requested = send_buffer.requested?;
+    Some(format!(
+        "warning: `{}` on shard `{}`, {}: `send_buffer_bytes` {requested} left a send buffer of \
+         {} bytes, below the {} a socket gets with no `send_buffer_bytes`. The key is in bytes; \
+         a smaller buffer drops more of every burst",
+        feed.spec.as_str(),
+        feed.shard,
+        port_role.as_str(),
+        send_buffer.effective,
+        send_buffer.default
     ))
 }
 
@@ -4605,11 +4642,16 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_capped_send_buffer_reaches_the_gauge_capped() {
-        let wmem_max: u32 = std::fs::read_to_string("/proc/sys/net/core/wmem_max")
-            .expect("Linux states wmem_max")
-            .trim()
-            .parse()
-            .expect("a byte count");
+        // A container with its own network namespace may have no such file:
+        // many kernels register it for the initial namespace only.
+        let wmem_max: u32 = match std::fs::read_to_string("/proc/sys/net/core/wmem_max") {
+            Ok(text) => text.trim().parse().expect("a byte count"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("no /proc/sys/net/core/wmem_max in this network namespace");
+                return;
+            }
+            Err(error) => panic!("reading wmem_max: {error}"),
+        };
         let Some(above) = wmem_max
             .checked_add(1024 * 1024)
             .filter(|above| *above <= dz_publisher_egress::MAX_SEND_BUFFER_BYTES)
@@ -4682,6 +4724,7 @@ mod tests {
         let capped = SendBuffer {
             requested,
             effective: 6_291_456,
+            default: 212_992,
         };
         let warning = short_send_buffer_line(feed, PortRole::Mktdata, capped)
             .expect("6 MiB read back is 3 MiB granted, short of 4 MiB");
@@ -4703,11 +4746,13 @@ mod tests {
         let whole = SendBuffer {
             requested,
             effective: 8_388_608,
+            default: 212_992,
         };
         assert_eq!(short_send_buffer_line(feed, PortRole::Mktdata, whole), None);
         let default = SendBuffer {
             requested: None,
             effective: 212_992,
+            default: 212_992,
         };
         assert_eq!(
             short_send_buffer_line(feed, PortRole::Refdata, default),
@@ -4716,6 +4761,61 @@ mod tests {
         assert!(
             send_buffer_line(feed, PortRole::Refdata, default).contains("kernel default"),
             "the line says no size was asked for"
+        );
+    }
+
+    /// A request that left the socket below the default is a warning that
+    /// names both sizes and says the key is in bytes. A grant at or above the
+    /// default, and the default itself, earn none.
+    ///
+    /// **The revert:** never warn below the default. The 4 KiB request here,
+    /// which Linux reads back as 8 KiB beside a 208 KiB default, then passes
+    /// in silence.
+    #[test]
+    fn a_send_buffer_below_the_default_earns_a_warning() {
+        let config = crate::config::Document::parse(&document(&state_dir_that_cannot_be_created(
+            "send-buffer-small",
+        )))
+        .expect("the document is valid")
+        .resolve()
+        .expect("and it resolves");
+        let feed = &config.feeds[0];
+
+        let shrunk = SendBuffer {
+            requested: std::num::NonZeroU32::new(4096),
+            effective: 8192,
+            default: 212_992,
+        };
+        let warning = below_default_send_buffer_line(feed, PortRole::Mktdata, shrunk)
+            .expect("8 KiB is below a 208 KiB default");
+        for part in [
+            "4096",
+            "8192",
+            "212992",
+            "in bytes",
+            "mktdata",
+            "top-of-book",
+        ] {
+            assert!(warning.contains(part), "{part} in: {warning}");
+        }
+
+        let grown = SendBuffer {
+            requested: std::num::NonZeroU32::new(4_194_304),
+            effective: 8_388_608,
+            default: 212_992,
+        };
+        assert_eq!(
+            below_default_send_buffer_line(feed, PortRole::Mktdata, grown),
+            None
+        );
+        let default = SendBuffer {
+            requested: None,
+            effective: 212_992,
+            default: 212_992,
+        };
+        assert_eq!(
+            below_default_send_buffer_line(feed, PortRole::Refdata, default),
+            None
         );
     }
 

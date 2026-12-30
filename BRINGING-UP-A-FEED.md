@@ -1123,7 +1123,11 @@ kind = "a-venue-tob"
   when it is short, and exports it as
   `dz_publisher_egress_send_buffer_bytes`, one series per shard. Linux
   reports twice what it grants, so a whole grant of 4 MiB reads 8 MiB.
-  Refused at 0 and above 1,073,741,823.
+  Refused at 0 and above 1,073,741,823. A size below the kernel default
+  shrinks the buffer, and the publisher warns about it: the key is in bytes.
+  On macOS and the BSDs, a request above `kern.ipc.maxsockbuf` is refused by
+  the kernel, so the socket keeps its default and the warning names that
+  sysctl.
 - **A bigger send buffer can move the loss down the stack.** Once the socket
   buffer stops filling, a burst can overflow the queue below it: the qdisc,
   or the `txqueuelen` of the egress or tunnel interface. Linux UDP then gets
