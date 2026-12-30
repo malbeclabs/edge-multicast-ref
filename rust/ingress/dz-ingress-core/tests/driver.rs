@@ -93,7 +93,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
     let wakes = Arc::new(Wakes::default());
     let waker = Waker::from(Arc::clone(&wakes));
     let mut context = Context::from_waker(&waker);
-    let mut future = Box::pin(future);
+    let mut future = std::pin::pin!(future);
     loop {
         let before = wakes.count();
         match future.as_mut().poll(&mut context) {
@@ -2400,7 +2400,7 @@ fn polls_with(cost: Duration, upstream_cost: Duration, mut reads: Vec<Read>) -> 
     let wakes = Arc::new(Wakes::default());
     let waker = Waker::from(Arc::clone(&wakes));
     let mut context = Context::from_waker(&waker);
-    let mut run = Box::pin(driver.run(&mut events));
+    let mut run = std::pin::pin!(driver.run(&mut events));
     let mut turns = Vec::new();
     let mut seen = 0;
     loop {
