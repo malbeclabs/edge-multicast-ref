@@ -164,6 +164,13 @@ Each connection runs today's `Driver` unchanged, on its own task, handed:
   by construction (`run.rs:1547-1550`) and becomes lightly contended.
 - an `EventSink` that pushes onto the queue.
 
+**Superseded for `on_disconnected`** by
+[2026-12-24-threaded-records-and-ordered-callbacks-design.md](2026-12-24-threaded-records-and-ordered-callbacks-design.md),
+Part 2. The delegate's `on_disconnected` queues a marker behind everything its
+connection pushed, and the loop calls the shared adapter's for it. A reconnect
+waits until the loop has taken everything its connection pushed, and only then
+calls `on_connected`, on the connection's task, under the lock.
+
 So keepalive (in the `Input`), backoff and the attempt spread
 (`driver.rs:386-411`), `connection_state` going to 1 after subscriptions are
 sent, reconnect reasons and parse errors all stay per connection with no new
@@ -203,6 +210,12 @@ with a reason. Nothing is dropped silently on a full queue. Default depth
 Per connection, FIFO: one task, one sender. Across connections, none. Per
 instrument, `Supersedes` makes the applied series increasing. `Identity` and
 `None` events from one connection keep that connection's order.
+
+The connection callbacks join that order
+([2026-12-24-threaded-records-and-ordered-callbacks-design.md](2026-12-24-threaded-records-and-ordered-callbacks-design.md),
+Part 2): per connection, its events, its `on_disconnected`, its next
+`on_connected`, its new events. A guard exit, and a drain its deadline cuts
+off, still apply every pending disconnect, which publishes nothing.
 
 ### 3h. Shutdown
 

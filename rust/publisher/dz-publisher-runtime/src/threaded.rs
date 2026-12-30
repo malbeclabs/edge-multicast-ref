@@ -16,11 +16,24 @@
 //!
 //! Each connection runs today's [`Driver`], unchanged, on a worker thread of a
 //! second, multi-thread runtime. It is handed a delegate adapter whose
-//! `on_payload` calls that connection's [`Decoder`], and whose connect,
-//! disconnect and upstream-poll callbacks lock the shared adapter — rare, and
-//! now lightly contended. So keepalive, backoff and the attempt spread,
+//! `on_payload` calls that connection's [`Decoder`], and whose connect and
+//! upstream-poll callbacks lock the shared adapter — rare, and now lightly
+//! contended. So keepalive, backoff and the attempt spread,
 //! `connection_state`, reconnect reasons and parse errors all stay per
 //! connection with no new code.
+//!
+//! # Connection callbacks in order
+//!
+//! The delegate's `on_disconnected` queues a marker behind everything its
+//! connection pushed, and the loop calls the shared adapter's
+//! [`Adapter::on_disconnected`] when it reaches it. A reconnect waits until the
+//! loop has taken every item its connection pushed off the queue, dropped
+//! ones and the marker included, and only then connects and calls
+//! `on_connected`, on the connection's task, under the lock. So the adapter
+//! sees one connection's events, its disconnect, its reconnect and its new
+//! events in that order, as it does inline. Each connection counts what it
+//! pushed and the loop counts what it took, per connection, and one `Notify`
+//! per connection wakes the wait.
 //!
 //! # The publisher stays where it is
 //!
@@ -57,7 +70,7 @@
 //! `venue_to_recv` excludes the queue and `recv_to_send` includes it.
 //! `dz_publisher_ingress_queue_wait_seconds` is the part the queue accounts
 //! for: from that stamp to the moment the loop takes the event or the intent
-//! off the queue.
+//! off the queue. A disconnect marker has no payload, so it has no wait.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -83,7 +96,7 @@ use dz_ingress_core::{
 use dz_publisher_metrics::PublisherMetrics;
 use dz_publisher_refdata::StateStore;
 use dz_venue_composition::SharedThreadedAdapter;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 
 use crate::clock::Clock;
@@ -138,11 +151,12 @@ fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// One item on the queue: a decoded event, or a decoded order intent.
+/// One item on the queue: a decoded event, a decoded order intent, or the end
+/// of a connection.
 ///
-/// One queue for both, so a connection's events and intents stay in the order
-/// its decoder pushed them. Private: [`Held`] and [`Drain`] carry it, and
-/// neither exposes it.
+/// One queue for all three, so a connection's events, intents and disconnect
+/// stay in the order it pushed them. Private: [`Held`] and [`Drain`] carry
+/// it, and neither exposes it.
 #[derive(Debug)]
 enum Queued {
     /// Through the loop stage of the dedupe, then
@@ -151,16 +165,56 @@ enum Queued {
     /// Straight to [`ThreadedAdapter::on_decoded_intent`]: the runtime holds
     /// no dedupe for an intent.
     Intent(DecodedIntent),
+    /// The connection ended: [`Adapter::on_disconnected`], on the loop,
+    /// behind everything the connection pushed before it. Not an event, so
+    /// no count of events includes it.
+    Disconnected {
+        connection: ConnectionId,
+        reason: DisconnectReason,
+    },
 }
 
 impl Queued {
-    /// The receive stamp of the payload it was decoded from.
-    fn recv_ts_ns(&self) -> u64 {
+    /// The receive stamp of the payload it was decoded from. A marker came
+    /// from no payload.
+    fn recv_ts_ns(&self) -> Option<u64> {
         match self {
-            Self::Event(decoded) => decoded.recv_ts_ns,
-            Self::Intent(decoded) => decoded.recv_ts_ns,
+            Self::Event(decoded) => Some(decoded.recv_ts_ns),
+            Self::Intent(decoded) => Some(decoded.recv_ts_ns),
+            Self::Disconnected { .. } => None,
         }
     }
+
+    fn is_marker(&self) -> bool {
+        matches!(self, Self::Disconnected { .. })
+    }
+}
+
+/// What travels on the queue: an item, and the spawn index of the connection
+/// that pushed it, so the loop counts it against that connection without a
+/// lookup by name. A [`ConnectionId`] carries no uniqueness check.
+#[derive(Debug)]
+struct Item {
+    index: usize,
+    queued: Queued,
+}
+
+/// One connection's counts, shared by its task and the loop. Built once, at
+/// [`spawn`], one per connection.
+#[derive(Debug, Default)]
+struct Counts {
+    /// Every item the connection put in its outbox. Only its own task writes
+    /// it.
+    pushed: AtomicU64,
+    /// Every item of the connection's the loop took off the queue, whether or
+    /// not it reached the adapter: an event the dedupe dropped counts too.
+    /// Otherwise one dropped duplicate would leave this short of `pushed` for
+    /// good, and the connection would never reconnect.
+    applied: AtomicU64,
+    /// Woken with `notify_one` as `applied` advances. A wake while nobody
+    /// waits is kept as a permit, so a wake between the check and the wait
+    /// is not lost.
+    wake: Notify,
 }
 
 /// One connection's way onto the queue.
@@ -172,24 +226,53 @@ impl Queued {
 /// are on this connection's task, so it is never contended.
 #[derive(Clone)]
 struct Outbox {
-    queue: mpsc::Sender<Queued>,
-    held: Arc<Mutex<VecDeque<Queued>>>,
+    /// This connection's spawn index, carried by every item it pushes.
+    index: usize,
+    queue: mpsc::Sender<Item>,
+    held: Arc<Mutex<VecDeque<Item>>>,
+    counts: Arc<Counts>,
 }
 
 impl Outbox {
-    fn push(&self, decoded: Queued) {
+    fn push(&self, queued: Queued) {
+        let item = Item {
+            index: self.index,
+            queued,
+        };
+        // Counted before the send, so the loop's count never passes it.
+        self.counts.pushed.fetch_add(1, Ordering::Relaxed);
         let mut held = lock(&self.held);
         if !held.is_empty() {
             // Behind what is already waiting, so one connection's events stay
             // in the order it pushed them.
-            held.push_back(decoded);
+            held.push_back(item);
             return;
         }
-        match self.queue.try_send(decoded) {
+        match self.queue.try_send(item) {
             Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(decoded)) => held.push_back(decoded),
+            Err(mpsc::error::TrySendError::Full(item)) => held.push_back(item),
             // The loop is gone, which is shutdown: nothing will apply it.
-            Err(mpsc::error::TrySendError::Closed(_)) => {}
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.counts.pushed.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Wait until the loop has taken everything this connection pushed off
+    /// the queue. Called after [`flush`](Self::flush), so nothing is held.
+    ///
+    /// The loop is gone only at shutdown, which aborts this task where it
+    /// waits.
+    async fn settled(&self) {
+        loop {
+            // `Acquire`, against the loop's `Release`: what the loop did for
+            // those items, `on_disconnected` among them, happens before the
+            // reconnect.
+            let applied = self.counts.applied.load(Ordering::Acquire);
+            if applied == self.counts.pushed.load(Ordering::Relaxed) {
+                return;
+            }
+            self.counts.wake.notified().await;
         }
     }
 
@@ -215,11 +298,15 @@ impl Outbox {
 }
 
 /// The connection's transport, which will not read while events it produced
-/// are still waiting for the queue.
+/// are still waiting for the queue, and will not reconnect while the loop has
+/// not taken them.
 ///
 /// This is where backpressure becomes a wait. [`Decoder::decode`] is
 /// synchronous and cannot await a full queue, so the events it could not
 /// queue are held and the *next* receive, or the next connect, waits first.
+/// A connect then also waits for the loop to take everything the last session
+/// pushed, its disconnect marker last, so `on_connected` runs after the loop
+/// has called `on_disconnected`, and before anything of the new session.
 struct QueuedInput {
     inner: Box<dyn Input>,
     outbox: Outbox,
@@ -238,6 +325,7 @@ impl Input for QueuedInput {
         let Self { inner, outbox } = self;
         Box::pin(async move {
             outbox.flush().await;
+            outbox.settled().await;
             inner.connect(timeout).await
         })
     }
@@ -279,7 +367,7 @@ impl Input for QueuedInput {
 }
 
 /// The adapter one connection's driver holds: its own decoder for payloads, the
-/// shared adapter for everything else.
+/// queue for its disconnect, the shared adapter for everything else.
 ///
 /// Every method is written out, for the reason the inline delegate's are: a
 /// forwarder that inherits a default answers for the venue with the default.
@@ -326,8 +414,15 @@ impl<O: IngressObserver + Send + Sync> Adapter for ConnectionAdapter<O> {
         self.held().poll_upstream(conn, out)
     }
 
+    /// Queued, behind everything this connection pushed, for the loop to
+    /// call the shared adapter's `on_disconnected` once it has applied them.
+    /// Queued whether or not `on_connected` succeeded: the driver pairs a
+    /// failed one with a disconnect too.
     fn on_disconnected(&mut self, conn: ConnectionId, reason: DisconnectReason) {
-        self.held().on_disconnected(conn, reason);
+        self.outbox.push(Queued::Disconnected {
+            connection: conn,
+            reason,
+        });
     }
 
     /// Written out for the rule, and never called: the runtime never ticks a
@@ -503,7 +598,7 @@ pub struct Connections {
     /// Each connection's held events, shared with its task so that they
     /// outlive it: stopping a connection must not destroy what it decoded and
     /// could not yet queue.
-    held: Vec<Arc<Mutex<VecDeque<Queued>>>>,
+    held: Vec<Arc<Mutex<VecDeque<Item>>>>,
 }
 
 /// What the connections had decoded and could not queue when they stopped,
@@ -514,17 +609,22 @@ pub struct Connections {
 /// only once the queue is full, so its queued events come first.
 #[derive(Debug, Default)]
 pub struct Held {
-    per_connection: Vec<VecDeque<Queued>>,
+    per_connection: Vec<VecDeque<Item>>,
 }
 
 impl Held {
-    /// How many events and intents are held, across every connection.
+    /// How many events and intents are held, across every connection. A
+    /// disconnect marker is neither, and is not counted.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.per_connection.iter().map(VecDeque::len).sum()
+        self.per_connection
+            .iter()
+            .flatten()
+            .filter(|item| !item.queued.is_marker())
+            .count()
     }
 
-    /// Whether nothing is held.
+    /// Whether no event or intent is held.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -580,9 +680,12 @@ impl Connections {
 
 /// The loop's half: the queue, and the dedupe's loop stage.
 pub struct Drain {
-    queue: mpsc::Receiver<Queued>,
-    batch: Vec<Queued>,
+    queue: mpsc::Receiver<Item>,
+    batch: Vec<Item>,
     dedupe: Dedupe,
+    /// Each connection's counts, by spawn index. The loop advances
+    /// `applied` for every item it takes.
+    counts: Vec<Arc<Counts>>,
     upstream: Arc<AtomicU64>,
     seen_upstream: u64,
     metrics: Arc<PublisherMetrics>,
@@ -591,7 +694,7 @@ pub struct Drain {
 }
 
 impl Drain {
-    /// Wait for the next batch, of at most [`BATCH`] events. `0` means every
+    /// Wait for the next batch, of at most [`BATCH`] items. `0` means every
     /// connection has ended and the queue is empty.
     ///
     /// Cancel-safe, so it can sit in a `select!` beside the tick.
@@ -609,8 +712,11 @@ impl Drain {
             // Saturating, because a wall clock stepped backwards is not a
             // negative wait.
             let now_ns = self.clock.wall_ns();
-            for queued in &self.batch[self.batch.len() - taken..] {
-                let waited = now_ns.saturating_sub(queued.recv_ts_ns());
+            for item in &self.batch[self.batch.len() - taken..] {
+                let Some(recv_ts_ns) = item.queued.recv_ts_ns() else {
+                    continue;
+                };
+                let waited = now_ns.saturating_sub(recv_ts_ns);
                 // A nanosecond count as seconds, exact far past any wait.
                 #[allow(clippy::cast_precision_loss)]
                 ingress.observe_queue_wait(waited as f64 / 1_000_000_000.0);
@@ -619,7 +725,7 @@ impl Drain {
         taken
     }
 
-    /// How many events are waiting on the queue.
+    /// How many items are waiting on the queue, disconnect markers included.
     #[must_use]
     pub fn queued(&self) -> usize {
         self.queue.len()
@@ -652,50 +758,75 @@ impl Drain {
     /// [`ThreadedAdapter::on_decoded_intent`] the same way, in its place in
     /// the batch. Its dedupe is the adapter's, in the decoder, so a copy the
     /// decoder did not drop is published.
+    ///
+    /// A disconnect marker reaches [`Adapter::on_disconnected`] in its place
+    /// too. Every item taken, dropped or not, advances its connection's count
+    /// of items applied, which is what a reconnect waits on.
     pub fn apply(&mut self, adapter: &SharedThreadedAdapter, out: &mut dyn EventSink) {
         self.upstream(out);
         if self.batch.is_empty() {
             return;
         }
+        let Self {
+            batch,
+            dedupe,
+            counts,
+            metrics,
+            ..
+        } = self;
         let mut held = lock(adapter);
         let mut scope = None;
-        for queued in self.batch.drain(..) {
-            if let Queued::Event(decoded) = &queued {
-                // Checked again only to name the instrument: a refused event
-                // never reached the queue.
-                let Ok(instrument) = carried(&decoded.event) else {
-                    continue;
+        for Item { index, queued } in batch.drain(..) {
+            'item: {
+                let recv_ts_ns = match &queued {
+                    Queued::Disconnected { connection, reason } => {
+                        held.on_disconnected(*connection, *reason);
+                        break 'item;
+                    }
+                    Queued::Event(decoded) => {
+                        // Checked again only to name the instrument: a
+                        // refused event never reached the queue.
+                        let Ok(instrument) = carried(&decoded.event) else {
+                            break 'item;
+                        };
+                        match dedupe.judge(instrument, decoded.order) {
+                            Admission::Applied => {}
+                            Admission::Late => {
+                                metrics.ingress().late_identity();
+                                break 'item;
+                            }
+                            _ => {
+                                metrics.ingress().duplicate();
+                                break 'item;
+                            }
+                        }
+                        decoded.recv_ts_ns
+                    }
+                    Queued::Intent(decoded) => decoded.recv_ts_ns,
                 };
-                match self.dedupe.judge(instrument, decoded.order) {
-                    Admission::Applied => {}
-                    Admission::Late => {
-                        self.metrics.ingress().late_identity();
-                        continue;
-                    }
-                    _ => {
-                        self.metrics.ingress().duplicate();
-                        continue;
-                    }
+                if scope != Some(recv_ts_ns) {
+                    scope = Some(recv_ts_ns);
+                    out.payload_scope(scope);
+                }
+                let mut applied = Applied {
+                    out: &mut *out,
+                    rescoped: false,
+                };
+                match &queued {
+                    Queued::Event(decoded) => held.on_decoded(decoded, &mut applied),
+                    Queued::Intent(decoded) => held.on_decoded_intent(decoded, &mut applied),
+                    // Applied above, and nothing is left to do for it.
+                    Queued::Disconnected { .. } => {}
+                }
+                // The adapter scoped what it emitted to another payload, such
+                // as an event it held from an earlier one: this one's stamp
+                // goes back, so the next event is not measured from that
+                // payload.
+                if applied.rescoped {
+                    out.payload_scope(scope);
                 }
             }
-            if scope != Some(queued.recv_ts_ns()) {
-                scope = Some(queued.recv_ts_ns());
-                out.payload_scope(scope);
-            }
-            let mut applied = Applied {
-                out: &mut *out,
-                rescoped: false,
-            };
-            match &queued {
-                Queued::Event(decoded) => held.on_decoded(decoded, &mut applied),
-                Queued::Intent(decoded) => held.on_decoded_intent(decoded, &mut applied),
-            }
-            // The adapter scoped what it emitted to another payload, such as
-            // an event it held from an earlier one: this one's stamp goes
-            // back, so the next event is not measured from that payload.
-            if applied.rescoped {
-                out.payload_scope(scope);
-            }
+            taken(counts, index);
         }
         if scope.is_some() {
             out.payload_scope(None);
@@ -703,16 +834,52 @@ impl Drain {
         out.drained();
     }
 
+    /// Take everything left, what [`recv`](Self::recv) took and did not
+    /// apply, then the queue, then `held`, and call
+    /// [`Adapter::on_disconnected`] for each disconnect marker in it, in
+    /// order. Publishes nothing, since a marker emits nothing. Returns how
+    /// many events and intents it dropped.
+    ///
+    /// For an exit that publishes no more: a guard exit, or a drain its
+    /// deadline cut off. The driver pairs every `on_connected` with one
+    /// `on_disconnected`, fatal endings included, and a marker left unapplied
+    /// would break that pairing for a connection that ended before the exit.
+    fn apply_markers_only(&mut self, held: &mut Held, adapter: &SharedThreadedAdapter) -> usize {
+        let Self {
+            queue,
+            batch,
+            counts,
+            ..
+        } = self;
+        let mut adapter = lock(adapter);
+        let mut dropped = 0;
+        let left = batch
+            .drain(..)
+            .chain(std::iter::from_fn(|| queue.try_recv().ok()))
+            .chain(held.per_connection.iter_mut().flat_map(|run| run.drain(..)));
+        for Item { index, queued } in left {
+            match queued {
+                Queued::Disconnected { connection, reason } => {
+                    adapter.on_disconnected(connection, reason);
+                }
+                Queued::Event(_) | Queued::Intent(_) => dropped += 1,
+            }
+            taken(counts, index);
+        }
+        dropped
+    }
+
     /// Publish everything the connections decoded: what is queued, until the
     /// queue is closed and empty, and then what [`Connections::stop`] found
     /// held, connection by connection, in the order each pushed it. Applied in
     /// batches of [`BATCH`], through the dedupe, exactly as a running loop
-    /// applies them. Returns how many events `deadline` left unpublished: `0`
-    /// is everything.
+    /// applies them, a disconnect marker in its place. Returns how many events
+    /// and intents `deadline` left unpublished: `0` is everything.
     ///
     /// For shutdown: what was received before the signal is published before
     /// the teardown runs, and what the deadline cuts off is counted rather
-    /// than dropped without a word.
+    /// than dropped without a word. The disconnect markers it cuts off are
+    /// still applied, and publish nothing.
     pub async fn finish(
         &mut self,
         mut held: Held,
@@ -726,19 +893,20 @@ impl Drain {
             // polls what it wraps first, so a queue that stays ready would
             // keep publishing past the deadline.
             if tokio::time::Instant::now() >= until {
-                return self.queue.len() + held.len();
+                return self.apply_markers_only(&mut held, adapter);
             }
             match tokio::time::timeout_at(until, self.recv()).await {
                 Ok(0) => break,
                 Ok(_) => self.apply(adapter, out),
-                Err(_) => return self.queue.len() + held.len(),
+                Err(_) => return self.apply_markers_only(&mut held, adapter),
             }
         }
-        for run in &mut held.per_connection {
-            while !run.is_empty() {
+        for connection in 0..held.per_connection.len() {
+            while !held.per_connection[connection].is_empty() {
                 if tokio::time::Instant::now() >= until {
-                    return held.len();
+                    return self.apply_markers_only(&mut held, adapter);
                 }
+                let run = &mut held.per_connection[connection];
                 let take = run.len().min(BATCH);
                 self.batch.extend(run.drain(..take));
                 self.metrics.ingress().batch(take);
@@ -747,6 +915,15 @@ impl Drain {
         }
         0
     }
+}
+
+/// Count one item of connection `index` as taken off the queue, and wake the
+/// connection if it waits to reconnect. `Release`, so what the loop did for
+/// the item happens before the reconnect that sees the count.
+fn taken(counts: &[Arc<Counts>], index: usize) {
+    let counts = &counts[index];
+    counts.applied.fetch_add(1, Ordering::Release);
+    counts.wake.notify_one();
 }
 
 /// The sink `on_decoded` writes into: the publisher's, without the flush,
@@ -828,13 +1005,17 @@ where
     let mut runs = Vec::with_capacity(inputs.len());
     let mut aborts = Vec::with_capacity(inputs.len());
     let mut held = Vec::with_capacity(inputs.len());
-    for (input, ends_the_process, policy) in inputs {
+    let mut counts = Vec::with_capacity(inputs.len());
+    for (index, (input, ends_the_process, policy)) in inputs.into_iter().enumerate() {
         let connection = input.connection();
         let outbox = Outbox {
+            index,
             queue: queue.clone(),
             held: Arc::new(Mutex::new(VecDeque::new())),
+            counts: Arc::new(Counts::default()),
         };
         held.push(Arc::clone(&outbox.held));
+        counts.push(Arc::clone(&outbox.counts));
         let decoder = lock(adapter).decoder(connection, claims.clone());
         let mut delegate = ConnectionAdapter {
             shared: Arc::clone(adapter),
@@ -866,6 +1047,7 @@ where
             queue: receiver,
             batch: Vec::with_capacity(BATCH),
             dedupe: Dedupe::new(),
+            counts,
             upstream,
             seen_upstream: 0,
             metrics,
@@ -1057,7 +1239,9 @@ pub(crate) fn run<S: StateStore, K: Clock + Clone + 'static>(
     Ok(exit)
 }
 
-/// What became of the decoded events still queued or held at an exit.
+/// What became of the decoded events and intents still queued or held at an
+/// exit. Neither count includes a disconnect marker, which is applied either
+/// way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WoundDown {
     /// A signal: published, all but `unpublished`, which the deadline cut off.
@@ -1075,9 +1259,14 @@ pub(crate) enum WoundDown {
 /// unrecordable among them. Draining then would publish into exactly that,
 /// for up to [`DRAIN_DEADLINE`]. The inline model publishes nothing after any
 /// exit; a guard exit here does the same, and counts what it leaves.
+///
+/// A guard exit still applies every disconnect marker left, queued or held,
+/// in order. A marker publishes nothing, and without it a connection that
+/// ended before the exit would have its `on_connected` and no
+/// `on_disconnected`.
 pub(crate) async fn wind_down(
     exit: &Exit,
-    held: Held,
+    mut held: Held,
     drain: &mut Drain,
     shared: &SharedThreadedAdapter,
     out: &mut dyn EventSink,
@@ -1089,7 +1278,7 @@ pub(crate) async fn wind_down(
         }
     } else {
         WoundDown::Dropped {
-            left: drain.queued() + held.len(),
+            left: drain.apply_markers_only(&mut held, shared),
         }
     }
 }
@@ -1152,7 +1341,37 @@ mod tests {
         }
     }
 
-    fn drain_with(events: usize) -> (Drain, mpsc::Sender<Queued>) {
+    /// A quote whose bid is `px`, from connection `index`: `a` or `b`.
+    fn quote_of(index: usize, px: i64) -> Item {
+        Item {
+            index,
+            queued: Queued::Event(Decoded {
+                event: Event::Quote {
+                    instrument: InstrumentRef::from_admission(0),
+                    source_ts_ns: 0,
+                    bid: SideUpdate::Present {
+                        px: Scalar::fixed(px, 0),
+                        qty: Scalar::fixed(1, 0),
+                        source_count: None,
+                    },
+                    ask: SideUpdate::Gone,
+                    venue_update_id: None,
+                },
+                order: Order::None,
+                connection: ConnectionId::new(["a", "b"][index]),
+                recv_ts_ns: 0,
+            }),
+        }
+    }
+
+    /// `events` quotes from connection `a`, queued for a drain that knows two
+    /// connections.
+    fn drain_with(events: usize) -> (Drain, mpsc::Sender<Item>) {
+        drain_of((0..events).map(|n| quote_of(0, n as i64)).collect())
+    }
+
+    /// `items` queued, for a drain that knows two connections.
+    fn drain_of(items: Vec<Item>) -> (Drain, mpsc::Sender<Item>) {
         let metrics = Arc::new(PublisherMetrics::new(&PublisherMetricsConfig {
             venue: "test-venue",
             source_ids: &[41],
@@ -1161,31 +1380,15 @@ mod tests {
             channels: &[],
             ingress_message_types: &[],
         }));
-        let (queue, receiver) = mpsc::channel(events.max(1));
-        for n in 0..events {
-            queue
-                .try_send(Queued::Event(Decoded {
-                    event: Event::Quote {
-                        instrument: InstrumentRef::from_admission(0),
-                        source_ts_ns: 0,
-                        bid: SideUpdate::Present {
-                            px: Scalar::fixed(n as i64, 0),
-                            qty: Scalar::fixed(1, 0),
-                            source_count: None,
-                        },
-                        ask: SideUpdate::Gone,
-                        venue_update_id: None,
-                    },
-                    order: Order::None,
-                    connection: ConnectionId::new("a"),
-                    recv_ts_ns: 0,
-                }))
-                .expect("room for every event");
+        let (queue, receiver) = mpsc::channel(items.len().max(1));
+        for item in items {
+            queue.try_send(item).expect("room for every item");
         }
         let drain = Drain {
             queue: receiver,
             batch: Vec::with_capacity(BATCH),
             dedupe: Dedupe::new(),
+            counts: vec![Arc::default(), Arc::default()],
             upstream: Arc::new(AtomicU64::new(0)),
             seen_upstream: 0,
             metrics,
@@ -1363,6 +1566,84 @@ mod tests {
         let said = wind_down_message(&exit, outcome).expect("something to say");
         assert!(said.contains("5 decoded event(s)"), "{said}");
         assert!(said.contains("idle guard"), "{said}");
+    }
+
+    fn marker(index: usize) -> Item {
+        Item {
+            index,
+            queued: Queued::Disconnected {
+                connection: ConnectionId::new(["a", "b"][index]),
+                reason: DisconnectReason::RemoteClose,
+            },
+        }
+    }
+
+    /// Forwards every decoded event, and logs every `on_disconnected`.
+    struct Disconnects(Arc<Mutex<Vec<String>>>);
+    impl Adapter for Disconnects {
+        fn message_types(&self) -> &[&'static str] {
+            &[]
+        }
+        fn poll_listings(&mut self, _out: &mut dyn ListingSink) {}
+        fn on_payload(
+            &mut self,
+            _payload: &Payload<'_>,
+            _out: &mut dyn EventSink,
+        ) -> Result<(), ParseError> {
+            Ok(())
+        }
+        fn on_disconnected(&mut self, conn: ConnectionId, reason: DisconnectReason) {
+            lock(&self.0).push(format!("{conn} {}", reason.as_str()));
+        }
+    }
+    impl ThreadedAdapter for Disconnects {
+        fn decoder(
+            &self,
+            _conn: ConnectionId,
+            _claims: dz_adapter_core::ClaimTable,
+        ) -> Box<dyn Decoder> {
+            unreachable!("no connection runs here")
+        }
+    }
+
+    #[test]
+    fn a_guard_exit_applies_the_disconnects_left_and_publishes_nothing_more() {
+        // Connection a ended with three quotes queued ahead of its marker,
+        // and b with a quote and its marker held behind a full queue. The
+        // guard exits before the loop reaches either. Each disconnect still
+        // reaches the adapter, once and in order, nothing is published, and
+        // the count of what was left is the four quotes alone.
+        let (mut drain, _open) = drain_of(vec![
+            quote_of(0, 1),
+            quote_of(0, 2),
+            quote_of(0, 3),
+            marker(0),
+        ]);
+        let held = Held {
+            per_connection: vec![VecDeque::new(), VecDeque::from([quote_of(1, 4), marker(1)])],
+        };
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let adapter: SharedThreadedAdapter =
+            Arc::new(Mutex::new(Box::new(Disconnects(Arc::clone(&log)))));
+        let mut out = Counted::default();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let exit = Exit::IdleGuard;
+        let outcome = runtime.block_on(wind_down(
+            &exit,
+            held,
+            &mut drain,
+            &adapter,
+            &mut out,
+            DRAIN_DEADLINE,
+        ));
+        assert_eq!(outcome, WoundDown::Dropped { left: 4 });
+        assert_eq!(out.0, 0, "a guard exit published");
+        assert_eq!(*lock(&log), ["a remote_close", "b remote_close"]);
+        let said = wind_down_message(&exit, outcome).expect("something to say");
+        assert!(said.contains("4 decoded event(s)"), "{said}");
     }
 
     #[test]

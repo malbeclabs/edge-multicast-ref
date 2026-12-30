@@ -190,27 +190,30 @@ use crate::sink::EventSink;
 /// Composed with `Venue::threaded` rather than `Venue::new`, which is the whole
 /// of how a runtime knows to drive it this way. Everything else about it is an
 /// [`Adapter`]: its listings, its connect and disconnect callbacks, its upstream
-/// writes and its snapshots are called exactly as they are for an inline one.
-/// The connection callbacks are called from that connection's task, under the
-/// lock that already serialises an adapter, so they are as rare as they always
-/// were and now lightly contended.
+/// writes and its snapshots are called exactly as they are for an inline one,
+/// under the lock that already serialises an adapter.
 ///
 /// [`Adapter::on_payload`] is still required, and an implementation writes it
 /// with [`on_payload`] or [`Inline`]: see the module documentation. A runtime
 /// driving the threaded model never calls it.
 ///
-/// # Connection callbacks are not ordered against a connection's events
+/// # Connection callbacks are ordered against a connection's events
 ///
-/// [`Adapter::on_connected`] and [`Adapter::on_disconnected`] run on the
-/// connection's task, while that connection's decoded events may still be
-/// queued for the loop. So [`on_decoded`](Self::on_decoded) can see a
-/// connection's events after its `on_disconnected`, and after its next
-/// `on_connected`. Inline, that order never happens. **An adapter must not
-/// key how it handles an event on connect or disconnect state**: state reset
-/// on a disconnect may have a dead session's events applied on top of it.
-/// Carrying connect and disconnect through the queue as markers, so the loop
-/// applies them in order, is
-/// <https://github.com/malbeclabs/edge-multicast-ref/issues/218>.
+/// [`Adapter::on_disconnected`] runs on the publisher loop, behind everything
+/// its connection pushed: by the time it is called, every event and intent
+/// of that session has been applied or dropped by the dedupe. A reconnect
+/// waits until the loop has taken all of it, so [`Adapter::on_connected`],
+/// which still runs on the connection's task because it writes upstream,
+/// comes after that `on_disconnected` and before any event of the new
+/// session. So an adapter sees one connection's events, its disconnect, its
+/// reconnect and its new events in that order, as it does inline, and may
+/// reset that connection's state in `on_disconnected`. Across connections
+/// there is still no order.
+///
+/// A guard exit, and a shutdown drain its deadline cuts off, publish no more,
+/// and still call `on_disconnected` for every connection that ended before
+/// them, so every `on_connected` keeps exactly one `on_disconnected`. A
+/// shutdown itself calls none, as inline.
 pub trait ThreadedAdapter: Adapter {
     /// One decoder per connection, built once at startup and kept across
     /// reconnects. It runs on that connection's task.
@@ -225,9 +228,8 @@ pub trait ThreadedAdapter: Adapter {
     /// quote here, as it does in `on_payload` today. Called in the order the
     /// events are applied: per connection, the order they were pushed; across
     /// connections, none; per instrument under [`Order::Supersedes`],
-    /// increasing. **Not ordered against the connection callbacks**: an event
-    /// can arrive after its connection's `on_disconnected` or next
-    /// `on_connected`. See the trait documentation.
+    /// increasing. Never after its connection's `on_disconnected`, nor after
+    /// its next `on_connected`. See the trait documentation.
     ///
     /// `out` is already scoped to `decoded`'s own payload, so what this emits
     /// is measured from [`Decoded::recv_ts_ns`]. **An adapter that releases

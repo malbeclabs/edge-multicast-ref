@@ -1,7 +1,10 @@
 //! The threaded input model: connections decoding on their own tasks, a bounded
 //! queue, and the loop's dedupe. Driven through `threaded::spawn` with scripted
 //! transports and a recording sink, on real worker threads, because the
-//! property worth asserting is what survives a real race.
+//! property worth asserting is what survives a real race. The tests of the
+//! connection callbacks' order are the exception: they run the connections on
+//! the test's own runtime, with its clock paused, so the loop can be held
+//! while a connection goes as far as it can, and no test waits on wall time.
 
 mod harness;
 
@@ -1635,4 +1638,566 @@ fn a_slow_decode_does_not_hold_the_tick() {
         })
         .collect();
     assert_eq!(published, [1, 2, 3]);
+}
+
+/// How one session of a [`Sessions`] transport ends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    /// The receive after the last payload fails with `remote_close`.
+    Close,
+    /// The upstream poll after the last payload fails to send, with
+    /// `remote_close`. So the session ends right after that payload's
+    /// decode, while what the decode could not queue is still held.
+    Send,
+    /// The last session: it waits for ever after its payloads.
+    Last,
+}
+
+/// What a [`Sessions`] transport has done, for the test to read.
+#[derive(Default)]
+struct Seen {
+    connects: AtomicUsize,
+    shutdowns: AtomicUsize,
+}
+
+/// A transport whose every connect starts the next scripted session.
+struct Sessions {
+    name: &'static str,
+    sessions: VecDeque<(VecDeque<Vec<u8>>, Ending)>,
+    payloads: VecDeque<Vec<u8>>,
+    ending: Ending,
+    current: Vec<u8>,
+    seen: Arc<Seen>,
+}
+
+impl Sessions {
+    fn new(name: &'static str, sessions: &[(&[&str], Ending)]) -> (Self, Arc<Seen>) {
+        let seen = Arc::new(Seen::default());
+        (
+            Self {
+                name,
+                sessions: sessions
+                    .iter()
+                    .map(|(payloads, ending)| {
+                        (
+                            payloads.iter().map(|p| p.as_bytes().to_vec()).collect(),
+                            *ending,
+                        )
+                    })
+                    .collect(),
+                payloads: VecDeque::new(),
+                ending: Ending::Last,
+                current: Vec::new(),
+                seen: Arc::clone(&seen),
+            },
+            seen,
+        )
+    }
+
+    fn ended() -> IngressError {
+        IngressError::ended(dz_adapter_core::DisconnectReason::RemoteClose, "closed")
+    }
+}
+
+impl Input for Sessions {
+    fn connection(&self) -> ConnectionId {
+        ConnectionId::new(self.name)
+    }
+
+    fn connect(&mut self, _timeout: Duration) -> BoxFuture<'_, Result<(), IngressError>> {
+        self.seen.connects.fetch_add(1, Ordering::SeqCst);
+        let Some((payloads, ending)) = self.sessions.pop_front() else {
+            // Past the script: a connect that never completes, so a test
+            // that reconnects more often than it scripted fails on what it
+            // logged rather than on a spinning driver.
+            return Box::pin(std::future::pending());
+        };
+        self.payloads = payloads;
+        self.ending = ending;
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn send<'a>(
+        &'a mut self,
+        _message: UpstreamMessage<'a>,
+    ) -> BoxFuture<'a, Result<(), IngressError>> {
+        let result = if self.payloads.is_empty() && self.ending == Ending::Send {
+            Err(Self::ended())
+        } else {
+            Ok(())
+        };
+        Box::pin(std::future::ready(result))
+    }
+
+    fn recv<'a>(
+        &'a mut self,
+        _budget: Option<Duration>,
+    ) -> BoxFuture<'a, Result<Received<'a>, IngressError>> {
+        Box::pin(async move {
+            if let Some(payload) = self.payloads.pop_front() {
+                self.current = payload;
+                return Ok(Received::Payload {
+                    bytes: &self.current,
+                    ts_ns: None,
+                });
+            }
+            match self.ending {
+                Ending::Close => Err(Self::ended()),
+                Ending::Send | Ending::Last => std::future::pending().await,
+            }
+        })
+    }
+
+    fn shutdown(&mut self) -> BoxFuture<'_, ()> {
+        self.seen.shutdowns.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::ready(()))
+    }
+}
+
+/// The fixture's decoder, behind an adapter that logs every connection
+/// callback and every applied event with its connection, in the order the
+/// adapter saw them: `a connect`, `a t1`, `a disconnect remote_close`.
+struct Recorder {
+    log: Arc<Mutex<Vec<String>>>,
+    /// Which connects, counted from one, have `on_connected` fail.
+    refused: Vec<usize>,
+    connects: usize,
+}
+
+impl Recorder {
+    fn new(refused: &[usize]) -> (Self, Arc<Mutex<Vec<String>>>) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        (
+            Self {
+                log: Arc::clone(&log),
+                refused: refused.to_vec(),
+                connects: 0,
+            },
+            log,
+        )
+    }
+
+    fn note(&self, entry: String) {
+        self.log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(entry);
+    }
+}
+
+impl ThreadedAdapter for Recorder {
+    fn decoder(&self, _conn: ConnectionId, claims: ClaimTable) -> Box<dyn Decoder> {
+        Box::new(FixtureDecoder {
+            claims,
+            latch: None,
+            views: Default::default(),
+        })
+    }
+
+    fn on_decoded(&mut self, decoded: &dz_adapter_core::Decoded, out: &mut dyn EventSink) {
+        let (_, kind, key) = key(&decoded.event);
+        self.note(format!("{} {kind}{key}", decoded.connection));
+        out.event(decoded.event);
+    }
+}
+
+impl Adapter for Recorder {
+    fn message_types(&self) -> &[&'static str] {
+        &["m"]
+    }
+
+    fn poll_listings(&mut self, _out: &mut dyn ListingSink) {}
+
+    fn on_connected(
+        &mut self,
+        conn: ConnectionId,
+        _out: &mut dyn dz_adapter_core::UpstreamSink,
+    ) -> Result<(), dz_adapter_core::AdapterError> {
+        self.connects += 1;
+        if self.refused.contains(&self.connects) {
+            self.note(format!("{conn} connect refused"));
+            return Err(dz_adapter_core::AdapterError::NotReady {
+                detail: "refused by the test",
+            });
+        }
+        self.note(format!("{conn} connect"));
+        Ok(())
+    }
+
+    fn poll_upstream(
+        &mut self,
+        _conn: ConnectionId,
+        out: &mut dyn dz_adapter_core::UpstreamSink,
+    ) -> Result<(), dz_adapter_core::AdapterError> {
+        out.send_text("poll");
+        Ok(())
+    }
+
+    fn on_disconnected(&mut self, conn: ConnectionId, reason: dz_adapter_core::DisconnectReason) {
+        self.note(format!("{conn} disconnect {}", reason.as_str()));
+    }
+
+    fn on_payload(
+        &mut self,
+        _payload: &Payload<'_>,
+        _out: &mut dyn EventSink,
+    ) -> Result<(), ParseError> {
+        unreachable!("the threaded runtime never calls it")
+    }
+}
+
+/// Spawn `inputs` on the test's own runtime, whose clock is paused, so the
+/// connections and the loop share one thread and every wait is on that
+/// clock. The upstream poll follows every payload: [`Jumping`] moves the
+/// steady reading past `UPSTREAM_POLL` at each read.
+fn spawn_here(
+    inputs: Vec<Sessions>,
+    adapter: &SharedThreadedAdapter,
+    metrics: &Arc<PublisherMetrics>,
+    depth: usize,
+) -> (Connections, Drain) {
+    threaded::spawn(
+        &tokio::runtime::Handle::current(),
+        inputs
+            .into_iter()
+            .map(|input| (Box::new(input) as Box<dyn Input>, true, policy()))
+            .collect(),
+        adapter,
+        Arc::new(Jumping {
+            steady_ns: std::sync::atomic::AtomicU64::new(0),
+        }),
+        Arc::new(MetricsObserver::new(Arc::clone(metrics))),
+        Arc::clone(metrics),
+        depth,
+    )
+}
+
+/// Let every connection task run until it waits on something other than
+/// time. The clock is paused, so this takes no wall time: tokio moves it
+/// on only when every task is idle, past each backoff, to here.
+async fn settle() {
+    tokio::time::sleep(Duration::from_secs(1)).await;
+}
+
+/// Take and apply batches until `done`. On the paused clock, a loop that
+/// would wait for ever times out as soon as every task is idle.
+async fn apply_until(
+    drain: &mut Drain,
+    adapter: &SharedThreadedAdapter,
+    out: &mut dyn EventSink,
+    done: impl Fn() -> bool,
+) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !done() {
+            assert!(drain.recv().await > 0, "every connection let go");
+            drain.apply(adapter, out);
+        }
+    })
+    .await
+    .expect("the loop waited for ever");
+}
+
+fn logged(log: &Mutex<Vec<String>>) -> Vec<String> {
+    log.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn last_logged_is(log: &Mutex<Vec<String>>, entry: &str) -> bool {
+    log.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .last()
+        .is_some_and(|last| last == entry)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reconnect_comes_after_the_old_sessions_events_and_disconnect() {
+    // Events, a remote close, a reconnect and events, on one connection. The
+    // loop is held until the connection has gone as far as it can, so a
+    // disconnect or a reconnect that does not wait for the loop is logged
+    // ahead of the old session's events.
+    let (recorder, log) = Recorder::new(&[]);
+    let adapter: SharedThreadedAdapter = Arc::new(Mutex::new(Box::new(recorder)));
+    let metrics = metrics();
+    let (input, seen) = Sessions::new(
+        "a",
+        &[
+            (&["t:1:1", "t:1:2"], Ending::Close),
+            (&["t:1:3"], Ending::Last),
+        ],
+    );
+    let (mut connections, mut drain) =
+        spawn_here(vec![input], &adapter, &metrics, threaded::QUEUE_DEPTH);
+    settle().await;
+    assert_eq!(
+        seen.shutdowns.load(Ordering::SeqCst),
+        1,
+        "session one ended"
+    );
+    let mut out = Applied::default();
+    apply_until(&mut drain, &adapter, &mut out, || {
+        last_logged_is(&log, "a t3")
+    })
+    .await;
+    assert_eq!(
+        logged(&log),
+        [
+            "a connect",
+            "a t1",
+            "a t2",
+            "a disconnect remote_close",
+            "a connect",
+            "a t3"
+        ]
+    );
+    connections.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_disconnect_with_events_held_behind_a_full_queue_comes_after_them() {
+    // A queue of two. The session's last payload decodes three trades, which
+    // are held behind the two queued, and the upstream poll after it ends the
+    // session: `end` runs while the three are held.
+    let (recorder, log) = Recorder::new(&[]);
+    let adapter: SharedThreadedAdapter = Arc::new(Mutex::new(Box::new(recorder)));
+    let metrics = metrics();
+    let (input, seen) = Sessions::new(
+        "a",
+        &[
+            (&["t:1:1", "t:1:2", "t:1:3 t:1:4 t:1:5"], Ending::Send),
+            (&["t:1:6"], Ending::Last),
+        ],
+    );
+    let (mut connections, mut drain) = spawn_here(vec![input], &adapter, &metrics, 2);
+    settle().await;
+    assert_eq!(
+        seen.shutdowns.load(Ordering::SeqCst),
+        1,
+        "session one ended"
+    );
+    assert_eq!(drain.queued(), 2, "the queue is full");
+    let mut out = Applied::default();
+    apply_until(&mut drain, &adapter, &mut out, || {
+        last_logged_is(&log, "a t6")
+    })
+    .await;
+    assert_eq!(
+        logged(&log),
+        [
+            "a connect",
+            "a t1",
+            "a t2",
+            "a t3",
+            "a t4",
+            "a t5",
+            "a disconnect remote_close",
+            "a connect",
+            "a t6"
+        ]
+    );
+    connections.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reconnect_waits_for_old_session_events_the_loop_dropped() {
+    // The old session's last trade is a copy the loop's dedupe drops. It
+    // never reaches the adapter, and the connection still reconnects once
+    // the loop has taken it, rather than waiting for ever on a count that
+    // only items reaching the adapter advance.
+    let (recorder, log) = Recorder::new(&[]);
+    let adapter: SharedThreadedAdapter = Arc::new(Mutex::new(Box::new(recorder)));
+    let metrics = metrics();
+    let (input, _seen) = Sessions::new(
+        "a",
+        &[
+            (&["t:1:1", "t:1:1"], Ending::Close),
+            (&["t:1:2"], Ending::Last),
+        ],
+    );
+    let (mut connections, mut drain) =
+        spawn_here(vec![input], &adapter, &metrics, threaded::QUEUE_DEPTH);
+    settle().await;
+    let mut out = Applied::default();
+    apply_until(&mut drain, &adapter, &mut out, || {
+        last_logged_is(&log, "a t2")
+    })
+    .await;
+    assert_eq!(
+        logged(&log),
+        [
+            "a connect",
+            "a t1",
+            "a disconnect remote_close",
+            "a connect",
+            "a t2"
+        ]
+    );
+    let rendered = metrics.render();
+    assert!(
+        rendered.lines().any(
+            |line| line.starts_with("dz_publisher_ingress_duplicates_total{")
+                && line.ends_with(" 1")
+        ),
+        "the copy was not dropped by the loop:\n{rendered}"
+    );
+    connections.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_on_connected_still_gets_its_disconnect_on_the_loop() {
+    // The second connect's `on_connected` fails. The driver still pairs it
+    // with a disconnect, which is queued and reaches the adapter only when
+    // the loop takes it, and the third connect waits for that.
+    let (recorder, log) = Recorder::new(&[2]);
+    let adapter: SharedThreadedAdapter = Arc::new(Mutex::new(Box::new(recorder)));
+    let metrics = metrics();
+    let (input, _seen) = Sessions::new(
+        "a",
+        &[
+            (&["t:1:1"], Ending::Close),
+            (&[], Ending::Close),
+            (&["t:1:2"], Ending::Last),
+        ],
+    );
+    let (mut connections, mut drain) =
+        spawn_here(vec![input], &adapter, &metrics, threaded::QUEUE_DEPTH);
+    settle().await;
+    assert_eq!(logged(&log), ["a connect"], "the loop has applied nothing");
+    let mut out = Applied::default();
+    apply_until(&mut drain, &adapter, &mut out, || {
+        last_logged_is(&log, "a disconnect remote_close")
+    })
+    .await;
+    settle().await;
+    assert!(
+        last_logged_is(&log, "a connect refused"),
+        "the refused connect's disconnect did not wait for the loop: {:?}",
+        logged(&log)
+    );
+    apply_until(&mut drain, &adapter, &mut out, || {
+        last_logged_is(&log, "a t2")
+    })
+    .await;
+    assert_eq!(
+        logged(&log),
+        [
+            "a connect",
+            "a t1",
+            "a disconnect remote_close",
+            "a connect refused",
+            "a disconnect remote_close",
+            "a connect",
+            "a t2"
+        ]
+    );
+    connections.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shutdown_stops_a_connection_waiting_to_reconnect_and_drains_its_session() {
+    // The connection has ended and waits for the loop before it reconnects.
+    // A shutdown stops it there, and the drain applies what it had queued,
+    // its disconnect last. It never connects again.
+    let (recorder, log) = Recorder::new(&[]);
+    let adapter: SharedThreadedAdapter = Arc::new(Mutex::new(Box::new(recorder)));
+    let metrics = metrics();
+    let (input, seen) = Sessions::new(
+        "a",
+        &[
+            (&["t:1:1", "t:1:2"], Ending::Close),
+            (&["t:1:3"], Ending::Last),
+        ],
+    );
+    let (mut connections, mut drain) =
+        spawn_here(vec![input], &adapter, &metrics, threaded::QUEUE_DEPTH);
+    settle().await;
+    assert_eq!(
+        seen.connects.load(Ordering::SeqCst),
+        1,
+        "the reconnect did not wait for the loop"
+    );
+    let held = tokio::time::timeout(Duration::from_secs(60), connections.stop())
+        .await
+        .expect("a connection waiting to reconnect was not stopped");
+    let mut out = Applied::default();
+    assert_eq!(
+        drain
+            .finish(held, &adapter, &mut out, threaded::DRAIN_DEADLINE)
+            .await,
+        0
+    );
+    assert_eq!(
+        logged(&log),
+        ["a connect", "a t1", "a t2", "a disconnect remote_close"]
+    );
+    assert_eq!(seen.connects.load(Ordering::SeqCst), 1);
+}
+
+/// A queue of two, and a session that ends while two of its trades and its
+/// disconnect are held behind it, then a shutdown. Hands back what the stop
+/// found held.
+async fn ended_behind_a_full_queue() -> (
+    SharedThreadedAdapter,
+    Arc<Mutex<Vec<String>>>,
+    Drain,
+    threaded::Held,
+) {
+    let (recorder, log) = Recorder::new(&[]);
+    let adapter: SharedThreadedAdapter = Arc::new(Mutex::new(Box::new(recorder)));
+    let metrics = metrics();
+    let (input, seen) = Sessions::new(
+        "a",
+        &[
+            (&["t:1:1", "t:1:2", "t:1:3 t:1:4"], Ending::Send),
+            (&["t:1:5"], Ending::Last),
+        ],
+    );
+    let (mut connections, drain) = spawn_here(vec![input], &adapter, &metrics, 2);
+    settle().await;
+    assert_eq!(
+        seen.shutdowns.load(Ordering::SeqCst),
+        1,
+        "the session ended"
+    );
+    assert_eq!(drain.queued(), 2, "the queue is full");
+    let held = connections.stop().await;
+    (adapter, log, drain, held)
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_applies_a_held_disconnect_after_the_held_events_before_it() {
+    let (adapter, log, mut drain, held) = ended_behind_a_full_queue().await;
+    assert_eq!(held.len(), 2, "two trades held, and the marker is not one");
+    let mut out = Applied::default();
+    assert_eq!(
+        drain
+            .finish(held, &adapter, &mut out, threaded::DRAIN_DEADLINE)
+            .await,
+        0
+    );
+    assert_eq!(
+        logged(&log),
+        [
+            "a connect",
+            "a t1",
+            "a t2",
+            "a t3",
+            "a t4",
+            "a disconnect remote_close"
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drain_cut_off_by_its_deadline_still_applies_the_disconnects_it_left() {
+    // No time to publish anything. The four trades are counted and not
+    // published, and the disconnect is still applied, since it publishes
+    // nothing: every `on_connected` keeps its one `on_disconnected`.
+    let (adapter, log, mut drain, held) = ended_behind_a_full_queue().await;
+    let mut out = Applied::default();
+    assert_eq!(
+        drain.finish(held, &adapter, &mut out, Duration::ZERO).await,
+        4,
+        "the marker was counted as an unpublished event"
+    );
+    assert!(out.events.is_empty());
+    assert_eq!(logged(&log), ["a connect", "a disconnect remote_close"]);
 }
