@@ -32,8 +32,8 @@
 //! `on_connected`, on the connection's task, under the lock. So the adapter
 //! sees one connection's events, its disconnect, its reconnect and its new
 //! events in that order, as it does inline. Each connection counts what it
-//! pushed and the loop counts what it took, per connection, and one `Notify`
-//! per connection wakes the wait.
+//! pushed and the loop counts what it took, per connection, publishing its
+//! count once per batch, and one `Notify` per connection wakes the wait.
 //!
 //! # The publisher stays where it is
 //!
@@ -199,22 +199,58 @@ struct Item {
     queued: Queued,
 }
 
+/// A value on cache lines of its own, so a core writing it does not evict a
+/// neighbor another core writes. 128 bytes, since a core may fetch lines in
+/// adjacent pairs.
+#[derive(Debug, Default)]
+#[repr(align(128))]
+struct Padded<T>(T);
+
+impl<T> std::ops::Deref for Padded<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 /// One connection's counts, shared by its task and the loop. Built once, at
 /// [`spawn`], one per connection.
+///
+/// The connection writes `pushed` at every push, and the loop writes
+/// `applied` and `wake` once per batch. Each side's are padded apart, so
+/// neither side's writes evict a line the other is writing. The loop never
+/// reads `pushed`.
 #[derive(Debug, Default)]
 struct Counts {
-    /// Every item the connection put in its outbox. Only its own task writes
-    /// it.
-    pushed: AtomicU64,
+    /// Every item the connection put in its outbox and the loop can still
+    /// take. Only its own task writes it.
+    pushed: Padded<AtomicU64>,
     /// Every item of the connection's the loop took off the queue, whether or
     /// not it reached the adapter: an event the dedupe dropped counts too.
     /// Otherwise one dropped duplicate would leave this short of `pushed` for
-    /// good, and the connection would never reconnect.
-    applied: AtomicU64,
-    /// Woken with `notify_one` as `applied` advances. A wake while nobody
+    /// good, and the connection would never reconnect. Advanced once per
+    /// batch, by the batch's items of this connection: see [`Tally`].
+    applied: Padded<AtomicU64>,
+    /// Woken with `notify_one` after `applied` advances. A wake while nobody
     /// waits is kept as a permit, so a wake between the check and the wait
     /// is not lost.
     wake: Notify,
+}
+
+/// One connection's share of what the loop took in one batch, counted item
+/// by item on the loop and published to its [`Counts`] once, at the end of
+/// the batch.
+///
+/// So a batch costs the loop one atomic add and one wake per connection in
+/// it, not one per item. A waiter sees `applied` advance only between
+/// batches, and every item the batch took is in it by then. A connection
+/// that waits for the loop to take its disconnect marker sees equality once
+/// the marker's batch ends, since the loop runs nothing between its last item
+/// and the publish.
+#[derive(Debug, Default, Clone, Copy)]
+struct Tally {
+    taken: u64,
 }
 
 /// One connection's way onto the queue.
@@ -252,17 +288,26 @@ impl Outbox {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(item)) => held.push_back(item),
             // The loop is gone, which is shutdown: nothing will apply it.
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                self.counts.pushed.fetch_sub(1, Ordering::Relaxed);
-            }
+            Err(mpsc::error::TrySendError::Closed(item)) => self.discard([item]),
         }
     }
 
+    /// Drop items the loop can no longer take, since the queue is closed,
+    /// and take them back off `pushed`, so it counts only items the loop can
+    /// still take.
+    fn discard(&self, items: impl IntoIterator<Item = Item>) {
+        let count = items.into_iter().count() as u64;
+        self.counts.pushed.fetch_sub(count, Ordering::Relaxed);
+    }
+
     /// Wait until the loop has taken everything this connection pushed off
-    /// the queue. Called after [`flush`](Self::flush), so nothing is held.
+    /// the queue, or is gone. Called after [`flush`](Self::flush), so nothing
+    /// is held.
     ///
-    /// The loop is gone only at shutdown, which aborts this task where it
-    /// waits.
+    /// The loop is gone only at shutdown, which aborts this task anyway. It
+    /// returns then rather than wait on counts that can no longer move: the
+    /// items a closed queue still held when it closed went with it, and no
+    /// count takes them back.
     async fn settled(&self) {
         loop {
             // `Acquire`, against the loop's `Release`: what the loop did for
@@ -272,7 +317,10 @@ impl Outbox {
             if applied == self.counts.pushed.load(Ordering::Relaxed) {
                 return;
             }
-            self.counts.wake.notified().await;
+            tokio::select! {
+                () = self.counts.wake.notified() => {}
+                () = self.queue.closed() => return,
+            }
         }
     }
 
@@ -286,7 +334,8 @@ impl Outbox {
             // A slot first, then the event: a wait that is abandoned leaves
             // the event held rather than lost.
             let Ok(slot) = self.queue.reserve().await else {
-                lock(&self.held).clear();
+                let mut held = lock(&self.held);
+                self.discard(held.drain(..));
                 return;
             };
             let next = lock(&self.held).pop_front();
@@ -684,8 +733,11 @@ pub struct Drain {
     batch: Vec<Item>,
     dedupe: Dedupe,
     /// Each connection's counts, by spawn index. The loop advances
-    /// `applied` for every item it takes.
+    /// `applied` for every item it takes, once per batch.
     counts: Vec<Arc<Counts>>,
+    /// Each connection's share of the batch being applied, by spawn index,
+    /// all zero between batches.
+    tallies: Vec<Tally>,
     upstream: Arc<AtomicU64>,
     seen_upstream: u64,
     metrics: Arc<PublisherMetrics>,
@@ -702,6 +754,9 @@ impl Drain {
         let taken = self.queue.recv_many(&mut self.batch, BATCH).await;
         if taken > 0 {
             let ingress = self.metrics.ingress();
+            // The batch size and the depth count disconnect markers, since
+            // each takes a place; the wait leaves them out, since a marker
+            // comes from no payload. The metrics' docs say so.
             ingress.batch(taken);
             ingress.set_queue_depth(self.queue.len());
             // Against the wall clock, which is the pairing `recv_to_send`
@@ -761,7 +816,8 @@ impl Drain {
     ///
     /// A disconnect marker reaches [`Adapter::on_disconnected`] in its place
     /// too. Every item taken, dropped or not, advances its connection's count
-    /// of items applied, which is what a reconnect waits on.
+    /// of items applied, which is what a reconnect waits on. The counts
+    /// advance once, when the whole batch is applied.
     pub fn apply(&mut self, adapter: &SharedThreadedAdapter, out: &mut dyn EventSink) {
         self.upstream(out);
         if self.batch.is_empty() {
@@ -771,6 +827,7 @@ impl Drain {
             batch,
             dedupe,
             counts,
+            tallies,
             metrics,
             ..
         } = self;
@@ -826,8 +883,9 @@ impl Drain {
                     out.payload_scope(scope);
                 }
             }
-            taken(counts, index);
+            tallies[index].taken += 1;
         }
+        published(counts, tallies);
         if scope.is_some() {
             out.payload_scope(None);
         }
@@ -849,6 +907,7 @@ impl Drain {
             queue,
             batch,
             counts,
+            tallies,
             ..
         } = self;
         let mut adapter = lock(adapter);
@@ -864,8 +923,9 @@ impl Drain {
                 }
                 Queued::Event(_) | Queued::Intent(_) => dropped += 1,
             }
-            taken(counts, index);
+            tallies[index].taken += 1;
         }
+        published(counts, tallies);
         dropped
     }
 
@@ -917,13 +977,19 @@ impl Drain {
     }
 }
 
-/// Count one item of connection `index` as taken off the queue, and wake the
-/// connection if it waits to reconnect. `Release`, so what the loop did for
-/// the item happens before the reconnect that sees the count.
-fn taken(counts: &[Arc<Counts>], index: usize) {
-    let counts = &counts[index];
-    counts.applied.fetch_add(1, Ordering::Release);
-    counts.wake.notify_one();
+/// Publish what each connection's tally counted since the last call, and
+/// zero it: one add to `applied` and one wake per connection with items in
+/// the batch, and nothing for the others. `Release`, so what the loop did for
+/// the batch's items, `on_disconnected` among them, happens before the
+/// reconnect that sees the count.
+fn published(counts: &[Arc<Counts>], tallies: &mut [Tally]) {
+    for (counts, tally) in counts.iter().zip(tallies) {
+        let taken = std::mem::take(&mut tally.taken);
+        if taken > 0 {
+            counts.applied.fetch_add(taken, Ordering::Release);
+            counts.wake.notify_one();
+        }
+    }
 }
 
 /// The sink `on_decoded` writes into: the publisher's, without the flush,
@@ -1047,6 +1113,7 @@ where
             queue: receiver,
             batch: Vec::with_capacity(BATCH),
             dedupe: Dedupe::new(),
+            tallies: vec![Tally::default(); counts.len()],
             counts,
             upstream,
             seen_upstream: 0,
@@ -1389,6 +1456,7 @@ mod tests {
             batch: Vec::with_capacity(BATCH),
             dedupe: Dedupe::new(),
             counts: vec![Arc::default(), Arc::default()],
+            tallies: vec![Tally::default(); 2],
             upstream: Arc::new(AtomicU64::new(0)),
             seen_upstream: 0,
             metrics,
@@ -1777,5 +1845,31 @@ mod tests {
             lateness.iter().all(|late| *late <= step),
             "a tick started more than one batch ({step:?}) late under a backlog: {lateness:?}"
         );
+    }
+
+    #[test]
+    fn a_flush_into_a_closed_queue_takes_what_it_drops_back_off_pushed() {
+        // A queue of one, full, two more held behind it, and the loop gone.
+        // The flush drops the two it can no longer queue and takes them back
+        // off `pushed`, which then counts only the one the closed queue
+        // swallowed, as the `Closed` arm of a push already does.
+        let (queue, receiver) = mpsc::channel(1);
+        let outbox = Outbox {
+            index: 0,
+            queue,
+            held: Arc::new(Mutex::new(VecDeque::new())),
+            counts: Arc::default(),
+        };
+        for px in 0..3 {
+            outbox.push(quote_of(0, px).queued);
+        }
+        assert_eq!(lock(&outbox.held).len(), 2, "two held behind a full queue");
+        drop(receiver);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+        runtime.block_on(outbox.flush());
+        assert!(lock(&outbox.held).is_empty());
+        assert_eq!(outbox.counts.pushed.load(Ordering::Relaxed), 1);
     }
 }

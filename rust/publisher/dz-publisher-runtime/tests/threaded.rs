@@ -1856,11 +1856,29 @@ fn spawn_here(
     metrics: &Arc<PublisherMetrics>,
     depth: usize,
 ) -> (Connections, Drain) {
+    spawn_inputs_here(
+        inputs
+            .into_iter()
+            .map(|input| Box::new(input) as Box<dyn Input>)
+            .collect(),
+        adapter,
+        metrics,
+        depth,
+    )
+}
+
+/// [`spawn_here`], for any transports.
+fn spawn_inputs_here(
+    inputs: Vec<Box<dyn Input>>,
+    adapter: &SharedThreadedAdapter,
+    metrics: &Arc<PublisherMetrics>,
+    depth: usize,
+) -> (Connections, Drain) {
     threaded::spawn(
         &tokio::runtime::Handle::current(),
         inputs
             .into_iter()
-            .map(|input| (Box::new(input) as Box<dyn Input>, true, policy()))
+            .map(|input| (input, true, policy()))
             .collect(),
         adapter,
         Arc::new(Jumping {
@@ -2200,4 +2218,218 @@ async fn a_drain_cut_off_by_its_deadline_still_applies_the_disconnects_it_left()
     );
     assert!(out.events.is_empty());
     assert_eq!(logged(&log), ["a connect", "a disconnect remote_close"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reconnect_waits_for_an_old_session_event_the_loop_dropped_as_late() {
+    // The old session's last trade is a copy of trade 1 after the identity
+    // window has let it go, so the loop drops it as late. That arm counts it
+    // taken as the duplicate arm does, or the connection would never
+    // reconnect.
+    let (recorder, log) = Recorder::new(&[]);
+    let adapter: SharedThreadedAdapter = Arc::new(Mutex::new(Box::new(recorder)));
+    let metrics = metrics();
+    let window = dz_adapter_core::threaded::IDENTITY_WINDOW as u64;
+    let mut first: Vec<String> = (1..=window + 1).map(|id| format!("t:1:{id}")).collect();
+    first.push("t:1:1".to_string());
+    let first: Vec<&str> = first.iter().map(String::as_str).collect();
+    let last = format!("t:1:{}", window + 2);
+    let (input, _seen) = Sessions::new(
+        "a",
+        &[
+            (first.as_slice(), Ending::Close),
+            (&[last.as_str()], Ending::Last),
+        ],
+    );
+    let (mut connections, mut drain) =
+        spawn_here(vec![input], &adapter, &metrics, threaded::QUEUE_DEPTH);
+    settle().await;
+    let mut out = Applied::default();
+    let want = format!("a t{}", window + 2);
+    apply_until(&mut drain, &adapter, &mut out, || {
+        last_logged_is(&log, &want)
+    })
+    .await;
+    let log = logged(&log);
+    assert_eq!(
+        log[log.len() - 4..],
+        [
+            format!("a t{}", window + 1),
+            "a disconnect remote_close".to_string(),
+            "a connect".to_string(),
+            want,
+        ]
+    );
+    let rendered = metrics.render();
+    assert!(
+        rendered.lines().any(|line| line
+            .starts_with("dz_publisher_ingress_late_identities_total{")
+            && line.ends_with(" 1")),
+        "the copy was not dropped as late:\n{rendered}"
+    );
+    connections.stop().await;
+}
+
+/// A [`Sessions`] transport whose first receive waits until the test opens
+/// its gate, so a test can say when its connection's items reach the queue.
+struct Gated {
+    inner: Sessions,
+    gate: Arc<tokio::sync::Notify>,
+    opened: bool,
+}
+
+impl Input for Gated {
+    fn connection(&self) -> ConnectionId {
+        self.inner.connection()
+    }
+
+    fn connect(&mut self, timeout: Duration) -> BoxFuture<'_, Result<(), IngressError>> {
+        self.inner.connect(timeout)
+    }
+
+    fn send<'a>(
+        &'a mut self,
+        message: UpstreamMessage<'a>,
+    ) -> BoxFuture<'a, Result<(), IngressError>> {
+        self.inner.send(message)
+    }
+
+    fn recv<'a>(
+        &'a mut self,
+        budget: Option<Duration>,
+    ) -> BoxFuture<'a, Result<Received<'a>, IngressError>> {
+        Box::pin(async move {
+            if !self.opened {
+                self.gate.notified().await;
+                self.opened = true;
+            }
+            self.inner.recv(budget).await
+        })
+    }
+
+    fn shutdown(&mut self) -> BoxFuture<'_, ()> {
+        self.inner.shutdown()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_connections_reconnect_does_not_wait_on_anothers_items() {
+    // `a` ends its session and waits to reconnect. Only then does `b` queue
+    // a hundred trades behind `a`'s items. The loop takes one batch, which
+    // holds all of `a`'s and leaves most of `b`'s queued, and `a` reconnects
+    // on that alone: its wait counts its own items, not the queue's.
+    let (recorder, log) = Recorder::new(&[]);
+    let adapter: SharedThreadedAdapter = Arc::new(Mutex::new(Box::new(recorder)));
+    let metrics = metrics();
+    let (a, seen_a) = Sessions::new(
+        "a",
+        &[
+            (&["t:1:1", "t:1:2"], Ending::Close),
+            (&["t:1:3"], Ending::Last),
+        ],
+    );
+    let trades: Vec<String> = (1..=100).map(|id| format!("t:2:{id}")).collect();
+    let trades = trades.join(" ");
+    let (b, _seen_b) = Sessions::new("b", &[(&[trades.as_str()], Ending::Last)]);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let b = Gated {
+        inner: b,
+        gate: Arc::clone(&gate),
+        opened: false,
+    };
+    let (mut connections, mut drain) = spawn_inputs_here(
+        vec![Box::new(a), Box::new(b)],
+        &adapter,
+        &metrics,
+        threaded::QUEUE_DEPTH,
+    );
+    settle().await;
+    assert_eq!(
+        seen_a.connects.load(Ordering::SeqCst),
+        1,
+        "`a` waits for the loop"
+    );
+    gate.notify_one();
+    settle().await;
+    assert_eq!(
+        drain.queued(),
+        103,
+        "`b` did not connect and queue its hundred behind `a`'s three while `a` waits"
+    );
+    assert!(drain.recv().await > 0);
+    let mut out = Applied::default();
+    drain.apply(&adapter, &mut out);
+    assert!(
+        last_logged_is(&log, "b t29"),
+        "one batch: `a`'s three, then `b`'s first: {:?}",
+        logged(&log)
+    );
+    settle().await;
+    assert_eq!(
+        seen_a.connects.load(Ordering::SeqCst),
+        2,
+        "`a` waited on `b`'s items"
+    );
+    assert!(drain.queued() > 0, "`b`'s items are still queued");
+    connections.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_disconnect_marker_counts_in_the_batch_size_and_not_in_the_queue_wait() {
+    // Two trades and a disconnect, in one batch. The batch size counts the
+    // marker, since it takes a place in the batch, and the queue wait does
+    // not, since it comes from no payload.
+    let (recorder, log) = Recorder::new(&[]);
+    let adapter: SharedThreadedAdapter = Arc::new(Mutex::new(Box::new(recorder)));
+    let metrics = metrics();
+    let (input, _seen) = Sessions::new("a", &[(&["t:1:1", "t:1:2"], Ending::Close)]);
+    let (mut connections, mut drain) =
+        spawn_here(vec![input], &adapter, &metrics, threaded::QUEUE_DEPTH);
+    settle().await;
+    assert_eq!(drain.recv().await, 3, "one batch of three");
+    let mut out = Applied::default();
+    drain.apply(&adapter, &mut out);
+    assert!(last_logged_is(&log, "a disconnect remote_close"));
+    let rendered = metrics.render();
+    let value = |family: &str| {
+        rendered
+            .lines()
+            .find(|line| line.starts_with(family))
+            .and_then(|line| line.rsplit(' ').next())
+            .unwrap_or_else(|| panic!("no {family} in:\n{rendered}"))
+            .to_string()
+    };
+    assert_eq!(value("dz_publisher_ingress_queue_wait_seconds_count"), "2");
+    assert_eq!(value("dz_publisher_ingress_batch_size_sum"), "3");
+    connections.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connection_waiting_to_reconnect_goes_on_once_the_loop_is_gone() {
+    // The connection waits for the loop to take its old session, and the
+    // loop goes without taking it. The wait ends rather than hang on counts
+    // that can no longer move: the closed queue took the items with it.
+    let (recorder, _log) = Recorder::new(&[]);
+    let adapter: SharedThreadedAdapter = Arc::new(Mutex::new(Box::new(recorder)));
+    let metrics = metrics();
+    let (input, seen) = Sessions::new(
+        "a",
+        &[(&["t:1:1"], Ending::Close), (&["t:1:2"], Ending::Last)],
+    );
+    let (mut connections, drain) =
+        spawn_here(vec![input], &adapter, &metrics, threaded::QUEUE_DEPTH);
+    settle().await;
+    assert_eq!(
+        seen.connects.load(Ordering::SeqCst),
+        1,
+        "the reconnect waits for the loop"
+    );
+    drop(drain);
+    settle().await;
+    assert_eq!(
+        seen.connects.load(Ordering::SeqCst),
+        2,
+        "the reconnect waited on a loop that is gone"
+    );
+    connections.stop().await;
 }

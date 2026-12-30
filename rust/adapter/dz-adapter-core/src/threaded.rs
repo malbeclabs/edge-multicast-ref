@@ -228,8 +228,9 @@ pub trait ThreadedAdapter: Adapter {
     /// quote here, as it does in `on_payload` today. Called in the order the
     /// events are applied: per connection, the order they were pushed; across
     /// connections, none; per instrument under [`Order::Supersedes`],
-    /// increasing. Never after its connection's `on_disconnected`, nor after
-    /// its next `on_connected`. See the trait documentation.
+    /// increasing. An event is never applied after its own session's
+    /// `on_disconnected`, nor after the connection's next `on_connected`. See
+    /// the trait documentation.
     ///
     /// `out` is already scoped to `decoded`'s own payload, so what this emits
     /// is measured from [`Decoded::recv_ts_ns`]. **An adapter that releases
