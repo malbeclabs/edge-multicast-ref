@@ -117,6 +117,14 @@ pub struct Decoded {
 }
 ```
 
+**Extended for venue records** by
+[2026-12-24-threaded-records-and-ordered-callbacks-design.md](2026-12-24-threaded-records-and-ordered-callbacks-design.md),
+Part 1. `DecodedSink` gains a required `push_record(Record) -> Result<(),
+RecordRefused>`, and `ThreadedAdapter` an `on_record(&DecodedRecord, &mut dyn
+EventSink)` defaulted to drop. A `Record` is a `u64` token naming a row the
+venue keeps. It crosses the queue in its connection's order with no dedupe, and
+`on_record` may emit any event, deltas included.
+
 **`Event<'static>` is the owned form, and it needs nothing new.** `Event` is
 `Copy` (`dz-adapter-core/src/event.rs:23`). With `Scalar::Fixed` it borrows
 nothing. The decode stage parses decimal text into `Fixed { mantissa,
@@ -164,6 +172,13 @@ Each connection runs today's `Driver` unchanged, on its own task, handed:
   by construction (`run.rs:1547-1550`) and becomes lightly contended.
 - an `EventSink` that pushes onto the queue.
 
+**Superseded for `on_disconnected`** by
+[2026-12-24-threaded-records-and-ordered-callbacks-design.md](2026-12-24-threaded-records-and-ordered-callbacks-design.md),
+Part 2. The delegate's `on_disconnected` queues a marker behind everything its
+connection pushed, and the loop calls the shared adapter's for it. A reconnect
+waits until the loop has taken everything its connection pushed, and only then
+calls `on_connected`, on the connection's task, under the lock.
+
 So keepalive (in the `Input`), backoff and the attempt spread
 (`driver.rs:386-411`), `connection_state` going to 1 after subscriptions are
 sent, reconnect reasons and parse errors all stay per connection with no new
@@ -198,11 +213,26 @@ back, and the venue may drop the connection. That is visible as a reconnect
 with a reason. Nothing is dropped silently on a full queue. Default depth
 65,536, a constant, as in the reference.
 
+Venue records add a second bound
+([2026-12-24-threaded-records-and-ordered-callbacks-design.md](2026-12-24-threaded-records-and-ordered-callbacks-design.md),
+Decision 5). A connection receives only while fewer than `RECORDS_IN_FLIGHT`
+(4,096) of its records are pushed and not yet applied, and one payload pushes
+at most `RECORDS_PER_PAYLOAD` (64), so a venue's ring of
+`RECORDS_IN_FLIGHT + RECORDS_PER_PAYLOAD` slots per connection covers the
+worst case. A wait at the bound is backpressure like a
+full queue's, counted on `dz_publisher_ingress_record_waits_total{connection}`.
+
 ### 3g. Ordering
 
 Per connection, FIFO: one task, one sender. Across connections, none. Per
 instrument, `Supersedes` makes the applied series increasing. `Identity` and
 `None` events from one connection keep that connection's order.
+
+The connection callbacks join that order
+([2026-12-24-threaded-records-and-ordered-callbacks-design.md](2026-12-24-threaded-records-and-ordered-callbacks-design.md),
+Part 2): per connection, its events, its `on_disconnected`, its next
+`on_connected`, its new events. A guard exit, and a drain its deadline cuts
+off, still apply every pending disconnect, which publishes nothing.
 
 ### 3h. Shutdown
 

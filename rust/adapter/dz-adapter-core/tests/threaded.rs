@@ -5,12 +5,13 @@
 mod claimed_actions;
 
 use std::collections::HashSet;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use dz_adapter_core::threaded::{
-    self, carried, carried_intent, Admission, ClaimTable, Decoded, DecodedIntent, DecodedSink,
-    Decoder, Dedupe, Inline, Order, ThreadedAdapter, IDENTITY_WINDOW, MAX_TRACKED_INSTRUMENTS,
+    self, carried, carried_intent, Admission, ClaimTable, Decoded, DecodedIntent, DecodedRecord,
+    DecodedSink, Decoder, Dedupe, Inline, Order, Record, ThreadedAdapter, IDENTITY_WINDOW,
+    MAX_TRACKED_INSTRUMENTS, RECORDS_PER_PAYLOAD,
 };
 use dz_adapter_core::{
     ActionEntry, ActionTag, Adapter, Aggressor, CancelReason, CancelSchedule, ClearScope,
@@ -1091,4 +1092,140 @@ fn the_claim_window_evicts_by_stated_time_and_keeps_its_storage() {
         "the table gave its storage back"
     );
     assert!(claims.claim(7, 1_200 + WINDOW_NS));
+}
+
+/// A venue whose decoder writes each row into a store of one slot and pushes
+/// that slot's index, and whose `on_record` reads the slot back: the
+/// smallest store a venue can keep under `Inline`, which applies each record
+/// before the decoder writes the next. Payloads are space-separated row
+/// numbers.
+struct OneSlot {
+    inline: Option<Inline>,
+    slot: Arc<AtomicU64>,
+    /// Each row `on_record` read: its connection, its payload's stamp and
+    /// the row the slot held.
+    read: Vec<(ConnectionId, u64, u64)>,
+}
+
+impl OneSlot {
+    fn new() -> Self {
+        Self {
+            inline: None,
+            slot: Arc::new(AtomicU64::new(u64::MAX)),
+            read: Vec::new(),
+        }
+    }
+
+    fn rows(&self) -> Vec<u64> {
+        self.read.iter().map(|(_, _, row)| *row).collect()
+    }
+}
+
+struct OneSlotDecoder {
+    slot: Arc<AtomicU64>,
+}
+
+impl Decoder for OneSlotDecoder {
+    fn decode(
+        &mut self,
+        payload: &Payload<'_>,
+        out: &mut dyn DecodedSink,
+    ) -> Result<(), ParseError> {
+        let text =
+            std::str::from_utf8(payload.bytes).map_err(|_| ParseError::malformed("utf-8"))?;
+        for row in text.split(' ') {
+            let row = row.parse().map_err(|_| ParseError::malformed("row"))?;
+            self.slot.store(row, Ordering::Relaxed);
+            out.push_record(Record(0))?;
+        }
+        Ok(())
+    }
+}
+
+impl ThreadedAdapter for OneSlot {
+    fn decoder(&self, _conn: ConnectionId, _claims: ClaimTable) -> Box<dyn Decoder> {
+        Box::new(OneSlotDecoder {
+            slot: Arc::clone(&self.slot),
+        })
+    }
+
+    fn on_record(&mut self, decoded: &DecodedRecord, _out: &mut dyn EventSink) {
+        assert_eq!(decoded.record, Record(0), "the store has one slot");
+        self.read.push((
+            decoded.connection,
+            decoded.recv_ts_ns,
+            self.slot.load(Ordering::Relaxed),
+        ));
+    }
+}
+
+impl Adapter for OneSlot {
+    fn message_types(&self) -> &[&'static str] {
+        &[]
+    }
+
+    fn poll_listings(&mut self, _out: &mut dyn ListingSink) {}
+
+    fn on_payload(
+        &mut self,
+        payload: &Payload<'_>,
+        out: &mut dyn EventSink,
+    ) -> Result<(), ParseError> {
+        let mut inline = self.inline.take().unwrap_or_default();
+        let result = inline.on_payload(self, payload, out);
+        self.inline = Some(inline);
+        result
+    }
+}
+
+#[test]
+fn the_inline_helper_applies_each_record_before_the_decoder_writes_the_next() {
+    // One slot, so a record applied any later than its push reads the row
+    // written after it. Inline applies it in place: every row is read, in
+    // push order, with its payload's connection and stamp.
+    let mut adapter = OneSlot::new();
+    let mut out = Recorded::default();
+    for (bytes, recv_ts_ns) in [("1 2", 10), ("3", 11), ("4 5 6", 12)] {
+        adapter
+            .on_payload(&payload_at(bytes, "a", recv_ts_ns), &mut out)
+            .expect("parses");
+    }
+    let a = ConnectionId::new("a");
+    assert_eq!(
+        adapter.read,
+        [
+            (a, 10, 1),
+            (a, 10, 2),
+            (a, 11, 3),
+            (a, 12, 4),
+            (a, 12, 5),
+            (a, 12, 6)
+        ]
+    );
+    assert!(out.events.is_empty(), "`on_record` here emits nothing");
+}
+
+#[test]
+fn the_inline_helper_refuses_a_record_past_the_per_payload_cap() {
+    // One more than the cap in one payload. The first `RECORDS_PER_PAYLOAD`
+    // are applied, the next is refused and never reaches `on_record`, and
+    // the payload is a schema parse error. The next payload is unaffected.
+    let mut adapter = OneSlot::new();
+    let mut out = Recorded::default();
+    let rows: Vec<String> = (0..=RECORDS_PER_PAYLOAD as u64)
+        .map(|row| row.to_string())
+        .collect();
+    let result = adapter.on_payload(&payload(&rows.join(" "), "a"), &mut out);
+    assert!(
+        matches!(result, Err(ParseError::Schema { .. })),
+        "{result:?}"
+    );
+    assert_eq!(
+        adapter.rows(),
+        (0..RECORDS_PER_PAYLOAD as u64).collect::<Vec<_>>()
+    );
+    adapter
+        .on_payload(&payload("1000", "a"), &mut out)
+        .expect("a payload under the cap parses");
+    assert_eq!(adapter.rows().last(), Some(&1000));
 }

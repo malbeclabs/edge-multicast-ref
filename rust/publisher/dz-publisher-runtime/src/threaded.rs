@@ -16,11 +16,24 @@
 //!
 //! Each connection runs today's [`Driver`], unchanged, on a worker thread of a
 //! second, multi-thread runtime. It is handed a delegate adapter whose
-//! `on_payload` calls that connection's [`Decoder`], and whose connect,
-//! disconnect and upstream-poll callbacks lock the shared adapter — rare, and
-//! now lightly contended. So keepalive, backoff and the attempt spread,
+//! `on_payload` calls that connection's [`Decoder`], and whose connect and
+//! upstream-poll callbacks lock the shared adapter — rare, and now lightly
+//! contended. So keepalive, backoff and the attempt spread,
 //! `connection_state`, reconnect reasons and parse errors all stay per
 //! connection with no new code.
+//!
+//! # Connection callbacks in order
+//!
+//! The delegate's `on_disconnected` queues a marker behind everything its
+//! connection pushed, and the loop calls the shared adapter's
+//! [`Adapter::on_disconnected`] when it reaches it. A reconnect waits until the
+//! loop has taken every item its connection pushed off the queue, dropped
+//! ones and the marker included, and only then connects and calls
+//! `on_connected`, on the connection's task, under the lock. So the adapter
+//! sees one connection's events, its disconnect, its reconnect and its new
+//! events in that order, as it does inline. Each connection counts what it
+//! pushed and the loop counts what it took, per connection, publishing its
+//! count once per batch, and one `Notify` per connection wakes the wait.
 //!
 //! # The publisher stays where it is
 //!
@@ -43,6 +56,21 @@
 //! expensive part, and reports a lost claim with [`DecodedSink::duplicate`].
 //! An intent counts toward a batch's [`BATCH`] as an event does.
 //!
+//! # Venue records share the queue too, and are bounded per connection
+//!
+//! A decoder pushes a venue's [`Record`] with [`DecodedSink::push_record`],
+//! and the loop calls [`ThreadedAdapter::on_record`] for it in its place
+//! among its connection's items, with no dedupe. A record names a slot of the
+//! venue's own storage, so each connection counts its records in flight:
+//! pushed and not yet applied. The loop counts one off with `Release` after
+//! `on_record` returns, and the connection loads the count with `Acquire`
+//! before each receive and waits while it is at [`RECORDS_IN_FLIGHT`]. So the
+//! loop's read of a slot happens before the decoder's next write to it. A
+//! wait is counted on `dz_publisher_ingress_record_waits_total{connection}`.
+//! The same `Notify` wakes it as wakes a reconnect: a connection never waits
+//! on both at once. A payload's records past [`RECORDS_PER_PAYLOAD`] are
+//! refused at the push.
+//!
 //! # Backpressure, never a drop
 //!
 //! A full queue makes the connection wait: the events and intents its payload
@@ -57,7 +85,8 @@
 //! `venue_to_recv` excludes the queue and `recv_to_send` includes it.
 //! `dz_publisher_ingress_queue_wait_seconds` is the part the queue accounts
 //! for: from that stamp to the moment the loop takes the event or the intent
-//! off the queue.
+//! off the queue. A record waits like an event. A disconnect marker has no
+//! payload, so it has no wait.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -69,21 +98,23 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use dz_adapter_core::threaded::{carried, carried_intent, Admission, Dedupe};
+use dz_adapter_core::threaded::{
+    carried, carried_intent, Admission, Dedupe, RECORDS_IN_FLIGHT, RECORDS_PER_PAYLOAD,
+};
 use dz_adapter_core::{
-    Adapter, AdapterError, ConnectionId, Decoded, DecodedIntent, DecodedSink, Decoder, DepthBound,
-    Desync, DisconnectReason, Event, EventSink, InstrumentRef, Intent, ListingSink, Order,
-    OrderSnapshotSink, ParseError, Payload, SnapshotSink, ThreadedAdapter, UpstreamSink,
-    VenueTimestampKind,
+    Adapter, AdapterError, ConnectionId, Decoded, DecodedIntent, DecodedRecord, DecodedSink,
+    Decoder, DepthBound, Desync, DisconnectReason, Event, EventSink, InstrumentRef, Intent,
+    ListingSink, Order, OrderSnapshotSink, ParseError, Payload, Record, RecordRefused,
+    SnapshotSink, ThreadedAdapter, UpstreamSink, VenueTimestampKind,
 };
 use dz_ingress_core::{
     BoxFuture, Driver, IngressError, IngressObserver, Input, Policy, Received, StampSource,
     UpstreamMessage,
 };
-use dz_publisher_metrics::PublisherMetrics;
+use dz_publisher_metrics::{IngressMetrics, PublisherMetrics};
 use dz_publisher_refdata::StateStore;
 use dz_venue_composition::SharedThreadedAdapter;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 
 use crate::clock::Clock;
@@ -138,11 +169,12 @@ fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// One item on the queue: a decoded event, or a decoded order intent.
+/// One item on the queue: a decoded event, a decoded order intent, a venue
+/// record, or the end of a connection.
 ///
-/// One queue for both, so a connection's events and intents stay in the order
-/// its decoder pushed them. Private: [`Held`] and [`Drain`] carry it, and
-/// neither exposes it.
+/// One queue for all four, so a connection's events, intents, records and
+/// disconnect stay in the order it pushed them. Private: [`Held`] and
+/// [`Drain`] carry it, and neither exposes it.
 #[derive(Debug)]
 enum Queued {
     /// Through the loop stage of the dedupe, then
@@ -151,14 +183,114 @@ enum Queued {
     /// Straight to [`ThreadedAdapter::on_decoded_intent`]: the runtime holds
     /// no dedupe for an intent.
     Intent(DecodedIntent),
+    /// Straight to [`ThreadedAdapter::on_record`]: the runtime holds no
+    /// dedupe for a record either. Counted against its connection's records
+    /// in flight until `on_record` returns.
+    Record(DecodedRecord),
+    /// The connection ended: [`Adapter::on_disconnected`], on the loop,
+    /// behind everything the connection pushed before it. Not an event, so
+    /// no count of events includes it.
+    Disconnected {
+        connection: ConnectionId,
+        reason: DisconnectReason,
+    },
 }
 
 impl Queued {
-    /// The receive stamp of the payload it was decoded from.
-    fn recv_ts_ns(&self) -> u64 {
+    /// The receive stamp of the payload it was decoded from. A marker came
+    /// from no payload.
+    fn recv_ts_ns(&self) -> Option<u64> {
         match self {
-            Self::Event(decoded) => decoded.recv_ts_ns,
-            Self::Intent(decoded) => decoded.recv_ts_ns,
+            Self::Event(decoded) => Some(decoded.recv_ts_ns),
+            Self::Intent(decoded) => Some(decoded.recv_ts_ns),
+            Self::Record(decoded) => Some(decoded.recv_ts_ns),
+            Self::Disconnected { .. } => None,
+        }
+    }
+
+    fn is_marker(&self) -> bool {
+        matches!(self, Self::Disconnected { .. })
+    }
+}
+
+/// What travels on the queue: an item, and the spawn index of the connection
+/// that pushed it, so the loop counts it against that connection without a
+/// lookup by name. A [`ConnectionId`] carries no uniqueness check.
+#[derive(Debug)]
+struct Item {
+    index: usize,
+    queued: Queued,
+}
+
+/// A value on cache lines of its own, so a core writing it does not evict a
+/// neighbor another core writes. 128 bytes, since a core may fetch lines in
+/// adjacent pairs.
+#[derive(Debug, Default)]
+#[repr(align(128))]
+struct Padded<T>(T);
+
+impl<T> std::ops::Deref for Padded<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+/// One connection's counts, shared by its task and the loop. Built once, at
+/// [`spawn`], one per connection.
+///
+/// The connection writes `pushed` at every push, and the loop writes
+/// `applied` and `wake` once per batch. Each side's are padded apart, so
+/// neither side's writes evict a line the other is writing. The loop never
+/// reads `pushed`. Both write `in_flight`, the connection at each record and
+/// the loop once per batch, so it has a line of its own too.
+#[derive(Debug, Default)]
+struct Counts {
+    /// Every item the connection put in its outbox and the loop can still
+    /// take. Only its own task writes it.
+    pushed: Padded<AtomicU64>,
+    /// Every item of the connection's the loop took off the queue, whether or
+    /// not it reached the adapter: an event the dedupe dropped counts too.
+    /// Otherwise one dropped duplicate would leave this short of `pushed` for
+    /// good, and the connection would never reconnect. Advanced once per
+    /// batch, by the batch's items of this connection: see [`Tally`].
+    applied: Padded<AtomicU64>,
+    /// The connection's records pushed and not yet applied. The connection
+    /// adds one at each push; the loop takes the batch's off, with
+    /// `Release`, once `on_record` has returned for every record in it, so a
+    /// slot the count frees is one the loop is done reading.
+    in_flight: Padded<AtomicU64>,
+    /// Woken with `notify_one` after `applied` advances. A wake while nobody
+    /// waits is kept as a permit, so a wake between the check and the wait
+    /// is not lost. Serves the reconnect's wait and the record bound's: a
+    /// connection never waits on both at once.
+    wake: Notify,
+}
+
+/// One connection's share of what the loop took in one batch, counted item
+/// by item on the loop and published to its [`Counts`] once, at the end of
+/// the batch.
+///
+/// So a batch costs the loop one atomic add and one wake per connection in
+/// it, not one per item. A waiter sees `applied` advance only between
+/// batches, and every item the batch took is in it by then. A connection
+/// that waits for the loop to take its disconnect marker sees equality once
+/// the marker's batch ends, since the loop runs nothing between its last item
+/// and the publish.
+#[derive(Debug, Default, Clone, Copy)]
+struct Tally {
+    taken: u64,
+    /// Of `taken`, the records, to come off the connection's records in
+    /// flight.
+    records: u64,
+}
+
+impl Tally {
+    fn count(&mut self, queued: &Queued) {
+        self.taken += 1;
+        if matches!(queued, Queued::Record(_)) {
+            self.records += 1;
         }
     }
 }
@@ -172,24 +304,110 @@ impl Queued {
 /// are on this connection's task, so it is never contended.
 #[derive(Clone)]
 struct Outbox {
-    queue: mpsc::Sender<Queued>,
-    held: Arc<Mutex<VecDeque<Queued>>>,
+    /// This connection's spawn index, carried by every item it pushes.
+    index: usize,
+    queue: mpsc::Sender<Item>,
+    held: Arc<Mutex<VecDeque<Item>>>,
+    counts: Arc<Counts>,
 }
 
 impl Outbox {
-    fn push(&self, decoded: Queued) {
+    fn push(&self, queued: Queued) {
+        let item = Item {
+            index: self.index,
+            queued,
+        };
+        // Counted before the send, so the loop's count never passes it.
+        self.counts.pushed.fetch_add(1, Ordering::Relaxed);
+        if matches!(item.queued, Queued::Record(_)) {
+            // Only this connection's task adds; the loop's `Release` subtract
+            // and the receive's `Acquire` load carry the ordering.
+            self.counts.in_flight.fetch_add(1, Ordering::Relaxed);
+        }
         let mut held = lock(&self.held);
         if !held.is_empty() {
             // Behind what is already waiting, so one connection's events stay
             // in the order it pushed them.
-            held.push_back(decoded);
+            held.push_back(item);
             return;
         }
-        match self.queue.try_send(decoded) {
+        match self.queue.try_send(item) {
             Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(decoded)) => held.push_back(decoded),
+            Err(mpsc::error::TrySendError::Full(item)) => held.push_back(item),
             // The loop is gone, which is shutdown: nothing will apply it.
-            Err(mpsc::error::TrySendError::Closed(_)) => {}
+            Err(mpsc::error::TrySendError::Closed(item)) => self.discard([item]),
+        }
+    }
+
+    /// Drop items the loop can no longer take, since the queue is closed,
+    /// and take them back off `pushed`, and each record off `in_flight`, so
+    /// both count only items the loop can still take.
+    fn discard(&self, items: impl IntoIterator<Item = Item>) {
+        let (mut count, mut records) = (0, 0);
+        for item in items {
+            count += 1;
+            if matches!(item.queued, Queued::Record(_)) {
+                records += 1;
+            }
+        }
+        self.counts.pushed.fetch_sub(count, Ordering::Relaxed);
+        // No loop read the slots these name, so there is nothing to order.
+        self.counts.in_flight.fetch_sub(records, Ordering::Relaxed);
+    }
+
+    /// Wait until the loop has taken everything this connection pushed off
+    /// the queue, or is gone. Called after [`flush`](Self::flush), so nothing
+    /// is held.
+    ///
+    /// The loop is gone only at shutdown, which aborts this task anyway. It
+    /// returns then rather than wait on counts that can no longer move: the
+    /// items a closed queue still held when it closed went with it, and no
+    /// count takes them back.
+    async fn settled(&self) {
+        loop {
+            // `Acquire`, against the loop's `Release`: what the loop did for
+            // those items, `on_disconnected` among them, happens before the
+            // reconnect.
+            let applied = self.counts.applied.load(Ordering::Acquire);
+            if applied == self.counts.pushed.load(Ordering::Relaxed) {
+                return;
+            }
+            tokio::select! {
+                () = self.counts.wake.notified() => {}
+                () = self.queue.closed() => return,
+            }
+        }
+    }
+
+    /// Wait while this connection has [`RECORDS_IN_FLIGHT`] records pushed
+    /// and not yet applied, calling `waits` once if it has to.
+    ///
+    /// Returns too once the loop is gone, as [`settled`](Self::settled)
+    /// does: a record the closed queue swallowed is never applied, and no
+    /// count takes it back.
+    ///
+    /// Called before each receive, after [`flush`](Self::flush). So when a
+    /// decode starts, fewer than the bound are in flight, and a venue's
+    /// storage of `RECORDS_IN_FLIGHT + RECORDS_PER_PAYLOAD` slots is never
+    /// written over a record the loop has not applied: the payload's
+    /// `RECORDS_PER_PAYLOAD`, and one more for the refused record a decoder
+    /// writes before its push is refused.
+    async fn room_for_records(&self, waits: impl FnOnce()) {
+        let mut waits = Some(waits);
+        loop {
+            // `Acquire`, against the loop's `Release` after `on_record`: the
+            // loop's reads of the slots it freed happen before the decode
+            // that writes them again.
+            if self.counts.in_flight.load(Ordering::Acquire) < RECORDS_IN_FLIGHT as u64 {
+                return;
+            }
+            if let Some(waits) = waits.take() {
+                waits();
+            }
+            tokio::select! {
+                () = self.counts.wake.notified() => {}
+                () = self.queue.closed() => return,
+            }
         }
     }
 
@@ -203,7 +421,8 @@ impl Outbox {
             // A slot first, then the event: a wait that is abandoned leaves
             // the event held rather than lost.
             let Ok(slot) = self.queue.reserve().await else {
-                lock(&self.held).clear();
+                let mut held = lock(&self.held);
+                self.discard(held.drain(..));
                 return;
             };
             let next = lock(&self.held).pop_front();
@@ -215,14 +434,21 @@ impl Outbox {
 }
 
 /// The connection's transport, which will not read while events it produced
-/// are still waiting for the queue.
+/// are still waiting for the queue, nor while its records in flight are at
+/// [`RECORDS_IN_FLIGHT`], and will not reconnect while the loop has not taken
+/// them.
 ///
 /// This is where backpressure becomes a wait. [`Decoder::decode`] is
 /// synchronous and cannot await a full queue, so the events it could not
 /// queue are held and the *next* receive, or the next connect, waits first.
+/// A connect then also waits for the loop to take everything the last session
+/// pushed, its disconnect marker last, so `on_connected` runs after the loop
+/// has called `on_disconnected`, and before anything of the new session.
 struct QueuedInput {
     inner: Box<dyn Input>,
     outbox: Outbox,
+    /// Where a wait at the record bound is counted.
+    metrics: Arc<PublisherMetrics>,
 }
 
 impl Input for QueuedInput {
@@ -235,9 +461,10 @@ impl Input for QueuedInput {
     }
 
     fn connect(&mut self, timeout: Duration) -> BoxFuture<'_, Result<(), IngressError>> {
-        let Self { inner, outbox } = self;
+        let Self { inner, outbox, .. } = self;
         Box::pin(async move {
             outbox.flush().await;
+            outbox.settled().await;
             inner.connect(timeout).await
         })
     }
@@ -253,9 +480,17 @@ impl Input for QueuedInput {
         &'a mut self,
         budget: Option<Duration>,
     ) -> BoxFuture<'a, Result<Received<'a>, IngressError>> {
-        let Self { inner, outbox } = self;
+        let Self {
+            inner,
+            outbox,
+            metrics,
+        } = self;
         Box::pin(async move {
             outbox.flush().await;
+            let connection = inner.connection();
+            outbox
+                .room_for_records(|| metrics.ingress().record_wait(connection.as_str()))
+                .await;
             inner.recv(budget).await
         })
     }
@@ -270,7 +505,7 @@ impl Input for QueuedInput {
     /// goes first, so the peer is not kept waiting on a queue it cannot see;
     /// the wait is the backpressure every receive already applies.
     fn shutdown(&mut self) -> BoxFuture<'_, ()> {
-        let Self { inner, outbox } = self;
+        let Self { inner, outbox, .. } = self;
         Box::pin(async move {
             inner.shutdown().await;
             outbox.flush().await;
@@ -279,7 +514,7 @@ impl Input for QueuedInput {
 }
 
 /// The adapter one connection's driver holds: its own decoder for payloads, the
-/// shared adapter for everything else.
+/// queue for its disconnect, the shared adapter for everything else.
 ///
 /// Every method is written out, for the reason the inline delegate's are: a
 /// forwarder that inherits a default answers for the venue with the default.
@@ -326,8 +561,15 @@ impl<O: IngressObserver + Send + Sync> Adapter for ConnectionAdapter<O> {
         self.held().poll_upstream(conn, out)
     }
 
+    /// Queued, behind everything this connection pushed, for the loop to
+    /// call the shared adapter's `on_disconnected` once it has applied them.
+    /// Queued whether or not `on_connected` succeeded: the driver pairs a
+    /// failed one with a disconnect too.
     fn on_disconnected(&mut self, conn: ConnectionId, reason: DisconnectReason) {
-        self.held().on_disconnected(conn, reason);
+        self.outbox.push(Queued::Disconnected {
+            connection: conn,
+            reason,
+        });
     }
 
     /// Written out for the rule, and never called: the runtime never ticks a
@@ -348,6 +590,7 @@ impl<O: IngressObserver + Send + Sync> Adapter for ConnectionAdapter<O> {
             observer: &*self.observer,
             connection: payload.connection,
             recv_ts_ns: payload.recv_ts_ns,
+            records: 0,
             refused: None,
         };
         self.decoder.decode(payload, &mut sink)?;
@@ -382,6 +625,8 @@ struct ConnectionSink<'a, O> {
     observer: &'a O,
     connection: ConnectionId,
     recv_ts_ns: u64,
+    /// Records this payload has pushed, against [`RECORDS_PER_PAYLOAD`].
+    records: usize,
     refused: Option<ParseError>,
 }
 
@@ -421,6 +666,25 @@ impl<O: IngressObserver> DecodedSink for ConnectionSink<'_, O> {
             connection: self.connection,
             recv_ts_ns: self.recv_ts_ns,
         }));
+    }
+
+    /// Behind this connection's events and intents on the same queue, and
+    /// counted in flight until the loop has applied it.
+    fn push_record(&mut self, record: Record) -> Result<(), RecordRefused> {
+        // Refused here, as `push` refuses, so the parse error is counted
+        // against the payload that produced it, even by a decoder that
+        // dropped the `Err`.
+        if self.records >= RECORDS_PER_PAYLOAD {
+            self.refused.get_or_insert(RecordRefused.into());
+            return Err(RecordRefused);
+        }
+        self.records += 1;
+        self.outbox.push(Queued::Record(DecodedRecord {
+            record,
+            connection: self.connection,
+            recv_ts_ns: self.recv_ts_ns,
+        }));
+        Ok(())
     }
 
     /// The connection stage's duplicates, counted where they are found.
@@ -503,7 +767,7 @@ pub struct Connections {
     /// Each connection's held events, shared with its task so that they
     /// outlive it: stopping a connection must not destroy what it decoded and
     /// could not yet queue.
-    held: Vec<Arc<Mutex<VecDeque<Queued>>>>,
+    held: Vec<Arc<Mutex<VecDeque<Item>>>>,
 }
 
 /// What the connections had decoded and could not queue when they stopped,
@@ -514,17 +778,22 @@ pub struct Connections {
 /// only once the queue is full, so its queued events come first.
 #[derive(Debug, Default)]
 pub struct Held {
-    per_connection: Vec<VecDeque<Queued>>,
+    per_connection: Vec<VecDeque<Item>>,
 }
 
 impl Held {
-    /// How many events and intents are held, across every connection.
+    /// How many events, intents and records are held, across every
+    /// connection. A disconnect marker is none of them, and is not counted.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.per_connection.iter().map(VecDeque::len).sum()
+        self.per_connection
+            .iter()
+            .flatten()
+            .filter(|item| !item.queued.is_marker())
+            .count()
     }
 
-    /// Whether nothing is held.
+    /// Whether no event, intent or record is held.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -580,9 +849,15 @@ impl Connections {
 
 /// The loop's half: the queue, and the dedupe's loop stage.
 pub struct Drain {
-    queue: mpsc::Receiver<Queued>,
-    batch: Vec<Queued>,
+    queue: mpsc::Receiver<Item>,
+    batch: Vec<Item>,
     dedupe: Dedupe,
+    /// Each connection's counts, by spawn index. The loop advances
+    /// `applied` for every item it takes, once per batch.
+    counts: Vec<Arc<Counts>>,
+    /// Each connection's share of the batch being applied, by spawn index,
+    /// all zero between batches.
+    tallies: Vec<Tally>,
     upstream: Arc<AtomicU64>,
     seen_upstream: u64,
     metrics: Arc<PublisherMetrics>,
@@ -591,7 +866,7 @@ pub struct Drain {
 }
 
 impl Drain {
-    /// Wait for the next batch, of at most [`BATCH`] events. `0` means every
+    /// Wait for the next batch, of at most [`BATCH`] items. `0` means every
     /// connection has ended and the queue is empty.
     ///
     /// Cancel-safe, so it can sit in a `select!` beside the tick.
@@ -599,6 +874,9 @@ impl Drain {
         let taken = self.queue.recv_many(&mut self.batch, BATCH).await;
         if taken > 0 {
             let ingress = self.metrics.ingress();
+            // The batch size and the depth count disconnect markers, since
+            // each takes a place; the wait leaves them out, since a marker
+            // comes from no payload. The metrics' docs say so.
             ingress.batch(taken);
             ingress.set_queue_depth(self.queue.len());
             // Against the wall clock, which is the pairing `recv_to_send`
@@ -609,8 +887,11 @@ impl Drain {
             // Saturating, because a wall clock stepped backwards is not a
             // negative wait.
             let now_ns = self.clock.wall_ns();
-            for queued in &self.batch[self.batch.len() - taken..] {
-                let waited = now_ns.saturating_sub(queued.recv_ts_ns());
+            for item in &self.batch[self.batch.len() - taken..] {
+                let Some(recv_ts_ns) = item.queued.recv_ts_ns() else {
+                    continue;
+                };
+                let waited = now_ns.saturating_sub(recv_ts_ns);
                 // A nanosecond count as seconds, exact far past any wait.
                 #[allow(clippy::cast_precision_loss)]
                 ingress.observe_queue_wait(waited as f64 / 1_000_000_000.0);
@@ -619,7 +900,7 @@ impl Drain {
         taken
     }
 
-    /// How many events are waiting on the queue.
+    /// How many items are waiting on the queue, disconnect markers included.
     #[must_use]
     pub fn queued(&self) -> usize {
         self.queue.len()
@@ -651,68 +932,146 @@ impl Drain {
     /// An intent skips the dedupe and reaches
     /// [`ThreadedAdapter::on_decoded_intent`] the same way, in its place in
     /// the batch. Its dedupe is the adapter's, in the decoder, so a copy the
-    /// decoder did not drop is published.
+    /// decoder did not drop is published. A record skips it too and reaches
+    /// [`ThreadedAdapter::on_record`], and only once that returns is it
+    /// counted off its connection's records in flight.
+    ///
+    /// A disconnect marker reaches [`Adapter::on_disconnected`] in its place
+    /// too. Every item taken, dropped or not, advances its connection's count
+    /// of items applied, which is what a reconnect waits on. The counts
+    /// advance once, when the whole batch is applied.
     pub fn apply(&mut self, adapter: &SharedThreadedAdapter, out: &mut dyn EventSink) {
         self.upstream(out);
         if self.batch.is_empty() {
             return;
         }
+        let Self {
+            batch,
+            dedupe,
+            counts,
+            tallies,
+            metrics,
+            ..
+        } = self;
         let mut held = lock(adapter);
+        let ingress = metrics.ingress();
         let mut scope = None;
-        for queued in self.batch.drain(..) {
-            if let Queued::Event(decoded) = &queued {
-                // Checked again only to name the instrument: a refused event
-                // never reached the queue.
-                let Ok(instrument) = carried(&decoded.event) else {
-                    continue;
+        for Item { index, queued } in batch.drain(..) {
+            'item: {
+                let recv_ts_ns = match &queued {
+                    Queued::Disconnected { connection, reason } => {
+                        held.on_disconnected(*connection, *reason);
+                        break 'item;
+                    }
+                    Queued::Event(decoded) => {
+                        // Checked again only to name the instrument: a
+                        // refused event never reached the queue.
+                        let Ok(instrument) = carried(&decoded.event) else {
+                            break 'item;
+                        };
+                        match dedupe.judge(instrument, decoded.order) {
+                            Admission::Applied => {}
+                            Admission::Late => {
+                                ingress.late_identity();
+                                break 'item;
+                            }
+                            _ => {
+                                ingress.duplicate();
+                                break 'item;
+                            }
+                        }
+                        decoded.recv_ts_ns
+                    }
+                    Queued::Intent(decoded) => decoded.recv_ts_ns,
+                    Queued::Record(decoded) => decoded.recv_ts_ns,
                 };
-                match self.dedupe.judge(instrument, decoded.order) {
-                    Admission::Applied => {}
-                    Admission::Late => {
-                        self.metrics.ingress().late_identity();
-                        continue;
+                if scope != Some(recv_ts_ns) {
+                    scope = Some(recv_ts_ns);
+                    out.payload_scope(scope);
+                }
+                let mut applied = Applied {
+                    out: &mut *out,
+                    rescoped: false,
+                    counted: None,
+                };
+                match &queued {
+                    Queued::Event(decoded) => held.on_decoded(decoded, &mut applied),
+                    Queued::Intent(decoded) => held.on_decoded_intent(decoded, &mut applied),
+                    Queued::Record(decoded) => {
+                        // The loop knows the record's connection, so a row
+                        // whose type only the loop's state names is counted
+                        // under it here.
+                        applied.counted = Some((ingress, decoded.connection));
+                        held.on_record(decoded, &mut applied);
                     }
-                    _ => {
-                        self.metrics.ingress().duplicate();
-                        continue;
-                    }
+                    // Applied above, and nothing is left to do for it.
+                    Queued::Disconnected { .. } => {}
+                }
+                // The adapter scoped what it emitted to another payload, such
+                // as an event it held from an earlier one: this one's stamp
+                // goes back, so the next event is not measured from that
+                // payload.
+                if applied.rescoped {
+                    out.payload_scope(scope);
                 }
             }
-            if scope != Some(queued.recv_ts_ns()) {
-                scope = Some(queued.recv_ts_ns());
-                out.payload_scope(scope);
-            }
-            let mut applied = Applied {
-                out: &mut *out,
-                rescoped: false,
-            };
-            match &queued {
-                Queued::Event(decoded) => held.on_decoded(decoded, &mut applied),
-                Queued::Intent(decoded) => held.on_decoded_intent(decoded, &mut applied),
-            }
-            // The adapter scoped what it emitted to another payload, such as
-            // an event it held from an earlier one: this one's stamp goes
-            // back, so the next event is not measured from that payload.
-            if applied.rescoped {
-                out.payload_scope(scope);
-            }
+            tallies[index].count(&queued);
         }
+        published(counts, tallies);
         if scope.is_some() {
             out.payload_scope(None);
         }
         out.drained();
     }
 
+    /// Take everything left, what [`recv`](Self::recv) took and did not
+    /// apply, then the queue, then `held`, and call
+    /// [`Adapter::on_disconnected`] for each disconnect marker in it, in
+    /// order. Publishes nothing, since a marker emits nothing. Returns how
+    /// many events, intents and records it dropped.
+    ///
+    /// For an exit that publishes no more: a guard exit, or a drain its
+    /// deadline cut off. The driver pairs every `on_connected` with one
+    /// `on_disconnected`, fatal endings included, and a marker left unapplied
+    /// would break that pairing for a connection that ended before the exit.
+    fn apply_markers_only(&mut self, held: &mut Held, adapter: &SharedThreadedAdapter) -> usize {
+        let Self {
+            queue,
+            batch,
+            counts,
+            tallies,
+            ..
+        } = self;
+        let mut adapter = lock(adapter);
+        let mut dropped = 0;
+        let left = batch
+            .drain(..)
+            .chain(std::iter::from_fn(|| queue.try_recv().ok()))
+            .chain(held.per_connection.iter_mut().flat_map(|run| run.drain(..)));
+        for Item { index, queued } in left {
+            match queued {
+                Queued::Disconnected { connection, reason } => {
+                    adapter.on_disconnected(connection, reason);
+                }
+                Queued::Event(_) | Queued::Intent(_) | Queued::Record(_) => dropped += 1,
+            }
+            tallies[index].count(&queued);
+        }
+        published(counts, tallies);
+        dropped
+    }
+
     /// Publish everything the connections decoded: what is queued, until the
     /// queue is closed and empty, and then what [`Connections::stop`] found
     /// held, connection by connection, in the order each pushed it. Applied in
     /// batches of [`BATCH`], through the dedupe, exactly as a running loop
-    /// applies them. Returns how many events `deadline` left unpublished: `0`
-    /// is everything.
+    /// applies them, a disconnect marker in its place. Returns how many events,
+    /// intents and records `deadline` left unpublished: `0` is everything.
     ///
     /// For shutdown: what was received before the signal is published before
     /// the teardown runs, and what the deadline cuts off is counted rather
-    /// than dropped without a word.
+    /// than dropped without a word. The disconnect markers it cuts off are
+    /// still applied, and publish nothing.
     pub async fn finish(
         &mut self,
         mut held: Held,
@@ -726,19 +1085,20 @@ impl Drain {
             // polls what it wraps first, so a queue that stays ready would
             // keep publishing past the deadline.
             if tokio::time::Instant::now() >= until {
-                return self.queue.len() + held.len();
+                return self.apply_markers_only(&mut held, adapter);
             }
             match tokio::time::timeout_at(until, self.recv()).await {
                 Ok(0) => break,
                 Ok(_) => self.apply(adapter, out),
-                Err(_) => return self.queue.len() + held.len(),
+                Err(_) => return self.apply_markers_only(&mut held, adapter),
             }
         }
-        for run in &mut held.per_connection {
-            while !run.is_empty() {
+        for connection in 0..held.per_connection.len() {
+            while !held.per_connection[connection].is_empty() {
                 if tokio::time::Instant::now() >= until {
-                    return held.len();
+                    return self.apply_markers_only(&mut held, adapter);
                 }
+                let run = &mut held.per_connection[connection];
                 let take = run.len().min(BATCH);
                 self.batch.extend(run.drain(..take));
                 self.metrics.ingress().batch(take);
@@ -749,6 +1109,27 @@ impl Drain {
     }
 }
 
+/// Publish what each connection's tally counted since the last call, and
+/// zero it: one add to `applied`, one subtraction from `in_flight` if the
+/// batch held records, and one wake, per connection with items in the batch,
+/// and nothing for the others. Called once every item of the batch is
+/// applied or dropped. `Release`, so what the loop did for the batch's items,
+/// `on_disconnected` and each record's `on_record` with its reads of the
+/// venue's slot among them, happens before the reconnect or the decode that
+/// sees the count.
+fn published(counts: &[Arc<Counts>], tallies: &mut [Tally]) {
+    for (counts, tally) in counts.iter().zip(tallies) {
+        let Tally { taken, records } = std::mem::take(tally);
+        if taken > 0 {
+            if records > 0 {
+                counts.in_flight.fetch_sub(records, Ordering::Release);
+            }
+            counts.applied.fetch_add(taken, Ordering::Release);
+            counts.wake.notify_one();
+        }
+    }
+}
+
 /// The sink `on_decoded` writes into: the publisher's, without the flush,
 /// which is the loop's own.
 struct Applied<'a> {
@@ -756,10 +1137,19 @@ struct Applied<'a> {
     /// Whether the adapter changed the payload scope, so the loop puts the
     /// event's own back when `on_decoded` returns.
     rescoped: bool,
+    /// For a record, where its upstream messages are counted and under which
+    /// connection. An event's and an intent's were counted at decode.
+    counted: Option<(&'a IngressMetrics, ConnectionId)>,
 }
 
 impl EventSink for Applied<'_> {
+    /// Forwarded to the publisher's idle guard. For a record, counted on
+    /// `dz_publisher_ingress_messages_total` under its connection first, as
+    /// the driver counts a message a decoder names.
     fn upstream_message(&mut self, message_type: &'static str) {
+        if let Some((ingress, connection)) = self.counted {
+            ingress.message(message_type, connection.as_str());
+        }
         self.out.upstream_message(message_type);
     }
 
@@ -828,13 +1218,17 @@ where
     let mut runs = Vec::with_capacity(inputs.len());
     let mut aborts = Vec::with_capacity(inputs.len());
     let mut held = Vec::with_capacity(inputs.len());
-    for (input, ends_the_process, policy) in inputs {
+    let mut counts = Vec::with_capacity(inputs.len());
+    for (index, (input, ends_the_process, policy)) in inputs.into_iter().enumerate() {
         let connection = input.connection();
         let outbox = Outbox {
+            index,
             queue: queue.clone(),
             held: Arc::new(Mutex::new(VecDeque::new())),
+            counts: Arc::new(Counts::default()),
         };
         held.push(Arc::clone(&outbox.held));
+        counts.push(Arc::clone(&outbox.counts));
         let decoder = lock(adapter).decoder(connection, claims.clone());
         let mut delegate = ConnectionAdapter {
             shared: Arc::clone(adapter),
@@ -846,6 +1240,7 @@ where
         let mut transport = QueuedInput {
             inner: input,
             outbox,
+            metrics: Arc::clone(&metrics),
         };
         let mut sink = QueueSink {
             upstream: Arc::clone(&upstream),
@@ -866,12 +1261,57 @@ where
             queue: receiver,
             batch: Vec::with_capacity(BATCH),
             dedupe: Dedupe::new(),
+            tallies: vec![Tally::default(); counts.len()],
+            counts,
             upstream,
             seen_upstream: 0,
             metrics,
             clock: wall,
         },
     )
+}
+
+/// The connections' own runtime, `threads` workers named `dz-decode`, and
+/// every connection [`spawn`]ed on it.
+///
+/// The loop is a current-thread runtime of its own, so a connection here, its
+/// transport's reads and its decode, never runs on the loop's thread. The
+/// runtime is handed back for the caller to shut down once the loop has
+/// stopped the connections, outside any async context.
+///
+/// # Errors
+///
+/// [`StartupError::Runtime`] when the worker runtime will not start.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start<K, O>(
+    threads: NonZeroUsize,
+    inputs: Vec<(Box<dyn Input>, bool, Policy)>,
+    adapter: &SharedThreadedAdapter,
+    clock: Arc<K>,
+    observer: Arc<O>,
+    metrics: Arc<PublisherMetrics>,
+    depth: usize,
+) -> Result<(tokio::runtime::Runtime, Connections, Drain), StartupError>
+where
+    K: dz_ingress_core::Clock + 'static,
+    O: IngressObserver + Send + Sync + 'static,
+{
+    let workers = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(threads.get())
+        .thread_name("dz-decode")
+        .enable_all()
+        .build()
+        .map_err(|source| StartupError::Runtime { source })?;
+    let (connections, drain) = spawn(
+        workers.handle(),
+        inputs,
+        adapter,
+        clock,
+        observer,
+        metrics,
+        depth,
+    );
+    Ok((workers, connections, drain))
 }
 
 /// The publisher loop: the tick beside the queue, until a tick says to exit.
@@ -960,12 +1400,6 @@ pub(crate) fn run<S: StateStore, K: Clock + Clone + 'static>(
     let threads = config
         .decode_threads
         .unwrap_or_else(|| default_decode_threads(inputs.len()));
-    let workers = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(threads.get())
-        .thread_name("dz-decode")
-        .enable_all()
-        .build()
-        .map_err(|source| StartupError::Runtime { source })?;
     eprintln!(
         "threaded input: {} connection(s) decode on {threads} worker thread(s)",
         inputs.len()
@@ -985,16 +1419,16 @@ pub(crate) fn run<S: StateStore, K: Clock + Clone + 'static>(
         })
         .collect();
 
+    let (workers, mut connections, mut drain) = start(
+        threads,
+        inputs,
+        shared,
+        Arc::new(clock.clone()),
+        Arc::clone(observer),
+        Arc::clone(metrics),
+        QUEUE_DEPTH,
+    )?;
     let exit = runtime.block_on(async {
-        let (mut connections, mut drain) = spawn(
-            workers.handle(),
-            inputs,
-            shared,
-            Arc::new(clock.clone()),
-            Arc::clone(observer),
-            Arc::clone(metrics),
-            QUEUE_DEPTH,
-        );
         let exit = {
             let mut ticker = Ticker::new();
             let drain = &mut drain;
@@ -1057,7 +1491,9 @@ pub(crate) fn run<S: StateStore, K: Clock + Clone + 'static>(
     Ok(exit)
 }
 
-/// What became of the decoded events still queued or held at an exit.
+/// What became of the decoded events, intents and records still queued or
+/// held at an exit. Neither count includes a disconnect marker, which is applied either
+/// way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WoundDown {
     /// A signal: published, all but `unpublished`, which the deadline cut off.
@@ -1075,9 +1511,14 @@ pub(crate) enum WoundDown {
 /// unrecordable among them. Draining then would publish into exactly that,
 /// for up to [`DRAIN_DEADLINE`]. The inline model publishes nothing after any
 /// exit; a guard exit here does the same, and counts what it leaves.
+///
+/// A guard exit still applies every disconnect marker left, queued or held,
+/// in order. A marker publishes nothing, and without it a connection that
+/// ended before the exit would have its `on_connected` and no
+/// `on_disconnected`.
 pub(crate) async fn wind_down(
     exit: &Exit,
-    held: Held,
+    mut held: Held,
     drain: &mut Drain,
     shared: &SharedThreadedAdapter,
     out: &mut dyn EventSink,
@@ -1089,7 +1530,7 @@ pub(crate) async fn wind_down(
         }
     } else {
         WoundDown::Dropped {
-            left: drain.queued() + held.len(),
+            left: drain.apply_markers_only(&mut held, shared),
         }
     }
 }
@@ -1152,7 +1593,37 @@ mod tests {
         }
     }
 
-    fn drain_with(events: usize) -> (Drain, mpsc::Sender<Queued>) {
+    /// A quote whose bid is `px`, from connection `index`: `a` or `b`.
+    fn quote_of(index: usize, px: i64) -> Item {
+        Item {
+            index,
+            queued: Queued::Event(Decoded {
+                event: Event::Quote {
+                    instrument: InstrumentRef::from_admission(0),
+                    source_ts_ns: 0,
+                    bid: SideUpdate::Present {
+                        px: Scalar::fixed(px, 0),
+                        qty: Scalar::fixed(1, 0),
+                        source_count: None,
+                    },
+                    ask: SideUpdate::Gone,
+                    venue_update_id: None,
+                },
+                order: Order::None,
+                connection: ConnectionId::new(["a", "b"][index]),
+                recv_ts_ns: 0,
+            }),
+        }
+    }
+
+    /// `events` quotes from connection `a`, queued for a drain that knows two
+    /// connections.
+    fn drain_with(events: usize) -> (Drain, mpsc::Sender<Item>) {
+        drain_of((0..events).map(|n| quote_of(0, n as i64)).collect())
+    }
+
+    /// `items` queued, for a drain that knows two connections.
+    fn drain_of(items: Vec<Item>) -> (Drain, mpsc::Sender<Item>) {
         let metrics = Arc::new(PublisherMetrics::new(&PublisherMetricsConfig {
             venue: "test-venue",
             source_ids: &[41],
@@ -1161,31 +1632,16 @@ mod tests {
             channels: &[],
             ingress_message_types: &[],
         }));
-        let (queue, receiver) = mpsc::channel(events.max(1));
-        for n in 0..events {
-            queue
-                .try_send(Queued::Event(Decoded {
-                    event: Event::Quote {
-                        instrument: InstrumentRef::from_admission(0),
-                        source_ts_ns: 0,
-                        bid: SideUpdate::Present {
-                            px: Scalar::fixed(n as i64, 0),
-                            qty: Scalar::fixed(1, 0),
-                            source_count: None,
-                        },
-                        ask: SideUpdate::Gone,
-                        venue_update_id: None,
-                    },
-                    order: Order::None,
-                    connection: ConnectionId::new("a"),
-                    recv_ts_ns: 0,
-                }))
-                .expect("room for every event");
+        let (queue, receiver) = mpsc::channel(items.len().max(1));
+        for item in items {
+            queue.try_send(item).expect("room for every item");
         }
         let drain = Drain {
             queue: receiver,
             batch: Vec::with_capacity(BATCH),
             dedupe: Dedupe::new(),
+            counts: vec![Arc::default(), Arc::default()],
+            tallies: vec![Tally::default(); 2],
             upstream: Arc::new(AtomicU64::new(0)),
             seen_upstream: 0,
             metrics,
@@ -1365,6 +1821,84 @@ mod tests {
         assert!(said.contains("idle guard"), "{said}");
     }
 
+    fn marker(index: usize) -> Item {
+        Item {
+            index,
+            queued: Queued::Disconnected {
+                connection: ConnectionId::new(["a", "b"][index]),
+                reason: DisconnectReason::RemoteClose,
+            },
+        }
+    }
+
+    /// Forwards every decoded event, and logs every `on_disconnected`.
+    struct Disconnects(Arc<Mutex<Vec<String>>>);
+    impl Adapter for Disconnects {
+        fn message_types(&self) -> &[&'static str] {
+            &[]
+        }
+        fn poll_listings(&mut self, _out: &mut dyn ListingSink) {}
+        fn on_payload(
+            &mut self,
+            _payload: &Payload<'_>,
+            _out: &mut dyn EventSink,
+        ) -> Result<(), ParseError> {
+            Ok(())
+        }
+        fn on_disconnected(&mut self, conn: ConnectionId, reason: DisconnectReason) {
+            lock(&self.0).push(format!("{conn} {}", reason.as_str()));
+        }
+    }
+    impl ThreadedAdapter for Disconnects {
+        fn decoder(
+            &self,
+            _conn: ConnectionId,
+            _claims: dz_adapter_core::ClaimTable,
+        ) -> Box<dyn Decoder> {
+            unreachable!("no connection runs here")
+        }
+    }
+
+    #[test]
+    fn a_guard_exit_applies_the_disconnects_left_and_publishes_nothing_more() {
+        // Connection a ended with three quotes queued ahead of its marker,
+        // and b with a quote and its marker held behind a full queue. The
+        // guard exits before the loop reaches either. Each disconnect still
+        // reaches the adapter, once and in order, nothing is published, and
+        // the count of what was left is the four quotes alone.
+        let (mut drain, _open) = drain_of(vec![
+            quote_of(0, 1),
+            quote_of(0, 2),
+            quote_of(0, 3),
+            marker(0),
+        ]);
+        let held = Held {
+            per_connection: vec![VecDeque::new(), VecDeque::from([quote_of(1, 4), marker(1)])],
+        };
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let adapter: SharedThreadedAdapter =
+            Arc::new(Mutex::new(Box::new(Disconnects(Arc::clone(&log)))));
+        let mut out = Counted::default();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let exit = Exit::IdleGuard;
+        let outcome = runtime.block_on(wind_down(
+            &exit,
+            held,
+            &mut drain,
+            &adapter,
+            &mut out,
+            DRAIN_DEADLINE,
+        ));
+        assert_eq!(outcome, WoundDown::Dropped { left: 4 });
+        assert_eq!(out.0, 0, "a guard exit published");
+        assert_eq!(*lock(&log), ["a remote_close", "b remote_close"]);
+        let said = wind_down_message(&exit, outcome).expect("something to say");
+        assert!(said.contains("4 decoded event(s)"), "{said}");
+    }
+
     #[test]
     fn a_signal_exit_still_drains() {
         let (mut drain, open) = drain_with(5);
@@ -1443,6 +1977,211 @@ mod tests {
         }
     }
 
+    /// Which part of a connection ran on which thread, in order: `read`
+    /// for the transport's receive that returned a payload, `decode`, and
+    /// `on_record` on the loop.
+    type Threads = Arc<Mutex<Vec<(&'static str, Option<String>, std::thread::ThreadId)>>>;
+
+    fn note(threads: &Threads, part: &'static str) {
+        let thread = std::thread::current();
+        lock(threads).push((part, thread.name().map(str::to_owned), thread.id()));
+    }
+
+    /// A transport that notes the thread each receive that returned a
+    /// payload ran on: the read happened in that same poll.
+    struct NotesReads {
+        inner: Box<dyn Input>,
+        threads: Threads,
+    }
+
+    impl Input for NotesReads {
+        fn connection(&self) -> ConnectionId {
+            self.inner.connection()
+        }
+
+        fn stamp_source(&self) -> StampSource {
+            self.inner.stamp_source()
+        }
+
+        fn connect(&mut self, timeout: Duration) -> BoxFuture<'_, Result<(), IngressError>> {
+            self.inner.connect(timeout)
+        }
+
+        fn send<'a>(
+            &'a mut self,
+            message: UpstreamMessage<'a>,
+        ) -> BoxFuture<'a, Result<(), IngressError>> {
+            self.inner.send(message)
+        }
+
+        fn recv<'a>(
+            &'a mut self,
+            budget: Option<Duration>,
+        ) -> BoxFuture<'a, Result<Received<'a>, IngressError>> {
+            let Self { inner, threads } = self;
+            Box::pin(async move {
+                let received = inner.recv(budget).await;
+                if matches!(received, Ok(Received::Payload { .. })) {
+                    note(threads, "read");
+                }
+                received
+            })
+        }
+
+        fn shutdown(&mut self) -> BoxFuture<'_, ()> {
+            self.inner.shutdown()
+        }
+    }
+
+    /// Pushes one record a line, and notes the thread of each decode and
+    /// each `on_record`.
+    struct NotesThreads(Threads);
+
+    struct NotesDecodes(Threads);
+
+    impl Decoder for NotesDecodes {
+        fn decode(
+            &mut self,
+            _payload: &Payload<'_>,
+            out: &mut dyn DecodedSink,
+        ) -> Result<(), ParseError> {
+            note(&self.0, "decode");
+            out.push_record(Record(0))?;
+            Ok(())
+        }
+    }
+
+    impl Adapter for NotesThreads {
+        fn message_types(&self) -> &[&'static str] {
+            &[]
+        }
+        fn poll_listings(&mut self, _out: &mut dyn ListingSink) {}
+        fn on_payload(
+            &mut self,
+            _payload: &Payload<'_>,
+            _out: &mut dyn EventSink,
+        ) -> Result<(), ParseError> {
+            unreachable!("the threaded runtime never calls it")
+        }
+    }
+
+    impl ThreadedAdapter for NotesThreads {
+        fn decoder(
+            &self,
+            _conn: ConnectionId,
+            _claims: dz_adapter_core::ClaimTable,
+        ) -> Box<dyn Decoder> {
+            Box::new(NotesDecodes(Arc::clone(&self.0)))
+        }
+        fn on_record(&mut self, _decoded: &DecodedRecord, _out: &mut dyn EventSink) {
+            note(&self.0, "on_record");
+        }
+    }
+
+    #[test]
+    fn a_connections_reads_and_decode_run_on_a_decode_worker_and_never_on_the_loop() {
+        // A file-tail connection over three lines, started as `run` starts
+        // it: by `start`, before the loop's runtime runs anything and outside
+        // it. Its reads and its decodes run on a `dz-decode` worker, which is
+        // what moves them off the loop, and each record is applied on the
+        // loop's thread.
+        let dir = tempfile::tempdir().expect("a directory");
+        let path = dir.path().join("rows.log");
+        std::fs::write(&path, b"0\n1\n2\n").expect("written");
+        let config: dz_ingress_filetail::FileTailConfig = toml::from_str(&format!(
+            "path = \"{}\"\nstart = \"beginning\"",
+            path.display()
+        ))
+        .expect("the table parses");
+        let clock = Arc::new(crate::clock::SystemClock::new());
+        let tail = dz_ingress_filetail::FileTailInput::new(
+            ConnectionId::new("a"),
+            &config,
+            Arc::clone(&clock) as Arc<dyn dz_ingress_core::Clock>,
+        )
+        .expect("the table is valid");
+        let threads = Threads::default();
+        let adapter: SharedThreadedAdapter =
+            Arc::new(Mutex::new(Box::new(NotesThreads(Arc::clone(&threads)))));
+        let metrics = Arc::new(PublisherMetrics::new(&PublisherMetricsConfig {
+            venue: "test-venue",
+            source_ids: &[41],
+            port_roles: &[PortRole::Mktdata],
+            connections: &["a"],
+            channels: &[],
+            ingress_message_types: &[],
+        }));
+        let publisher_loop = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let (workers, mut connections, mut drain) = start(
+            NonZeroUsize::new(2).expect("two"),
+            vec![(
+                Box::new(NotesReads {
+                    inner: Box::new(tail),
+                    threads: Arc::clone(&threads),
+                }) as Box<dyn Input>,
+                true,
+                Policy {
+                    connect_timeout: Duration::from_secs(1),
+                    backoff: dz_ingress_core::BackoffPolicy::new(
+                        Duration::from_millis(10),
+                        Duration::from_millis(100),
+                    )
+                    .expect("a valid policy"),
+                    rate_limit_per_second: 0,
+                    idle_timeout: None,
+                },
+            )],
+            &adapter,
+            clock,
+            Arc::new(MetricsObserver::new(Arc::clone(&metrics))),
+            metrics,
+            QUEUE_DEPTH,
+        )
+        .expect("the workers start");
+        let applied = |threads: &Threads| {
+            lock(threads)
+                .iter()
+                .filter(|(part, _, _)| *part == "on_record")
+                .count()
+        };
+        publisher_loop.block_on(async {
+            while applied(&threads) < 3 {
+                let taken = tokio::time::timeout(Duration::from_secs(10), drain.recv())
+                    .await
+                    .expect("the three lines arrive");
+                assert!(taken > 0);
+                drain.apply(&adapter, &mut Counted::default());
+            }
+            connections.stop().await;
+        });
+        drop(workers);
+
+        let the_loop = std::thread::current().id();
+        let threads = lock(&threads).clone();
+        let parts = |wanted: &str| -> Vec<(Option<String>, std::thread::ThreadId)> {
+            threads
+                .iter()
+                .filter(|(part, _, _)| *part == wanted)
+                .map(|(_, name, id)| (name.clone(), *id))
+                .collect()
+        };
+        for part in ["read", "decode"] {
+            let ran = parts(part);
+            assert_eq!(ran.len(), 3, "{part}: {threads:?}");
+            for (name, id) in ran {
+                assert_ne!(id, the_loop, "a {part} ran on the loop's thread");
+                assert_eq!(name.as_deref(), Some("dz-decode"), "{part}");
+            }
+        }
+        assert!(
+            parts("on_record").iter().all(|(_, id)| *id == the_loop),
+            "a record was applied off the loop: {threads:?}"
+        );
+    }
+
     #[test]
     fn a_threaded_backlog_delays_the_tick_by_at_most_one_batch() {
         // A queue that stays full, and an `apply` that takes `STEP_NS` a
@@ -1496,5 +2235,66 @@ mod tests {
             lateness.iter().all(|late| *late <= step),
             "a tick started more than one batch ({step:?}) late under a backlog: {lateness:?}"
         );
+    }
+
+    #[test]
+    fn a_flush_into_a_closed_queue_takes_what_it_drops_back_off_pushed() {
+        // A queue of one, full, two more held behind it, and the loop gone.
+        // The flush drops the two it can no longer queue and takes them back
+        // off `pushed`, which then counts only the one the closed queue
+        // swallowed, as the `Closed` branch of a push already does.
+        let (queue, receiver) = mpsc::channel(1);
+        let outbox = Outbox {
+            index: 0,
+            queue,
+            held: Arc::new(Mutex::new(VecDeque::new())),
+            counts: Arc::default(),
+        };
+        for px in 0..3 {
+            outbox.push(quote_of(0, px).queued);
+        }
+        assert_eq!(lock(&outbox.held).len(), 2, "two held behind a full queue");
+        drop(receiver);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+        runtime.block_on(outbox.flush());
+        assert!(lock(&outbox.held).is_empty());
+        assert_eq!(outbox.counts.pushed.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn records_a_closed_queue_drops_come_back_off_in_flight() {
+        // A queue of one, full with a record, two more held behind it, and
+        // the loop gone. The flush drops the two held, and a push after it
+        // finds the queue closed. Each takes its record back off
+        // `in_flight` with `pushed`, so the two counts agree: only the
+        // record the closed queue swallowed is left on either.
+        let (queue, receiver) = mpsc::channel(1);
+        let outbox = Outbox {
+            index: 0,
+            queue,
+            held: Arc::new(Mutex::new(VecDeque::new())),
+            counts: Arc::default(),
+        };
+        let record = |token| {
+            Queued::Record(DecodedRecord {
+                record: Record(token),
+                connection: ConnectionId::new("a"),
+                recv_ts_ns: 0,
+            })
+        };
+        for token in 0..3 {
+            outbox.push(record(token));
+        }
+        assert_eq!(outbox.counts.in_flight.load(Ordering::Relaxed), 3);
+        drop(receiver);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+        runtime.block_on(outbox.flush());
+        outbox.push(record(3));
+        assert_eq!(outbox.counts.pushed.load(Ordering::Relaxed), 1);
+        assert_eq!(outbox.counts.in_flight.load(Ordering::Relaxed), 1);
     }
 }

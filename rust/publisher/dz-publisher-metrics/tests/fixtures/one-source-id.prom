@@ -905,6 +905,7 @@ dz_publisher_ingress_reconnects_total{reason="auth_expired",source_id="7",venue=
 dz_publisher_ingress_reconnects_total{reason="rate_limit",source_id="7",venue="test-venue"} 0
 dz_publisher_ingress_reconnects_total{reason="remote_close",source_id="7",venue="test-venue"} 0
 dz_publisher_ingress_reconnects_total{reason="timeout",source_id="7",venue="test-venue"} 0
+dz_publisher_ingress_record_waits_total{connection="primary",source_id="7",venue="test-venue"} 0
 dz_publisher_instruments_published{source_id="7",venue="test-venue"} 0
 dz_publisher_instruments_tracked{source_id="7",venue="test-venue"} 0
 dz_publisher_lowering_refusals_total{reason="inexact_contract",source_id="7",venue="test-venue"} 0

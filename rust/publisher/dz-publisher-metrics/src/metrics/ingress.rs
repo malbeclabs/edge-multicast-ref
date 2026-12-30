@@ -22,6 +22,7 @@ pub struct IngressMetrics {
     queue_depth: IntGauge,
     batch_size: Histogram,
     queue_wait_seconds: Histogram,
+    record_waits_total: IntCounterVec,
     message_types: HashSet<String>,
 }
 
@@ -252,7 +253,8 @@ impl IngressMetrics {
         let queue_depth = IntGauge::with_opts(opts(
             "dz_publisher_ingress_queue_depth",
             "Decoded events waiting between the connections and the publisher loop, sampled each \
-             time the loop drains a batch. A proposed addition to the normative set, not yet in \
+             time the loop drains a batch. Counts every item on the queue, a connection's \
+             disconnect marker included, since each takes a slot. A proposed addition to the normative set, not yet in \
              the governing playbook: a publisher that decodes on its connections' own threads \
              has a queue the loop drains, and a queue that stays near full is a loop that cannot \
              keep up - the state in which its connections stop reading. Always 0 for a publisher \
@@ -266,8 +268,9 @@ impl IngressMetrics {
 
         let batch_size = Histogram::with_opts(histogram_opts(
             "dz_publisher_ingress_batch_size",
-            "Decoded events the publisher loop drained in one batch, each sent with one flush. A \
-             proposed addition to the normative set, not yet in the governing playbook: with the \
+            "Decoded events the publisher loop drained in one batch, each sent with one flush. \
+             Counts every item the batch took, a connection's disconnect marker included, since \
+             each takes one of the batch's places. A proposed addition to the normative set, not yet in the governing playbook: with the \
              queue depth it says whether the loop drains as events arrive, in batches of one, or \
              falls behind and drains full ones. Empty for a publisher that maps every payload \
              inline.",
@@ -283,7 +286,8 @@ impl IngressMetrics {
             "dz_publisher_ingress_queue_wait_seconds",
             "Seconds from a payload's receipt on its connection to the moment the publisher \
              loop took one of its decoded events off the queue, observed once per event \
-             dequeued. A proposed addition to the normative set, not yet in the governing \
+             dequeued. A connection's disconnect marker comes from no payload, so it has no wait \
+             and is not observed. A proposed addition to the normative set, not yet in the governing \
              playbook: under the threaded input model `recv_to_send` includes the queue, and \
              this is the part of it the queue accounts for. Exists only for a publisher whose \
              venue decodes on its connections' threads; a publisher that maps every payload \
@@ -295,6 +299,31 @@ impl IngressMetrics {
         registry
             .register(Box::new(queue_wait_seconds.clone()))
             .expect("static metric registration");
+
+        let record_waits_total = IntCounterVec::new(
+            opts(
+                "dz_publisher_ingress_record_waits_total",
+                "Times a connection stopped receiving because its venue records in flight, pushed \
+                 by its decoder and not yet applied by the publisher loop, reached the bound, by \
+                 connection. A proposed addition to the normative set, not yet in the governing \
+                 playbook: a venue record names a slot of the venue's own storage, so the bound \
+                 keeps that storage a fixed size, and a connection at it waits as it waits on a \
+                 full queue. A steady rate is a loop that cannot keep up with that connection. \
+                 Always 0 for a publisher whose venue pushes no record.",
+                labels,
+            ),
+            &["connection"],
+        )
+        .expect("static metric definition");
+        registry
+            .register(Box::new(record_waits_total.clone()))
+            .expect("static metric registration");
+        // Pre-created at 0 for every declared connection, as
+        // `connection_state` is: a rate over a series that appears only at
+        // its first wait misses that wait.
+        for connection in connections {
+            record_waits_total.with_label_values(&[connection]);
+        }
 
         Self {
             messages_total,
@@ -311,6 +340,7 @@ impl IngressMetrics {
             queue_depth,
             batch_size,
             queue_wait_seconds,
+            record_waits_total,
             message_types: message_types.iter().map(|t| (*t).to_string()).collect(),
         }
     }
@@ -417,7 +447,8 @@ impl IngressMetrics {
     /// Sets how many decoded events are waiting for the publisher loop.
     ///
     /// Sampled by a publisher running the threaded input model, each time its
-    /// loop drains a batch. Counts the family this crate proposes rather than
+    /// loop drains a batch. `depth` is every item on the queue, a
+    /// connection's disconnect marker included, since each takes a slot. Counts the family this crate proposes rather than
     /// one the playbook carries.
     pub fn set_queue_depth(&self, depth: usize) {
         self.queue_depth
@@ -425,6 +456,9 @@ impl IngressMetrics {
     }
 
     /// Records one batch the publisher loop drained, of `size` events.
+    ///
+    /// `size` is every item the batch took, a connection's disconnect marker
+    /// included, since each takes one of the batch's places.
     ///
     /// Counts the family this crate proposes rather than one the playbook
     /// carries.
@@ -438,9 +472,22 @@ impl IngressMetrics {
     /// receipt and the loop taking it off the queue.
     ///
     /// Observed by a publisher running the threaded input model, once per
-    /// event dequeued. Counts the family this crate proposes rather than one
+    /// event dequeued. A connection's disconnect marker comes from no
+    /// payload, so it has no wait and is not observed. Counts the family this crate proposes rather than one
     /// the playbook carries.
     pub fn observe_queue_wait(&self, seconds: f64) {
         self.queue_wait_seconds.observe(seconds);
+    }
+
+    /// Records one wait by `connection` at the bound on its venue records in
+    /// flight: it stopped receiving until the loop applied some.
+    ///
+    /// Counted by a publisher running the threaded input model, once per
+    /// wait rather than per wake. Counts the family this crate proposes
+    /// rather than one the playbook carries.
+    pub fn record_wait(&self, connection: &str) {
+        self.record_waits_total
+            .with_label_values(&[connection])
+            .inc();
     }
 }
