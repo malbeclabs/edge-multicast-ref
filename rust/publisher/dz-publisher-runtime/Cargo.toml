@@ -93,3 +93,8 @@ tokio = { version = "1", default-features = false, features = ["test-util"] }
 # reclaimed the first one's. `TempDir` removes it on drop, which is also what
 # makes the fixture safe to key by label alone.
 tempfile = { workspace = true }
+
+# A real file-tail connection, for the test that a threaded connection's reads
+# run on a `dz-decode` worker and never on the loop. It depends on neither this
+# crate nor anything above it, and a venue does not inherit a dev-dependency.
+dz-ingress-filetail = { path = "../../ingress/dz-ingress-filetail" }

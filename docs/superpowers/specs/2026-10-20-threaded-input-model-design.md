@@ -117,6 +117,14 @@ pub struct Decoded {
 }
 ```
 
+**Extended for venue records** by
+[2026-12-24-threaded-records-and-ordered-callbacks-design.md](2026-12-24-threaded-records-and-ordered-callbacks-design.md),
+Part 1. `DecodedSink` gains a required `push_record(Record) -> Result<(),
+RecordRefused>`, and `ThreadedAdapter` an `on_record(&DecodedRecord, &mut dyn
+EventSink)` defaulted to drop. A `Record` is a `u64` token naming a row the
+venue keeps. It crosses the queue in its connection's order with no dedupe, and
+`on_record` may emit any event, deltas included.
+
 **`Event<'static>` is the owned form, and it needs nothing new.** `Event` is
 `Copy` (`dz-adapter-core/src/event.rs:23`). With `Scalar::Fixed` it borrows
 nothing. The decode stage parses decimal text into `Fixed { mantissa,
@@ -204,6 +212,15 @@ A full queue makes `push` await. The connection task stops reading, TCP pushes
 back, and the venue may drop the connection. That is visible as a reconnect
 with a reason. Nothing is dropped silently on a full queue. Default depth
 65,536, a constant, as in the reference.
+
+Venue records add a second bound
+([2026-12-24-threaded-records-and-ordered-callbacks-design.md](2026-12-24-threaded-records-and-ordered-callbacks-design.md),
+Decision 5). A connection receives only while fewer than `RECORDS_IN_FLIGHT`
+(4,096) of its records are pushed and not yet applied, and one payload pushes
+at most `RECORDS_PER_PAYLOAD` (64), so a venue's ring of
+`RECORDS_IN_FLIGHT + RECORDS_PER_PAYLOAD` slots per connection covers the
+worst case. A wait at the bound is backpressure like a
+full queue's, counted on `dz_publisher_ingress_record_waits_total{connection}`.
 
 ### 3g. Ordering
 
