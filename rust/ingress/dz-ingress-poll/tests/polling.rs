@@ -122,7 +122,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
     let wakes = Arc::new(Wakes::default());
     let waker = Waker::from(Arc::clone(&wakes));
     let mut context = Context::from_waker(&waker);
-    let mut future = Box::pin(future);
+    let mut future = std::pin::pin!(future);
     loop {
         let before = wakes.0.load(Ordering::SeqCst);
         match future.as_mut().poll(&mut context) {
