@@ -2223,8 +2223,8 @@ async fn a_drain_cut_off_by_its_deadline_still_applies_the_disconnects_it_left()
 #[tokio::test(start_paused = true)]
 async fn a_reconnect_waits_for_an_old_session_event_the_loop_dropped_as_late() {
     // The old session's last trade is a copy of trade 1 after the identity
-    // window has let it go, so the loop drops it as late. That arm counts it
-    // taken as the duplicate arm does, or the connection would never
+    // window has let it go, so the loop drops it as late. That branch counts
+    // it taken as the duplicate branch does, or the connection would never
     // reconnect.
     let (recorder, log) = Recorder::new(&[]);
     let adapter: SharedThreadedAdapter = Arc::new(Mutex::new(Box::new(recorder)));
@@ -2360,7 +2360,7 @@ async fn one_connections_reconnect_does_not_wait_on_anothers_items() {
     let mut out = Applied::default();
     drain.apply(&adapter, &mut out);
     assert!(
-        last_logged_is(&log, "b t29"),
+        last_logged_is(&log, &format!("b t{}", threaded::BATCH - 3)),
         "one batch: `a`'s three, then `b`'s first: {:?}",
         logged(&log)
     );

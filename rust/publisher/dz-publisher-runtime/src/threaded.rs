@@ -1852,7 +1852,7 @@ mod tests {
         // A queue of one, full, two more held behind it, and the loop gone.
         // The flush drops the two it can no longer queue and takes them back
         // off `pushed`, which then counts only the one the closed queue
-        // swallowed, as the `Closed` arm of a push already does.
+        // swallowed, as the `Closed` branch of a push already does.
         let (queue, receiver) = mpsc::channel(1);
         let outbox = Outbox {
             index: 0,
