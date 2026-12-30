@@ -1124,6 +1124,15 @@ kind = "a-venue-tob"
   `dz_publisher_egress_send_buffer_bytes`, one series per shard. Linux
   reports twice what it grants, so a whole grant of 4 MiB reads 8 MiB.
   Refused at 0 and above 1,073,741,823.
+- **A bigger send buffer can move the loss down the stack.** Once the socket
+  buffer stops filling, a burst can overflow the queue below it: the qdisc,
+  or the `txqueuelen` of the egress or tunnel interface. Linux UDP then gets
+  `ENOBUFS`. Without `IP_RECVERR` it drops the error, bumps
+  `Udp SndbufErrors`, and the send reports success. So
+  `send_would_block` can read 0 while datagrams are still lost. After you
+  raise the buffer, watch `SndbufErrors` with `nstat`. If it rises while
+  `send_would_block` stays flat, the queue below the socket drops. Check
+  `tc -s qdisc` and the device's `txqueuelen`.
 - **Addresses in examples are documentation ranges** (RFC 5737 and
   MCAST-TEST-NET). `scripts/check-public-repo-rules.sh` enforces that for code
   in this repository, and it is the same habit worth keeping in a config
