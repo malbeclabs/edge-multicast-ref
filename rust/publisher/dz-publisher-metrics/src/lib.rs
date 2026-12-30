@@ -25,10 +25,10 @@
 //!
 //! # Proposed additions the playbook does not yet carry
 //!
-//! Seventeen families and two label values here are **not** normative. Each exists
-//! because a piece of work in this workspace produced a number with nowhere to
-//! go and refused to invent a series for it, leaving the count exposed on a
-//! struct or in a log line instead. They are marked as proposals in their own
+//! Eighteen families, two label values and one label here are **not**
+//! normative. Each exists because a piece of work in this workspace produced a
+//! number with nowhere to go and refused to invent a series for it, leaving the
+//! count exposed on a struct or in a log line instead. They are marked as proposals in their own
 //! documentation and in their `HELP` text, and each one states what it counts
 //! and why no existing family could hold it, so that whoever updates the
 //! playbook has the argument rather than only the name:
@@ -67,8 +67,12 @@
 //!   see [`ChannelMetrics::set_snapshot_pass`],
 //!   [`ChannelMetrics::set_snapshot_cycle`] and
 //!   [`ChannelMetrics::set_snapshot_last_pass`].
+//! - `dz_publisher_egress_send_buffer_bytes{port_role, feed, shard}` - see
+//!   [`EgressMetrics::set_send_buffer`].
+//! - `feed` on the normative `dz_publisher_egress_errors_total`, which says
+//!   which feed's socket lost a datagram - see [`EgressMetrics::error`].
 //! - `not_carried_by_feed` and `malformed_message` on the normative
-//!   `dz_publisher_egress_errors_total{port_role,reason}` - see
+//!   `dz_publisher_egress_errors_total{port_role,feed,reason}` - see
 //!   [`EgressErrorReason`].
 //! - `source_id` per series on the nine per-channel families, and on no other,
 //!   in a process that stamps more than one `Source ID`. The playbook states
@@ -137,6 +141,13 @@ pub struct ChannelLabels<'a> {
     /// The codec's `Feed::NAME`.
     pub feed: &'a str,
     pub channel_id: u8,
+    /// The block's shard name, as the document states it, or the default
+    /// shard's token for a document that names none.
+    ///
+    /// Labels only `dz_publisher_egress_send_buffer_bytes`: each block opens
+    /// its own sockets with its own `send_buffer_bytes`, and a gauge shared by
+    /// two shards would show whichever opened last.
+    pub shard: &'a str,
 }
 
 /// What one publisher process operates: the identity that labels every

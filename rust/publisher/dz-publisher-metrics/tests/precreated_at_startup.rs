@@ -50,7 +50,12 @@ fn every_closed_label_family_renders_zero_at_construction() {
         source_ids: &[1],
         port_roles: &[PortRole::Mktdata, PortRole::Refdata],
         connections: &[],
-        channels: &[],
+        channels: &[dz_publisher_metrics::ChannelLabels {
+            source_id: 1,
+            feed: "top-of-book",
+            channel_id: 0,
+            shard: "default",
+        }],
         ingress_message_types: &[],
     });
     let rendered = metrics.render();
@@ -170,9 +175,18 @@ fn every_closed_label_family_renders_zero_at_construction() {
             assert_zero(
                 &rendered,
                 "dz_publisher_egress_errors_total",
-                &[("port_role", port_role), ("reason", reason)],
+                &[
+                    ("port_role", port_role),
+                    ("feed", "top-of-book"),
+                    ("reason", reason),
+                ],
             );
         }
+        assert_zero(
+            &rendered,
+            "dz_publisher_egress_send_buffer_bytes",
+            &[("port_role", port_role), ("feed", "top-of-book")],
+        );
     }
 
     for timestamp_kind in [
@@ -242,6 +256,7 @@ fn the_only_open_label_family_is_absent_until_touched_then_present() {
             source_id: 1,
             feed: "top-of-book",
             channel_id: 1,
+            shard: "default",
         }],
         ingress_message_types: &["trade"],
     });
@@ -351,11 +366,13 @@ fn declared_channel_ids_render_at_zero_from_startup() {
                 source_id: 1,
                 feed: "top-of-book",
                 channel_id: 0,
+                shard: "default",
             },
             dz_publisher_metrics::ChannelLabels {
                 source_id: 1,
                 feed: "top-of-book",
                 channel_id: 7,
+                shard: "default",
             },
         ],
         ingress_message_types: &[],
@@ -571,11 +588,13 @@ fn the_instrument_count_is_per_channel_and_a_write_to_one_leaves_the_others_alon
                 source_id: 1,
                 feed: "top-of-book",
                 channel_id: 4,
+                shard: "default",
             },
             dz_publisher_metrics::ChannelLabels {
                 source_id: 1,
                 feed: "top-of-book",
                 channel_id: 9,
+                shard: "default",
             },
         ],
         ingress_message_types: &[],
@@ -806,6 +825,7 @@ fn the_heartbeat_gauge_is_precreated_only_where_a_heartbeat_is_permitted() {
             source_id: 1,
             feed: "top-of-book",
             channel_id: 1,
+            shard: "default",
         }],
         ingress_message_types: &[],
     });
@@ -847,6 +867,7 @@ fn the_manifest_gauges_are_absent_without_a_refdata_port() {
             source_id: 1,
             feed: "top-of-book",
             channel_id: 3,
+            shard: "default",
         }],
         ingress_message_types: &[],
     });
@@ -875,7 +896,12 @@ fn the_proposed_egress_reasons_are_precreated_only_on_the_supplied_port_roles() 
         source_ids: &[1],
         port_roles: &[PortRole::Mktdata],
         connections: &[],
-        channels: &[],
+        channels: &[dz_publisher_metrics::ChannelLabels {
+            source_id: 1,
+            feed: "market-by-price",
+            channel_id: 0,
+            shard: "default",
+        }],
         ingress_message_types: &[],
     });
     let rendered = metrics.render();
@@ -898,6 +924,146 @@ fn the_proposed_egress_reasons_are_precreated_only_on_the_supplied_port_roles() 
              written:\n{rendered}"
         );
     }
+}
+
+/// The per-socket families are pre-created on each feed's own sockets: the
+/// snapshot port role for a depth feed and for no other. Every channel here is
+/// on one shard, so a feed on two channels is still one series.
+///
+/// **The revert:** drop the depth filter in `sockets`. Top-of-book then has a
+/// snapshot series, for a socket it never opens.
+#[test]
+fn the_per_socket_families_are_precreated_on_each_feeds_own_sockets() {
+    let channel = |feed, channel_id| dz_publisher_metrics::ChannelLabels {
+        source_id: 1,
+        feed,
+        channel_id,
+        shard: "default",
+    };
+    let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
+        venue: "test-venue",
+        source_ids: &[1],
+        port_roles: &[PortRole::Mktdata, PortRole::Refdata, PortRole::Snapshot],
+        connections: &[],
+        channels: &[
+            channel("top-of-book", 0),
+            channel("market-by-order", 1),
+            channel("top-of-book", 2),
+        ],
+        ingress_message_types: &[],
+    });
+    let rendered = metrics.render();
+
+    for family in [
+        "dz_publisher_egress_send_buffer_bytes",
+        "dz_publisher_egress_errors_total",
+    ] {
+        let mut sockets: Vec<(String, String)> = rendered
+            .lines()
+            .filter(|line| line.starts_with(&format!("{family}{{")))
+            .filter(|line| {
+                family != "dz_publisher_egress_errors_total"
+                    || line.contains("reason=\"socket_error\"")
+            })
+            .map(|line| {
+                let label = |name: &str| {
+                    let start =
+                        line.find(&format!("{name}=\"")).expect("the label") + name.len() + 2;
+                    line[start..].split('"').next().expect("a value").to_owned()
+                };
+                (label("feed"), label("port_role"))
+            })
+            .collect();
+        sockets.sort();
+        let expected: Vec<(String, String)> = [
+            ("market-by-order", "mktdata"),
+            ("market-by-order", "refdata"),
+            ("market-by-order", "snapshot"),
+            ("top-of-book", "mktdata"),
+            ("top-of-book", "refdata"),
+        ]
+        .iter()
+        .map(|(feed, role)| ((*feed).to_owned(), (*role).to_owned()))
+        .collect();
+        assert_eq!(sockets, expected, "{family}:\n{rendered}");
+    }
+}
+
+/// Two shards of one feed hold two send buffer series, each at its own size,
+/// and the errors counter still holds one, because a count sums across
+/// shards and a size does not.
+///
+/// Each `[[feed]]` block opens its own sockets with its own
+/// `send_buffer_bytes`. Without `shard`, the second shard to open would
+/// overwrite the first, and a capped shard could hide behind a healthy one.
+///
+/// **The revert:** drop `shard` from the gauge. The two shards then share one
+/// series, which shows the last size set.
+#[test]
+fn two_shards_of_one_feed_hold_two_send_buffer_series() {
+    let channel = |shard, channel_id| dz_publisher_metrics::ChannelLabels {
+        source_id: 1,
+        feed: "market-by-order",
+        channel_id,
+        shard,
+    };
+    let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
+        venue: "test-venue",
+        source_ids: &[1],
+        port_roles: &[PortRole::Mktdata, PortRole::Refdata, PortRole::Snapshot],
+        connections: &[],
+        channels: &[channel("alpha", 0), channel("beta", 1)],
+        ingress_message_types: &[],
+    });
+    for shard in ["alpha", "beta"] {
+        assert_zero(
+            &metrics.render(),
+            "dz_publisher_egress_send_buffer_bytes",
+            &[
+                ("port_role", "mktdata"),
+                ("feed", "market-by-order"),
+                ("shard", shard),
+            ],
+        );
+    }
+
+    metrics
+        .egress()
+        .set_send_buffer(PortRole::Mktdata, "market-by-order", "alpha", 8_388_608);
+    metrics
+        .egress()
+        .set_send_buffer(PortRole::Mktdata, "market-by-order", "beta", 425_984);
+
+    let rendered = metrics.render();
+    let mut mktdata: Vec<&str> = rendered
+        .lines()
+        .filter(|line| {
+            line.starts_with("dz_publisher_egress_send_buffer_bytes{")
+                && line.contains("port_role=\"mktdata\"")
+        })
+        .collect();
+    mktdata.sort_unstable();
+    assert_eq!(mktdata.len(), 2, "one series per shard:\n{rendered}");
+    assert!(
+        mktdata[0].contains("shard=\"alpha\"") && mktdata[0].ends_with(" 8388608"),
+        "{}",
+        mktdata[0]
+    );
+    assert!(
+        mktdata[1].contains("shard=\"beta\"") && mktdata[1].ends_with(" 425984"),
+        "{}",
+        mktdata[1]
+    );
+
+    let errors = rendered
+        .lines()
+        .filter(|line| {
+            line.starts_with("dz_publisher_egress_errors_total{")
+                && line.contains("port_role=\"mktdata\"")
+                && line.contains("reason=\"send_would_block\"")
+        })
+        .count();
+    assert_eq!(errors, 1, "the counter sums shards:\n{rendered}");
 }
 
 #[test]
@@ -947,6 +1113,7 @@ fn labelled<'a>(channels: &[(&'a str, u8)]) -> Vec<dz_publisher_metrics::Channel
             source_id: 1,
             feed,
             channel_id,
+            shard: "default",
         })
         .collect()
 }

@@ -572,6 +572,7 @@ pub fn feed() -> Feed {
         // No snapshot port role, so no rotation to configure.
         snapshot_cycle: None,
         snapshot_rate: None,
+        send_buffer_bytes: None,
         heartbeat_interval: Duration::from_secs(1),
         definition_cycle: Duration::from_secs(30),
         manifest_cadence: Duration::from_secs(1),
@@ -601,6 +602,7 @@ pub fn depth_feed() -> Feed {
         // The default rate, 800 datagrams a second: every snapshot a test
         // here pulls is small enough to leave in the call that captured it.
         snapshot_rate: None,
+        send_buffer_bytes: None,
         heartbeat_interval: Duration::from_secs(1),
         definition_cycle: Duration::from_secs(30),
         manifest_cadence: Duration::from_secs(1),
@@ -912,7 +914,7 @@ pub fn ports(feed: &Feed, metrics: &Arc<PublisherMetrics>, magic: u16) -> (Ports
         let reference = RecordingSink::new(reference_name, FailureScope::Channel, magic);
         let reference_recorder = reference.recorder();
         let reference_refusal = reference.refusal_switch();
-        let mut tee = Tee::new(role, Arc::clone(metrics));
+        let mut tee = Tee::new(feed.spec.as_str(), role, Arc::clone(metrics));
         tee.add(Box::new(sink));
         tee.add(Box::new(reference));
         (
@@ -1135,6 +1137,7 @@ fn harness_built(
             source_id: feed.source_id.get(),
             feed: feed.spec.as_str(),
             channel_id: feed.channel_id,
+            shard: feed.shard.as_str(),
         })
         .collect();
 

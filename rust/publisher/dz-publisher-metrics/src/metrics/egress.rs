@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use dz_edge_core::PortRole;
 use prometheus::{GaugeVec, HistogramVec, IntCounterVec, IntGaugeVec, Registry};
 
+use super::DEPTH_FEEDS;
 use crate::buckets::{
     messages_per_datagram_buckets, CANCELS_BY_CLIENT_ID_PER_DATAGRAM, INTENT_CANCELS_PER_DATAGRAM,
     ORDER_CANCELS_PER_DATAGRAM, ORDER_EXECUTES_PER_DATAGRAM, ORDER_MODIFIES_PER_DATAGRAM,
@@ -23,11 +24,24 @@ use crate::ChannelLabels;
 /// per series; the five port-role families sum every channel's traffic and
 /// carry it only as the process's constant label, when there is one. See
 /// [`PublisherMetricsConfig::source_ids`](crate::PublisherMetricsConfig::source_ids).
+///
+/// `errors_total` and the send buffer gauge also carry `feed`, the codec's
+/// `Feed::NAME`, because both are about one feed's sockets: a full buffer on
+/// order-intent's mktdata port and one on market-by-order's are different
+/// losses with different costs. Neither carries `source_id` per series: the
+/// sockets are a feed block's, and the constant label is the process's.
+///
+/// The send buffer gauge carries `shard` as well. Each `[[feed]]` block opens
+/// its own sockets with its own `send_buffer_bytes`, so two shards of one
+/// feed can hold different sizes, and a gauge cannot be summed: without the
+/// shard, the series would show whichever shard opened last. The errors
+/// counter sums across shards, which is still a true count.
 pub struct EgressMetrics {
     datagrams_total: IntCounterVec,
     messages_total: IntCounterVec,
     bytes_total: IntCounterVec,
     errors_total: IntCounterVec,
+    send_buffer_bytes: IntGaugeVec,
     sequence_current: IntGaugeVec,
     heartbeat_last_sent_timestamp_seconds: GaugeVec,
     messages_per_datagram: HistogramVec,
@@ -108,21 +122,52 @@ impl EgressMetrics {
         let errors_total = IntCounterVec::new(
             opts(
                 "dz_publisher_egress_errors_total",
-                "Egress send failures, by port role and reason.",
+                "Egress send failures, by port role, feed and reason. `feed` is a proposed \
+                 addition to the normative label set: it says which feed's socket lost the \
+                 datagram. Feeds of one specification on several shards share a series.",
                 labels,
             ),
-            &["port_role", "reason"],
+            &["port_role", "feed", "reason"],
         )
         .expect("static metric definition");
         registry
             .register(Box::new(errors_total.clone()))
             .expect("static metric registration");
-        // `reason` is a closed enum; crossed with the supplied port roles,
-        // both label dimensions here are closed sets known at construction.
-        for port_role in port_roles {
+        // `reason` is a closed enum, and the feeds and port roles are the
+        // supplied ones, so every dimension is a closed set known at
+        // construction. See `sockets` for which pairs.
+        let sockets = sockets(port_roles, channels);
+        for (port_role, feed) in &sockets {
             for reason in EgressErrorReason::ALL {
-                errors_total.with_label_values(&[port_role.as_str(), reason.as_str()]);
+                errors_total.with_label_values(&[port_role.as_str(), feed, reason.as_str()]);
             }
+        }
+
+        // Pre-created at 0 on the same sockets, per shard, as every closed
+        // family is. The runtime sets each one when it opens that socket,
+        // which is before the endpoint binds, so a running publisher is never
+        // scraped at 0.
+        let send_buffer_bytes = IntGaugeVec::new(
+            opts(
+                "dz_publisher_egress_send_buffer_bytes",
+                "A proposed addition to the normative set. The send buffer of each feed's \
+                 socket per port role, in bytes, as `SO_SNDBUF` read back after the socket \
+                 opened. On Linux that is twice the request, capped at twice \
+                 `net.core.wmem_max`; below twice the `[[feed]] send_buffer_bytes` request \
+                 means the host capped it. The sockets are non-blocking, so this is the burst \
+                 a socket absorbs before `errors_total{reason=\"send_would_block\"}` counts \
+                 a loss. `shard` is the `[[feed]]` block's shard: each block opens its own \
+                 sockets with its own request.",
+                labels,
+            ),
+            &["port_role", "feed", "shard"],
+        )
+        .expect("static metric definition");
+        registry
+            .register(Box::new(send_buffer_bytes.clone()))
+            .expect("static metric registration");
+        for (port_role, feed, shard) in shard_sockets(port_roles, channels) {
+            send_buffer_bytes.with_label_values(&[port_role.as_str(), feed, shard]);
         }
 
         let sequence_current = IntGaugeVec::new(
@@ -230,6 +275,7 @@ impl EgressMetrics {
             messages_total,
             bytes_total,
             errors_total,
+            send_buffer_bytes,
             sequence_current,
             heartbeat_last_sent_timestamp_seconds,
             messages_per_datagram,
@@ -258,11 +304,28 @@ impl EgressMetrics {
             .inc_by(n);
     }
 
-    /// Records one egress send failure on `port_role`.
-    pub fn error(&self, port_role: PortRole, reason: EgressErrorReason) {
+    /// Records one egress send failure on `feed`'s `port_role` socket.
+    ///
+    /// `feed` is the codec's `Feed::NAME`.
+    pub fn error(&self, port_role: PortRole, feed: &str, reason: EgressErrorReason) {
         self.errors_total
-            .with_label_values(&[port_role.as_str(), reason.as_str()])
+            .with_label_values(&[port_role.as_str(), feed, reason.as_str()])
             .inc();
+    }
+
+    /// Sets the send buffer of `feed`'s `port_role` socket on `shard`, in
+    /// bytes, as the kernel reported it at the open.
+    ///
+    /// `shard` is the block's shard name, as in
+    /// [`ChannelLabels::shard`](crate::ChannelLabels::shard).
+    ///
+    /// The read-back, never the request: the gap between the two is the
+    /// reason the series exists. The conversion saturates, as
+    /// [`Self::set_sequence`]'s does; no kernel holds an `i64` of buffer.
+    pub fn set_send_buffer(&self, port_role: PortRole, feed: &str, shard: &str, bytes: usize) {
+        self.send_buffer_bytes
+            .with_label_values(&[port_role.as_str(), feed, shard])
+            .set(i64::try_from(bytes).unwrap_or(i64::MAX));
     }
 
     /// Sets the current outbound sequence number for `port_role`, `feed` and
@@ -337,4 +400,46 @@ impl EgressMetrics {
             .with_label_values(&[port_role.as_str()])
             .observe(messages as f64);
     }
+}
+
+/// Every feed's sockets, one per port role it carries: the supplied port roles
+/// crossed with the distinct feeds of `channels`.
+///
+/// A feed with no snapshot port role gets no snapshot pair, because a series
+/// for it would assert a socket that does not exist. Shards of one feed are
+/// one pair, because the errors counter carries no shard: it sums them.
+fn sockets<'a>(
+    port_roles: &[PortRole],
+    channels: &[ChannelLabels<'a>],
+) -> Vec<(PortRole, &'a str)> {
+    let mut sockets: Vec<(PortRole, &str)> = shard_sockets(port_roles, channels)
+        .into_iter()
+        .map(|(port_role, feed, _)| (port_role, feed))
+        .collect();
+    sockets.dedup();
+    sockets
+}
+
+/// Every block's sockets: [`sockets`], once per shard that carries the feed.
+fn shard_sockets<'a>(
+    port_roles: &[PortRole],
+    channels: &[ChannelLabels<'a>],
+) -> Vec<(PortRole, &'a str, &'a str)> {
+    let mut blocks: Vec<(&str, &str)> = channels
+        .iter()
+        .map(|channel| (channel.feed, channel.shard))
+        .collect();
+    blocks.sort_unstable();
+    blocks.dedup();
+    port_roles
+        .iter()
+        .flat_map(|&port_role| {
+            blocks
+                .iter()
+                .filter(move |&&(feed, _)| {
+                    port_role != PortRole::Snapshot || DEPTH_FEEDS.contains(&feed)
+                })
+                .map(move |&(feed, shard)| (port_role, feed, shard))
+        })
+        .collect()
 }

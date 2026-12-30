@@ -189,6 +189,28 @@ pub enum StartupError {
     )]
     ZeroSnapshotRate,
 
+    /// A `send_buffer_bytes` of zero.
+    ///
+    /// Not the default and not a small buffer an operator chose: Linux raises
+    /// it to its floor of a few KiB, which drops nearly every burst. Leaving
+    /// the key out is how the default is asked for.
+    #[error(
+        "`[[feed]] send_buffer_bytes` is 0, which the kernel raises to a floor of a few KiB; \
+         state a size in bytes, or leave the key out for the kernel default"
+    )]
+    ZeroSendBuffer,
+
+    /// A `send_buffer_bytes` above what the kernel acts on.
+    ///
+    /// `SO_SNDBUF` takes a C `int`, and Linux clamps a request to half of
+    /// `i32::MAX` before it doubles it. A larger value would not buy a larger
+    /// buffer, and the number in the document would not be the request.
+    #[error(
+        "`[[feed]] send_buffer_bytes` is {bytes}, above {max}, the largest send buffer \
+         request the kernel acts on"
+    )]
+    SendBufferTooLarge { bytes: u64, max: u32 },
+
     /// An `[egress] snapshot_budget` of zero.
     ///
     /// Not a small budget but none: no periodic snapshot would ever be

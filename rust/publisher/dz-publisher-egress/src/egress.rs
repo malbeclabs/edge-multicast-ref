@@ -487,6 +487,6 @@ impl<F: Feed, S: DatagramSink> ChannelEgress<F, S> {
     fn record(&self, error: &EgressError) {
         self.metrics
             .egress()
-            .error(self.endpoint.port_role, error.reason());
+            .error(self.endpoint.port_role, F::NAME, error.reason());
     }
 }

@@ -78,9 +78,10 @@ impl PortOpener for Transmitters {
                 role,
                 FailureScope::Process,
                 &KernelRoute,
+                feed.send_buffer_bytes,
             )?;
             let endpoint = transmitter.endpoint();
-            let mut fan_out = Tee::new(role, Arc::clone(&self.metrics));
+            let mut fan_out = Tee::new(feed.spec.as_str(), role, Arc::clone(&self.metrics));
             fan_out.add(Box::new(transmitter));
             Ok(Port {
                 endpoint,
@@ -162,6 +163,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             source_id: source_id.get(),
             feed: feed.spec.as_str(),
             channel_id: feed.channel_id,
+            shard: feed.shard.as_str(),
         })
         .collect();
     let metrics = Arc::new(PublisherMetrics::new(&PublisherMetricsConfig {

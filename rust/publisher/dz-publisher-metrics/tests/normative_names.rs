@@ -76,20 +76,25 @@ const PROPOSED_NAMES: &[&str] = &[
     "dz_publisher_snapshot_pass_seconds",
     "dz_publisher_snapshot_cycle_seconds",
     "dz_publisher_snapshot_last_pass_timestamp_seconds",
+    "dz_publisher_egress_send_buffer_bytes",
 ];
 
 /// The `feed` label this crate proposes on three families keyed on `Channel
 /// ID`, two of them normative: a shard's two feeds may share an ID, and each
-/// is a channel instance of its own. Listed as a proposal until the playbook
+/// is a channel instance of its own. And on the two keyed on a feed's sockets,
+/// one of them normative: a full buffer costs order-intent something different
+/// from what it costs market-by-order. Listed as a proposal until the playbook
 /// carries it.
 const PROPOSED_FEED_LABEL_ON: &[&str] = &[
     "dz_publisher_egress_sequence_current",
     "dz_publisher_egress_heartbeat_last_sent_timestamp_seconds",
     "dz_publisher_channel_last_published_timestamp_seconds",
+    "dz_publisher_egress_errors_total",
+    "dz_publisher_egress_send_buffer_bytes",
 ];
 
 #[test]
-fn the_proposed_feed_label_is_on_exactly_its_three_families() {
+fn the_proposed_feed_label_is_on_exactly_its_five_families() {
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
         source_ids: &[7],
@@ -99,6 +104,7 @@ fn the_proposed_feed_label_is_on_exactly_its_three_families() {
             source_id: 7,
             feed: "top-of-book",
             channel_id: 1,
+            shard: "default",
         }],
         ingress_message_types: &[],
     });
@@ -138,6 +144,7 @@ fn with_several_source_ids_the_label_is_on_exactly_its_six_families() {
         source_id,
         feed: "top-of-book",
         channel_id: 1,
+        shard: "default",
     };
     let metrics = PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
@@ -202,8 +209,13 @@ fn touch_every_family(m: &PublisherMetrics) {
     m.egress()
         .message(PortRole::Mktdata, EgressMessageType::Trade);
     m.egress().bytes(PortRole::Mktdata, 1);
+    m.egress().error(
+        PortRole::Mktdata,
+        "top-of-book",
+        EgressErrorReason::SocketError,
+    );
     m.egress()
-        .error(PortRole::Mktdata, EgressErrorReason::SocketError);
+        .set_send_buffer(PortRole::Mktdata, "top-of-book", "default", 425_984);
     m.egress()
         .set_sequence(7, PortRole::Mktdata, "top-of-book", 1, 1);
     m.egress()
@@ -301,11 +313,13 @@ fn every_proposed_family_says_in_its_help_that_it_is_a_proposal() {
                 source_id: 7,
                 feed: "top-of-book",
                 channel_id: 1,
+                shard: "default",
             },
             dz_publisher_metrics::ChannelLabels {
                 source_id: 7,
                 feed: "market-by-price",
                 channel_id: 2,
+                shard: "default",
             },
         ],
         ingress_message_types: &[],

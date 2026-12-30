@@ -10,6 +10,10 @@ description = "Multicast egress: the transmitter, the per-channel sequencer, and
 [dependencies]
 dz-edge-core = { path = "../../codec/dz-edge-core" }
 dz-publisher-metrics = { path = "../dz-publisher-metrics" }
+# `SO_SNDBUF`, set and read back without `unsafe`: std has no setter for it.
+# The workspace already resolves nix 0.30, and `socket` is the one feature
+# the option needs.
+nix = { version = "0.30", default-features = false, features = ["socket"] }
 thiserror = { workspace = true }
 
 # Tests only. The library composes for any feed and names none; the order

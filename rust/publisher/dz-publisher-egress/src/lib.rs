@@ -82,5 +82,6 @@ pub use reference::ReferenceStream;
 pub use sequencer::Sequencer;
 pub use sink::{DatagramSink, FailureScope, RouteState, Tee};
 pub use transmitter::{
-    DatagramSocket, KernelSocket, MulticastTransmitter, OpenError, MAX_ROUTE_DOWN,
+    DatagramSocket, KernelSocket, MulticastTransmitter, OpenError, SendBuffer, MAX_ROUTE_DOWN,
+    MAX_SEND_BUFFER_BYTES, SEND_BUFFER_CAP,
 };

@@ -4,14 +4,16 @@ mod common;
 
 use std::sync::Arc;
 
-use dz_edge_core::{PortRole, ResetCount};
+use dz_edge_core::{Feed, PortRole, ResetCount};
 use dz_publisher_egress::{
-    ChannelEgress, DatagramSink, EgressEndpoint, EgressError, FailureScope, ReferenceStream,
-    SinkError, Tee,
+    ChannelEgress, DatagramSink, EgressEndpoint, EgressError, FailureScope, MulticastTransmitter,
+    ReferenceStream, SinkError, Tee,
 };
 use dz_publisher_metrics::{EgressErrorReason, EgressMessageType};
 
-use common::{doc_source, metrics, sample, Big, FakeSink, Small, TestFeed, Verdict};
+use common::{
+    doc_source, metrics, sample, Big, FakeSink, FakeSocket, OtherFeed, Small, TestFeed, Verdict,
+};
 
 const MTU: u16 = 1232;
 
@@ -31,7 +33,7 @@ fn a_failing_member_is_counted_and_dropped_and_the_send_still_succeeds() {
     let broken = FakeSink::new("reference-stream");
     broken.always(Verdict::Broken);
 
-    let mut tee = Tee::new(PortRole::Mktdata, Arc::clone(&metrics));
+    let mut tee = Tee::new(TestFeed::NAME, PortRole::Mktdata, Arc::clone(&metrics));
     tee.add(healthy.boxed());
     tee.add(broken.boxed());
 
@@ -67,7 +69,7 @@ fn a_transient_refusal_does_not_drop_the_member() {
     let sink = FakeSink::new("wire");
     sink.script([Verdict::WouldBlock]);
 
-    let mut tee = Tee::new(PortRole::Mktdata, Arc::clone(&metrics));
+    let mut tee = Tee::new(TestFeed::NAME, PortRole::Mktdata, Arc::clone(&metrics));
     tee.add(sink.boxed());
 
     tee.send(b"lost").expect("absorbed");
@@ -86,6 +88,63 @@ fn a_transient_refusal_does_not_drop_the_member() {
     );
 }
 
+/// A full send buffer is counted under the feed whose socket lost the
+/// datagram, so a drop says which feed lost it without a recorder to ask.
+///
+/// Through a transmitter on a socket that reports `EWOULDBLOCK`, which is the
+/// path a real full buffer takes, and with a second feed's fan-out on the same
+/// metrics, so a count that landed on the wrong feed is seen too.
+///
+/// **The revert:** count under `""` in `Tee::send` rather than under its
+/// feed. The feed's own series stays at its pre-created 0.
+#[test]
+fn a_full_buffer_is_counted_under_the_feed_that_lost_the_datagram() {
+    let metrics = metrics(&[PortRole::Mktdata], &[7]);
+    let full = FakeSocket::new();
+    full.always(Verdict::WouldBlock);
+    let open = |feed: &'static str, socket: &FakeSocket| {
+        let mut tee = Tee::new(feed, PortRole::Mktdata, Arc::clone(&metrics));
+        tee.add(Box::new(MulticastTransmitter::new(
+            "mktdata",
+            socket.clone(),
+            EgressEndpoint::new(PortRole::Mktdata, doc_source(), 13_000),
+            FailureScope::Process,
+        )));
+        tee
+    };
+    let mut lost = open(TestFeed::NAME, &full);
+    let mut sent = open(OtherFeed::NAME, &FakeSocket::new());
+
+    lost.send(b"lost").expect("a full buffer is absorbed");
+    sent.send(b"sent")
+        .expect("and the other feed's socket has room");
+
+    let would_block = |feed| {
+        sample(
+            &metrics,
+            "dz_publisher_egress_errors_total",
+            &[
+                ("port_role", "mktdata"),
+                ("feed", feed),
+                ("reason", "send_would_block"),
+            ],
+        )
+    };
+    assert_eq!(would_block(TestFeed::NAME), 1, "counted under its feed");
+    assert_eq!(
+        sent.live(),
+        1,
+        "the other feed's member took its datagram and is still live"
+    );
+    let rendered = metrics.render();
+    assert!(
+        !rendered
+            .lines()
+            .any(|line| line.contains("feed=\"other-feed\"") && line.contains("send_would_block")),
+        "nothing was lost on the other feed, so nothing is counted there:\n{rendered}"
+    );
+}
+
 #[test]
 fn an_essential_members_failure_is_reported_between_ticks_rather_than_returned() {
     // The design distinguishes a transmitter whose failure ends the process
@@ -99,7 +158,7 @@ fn an_essential_members_failure_is_reported_between_ticks_rather_than_returned()
     let copy = FakeSink::new("reference-stream");
     wire.always(Verdict::Broken);
 
-    let mut tee = Tee::new(PortRole::Mktdata, Arc::clone(&metrics));
+    let mut tee = Tee::new(TestFeed::NAME, PortRole::Mktdata, Arc::clone(&metrics));
     tee.add(wire.boxed());
     tee.add(copy.boxed());
     assert_eq!(tee.failure_scope(), FailureScope::Process);
@@ -116,7 +175,7 @@ fn a_channel_scoped_members_failure_is_not_reported_as_a_process_failure() {
     let copy = FakeSink::new("reference-stream");
     copy.always(Verdict::Broken);
 
-    let mut tee = Tee::new(PortRole::Mktdata, Arc::clone(&metrics));
+    let mut tee = Tee::new(TestFeed::NAME, PortRole::Mktdata, Arc::clone(&metrics));
     tee.add(copy.boxed());
     assert_eq!(tee.failure_scope(), FailureScope::Channel);
 
@@ -134,7 +193,7 @@ fn a_fan_out_with_nothing_live_left_reports_that_it_has_nowhere_to_send() {
     let only = FakeSink::new("wire");
     only.always(Verdict::Broken);
 
-    let mut tee = Tee::new(PortRole::Mktdata, Arc::clone(&metrics));
+    let mut tee = Tee::new(TestFeed::NAME, PortRole::Mktdata, Arc::clone(&metrics));
     tee.add(only.boxed());
 
     tee.send(b"first").expect("the failure itself is absorbed");
@@ -150,7 +209,7 @@ fn a_fan_out_with_nothing_live_left_reports_that_it_has_nowhere_to_send() {
 #[test]
 fn an_empty_fan_out_reports_that_it_has_nowhere_to_send() {
     let metrics = metrics(&[PortRole::Mktdata], &[7]);
-    let mut tee = Tee::new(PortRole::Mktdata, metrics);
+    let mut tee = Tee::new(TestFeed::NAME, PortRole::Mktdata, metrics);
 
     assert!(matches!(
         tee.send(b"datagram"),
@@ -167,7 +226,7 @@ fn every_live_member_receives_the_same_bytes() {
     let wire = FakeSink::new("wire");
     let copy = FakeSink::new("reference-stream");
 
-    let mut tee = Tee::new(PortRole::Mktdata, Arc::clone(&metrics));
+    let mut tee = Tee::new(TestFeed::NAME, PortRole::Mktdata, Arc::clone(&metrics));
     tee.add(wire.boxed());
     tee.add(copy.boxed());
 
@@ -198,7 +257,7 @@ fn a_fan_out_collapse_reaches_the_composer_as_a_countable_error() {
     let metrics = metrics(&[PortRole::Mktdata], &[7]);
     let only = FakeSink::new("wire");
     only.always(Verdict::Broken);
-    let mut tee = Tee::new(PortRole::Mktdata, Arc::clone(&metrics));
+    let mut tee = Tee::new(TestFeed::NAME, PortRole::Mktdata, Arc::clone(&metrics));
     tee.add(only.boxed());
 
     let mut egress = ChannelEgress::<TestFeed, _>::new(
@@ -264,7 +323,7 @@ fn a_reference_stream_whose_consumer_has_not_started_keeps_its_place_in_the_fan_
     ));
     let _ = std::fs::remove_file(&absent);
 
-    let mut tee = Tee::new(PortRole::Mktdata, Arc::clone(&metrics));
+    let mut tee = Tee::new(TestFeed::NAME, PortRole::Mktdata, Arc::clone(&metrics));
     tee.add(wire.boxed());
     tee.add(Box::new(
         ReferenceStream::open("reference-stream", &absent).expect("an unbound socket"),
@@ -306,7 +365,7 @@ fn a_datagram_an_absorbed_would_block_lost_is_not_a_packed_datagram() {
     let metrics = metrics(&[PortRole::Mktdata], &[7]);
     let wire = FakeSink::essential("wire");
     wire.script([Verdict::WouldBlock, Verdict::Accept]);
-    let mut tee = Tee::new(PortRole::Mktdata, Arc::clone(&metrics));
+    let mut tee = Tee::new(TestFeed::NAME, PortRole::Mktdata, Arc::clone(&metrics));
     tee.add(wire.boxed());
     let mut egress = ChannelEgress::<TestFeed, _>::new(
         EgressEndpoint::new(PortRole::Mktdata, doc_source(), 30001),
@@ -356,7 +415,7 @@ fn a_datagram_lost_inside_a_push_is_counted_as_undelivered() {
     let metrics = metrics(&[PortRole::Mktdata], &[7]);
     let wire = FakeSink::essential("wire");
     wire.script([Verdict::WouldBlock, Verdict::Accept]);
-    let mut tee = Tee::new(PortRole::Mktdata, Arc::clone(&metrics));
+    let mut tee = Tee::new(TestFeed::NAME, PortRole::Mktdata, Arc::clone(&metrics));
     tee.add(wire.boxed());
     let mut egress = ChannelEgress::<TestFeed, _>::new(
         EgressEndpoint::new(PortRole::Mktdata, doc_source(), 30001),
@@ -396,9 +455,9 @@ fn a_nested_fan_out_that_absorbed_a_full_buffer_did_not_deliver() {
     let metrics = metrics(&[PortRole::Mktdata], &[7]);
     let wire = FakeSink::essential("wire");
     wire.script([Verdict::WouldBlock, Verdict::Accept]);
-    let mut inner = Tee::new(PortRole::Mktdata, Arc::clone(&metrics));
+    let mut inner = Tee::new(TestFeed::NAME, PortRole::Mktdata, Arc::clone(&metrics));
     inner.add(wire.boxed());
-    let mut outer = Tee::new(PortRole::Mktdata, Arc::clone(&metrics));
+    let mut outer = Tee::new(TestFeed::NAME, PortRole::Mktdata, Arc::clone(&metrics));
     outer.add(Box::new(inner));
 
     outer.send(b"lost").expect("absorbed twice over");
@@ -420,7 +479,7 @@ fn a_dropped_essential_member_is_not_delivery_by_a_surviving_auxiliary_one() {
     let wire = FakeSink::essential("wire");
     wire.always(Verdict::Broken);
     let recording = FakeSink::new("recording");
-    let mut tee = Tee::new(PortRole::Mktdata, Arc::clone(&metrics));
+    let mut tee = Tee::new(TestFeed::NAME, PortRole::Mktdata, Arc::clone(&metrics));
     tee.add(wire.boxed());
     tee.add(recording.boxed());
 

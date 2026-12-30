@@ -460,6 +460,7 @@ mod tests {
             snapshot_port: Some(30013),
             snapshot_cycle: cycle,
             snapshot_rate: rate.and_then(NonZeroU32::new),
+            send_buffer_bytes: None,
             heartbeat_interval: std::time::Duration::from_secs(1),
             definition_cycle: std::time::Duration::from_secs(30),
             manifest_cadence: std::time::Duration::from_secs(1),

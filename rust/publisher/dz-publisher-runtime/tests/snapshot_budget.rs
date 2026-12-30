@@ -44,6 +44,7 @@ fn depth_shards(sizes: &[usize], cycle: Duration, rate: Option<u32>) -> Vec<Feed
                 snapshot_port: Some(40_002 + offset),
                 snapshot_cycle: Some(cycle),
                 snapshot_rate: rate.and_then(NonZeroU32::new),
+                send_buffer_bytes: None,
                 ..depth_feed()
             }
         })

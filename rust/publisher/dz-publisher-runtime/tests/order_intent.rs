@@ -334,7 +334,14 @@ fn defined_in(datagram: &[u8]) -> Vec<String> {
         .collect()
 }
 
-fn counter(exposition: &str, prefix: &str) -> f64 {
+/// The value of a series that must be in the exposition. A prefix that matches
+/// no line would sum to 0 and pass an assert of 0 without checking anything,
+/// as happens when a label sorts ahead of the ones the prefix names.
+fn series(exposition: &str, prefix: &str) -> f64 {
+    assert!(
+        exposition.lines().any(|line| line.starts_with(prefix)),
+        "no series starts with {prefix}"
+    );
     rendered(exposition, prefix)
 }
 
@@ -383,9 +390,9 @@ fn definitions_spread_over_the_cycle_and_none_is_offered_with_a_strike() {
     );
     let exposition = h.metrics.render();
     assert_eq!(
-        counter(
+        series(
             &exposition,
-            "dz_publisher_egress_errors_total{port_role=\"refdata\""
+            "dz_publisher_egress_errors_total{feed=\"order-intent\",port_role=\"refdata\""
         ),
         0.0
     );
@@ -527,9 +534,9 @@ fn shutdown_sends_a_final_manifest_and_no_end_of_session() {
         assert!(!recorder.type_ids().contains(&0x06), "no EndOfSession");
     }
     assert_eq!(
-        rendered(
+        series(
             &h.metrics.render(),
-            "dz_publisher_egress_errors_total{port_role=\"mktdata\",reason=\"not_carried_by_feed\""
+            "dz_publisher_egress_errors_total{feed=\"order-intent\",port_role=\"mktdata\",reason=\"not_carried_by_feed\""
         ),
         0.0
     );

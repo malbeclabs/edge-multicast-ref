@@ -572,6 +572,7 @@ mod shard_feeds_tests {
             snapshot_port: None,
             snapshot_cycle: None,
             snapshot_rate: None,
+            send_buffer_bytes: None,
             heartbeat_interval: Duration::from_secs(1),
             definition_cycle: Duration::from_secs(30),
             manifest_cadence: Duration::from_secs(1),
@@ -587,7 +588,7 @@ mod shard_feeds_tests {
         }));
         let port = |role: PortRole, number: u16| Port {
             endpoint: EgressEndpoint::new(role, Ipv4Addr::new(203, 0, 113, 7), number),
-            sink: Tee::new(role, Arc::clone(&metrics)),
+            sink: Tee::new(FeedSpec::OrderIntent.as_str(), role, Arc::clone(&metrics)),
         };
         let intent = FeedPipeline::<OrderIntent>::new(
             &feed,

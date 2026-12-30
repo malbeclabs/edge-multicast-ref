@@ -137,6 +137,7 @@ fn metrics_for(feeds: &[Feed]) -> Arc<PublisherMetrics> {
             source_id: feed.source_id.get(),
             feed: feed.spec.as_str(),
             channel_id: feed.channel_id,
+            shard: feed.shard.as_str(),
         })
         .collect();
     Arc::new(PublisherMetrics::new(&PublisherMetricsConfig {
