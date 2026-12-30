@@ -1399,21 +1399,40 @@ fn short_send_buffer_line(
         return None;
     }
     let requested = send_buffer.requested?;
-    let reports = if cfg!(target_os = "linux") {
-        ", and Linux reports twice what it grants"
+    let cap = cap_that_grants(requested);
+    let (reports, why) = if cfg!(target_os = "linux") {
+        (", and Linux reports twice what it grants", "")
     } else {
-        ""
+        (
+            "",
+            ", 9/8 of the request, as the kernel grants at most 8/9 of it",
+        )
     };
     Some(format!(
         "warning: `{}` on shard `{}`, {}: the kernel reports a send buffer of {} bytes for \
          `send_buffer_bytes` {requested}, which is short of the request: `{SEND_BUFFER_CAP}` \
-         caps it{reports}. Raise `{SEND_BUFFER_CAP}` to at least {requested}, or this socket \
+         caps it{reports}. Raise `{SEND_BUFFER_CAP}` to at least {cap}{why}, or this socket \
          drops the bursts the request was sized for",
         feed.spec.as_str(),
         feed.shard,
         port_role.as_str(),
         send_buffer.effective
     ))
+}
+
+/// The smallest [`SEND_BUFFER_CAP`] that grants `requested` whole.
+///
+/// Linux grants a request up to `net.core.wmem_max` itself. macOS and the BSDs
+/// refuse one above `kern.ipc.maxsockbuf * MCLBYTES / (MSIZE + MCLBYTES)`,
+/// which with their 2048-byte clusters and 256-byte mbufs is 8/9 of the sysctl,
+/// so the sysctl has to be 9/8 of the request, rounded up.
+fn cap_that_grants(requested: std::num::NonZeroU32) -> u64 {
+    let requested = u64::from(requested.get());
+    if cfg!(target_os = "linux") {
+        requested
+    } else {
+        (requested * 9).div_ceil(8)
+    }
 }
 
 /// The warning a socket earns when its request left it smaller than a plain
@@ -4699,6 +4718,23 @@ mod tests {
                 "Linux reports twice wmem_max for a capped request: {line}"
             );
         }
+    }
+
+    /// The size the warning tells the operator to raise the sysctl to is the
+    /// request on Linux, and 9/8 of it, rounded up, on macOS and the BSDs,
+    /// which grant at most 8/9 of `kern.ipc.maxsockbuf`.
+    ///
+    /// **The revert:** name the request on every kernel. macOS and the BSDs
+    /// then still refuse it once the operator has raised the sysctl that far.
+    #[test]
+    fn the_cap_to_raise_to_grants_the_request_on_this_kernel() {
+        let requested = std::num::NonZeroU32::new(4_194_305).expect("non-zero");
+        let want = if cfg!(target_os = "linux") {
+            4_194_305
+        } else {
+            4_718_594
+        };
+        assert_eq!(cap_that_grants(requested), want);
     }
 
     /// Every socket states its size once, and a capped one is a warning that
