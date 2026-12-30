@@ -93,6 +93,8 @@ Required, not defaulted. A default could only drop the record, and a sink that s
 
 Nothing in the token can be checked. The one refusal is the per-payload cap (Decision 5): once a payload has pushed `RECORDS_PER_PAYLOAD` records, the next is refused and not queued. A `Result` is `#[must_use]`, so a decoder cannot lose a row without a warning. A decoder returns it as its payload's `ParseError`, which is counted against the payload as any parse error is.
 
+The records the payload pushed before the refused one stay queued and are applied, while the payload is counted as a parse error. So a refused payload is half applied. Those records are valid, so dropping them would lose good rows. A venue whose rows depend on each other within one payload checks for that itself. A refused record's slot was written but never pushed, so a venue's ring advances its write index only on a successful push, or it gets ahead of the tokens.
+
 ### Decision 3. `ThreadedAdapter::on_record` and `DecodedRecord`
 
 ```rust

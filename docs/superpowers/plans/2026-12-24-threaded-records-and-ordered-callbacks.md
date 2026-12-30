@@ -99,7 +99,7 @@ Three pull requests on top of the design's own, each based on the one before it,
 
 **Files:** `rust/publisher/dz-publisher-runtime/src/threaded.rs`, `rust/publisher/dz-publisher-metrics/src/metrics/ingress.rs`.
 
-- [ ] A per-connection `in_flight` count, incremented at `push_record` and decremented with `Release` after `on_record`. `push_record` refuses past `RECORDS_PER_PAYLOAD` in one payload.
+- [ ] A per-connection `in_flight` count, incremented at `push_record` and decremented with `Release` after `on_record`. `push_record` refuses past `RECORDS_PER_PAYLOAD` in one payload. A test pushes `RECORDS_PER_PAYLOAD + 1` records in one payload and checks the first `RECORDS_PER_PAYLOAD` are applied and the payload counts one parse error.
 - [ ] `QueuedInput` loads it with `Acquire` and waits while it is at `RECORDS_IN_FLIGHT`, and counts each wait on `dz_publisher_ingress_record_waits_total{connection}`.
 - [ ] **Central test:** an adapter that holds `on_record` back. The connection stops receiving at the bound and resumes when the loop applies. **Mutation:** skip the wait.
 - [ ] Several records per payload near the bound: all applied in order. A push past the cap is refused, inline and threaded, and counted as a parse error. **Mutation:** drop the cap check.
