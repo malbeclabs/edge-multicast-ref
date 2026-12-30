@@ -319,6 +319,11 @@ impl Outbox {
         };
         // Counted before the send, so the loop's count never passes it.
         self.counts.pushed.fetch_add(1, Ordering::Relaxed);
+        if matches!(item.queued, Queued::Record(_)) {
+            // Only this connection's task adds; the loop's `Release` subtract
+            // and the receive's `Acquire` load carry the ordering.
+            self.counts.in_flight.fetch_add(1, Ordering::Relaxed);
+        }
         let mut held = lock(&self.held);
         if !held.is_empty() {
             // Behind what is already waiting, so one connection's events stay
@@ -335,11 +340,19 @@ impl Outbox {
     }
 
     /// Drop items the loop can no longer take, since the queue is closed,
-    /// and take them back off `pushed`, so it counts only items the loop can
-    /// still take.
+    /// and take them back off `pushed`, and each record off `in_flight`, so
+    /// both count only items the loop can still take.
     fn discard(&self, items: impl IntoIterator<Item = Item>) {
-        let count = items.into_iter().count() as u64;
+        let (mut count, mut records) = (0, 0);
+        for item in items {
+            count += 1;
+            if matches!(item.queued, Queued::Record(_)) {
+                records += 1;
+            }
+        }
         self.counts.pushed.fetch_sub(count, Ordering::Relaxed);
+        // No loop read the slots these name, so there is nothing to order.
+        self.counts.in_flight.fetch_sub(records, Ordering::Relaxed);
     }
 
     /// Wait until the loop has taken everything this connection pushed off
@@ -369,10 +382,16 @@ impl Outbox {
     /// Wait while this connection has [`RECORDS_IN_FLIGHT`] records pushed
     /// and not yet applied, calling `waits` once if it has to.
     ///
+    /// Returns too once the loop is gone, as [`settled`](Self::settled)
+    /// does: a record the closed queue swallowed is never applied, and no
+    /// count takes it back.
+    ///
     /// Called before each receive, after [`flush`](Self::flush). So when a
     /// decode starts, fewer than the bound are in flight, and a venue's
-    /// storage of `RECORDS_IN_FLIGHT - 1 + RECORDS_PER_PAYLOAD` slots is
-    /// never written over a record the loop has not applied.
+    /// storage of `RECORDS_IN_FLIGHT + RECORDS_PER_PAYLOAD` slots is never
+    /// written over a record the loop has not applied: the payload's
+    /// `RECORDS_PER_PAYLOAD`, and one more for the refused record a decoder
+    /// writes before its push is refused.
     async fn room_for_records(&self, waits: impl FnOnce()) {
         let mut waits = Some(waits);
         loop {
@@ -385,7 +404,10 @@ impl Outbox {
             if let Some(waits) = waits.take() {
                 waits();
             }
-            self.counts.wake.notified().await;
+            tokio::select! {
+                () = self.counts.wake.notified() => {}
+                () = self.queue.closed() => return,
+            }
         }
     }
 
@@ -657,9 +679,6 @@ impl<O: IngressObserver> DecodedSink for ConnectionSink<'_, O> {
             return Err(RecordRefused);
         }
         self.records += 1;
-        // Only this connection's task adds; the loop's `Release` subtract
-        // and the receive's `Acquire` load carry the ordering.
-        self.outbox.counts.in_flight.fetch_add(1, Ordering::Relaxed);
         self.outbox.push(Queued::Record(DecodedRecord {
             record,
             connection: self.connection,
@@ -2062,9 +2081,10 @@ mod tests {
     #[test]
     fn a_connections_reads_and_decode_run_on_a_decode_worker_and_never_on_the_loop() {
         // A file-tail connection over three lines, started as `run` starts
-        // it, from inside the loop's runtime. Its reads and its decodes run
-        // on a `dz-decode` worker, which is what moves them off the loop, and
-        // each record is applied on the loop's thread.
+        // it: by `start`, before the loop's runtime runs anything and outside
+        // it. Its reads and its decodes run on a `dz-decode` worker, which is
+        // what moves them off the loop, and each record is applied on the
+        // loop's thread.
         let dir = tempfile::tempdir().expect("a directory");
         let path = dir.path().join("rows.log");
         std::fs::write(&path, b"0\n1\n2\n").expect("written");
@@ -2095,7 +2115,6 @@ mod tests {
             .enable_all()
             .build()
             .expect("a runtime");
-        let entered = publisher_loop.enter();
         let (workers, mut connections, mut drain) = start(
             NonZeroUsize::new(2).expect("two"),
             vec![(
@@ -2122,7 +2141,6 @@ mod tests {
             QUEUE_DEPTH,
         )
         .expect("the workers start");
-        drop(entered);
         let applied = |threads: &Threads| {
             lock(threads)
                 .iter()
@@ -2243,5 +2261,40 @@ mod tests {
         runtime.block_on(outbox.flush());
         assert!(lock(&outbox.held).is_empty());
         assert_eq!(outbox.counts.pushed.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn records_a_closed_queue_drops_come_back_off_in_flight() {
+        // A queue of one, full with a record, two more held behind it, and
+        // the loop gone. The flush drops the two held, and a push after it
+        // finds the queue closed. Each takes its record back off
+        // `in_flight` with `pushed`, so the two counts agree: only the
+        // record the closed queue swallowed is left on either.
+        let (queue, receiver) = mpsc::channel(1);
+        let outbox = Outbox {
+            index: 0,
+            queue,
+            held: Arc::new(Mutex::new(VecDeque::new())),
+            counts: Arc::default(),
+        };
+        let record = |token| {
+            Queued::Record(DecodedRecord {
+                record: Record(token),
+                connection: ConnectionId::new("a"),
+                recv_ts_ns: 0,
+            })
+        };
+        for token in 0..3 {
+            outbox.push(record(token));
+        }
+        assert_eq!(outbox.counts.in_flight.load(Ordering::Relaxed), 3);
+        drop(receiver);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+        runtime.block_on(outbox.flush());
+        outbox.push(record(3));
+        assert_eq!(outbox.counts.pushed.load(Ordering::Relaxed), 1);
+        assert_eq!(outbox.counts.in_flight.load(Ordering::Relaxed), 1);
     }
 }

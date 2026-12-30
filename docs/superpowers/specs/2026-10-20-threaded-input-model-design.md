@@ -217,7 +217,9 @@ Venue records add a second bound
 ([2026-12-24-threaded-records-and-ordered-callbacks-design.md](2026-12-24-threaded-records-and-ordered-callbacks-design.md),
 Decision 5). A connection receives only while fewer than `RECORDS_IN_FLIGHT`
 (4,096) of its records are pushed and not yet applied, and one payload pushes
-at most `RECORDS_PER_PAYLOAD` (64). A wait at the bound is backpressure like a
+at most `RECORDS_PER_PAYLOAD` (64), so a venue's ring of
+`RECORDS_IN_FLIGHT + RECORDS_PER_PAYLOAD` slots per connection covers the
+worst case. A wait at the bound is backpressure like a
 full queue's, counted on `dz_publisher_ingress_record_waits_total{connection}`.
 
 ### 3g. Ordering

@@ -93,11 +93,18 @@
 //! The runtime makes the slot safe to reuse with a bound: when `decode`
 //! starts, fewer than [`RECORDS_IN_FLIGHT`] of its connection's records are
 //! pushed and not yet applied, and one payload pushes at most
-//! [`RECORDS_PER_PAYLOAD`]. So `RECORDS_IN_FLIGHT - 1 + RECORDS_PER_PAYLOAD`
-//! slots per connection cover the worst case, and `RECORDS_IN_FLIGHT` cover
-//! a decoder that pushes one record per payload. A decoder finishes writing
-//! a slot, and drops any guard on it, before it pushes: under [`Inline`],
-//! `push_record` runs `on_record` at once.
+//! [`RECORDS_PER_PAYLOAD`].
+//!
+//! **So `RECORDS_IN_FLIGHT + RECORDS_PER_PAYLOAD` slots per connection cover
+//! the worst case.** A decode starts with up to `RECORDS_IN_FLIGHT - 1` slots
+//! unapplied and fills `RECORDS_PER_PAYLOAD` more. Then the next record is
+//! refused, and the decoder has already written it into one slot past those,
+//! since it writes a slot before it pushes. A ring one slot smaller writes
+//! that refused row over the oldest unapplied one. A decoder that never
+//! pushes more than one record per payload is never refused and needs
+//! `RECORDS_IN_FLIGHT`. A decoder finishes writing a slot, and drops any
+//! guard on it, before it pushes: under [`Inline`], `push_record` runs
+//! `on_record` at once.
 //!
 //! # A threaded adapter is also an inline one
 //!
@@ -396,7 +403,10 @@ pub trait DecodedSink {
     /// pushed before it stay queued and are applied. The decoder returns the
     /// refusal as its payload's [`ParseError`], with `?`, and the payload is
     /// counted as one parse error. So a venue's storage advances its write
-    /// index only on `Ok`, or it gets ahead of the tokens.
+    /// index only on `Ok`, or it gets ahead of the tokens. The refused record
+    /// is already written into the slot after the payload's last one, so the
+    /// worst case is `RECORDS_IN_FLIGHT + RECORDS_PER_PAYLOAD` slots: see the
+    /// module documentation.
     ///
     /// Not defaulted: a default could only drop the record, and a sink that
     /// drops without a word is a test that passes for the wrong reason. A

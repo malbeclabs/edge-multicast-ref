@@ -2463,6 +2463,53 @@ struct Rows {
     log: Arc<Mutex<Vec<String>>>,
     emit: bool,
     count: bool,
+    /// Holds the first `on_record` before it reads its slot: see [`Hold`].
+    hold: Option<Hold>,
+}
+
+/// Where a test holds `on_record`, on the loop, while the connections run
+/// on a runtime of one worker.
+///
+/// A task woken from outside that runtime is queued behind every task woken
+/// before it, so once a task woken last has answered, every connection woken
+/// before it has run as far as it can. Two holds use that:
+///
+/// - The first `on_record` wakes the blocker, which answers and then holds the
+///   worker until it is released. A connection the loop woke before that
+///   `on_record` has run by then.
+/// - The first `on_record` of the next batch releases the worker and wakes
+///   the witness, which answers. A connection woken at the end of the first
+///   batch has run by then.
+///
+/// `received` is read at each answer. Each `on_record` reads its slot after
+/// its hold.
+struct Hold {
+    block: tokio::sync::mpsc::UnboundedSender<()>,
+    release: std::sync::mpsc::Sender<()>,
+    ping: tokio::sync::mpsc::UnboundedSender<()>,
+    answered: std::sync::mpsc::Receiver<()>,
+    seen: Arc<Seen>,
+    received: Arc<Mutex<Vec<usize>>>,
+    calls: usize,
+}
+
+impl Hold {
+    fn on_record(&mut self) {
+        self.calls += 1;
+        if self.calls == 1 {
+            self.block.send(()).expect("the blocker is running");
+        } else if self.calls == threaded::BATCH + 1 {
+            self.release.send(()).expect("the blocker holds the worker");
+            self.ping.send(()).expect("the witness is running");
+        } else {
+            return;
+        }
+        self.answered.recv_timeout(LATCH_BOUND).expect("answered");
+        self.received
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(self.seen.received.load(Ordering::SeqCst));
+    }
 }
 
 impl Rows {
@@ -2476,6 +2523,7 @@ impl Rows {
                 log: Arc::clone(&log),
                 emit: false,
                 count: false,
+                hold: None,
             },
             log,
         )
@@ -2551,6 +2599,9 @@ impl ThreadedAdapter for Rows {
     }
 
     fn on_record(&mut self, decoded: &DecodedRecord, out: &mut dyn EventSink) {
+        if let Some(hold) = &mut self.hold {
+            hold.on_record();
+        }
         let side = Self::side(decoded.connection);
         let slot = decoded.record.0 as usize;
         let row = self.rings[side].0[slot].load(Ordering::Relaxed);
@@ -2618,6 +2669,28 @@ impl EventSink for Published {
             other => panic!("the venue emits no {other:?}"),
         });
     }
+}
+
+/// The ring the module documentation sizes for the worst case: the slots
+/// unapplied when a decode starts, the payload's own, and one for the record
+/// a decoder writes before its push is refused.
+const WORST_CASE_SLOTS: usize = RECORDS_IN_FLIGHT + RECORDS_PER_PAYLOAD;
+
+/// Payloads of `sizes[i]` rows each, the rows counting up from 0 across
+/// them.
+fn rows_in(sizes: &[usize]) -> Vec<String> {
+    let mut next = 0;
+    sizes
+        .iter()
+        .map(|&size| {
+            let payload = (next..next + size)
+                .map(|row| row.to_string())
+                .collect::<Vec<_>>()
+                .join(" ");
+            next += size;
+            payload
+        })
+        .collect()
 }
 
 /// Payloads of one row each, `first` up to but not including `end`.
@@ -2821,11 +2894,10 @@ async fn a_connection_at_the_record_bound_stops_receiving_until_the_loop_applies
 
 #[tokio::test(start_paused = true)]
 async fn records_several_to_a_payload_cross_the_bound_mid_payload_and_all_apply_in_order() {
-    // `RECORDS_PER_PAYLOAD` rows a payload into a ring of exactly the worst
-    // case, `RECORDS_IN_FLIGHT - 1 + RECORDS_PER_PAYLOAD`. The connection
-    // stops at the bound, never past it before a decode, so no slot is
-    // written over a row the loop has not read.
-    let (rows, log) = Rows::new(RECORDS_IN_FLIGHT - 1 + RECORDS_PER_PAYLOAD);
+    // `RECORDS_PER_PAYLOAD` rows a payload into a ring of the documented
+    // worst case. The connection stops at the bound, never past it before a
+    // decode, so no slot is written over a row the loop has not read.
+    let (rows, log) = Rows::new(WORST_CASE_SLOTS);
     let adapter = shared(rows);
     let metrics = metrics();
     let payloads = rows_of(
@@ -2841,6 +2913,53 @@ async fn records_several_to_a_payload_cross_the_bound_mid_payload_and_all_apply_
         seen.received.load(Ordering::SeqCst),
         RECORDS_IN_FLIGHT / RECORDS_PER_PAYLOAD,
         "a decode started with the bound reached"
+    );
+    let mut out = Published::default();
+    apply_until(&mut drain, &adapter, &mut out, || out_len(&log) == total).await;
+    assert_eq!(logged(&log), read_in_order("a", total));
+    connections.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_record_refused_with_the_bound_one_short_is_written_into_the_spare_slot() {
+    // The worst case, in a ring of the documented size, with the loop held.
+    // A payload of 63 rows, then 63 of 64, leave 4,095 records in flight.
+    // The next payload starts there with 65 rows: 64 are pushed, and the
+    // decoder writes the 65th into the next slot before its push is
+    // refused. That slot is the spare one, so no unapplied row is written
+    // over. A ring one slot smaller puts it over row 0. The payload after
+    // pushes the refused row again, and every row reads back in order.
+    let first = RECORDS_PER_PAYLOAD - 1;
+    let full = (RECORDS_IN_FLIGHT - 1 - first) / RECORDS_PER_PAYLOAD;
+    assert_eq!(first + full * RECORDS_PER_PAYLOAD, RECORDS_IN_FLIGHT - 1);
+    let mut sizes = vec![first];
+    sizes.extend(std::iter::repeat_n(RECORDS_PER_PAYLOAD, full));
+    sizes.push(RECORDS_PER_PAYLOAD + 1);
+    let payloads = rows_in(&sizes);
+    let total = RECORDS_IN_FLIGHT - 1 + RECORDS_PER_PAYLOAD + 1;
+    let again = (total - 1).to_string();
+    let mut payloads = refs(&payloads);
+    payloads.push(&again);
+    let (rows, log) = Rows::new(WORST_CASE_SLOTS);
+    let adapter = shared(rows);
+    let metrics = metrics();
+    let (input, seen) = Sessions::new("a", &[(&payloads, Ending::Last)]);
+    let (mut connections, mut drain) =
+        spawn_here(vec![input], &adapter, &metrics, threaded::QUEUE_DEPTH);
+    settle().await;
+    assert_eq!(
+        seen.received.load(Ordering::SeqCst),
+        sizes.len(),
+        "the 65-row payload did not start with 4,095 in flight"
+    );
+    assert_eq!(
+        series(
+            &metrics,
+            "dz_publisher_ingress_parse_errors_total",
+            "reason=\"schema\""
+        ),
+        Some(1.0),
+        "the 65th record was not refused"
     );
     let mut out = Published::default();
     apply_until(&mut drain, &adapter, &mut out, || out_len(&log) == total).await;
@@ -2951,4 +3070,133 @@ async fn the_inline_and_threaded_models_publish_the_same_record_messages() {
     assert_eq!(inline_tob.len(), 22);
     assert_eq!(inline_mbo.len(), 22);
     assert_eq!(messages(&threaded), (inline_tob, inline_mbo));
+}
+
+#[test]
+fn a_slot_is_not_freed_until_on_record_for_it_has_returned() {
+    // One row a payload into a ring of `RECORDS_IN_FLIGHT` slots, the
+    // connection on a worker runtime of its own and the loop on this thread.
+    // The connection reads until it is at the bound, and the loop applies
+    // two batches under the two holds of [`Hold`].
+    //
+    // At the first `on_record`, for slot 0, nothing has been applied, so the
+    // connection has read no further than the bound. It would have read row
+    // `RECORDS_IN_FLIGHT` into slot 0 if that slot were freed, and woken,
+    // before `on_record` for it ran. The first batch's end frees its slots
+    // and wakes the connection, which can run only once the worker is
+    // released. At the first `on_record` of the second batch, for slot
+    // `BATCH`, the connection has read at most one batch more. One more, and
+    // slot `BATCH` would hold a new row, which it would if a record were
+    // counted off before its `on_record`, even with no wake of its own.
+    let workers = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("workers");
+    let publisher_loop = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("loop");
+    let total = RECORDS_IN_FLIGHT + 2 * threaded::BATCH;
+    let payloads = one_row_each(0, total);
+    let (input, seen) = Sessions::new("a", &[(&refs(&payloads), Ending::Last)]);
+    let (answer, answered) = std::sync::mpsc::channel();
+    let (block, mut blocked) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let blocker_answers = answer.clone();
+    workers.spawn(async move {
+        while blocked.recv().await.is_some() {
+            let _ = blocker_answers.send(());
+            // Holds the worker, which is the point. A dropped `release`, as
+            // when the test fails first, lets it go at once.
+            let _ = released.recv_timeout(LATCH_BOUND);
+        }
+    });
+    let (ping, mut pinged) = tokio::sync::mpsc::unbounded_channel::<()>();
+    workers.spawn(async move {
+        while pinged.recv().await.is_some() {
+            let _ = answer.send(());
+        }
+    });
+    let received_at_holds = Arc::new(Mutex::new(Vec::new()));
+    let (mut rows, log) = Rows::new(RECORDS_IN_FLIGHT);
+    rows.hold = Some(Hold {
+        block,
+        release,
+        ping,
+        answered,
+        seen: Arc::clone(&seen),
+        received: Arc::clone(&received_at_holds),
+        calls: 0,
+    });
+    let adapter = shared(rows);
+    let metrics = metrics();
+    let (mut connections, mut drain) = threaded::spawn(
+        workers.handle(),
+        vec![(Box::new(input) as Box<dyn Input>, true, policy())],
+        &adapter,
+        Arc::new(SystemClock::new()),
+        Arc::new(MetricsObserver::new(Arc::clone(&metrics))),
+        Arc::clone(&metrics),
+        threaded::QUEUE_DEPTH,
+    );
+    publisher_loop.block_on(async {
+        until("the connection is at the bound", || {
+            series(
+                &metrics,
+                "dz_publisher_ingress_record_waits_total",
+                "connection=\"a\"",
+            ) == Some(1.0)
+        })
+        .await;
+        assert_eq!(seen.received.load(Ordering::SeqCst), RECORDS_IN_FLIGHT);
+        let mut out = Published::default();
+        for _ in 0..2 {
+            assert_eq!(drain.recv().await, threaded::BATCH);
+            drain.apply(&adapter, &mut out);
+        }
+        let at_holds = received_at_holds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        assert_eq!(
+            at_holds[0], RECORDS_IN_FLIGHT,
+            "the connection read on while `on_record` held slot 0"
+        );
+        // At most: the connection may not have finished its batch's reads
+        // when the witness answers, but it may never pass them.
+        assert!(
+            at_holds[1] <= RECORDS_IN_FLIGHT + threaded::BATCH,
+            "the connection read {} rows while `on_record` held slot {}",
+            at_holds[1],
+            threaded::BATCH
+        );
+        apply_until(&mut drain, &adapter, &mut out, || out_len(&log) == total).await;
+        assert_eq!(logged(&log), read_in_order("a", total));
+        connections.stop().await;
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connection_at_the_record_bound_reads_on_once_the_loop_is_gone() {
+    // The connection waits at the bound, and the loop goes without applying
+    // anything. The wait ends rather than hang on a count that can no longer
+    // move: the records the closed queue swallowed are never applied.
+    let (rows, _log) = Rows::new(RECORDS_IN_FLIGHT);
+    let adapter = shared(rows);
+    let metrics = metrics();
+    let payloads = one_row_each(0, RECORDS_IN_FLIGHT + 1);
+    let (input, seen) = Sessions::new("a", &[(&refs(&payloads), Ending::Last)]);
+    let (mut connections, drain) =
+        spawn_here(vec![input], &adapter, &metrics, threaded::QUEUE_DEPTH);
+    settle().await;
+    assert_eq!(seen.received.load(Ordering::SeqCst), RECORDS_IN_FLIGHT);
+    drop(drain);
+    settle().await;
+    assert_eq!(
+        seen.received.load(Ordering::SeqCst),
+        RECORDS_IN_FLIGHT + 1,
+        "the connection waited at the bound on a loop that is gone"
+    );
+    connections.stop().await;
 }
