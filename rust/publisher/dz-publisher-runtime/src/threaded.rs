@@ -9,7 +9,7 @@
 //! ```text
 //! conn task 1 ─ Driver ─ Decoder ─┐
 //! conn task 2 ─ Driver ─ Decoder ─┼─ bounded queue ─ publisher loop ─ on_decoded ─ Publisher ─ egress
-//! conn task N ─ Driver ─ Decoder ─┘                  (batches of BATCH, one flush per batch)
+//! conn task N ─ Driver ─ Decoder ─┘                  (batches of BATCH)
 //! ```
 //!
 //! # Per connection, nothing new
@@ -39,9 +39,20 @@
 //!
 //! `!Send`, on the current-thread runtime. The loop takes up to [`BATCH`]
 //! events at a time off a queue of [`QUEUE_DEPTH`], applies the loop stage of
-//! the dedupe, calls [`ThreadedAdapter::on_decoded`] for each survivor, and
-//! flushes once per batch. The tick runs between batches, so it is not starved
-//! by a connection that stays ready.
+//! the dedupe, and calls [`ThreadedAdapter::on_decoded`] for each survivor.
+//! The tick runs between batches, so it is not starved by a connection that
+//! stays ready.
+//!
+//! # What leaves at a batch's end
+//!
+//! Top-of-book packs under this model and sends its open datagram at the end
+//! of every batch. A feed with a live hold, a depth feed, order-intent or
+//! perp-stats, keeps its open datagram across a batch's end while more is
+//! queued, as it does inline while the input stays ready: it leaves on the
+//! MTU, the tick, a batch boundary, or once its first message has waited
+//! [`MAX_LIVE_HOLD`](crate::MAX_LIVE_HOLD). A batch that leaves the queue
+//! empty is the input draining, and everything packed leaves with it. See
+//! [`BatchSink`].
 //!
 //! # Order intents share the queue, and skip the dedupe
 //!
@@ -141,9 +152,10 @@ pub const QUEUE_DEPTH: usize = 65_536;
 ///
 /// One `recv_many` is one batch: it waits only while the queue is empty, then
 /// takes what is already there, up to this, and never waits for more. The
-/// batch's survivors are packed and every partly filled datagram is sent at its
-/// end, so nothing is held past it. The inline model flushes when its input
-/// drains instead, which a connection that never stops being ready never does.
+/// batch's survivors are packed, and top-of-book's partly filled datagram is
+/// sent at its end. The inline model sends top-of-book one message per
+/// datagram instead, and flushes the rest when its input drains, which a
+/// connection that never stops being ready never does.
 ///
 /// The only constant that sets the batch. `dz_publisher_ingress_batch_size`'s
 /// top bucket is held equal to it by a test.
@@ -163,6 +175,31 @@ const UPSTREAM: &str = "threaded";
 pub fn default_decode_threads(connections: usize) -> NonZeroUsize {
     let spare = std::thread::available_parallelism().map_or(1, |cores| cores.get() - 1);
     NonZeroUsize::new(connections.min(spare)).unwrap_or(NonZeroUsize::MIN)
+}
+
+/// What the loop applies a batch into: an event sink that also hears a batch
+/// end while more is queued.
+///
+/// The loop ends every batch with one of two calls. With the queue empty it
+/// calls [`EventSink::drained`], as the inline driver does when its input
+/// has nothing ready, and the publisher sends everything packed. With more
+/// queued it calls [`batch_applied`](Self::batch_applied) instead, and the
+/// publisher sends only what it sends per batch, top-of-book, and keeps a
+/// held feed's datagram open for the next batch.
+///
+/// The two are kept apart because a market-by-order datagram sent at every batch
+/// end carried 6.0 messages where inline carried 14.8, over the same
+/// recording, and the feed sent two and a half times the datagrams (#327).
+pub trait BatchSink: EventSink {
+    /// The batch is applied and more is already queued, so the input has not
+    /// drained.
+    ///
+    /// Defaulted to [`drained`](EventSink::drained), which is what the loop
+    /// called at every batch end before the two were kept apart. A sink that packs
+    /// nothing has nothing to tell apart.
+    fn batch_applied(&mut self) {
+        self.drained();
+    }
 }
 
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -723,7 +760,7 @@ impl EventSink for QueueSink {
     /// with each intent, in [`DecodedIntent::recv_ts_ns`].
     fn payload_scope(&mut self, _recv_ts_ns: Option<u64>) {}
 
-    /// The loop flushes once per batch instead.
+    /// The loop ends each batch instead.
     fn drained(&mut self) {}
 
     /// Unreachable: a decoder has no way to say it.
@@ -920,7 +957,9 @@ impl Drain {
         }
     }
 
-    /// Apply the batch [`recv`](Self::recv) took, and flush once.
+    /// Apply the batch [`recv`](Self::recv) took, then end it: with
+    /// [`EventSink::drained`] if the queue is empty, otherwise with
+    /// [`BatchSink::batch_applied`].
     ///
     /// The loop stage of the dedupe runs here, and is the authority: two
     /// claims can be queued in the other order, so a `Supersedes` key is
@@ -940,7 +979,11 @@ impl Drain {
     /// too. Every item taken, dropped or not, advances its connection's count
     /// of items applied, which is what a reconnect waits on. The counts
     /// advance once, when the whole batch is applied.
-    pub fn apply(&mut self, adapter: &SharedThreadedAdapter, out: &mut dyn EventSink) {
+    ///
+    /// The queue is read once, after the batch. An item a connection pushes
+    /// just after that read goes out in the next batch, as a payload that
+    /// lands just after the inline driver's poll answered `Pending` does.
+    pub fn apply(&mut self, adapter: &SharedThreadedAdapter, out: &mut dyn BatchSink) {
         self.upstream(out);
         if self.batch.is_empty() {
             return;
@@ -1021,7 +1064,11 @@ impl Drain {
         if scope.is_some() {
             out.payload_scope(None);
         }
-        out.drained();
+        if self.queue.is_empty() {
+            out.drained();
+        } else {
+            out.batch_applied();
+        }
     }
 
     /// Take everything left, what [`recv`](Self::recv) took and did not
@@ -1071,12 +1118,17 @@ impl Drain {
     /// For shutdown: what was received before the signal is published before
     /// the teardown runs, and what the deadline cuts off is counted rather
     /// than dropped without a word. The disconnect markers it cuts off are
-    /// still applied, and publish nothing.
+    /// still applied, and publish nothing. Once the queue is empty, each batch
+    /// of what was held ends drained. A deadline return also ends drained
+    /// first: a batch that ended with [`BatchSink::batch_applied`] can leave a
+    /// held feed's datagram open, and it must leave through `drained`, where
+    /// its latency is observed and it counts as published, not through the
+    /// teardown's flush.
     pub async fn finish(
         &mut self,
         mut held: Held,
         adapter: &SharedThreadedAdapter,
-        out: &mut dyn EventSink,
+        out: &mut dyn BatchSink,
         deadline: Duration,
     ) -> usize {
         let until = tokio::time::Instant::now() + deadline;
@@ -1085,17 +1137,22 @@ impl Drain {
             // polls what it wraps first, so a queue that stays ready would
             // keep publishing past the deadline.
             if tokio::time::Instant::now() >= until {
+                out.drained();
                 return self.apply_markers_only(&mut held, adapter);
             }
             match tokio::time::timeout_at(until, self.recv()).await {
                 Ok(0) => break,
                 Ok(_) => self.apply(adapter, out),
-                Err(_) => return self.apply_markers_only(&mut held, adapter),
+                Err(_) => {
+                    out.drained();
+                    return self.apply_markers_only(&mut held, adapter);
+                }
             }
         }
         for connection in 0..held.per_connection.len() {
             while !held.per_connection[connection].is_empty() {
                 if tokio::time::Instant::now() >= until {
+                    out.drained();
                     return self.apply_markers_only(&mut held, adapter);
                 }
                 let run = &mut held.per_connection[connection];
@@ -1169,14 +1226,14 @@ impl EventSink for Applied<'_> {
 
     /// Forwarded, so an event the adapter held from an earlier payload is
     /// measured from that payload's receipt. The loop states each event's own
-    /// stamp before `on_decoded` and puts it back after. Under the threaded
-    /// model the publisher neither splits nor sends a datagram on a scope.
+    /// stamp before `on_decoded` and puts it back after. A scope is where the
+    /// publisher sends a held datagram whose hold has expired, as inline.
     fn payload_scope(&mut self, recv_ts_ns: Option<u64>) {
         self.rescoped = true;
         self.out.payload_scope(recv_ts_ns);
     }
 
-    /// Not forwarded: the loop flushes once per batch.
+    /// Not forwarded: the loop ends each batch itself.
     fn drained(&mut self) {}
 
     fn desynchronised(&mut self, instrument: InstrumentRef, reason: Desync) {
@@ -1521,7 +1578,7 @@ pub(crate) async fn wind_down(
     mut held: Held,
     drain: &mut Drain,
     shared: &SharedThreadedAdapter,
-    out: &mut dyn EventSink,
+    out: &mut dyn BatchSink,
     deadline: Duration,
 ) -> WoundDown {
     if matches!(exit, Exit::Signal) {
@@ -1686,6 +1743,7 @@ mod tests {
             self.0 += 1;
         }
     }
+    impl BatchSink for Counted {}
 
     fn forward() -> SharedThreadedAdapter {
         Arc::new(Mutex::new(Box::new(Forward)))
@@ -1765,6 +1823,7 @@ mod tests {
             self.0.push(format!("book_lost {reason:?}"));
         }
     }
+    impl BatchSink for Calls {}
 
     /// One queued event, applied through the loop stage with `adapter`.
     fn apply_one(adapter: Box<dyn ThreadedAdapter>) -> Vec<String> {

@@ -610,10 +610,11 @@ fn compose_and_run(
         feeds,
         identity.idle_guard,
     ));
-    // The threaded loop sends what it packed at the end of every batch, so its
-    // top-of-book packs as depth does; an inline venue keeps one datagram per
-    // message. Fixed here, from the venue's variant, before anything is sent.
-    // A recording replays on the inline model, so it keeps the inline rule.
+    // The threaded loop sends top-of-book's packed datagram at the end of
+    // every batch, so its top-of-book packs as depth does; an inline venue
+    // keeps one datagram per message. Fixed here, from the venue's variant,
+    // before anything is sent. A recording replays on the inline model, so
+    // it keeps the inline rule.
     if threaded.is_some() {
         publisher.borrow_mut().send_live_per_batch();
     }
@@ -2390,6 +2391,14 @@ impl<S: StateStore, K: Clock + Clone> EventSink for SharedSink<'_, S, K> {
 
     fn book_lost(&mut self, reason: Desync) {
         self.0.borrow_mut().book_lost(reason);
+    }
+}
+
+/// Written out, for the reason the [`EventSink`] methods are: the default
+/// would send every held datagram at every batch end.
+impl<S: StateStore, K: Clock + Clone> crate::threaded::BatchSink for SharedSink<'_, S, K> {
+    fn batch_applied(&mut self) {
+        crate::threaded::BatchSink::batch_applied(&mut *self.0.borrow_mut());
     }
 }
 

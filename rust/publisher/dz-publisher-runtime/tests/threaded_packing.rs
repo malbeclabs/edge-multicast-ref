@@ -15,19 +15,22 @@ use std::time::Duration;
 
 use dz_adapter_core::threaded::Inline;
 use dz_adapter_core::{
-    Adapter, Aggressor, ClaimTable, ConnectionId, DecodedSink, Decoder, Event, EventSink,
+    Adapter, Aggressor, ClaimTable, ConnectionId, Decoded, DecodedSink, Decoder, Event, EventSink,
     InstrumentRef, ListingSink, Order, ParseError, Payload, Scalar, SideUpdate, ThreadedAdapter,
     TradeFlags, VenueTimestampKind,
 };
 use dz_edge_core::{AppMessage, DATAGRAM_HEADER_SIZE, MAX_DATAGRAM_SIZE};
+use dz_edge_mbo::OrderAdd;
 use dz_edge_tob::{Quote, Trade};
 use dz_ingress_core::{
     BackoffPolicy, BoxFuture, IngressError, Input, Policy, Received, UpstreamMessage,
 };
-use dz_publisher_runtime::threaded::{self, Connections, Drain};
+use dz_publisher_runtime::threaded::{self, BatchSink, Connections, Drain};
 use dz_publisher_runtime::{MetricsObserver, SystemClock};
 use dz_venue_composition::SharedThreadedAdapter;
-use harness::{depth_feed, feed, harness, harness_both, FakeAdapter, Harness};
+use harness::{
+    depth_feed, feed, harness, harness_both, harness_with_orders, FakeAdapter, Harness, Recorder,
+};
 
 /// The venue's own stamp on every event the fixture decodes, so that
 /// `venue_to_recv` has something to measure.
@@ -123,6 +126,58 @@ impl Adapter for Packing {
         let result = inline.on_payload(self, payload, out);
         self.inline = Some(inline);
         result
+    }
+}
+
+/// [`Packing`]'s decoder, and on the loop an order add beside each quote, as
+/// a venue whose records carry its book emits order events from the loop.
+/// The order's ID is the quote's bid in cents.
+struct WithOrders;
+
+impl ThreadedAdapter for WithOrders {
+    fn decoder(&self, _conn: ConnectionId, _claims: ClaimTable) -> Box<dyn Decoder> {
+        Box::new(PackingDecoder)
+    }
+
+    fn on_decoded(&mut self, decoded: &Decoded, out: &mut dyn EventSink) {
+        out.event(decoded.event);
+        if let Event::Quote {
+            instrument,
+            source_ts_ns,
+            bid:
+                SideUpdate::Present {
+                    px: Scalar::Fixed { mantissa, .. },
+                    ..
+                },
+            ..
+        } = decoded.event
+        {
+            out.event(harness::order_add(
+                instrument,
+                mantissa as u64,
+                source_ts_ns,
+            ));
+        }
+    }
+}
+
+impl Adapter for WithOrders {
+    fn message_types(&self) -> &[&'static str] {
+        &["quote"]
+    }
+
+    fn source_timestamp_kind(&self) -> Option<VenueTimestampKind> {
+        Some(VenueTimestampKind::MatchingEngine)
+    }
+
+    fn poll_listings(&mut self, _out: &mut dyn ListingSink) {}
+
+    fn on_payload(
+        &mut self,
+        _payload: &Payload<'_>,
+        _out: &mut dyn EventSink,
+    ) -> Result<(), ParseError> {
+        unreachable!("a threaded venue decodes on its connections")
     }
 }
 
@@ -695,10 +750,11 @@ fn a_trade_top_of_book_lost_to_a_full_buffer_is_measured_only_where_it_left() {
 }
 
 #[test]
-fn a_hold_timer_does_not_split_a_threaded_batch() {
+fn a_hold_timer_splits_a_threaded_batch_on_depth_and_not_on_top_of_book() {
     // Past `MAX_LIVE_HOLD` between two trades of one batch, on a shard carrying
-    // both feeds: under the threaded model the hold is not consulted, so each
-    // feed still sends the two together, in one datagram, at the batch's end.
+    // both feeds. Depth keeps its hold under the threaded model, as inline, so
+    // trade 1 leaves on depth when trade 2's payload finds it expired.
+    // Top-of-book has no hold, and sends the two together at the batch's end.
     let mut h = harness_both();
     let mut listings = FakeAdapter::new(&["A-B"]);
     h.publisher.poll_listings(&mut listings);
@@ -723,10 +779,159 @@ fn a_hold_timer_does_not_split_a_threaded_batch() {
     h.publisher.payload_scope(None);
     let top = h.tob.clone().expect("tob").mktdata;
     let depth = h.mbp.clone().expect("mbp").mktdata;
-    assert_eq!((top.len(), depth.len()), (0, 0), "nothing leaves mid-batch");
+    assert_eq!(
+        (top.len(), depth.len()),
+        (0, 1),
+        "only depth's expired hold leaves mid-batch"
+    );
     h.publisher.drained();
-    assert_eq!((top.len(), depth.len()), (1, 1));
+    assert_eq!((top.len(), depth.len()), (1, 2));
     assert_eq!((top.messages().len(), depth.messages().len()), (2, 2));
+}
+
+/// Forty quotes, each with an order add from the loop, all on the queue
+/// before the loop takes its first batch: one batch of `BATCH`, then the
+/// eight still queued behind it.
+fn forty_quotes_with_orders() -> Threaded {
+    let payloads = (1..=40)
+        .map(|n| (format!("q:{}:{n}", n % 3), None))
+        .collect();
+    let adapter: SharedThreadedAdapter = Arc::new(Mutex::new(Box::new(WithOrders)));
+    Threaded::over(harness_with_orders(), payloads, adapter)
+}
+
+/// How many messages each datagram a recorder holds carried.
+fn messages_per_datagram(recorder: &Recorder) -> Vec<usize> {
+    recorder.datagram_type_ids().iter().map(Vec::len).collect()
+}
+
+/// `messages` packed to the MTU: full datagrams, then the rest.
+fn packed(messages: usize, per_datagram: usize) -> Vec<usize> {
+    let mut sizes = vec![per_datagram; messages / per_datagram];
+    if !messages.is_multiple_of(per_datagram) {
+        sizes.push(messages % per_datagram);
+    }
+    sizes
+}
+
+#[test]
+fn a_market_by_order_datagram_stays_open_across_a_batch_end_while_more_is_queued() {
+    // A batch end with more queued is not the input draining, so the order
+    // adds pack across it to the MTU, as they do inline. Sent at every batch
+    // end, the first batch's last datagram left short and the eight behind
+    // it left in one of their own (#327).
+    let per = (MAX_DATAGRAM_SIZE - DATAGRAM_HEADER_SIZE) / <OrderAdd as AppMessage>::SIZE;
+    assert!(
+        !threaded::BATCH.is_multiple_of(per),
+        "the first batch must leave a datagram partly filled"
+    );
+    let mut threaded = forty_quotes_with_orders();
+    let mbo = threaded
+        .h
+        .mbo
+        .clone()
+        .expect("a market-by-order feed")
+        .mktdata;
+
+    assert_eq!(threaded.one_batch(40), threaded::BATCH);
+    assert_eq!(
+        messages_per_datagram(&mbo),
+        vec![per; threaded::BATCH / per],
+        "only full datagrams leave while more is queued"
+    );
+
+    // The last eight leave the queue empty: the input drained.
+    assert_eq!(threaded.one_batch(0), 40 - threaded::BATCH);
+    let _ = threaded.stop();
+    assert_eq!(messages_per_datagram(&mbo), packed(40, per));
+}
+
+#[test]
+fn top_of_book_still_leaves_at_a_batch_end_while_more_is_queued() {
+    // Top-of-book has no hold: it sends its open datagram at the end of every
+    // batch, with the market-by-order beside it held and more queued.
+    let mut threaded = forty_quotes_with_orders();
+    let tob = threaded.h.tob.clone().expect("a top-of-book feed").mktdata;
+
+    assert_eq!(threaded.one_batch(40), threaded::BATCH);
+    assert_eq!(tob.len(), datagrams_for(&['q'; threaded::BATCH]));
+    assert_eq!(
+        on_the_wire(&threaded.h),
+        (1..=threaded::BATCH as u64)
+            .map(|n| ('q', n))
+            .collect::<Vec<_>>()
+    );
+
+    assert_eq!(threaded.one_batch(0), 40 - threaded::BATCH);
+    let h = threaded.stop();
+    assert_eq!(
+        tob.len(),
+        datagrams_for(&['q'; threaded::BATCH]) + datagrams_for(&['q'; 40 - threaded::BATCH])
+    );
+    assert_eq!(
+        on_the_wire(&h),
+        (1..=40).map(|n| ('q', n)).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_trade_held_on_depth_past_a_batch_end_is_measured_once_when_it_leaves() {
+    // Both feeds. The batch ends with more queued: top-of-book's copy of the
+    // trade is decided there, and depth's stays packed into the next batch.
+    // Where top-of-book's copy left, the trade is measured on it and not again
+    // on depth. Where its route was down, depth's copy is measured when it
+    // leaves, which needs top-of-book's outcome kept past the batch's end.
+    for (route_down, label) in [
+        (false, "top-of-book left"),
+        (true, "top-of-book route down"),
+    ] {
+        let mut h = harness_both();
+        h.tob
+            .as_ref()
+            .expect("tob")
+            .mktdata_route_down
+            .set(route_down);
+        let mut listings = FakeAdapter::new(&["A-B"]);
+        h.publisher.poll_listings(&mut listings);
+        h.publisher.declare_venue_timestamps(&Packing::default());
+        h.publisher.send_live_per_batch();
+        let instrument = listings.handles()[0];
+        h.publisher.payload_scope(Some(SOURCE_TS_NS + 1_000_000));
+        h.publisher.event(Event::Trade {
+            instrument,
+            source_ts_ns: SOURCE_TS_NS,
+            px: Scalar::fixed(100, -2),
+            qty: Scalar::fixed(1_000, -3),
+            aggressor: Aggressor::Buy,
+            trade_id: Some(1),
+            cumulative_volume: None,
+            flags: TradeFlags::NONE,
+            liquidation: None,
+        });
+        h.publisher.payload_scope(None);
+        h.publisher.batch_applied();
+        let depth = h.mbp.clone().expect("mbp").mktdata;
+        assert_eq!(depth.len(), 0, "{label}: depth's copy is still packed");
+        let left_on_top = if route_down { 0 } else { 1 };
+        assert_eq!(
+            rendered_count(&h, "dz_publisher_recv_to_send_latency_seconds_count"),
+            left_on_top,
+            "{label}"
+        );
+
+        h.publisher.drained();
+        assert_eq!(depth.len(), 1, "{label}");
+        assert_eq!(
+            rendered_count(&h, "dz_publisher_recv_to_send_latency_seconds_count"),
+            1,
+            "{label}"
+        );
+        assert_eq!(
+            rendered_count(&h, "dz_publisher_venue_to_recv_latency_seconds_count"),
+            1,
+            "{label}"
+        );
+    }
 }
 
 #[test]

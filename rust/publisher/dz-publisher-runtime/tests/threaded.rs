@@ -28,7 +28,7 @@ use dz_ingress_core::{
     BackoffPolicy, BoxFuture, IngressError, Input, Policy, Received, UpstreamMessage,
 };
 use dz_publisher_metrics::{PublisherMetrics, PublisherMetricsConfig};
-use dz_publisher_runtime::threaded::{self, Connections, Drain};
+use dz_publisher_runtime::threaded::{self, BatchSink, Connections, Drain};
 use dz_publisher_runtime::{MetricsObserver, SystemClock};
 use dz_venue_composition::SharedThreadedAdapter;
 
@@ -387,6 +387,8 @@ impl EventSink for Applied {
     }
 }
 
+impl BatchSink for Applied {}
+
 fn metrics() -> Arc<PublisherMetrics> {
     Arc::new(PublisherMetrics::new(&PublisherMetricsConfig {
         venue: "test-venue",
@@ -480,7 +482,7 @@ fn run_to_the_end(bench: &Bench, scripts: Vec<Script>, progress: Vec<Progress>) 
 }
 
 /// [`run_to_the_end`], applying into `out`.
-fn run_into(bench: &Bench, scripts: Vec<Script>, progress: Vec<Progress>, out: &mut dyn EventSink) {
+fn run_into(bench: &Bench, scripts: Vec<Script>, progress: Vec<Progress>, out: &mut dyn BatchSink) {
     let (mut connections, mut drain) = bench.spawn(scripts, threaded::QUEUE_DEPTH);
     bench.publisher_loop.block_on(async {
         until("every script delivered", || {
@@ -707,6 +709,35 @@ fn shutdown_applies_what_was_queued_before_the_teardown() {
         );
     });
     assert_eq!(out.events.len(), 20);
+}
+
+#[test]
+fn a_shutdown_cut_off_by_its_deadline_ends_drained() {
+    // A batch can end with `batch_applied` and leave a held feed's datagram
+    // open. The deadline return must still end drained, so that datagram
+    // leaves where its latency is observed, not in the teardown's flush.
+    let bench = Bench::new();
+    let payloads: Vec<String> = (1..=20).map(|key| format!("t:3:{key}")).collect();
+    let payloads: Vec<&str> = payloads.iter().map(String::as_str).collect();
+    let (script, progress) = Script::new("a", &payloads);
+    let (mut connections, mut drain) = bench.spawn(vec![script], threaded::QUEUE_DEPTH);
+    let mut out = Applied::default();
+    bench.publisher_loop.block_on(async {
+        until("all twenty queued", || {
+            progress.exhausted.load(Ordering::SeqCst) && drain.queued() == 20
+        })
+        .await;
+        let held = connections.stop().await;
+        assert_eq!(
+            drain
+                .finish(held, &bench.adapter, &mut out, Duration::ZERO)
+                .await,
+            20,
+            "a zero deadline publishes nothing"
+        );
+    });
+    assert!(out.events.is_empty());
+    assert_eq!(out.flushes, 1, "the deadline return did not end drained");
 }
 
 #[test]
@@ -1187,7 +1218,7 @@ fn shutdown_publishes_held_intents_after_queued_ones() {
 /// The sink the loop applies into, recording what reached the publisher in
 /// order and passing every call on to it.
 struct Tap<'a> {
-    publisher: &'a mut dyn EventSink,
+    publisher: &'a mut dyn BatchSink,
     /// `('q', update id)`, `('t', trade id)` or `('i', action tag)`.
     sequence: Vec<(char, u64)>,
 }
@@ -1234,6 +1265,12 @@ impl EventSink for Tap<'_> {
 
     fn book_lost(&mut self, reason: dz_adapter_core::Desync) {
         self.publisher.book_lost(reason);
+    }
+}
+
+impl BatchSink for Tap<'_> {
+    fn batch_applied(&mut self) {
+        self.publisher.batch_applied();
     }
 }
 
@@ -1502,11 +1539,9 @@ fn intent_publisher() -> harness::Harness {
 fn the_inline_and_threaded_models_publish_the_same_intent_messages() {
     // One recording, once through `Inline` and once through the threaded
     // runtime, each into its own composed order-intent feed. The same
-    // messages leave in the same order, byte for byte from each Type ID on.
-    // The datagram headers are not compared: inline flushes when its input
-    // drains, threaded once per batch of at most `BATCH`, so the forty-entry
-    // action leaves in different datagrams with different sequence numbers
-    // and send timestamps.
+    // messages leave in the same order, byte for byte from each Type ID on,
+    // and in the same datagrams. The datagram headers are not compared: their
+    // send timestamps differ.
     let mut inline = intent_publisher();
     let mut adapter = claimed_actions::Actions::new();
     for bytes in PARITY_RECORDING {
@@ -1543,9 +1578,9 @@ fn the_inline_and_threaded_models_publish_the_same_intent_messages() {
     let inline_messages = messages(&inline);
     assert_eq!(inline_messages.len(), 3 + 2 + 40 + 5);
     assert_eq!(messages(&threaded), inline_messages);
-    // And the datagrams do differ: inline packs the fifty to the MTU and
-    // leaves the last five partial; threaded leaves a partial datagram at the
-    // end of the first batch of thirty-two.
+    // Both pack the fifty to the MTU and leave the last five partial. The
+    // threaded loop's first batch of thirty-two ends with more queued, so its
+    // open datagram waits for the next batch, which drains the queue (#327).
     let per_datagram = |h: &harness::Harness| -> Vec<usize> {
         h.intent
             .as_ref()
@@ -1557,7 +1592,7 @@ fn the_inline_and_threaded_models_publish_the_same_intent_messages() {
             .collect()
     };
     assert_eq!(per_datagram(&inline), [9, 9, 9, 9, 9, 5]);
-    assert_eq!(per_datagram(&threaded), [9, 9, 9, 5, 9, 9]);
+    assert_eq!(per_datagram(&threaded), [9, 9, 9, 9, 9, 5]);
 }
 
 #[test]
@@ -1905,7 +1940,7 @@ async fn settle() {
 async fn apply_until(
     drain: &mut Drain,
     adapter: &SharedThreadedAdapter,
-    out: &mut dyn EventSink,
+    out: &mut dyn BatchSink,
     done: impl Fn() -> bool,
 ) {
     tokio::time::timeout(Duration::from_secs(60), async {
@@ -2670,6 +2705,8 @@ impl EventSink for Published {
         });
     }
 }
+
+impl BatchSink for Published {}
 
 /// The ring the module documentation sizes for the worst case: the slots
 /// unapplied when a decode starts, the payload's own, and one for the record

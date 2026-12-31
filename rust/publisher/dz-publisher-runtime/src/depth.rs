@@ -299,6 +299,12 @@ impl DepthPipeline {
         dispatch!(self, pipeline => pipeline.packed_fallback_arrival(arrival, token));
     }
 
+    /// See [`FeedPipeline::first_packed_fallback_token`].
+    #[must_use]
+    pub fn first_packed_fallback_token(&self) -> Option<u64> {
+        dispatch!(self, pipeline => pipeline.first_packed_fallback_token())
+    }
+
     /// See [`FeedPipeline::mktdata_route_down`].
     #[must_use]
     pub fn mktdata_route_down(&self) -> bool {
