@@ -1286,6 +1286,14 @@ impl<F: EmittedFeed> FeedPipeline<F> {
         self.packed_fallbacks.push((arrival, token));
     }
 
+    /// The token of the oldest fallback in the open mktdata datagram, or
+    /// `None` when it holds none. Tokens rise, so every token the datagram
+    /// names is at least this.
+    #[must_use]
+    pub fn first_packed_fallback_token(&self) -> Option<u64> {
+        self.packed_fallbacks.first().map(|&(_, token)| token)
+    }
+
     /// Name the live message just packed, which another feed carries as a
     /// fallback, so that feed learns whether this copy left.
     pub fn packed_token(&mut self, token: u64) {

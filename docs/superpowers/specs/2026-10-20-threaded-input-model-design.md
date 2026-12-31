@@ -266,6 +266,16 @@ the inline model publishes nothing after any exit.
 - **Inline venues are unchanged:** one top-of-book datagram per message. The
   mode is fixed at composition from the venue's variant, and there is no new
   document key.
+
+**Superseded for feeds with a live hold** by
+[#327](https://github.com/malbeclabs/edge-multicast-ref/issues/327). This
+section was written when only quotes and trades crossed the queue. Venue
+records put depth events on the threaded path, and a market-by-order datagram
+sent at every batch end carried 6.0 messages where inline carried 14.8. A
+depth, order-intent or perp-stats datagram now stays open across a batch end
+while more is queued, and leaves on `MAX_LIVE_HOLD`, the MTU, the tick, a
+boundary, or the batch that empties the queue. Top-of-book keeps the rule
+above.
 - **Latency is observed at the datagram's real send, once per message:**
   `recv_to_send`, and `venue_to_recv` unless the stamp is 0. The obligation
   that `0x04 Trade` is byte-for-byte identical across feeds still holds.

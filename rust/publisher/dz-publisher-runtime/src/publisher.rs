@@ -133,6 +133,7 @@ use crate::depth::{dispatch, DepthPipeline};
 use crate::guard::{ConsistencyGuard, Exit, IdleGuard, Inconsistency};
 use crate::pipeline::{Arrival, DroppedSink, FeedPipeline, RouteSink};
 use crate::rotation::SnapshotRotation;
+use crate::threaded::BatchSink;
 
 /// Why the runtime resets one instrument, which is what the reset's reason
 /// byte states.
@@ -1370,16 +1371,17 @@ pub struct Publisher<S: StateStore, K: Clock + Clone> {
     /// [`Publisher::snapshot_laps_held`] as last carried to its counter, so
     /// the counter moves by what changed and never twice for one lap.
     laps_held_counted: u64,
-    /// The threaded input model's sending rule: every packed live datagram
-    /// leaves at the end of the batch it was packed in, and no hold timer
-    /// runs. See [`Self::send_live_per_batch`].
+    /// The threaded input model's sending rule: top-of-book packs, and its
+    /// datagram leaves at the end of the batch it was packed in. See
+    /// [`Self::send_live_per_batch`].
     live_per_batch: bool,
     /// Under the threaded model, a trade on a shard with both feeds is named
     /// by a token on both, so depth measures it only if top-of-book's copy
     /// did not leave. The next token.
     next_trade_token: u64,
     /// Top-of-book's outcome for each named trade whose datagram has been
-    /// decided: whether it left. Cleared at the end of every batch.
+    /// decided: whether it left. Kept at a batch's end only for trades whose
+    /// depth copy is still packed, and cleared when everything is sent.
     trade_outcomes: std::collections::HashMap<u64, bool>,
     /// Depth fallbacks that left before their top-of-book copy was decided:
     /// arrival, `Send Timestamp`, token, and whether depth's own route was up.
@@ -1510,11 +1512,15 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     ///
     /// Top-of-book quotes and trades then pack into their channel instance's
     /// open datagram as market-by-price's live messages always have, a
-    /// datagram leaves when the next message would not fit, and
-    /// [`drained`](EventSink::drained) — which the threaded loop calls at the
-    /// end of every batch — sends whatever is still open on every shard.
-    /// Nothing is held past its batch, so [`MAX_LIVE_HOLD`] is not consulted:
-    /// a hold timer firing mid-batch would only split one batch's datagram.
+    /// datagram leaves when the next message would not fit, and the end of
+    /// every batch sends it: [`batch_applied`](BatchSink::batch_applied) when
+    /// more is queued, [`drained`](EventSink::drained) when the queue is empty.
+    ///
+    /// **A feed with a live hold keeps it.** Depth, order-intent and
+    /// perp-stats send at the drain, the MTU, the tick, a batch boundary or
+    /// [`MAX_LIVE_HOLD`], as they do inline, and `batch_applied` leaves their
+    /// datagrams open. Sent at every batch end instead, a market-by-order
+    /// datagram carried 6.0 messages where inline carried 14.8 (#327).
     ///
     /// Fixed at composition from the venue's variant, and never undone. An
     /// inline venue does not call it, and keeps one top-of-book datagram per
@@ -3744,13 +3750,10 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
     /// Every shard and not only the one an event is for: the case this exists
     /// for is a shard the current traffic is not reaching.
     ///
-    /// **Not under the threaded model**, which sends everything at the end of
-    /// each batch: called from `event` and `payload_scope`, a hold timer there
-    /// could only split one batch's datagram early.
+    /// The same under both models. Top-of-book has no hold: under the
+    /// threaded model it leaves at the end of each batch, and inline it is
+    /// never packed.
     fn flush_expired_live(&mut self) {
-        if self.live_per_batch {
-            return;
-        }
         let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
         let hold = u64::try_from(MAX_LIVE_HOLD.as_nanos()).unwrap_or(u64::MAX);
         let expired =
@@ -3790,6 +3793,41 @@ impl<S: StateStore, K: Clock + Clone> Publisher<S, K> {
                 }
                 self.settle_live(Some(shard));
             }
+        }
+    }
+
+    /// The threaded loop ended a batch with more queued: send top-of-book's
+    /// packed datagrams and any held datagram whose hold has expired, and keep
+    /// the rest open.
+    ///
+    /// Every top-of-book copy of a trade is decided here, so a depth fallback
+    /// that already left is settled. A trade whose depth copy is still packed
+    /// keeps top-of-book's outcome until that datagram leaves. The rest are
+    /// dropped, so a backlog that never drains does not grow the map: tokens
+    /// rise, and a held datagram holds the newest ones.
+    fn send_per_batch(&mut self) {
+        let now_mono = dz_publisher_refdata::Clock::monotonic_ns(&self.clock);
+        let now_unix = self.clock.unix_ns();
+        for shard in 0..self.feeds.shard_count() {
+            if let Some(pipeline) = self.feeds.top_of_book_on_mut(shard) {
+                if pipeline.packs_live() {
+                    let _ = pipeline.flush_mktdata(now_mono, now_unix);
+                }
+            }
+            self.settle_live(Some(shard));
+        }
+        self.flush_expired_live();
+        self.deferred_fallbacks.clear();
+        let oldest_held = (0..self.feeds.shard_count())
+            .filter_map(|shard| {
+                self.feeds
+                    .depth_on(shard)
+                    .and_then(DepthPipeline::first_packed_fallback_token)
+            })
+            .min();
+        match oldest_held {
+            Some(oldest) => self.trade_outcomes.retain(|&token, _| token >= oldest),
+            None => self.trade_outcomes.clear(),
         }
     }
 
@@ -4227,6 +4265,13 @@ fn tick_pipeline<F: EmittedFeed>(
     let _ = pipeline.flush(now_unix_ns);
 }
 
+/// See [`Publisher::send_live_per_batch`].
+impl<S: StateStore, K: Clock + Clone> BatchSink for Publisher<S, K> {
+    fn batch_applied(&mut self) {
+        self.send_per_batch();
+    }
+}
+
 impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
     /// The upstream said something the adapter recognised.
     ///
@@ -4308,6 +4353,7 @@ impl<S: StateStore, K: Clock + Clone> EventSink for Publisher<S, K> {
     }
 
     /// The input has nothing more ready, so what is packed goes out now.
+    /// Under the threaded model, the batch just applied left the queue empty.
     fn drained(&mut self) {
         self.flush_live();
     }
