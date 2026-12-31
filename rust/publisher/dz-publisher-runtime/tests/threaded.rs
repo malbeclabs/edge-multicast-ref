@@ -712,6 +712,35 @@ fn shutdown_applies_what_was_queued_before_the_teardown() {
 }
 
 #[test]
+fn a_shutdown_cut_off_by_its_deadline_ends_drained() {
+    // A batch can end with `batch_applied` and leave a held feed's datagram
+    // open. The deadline return must still end drained, so that datagram
+    // leaves where its latency is observed, not in the teardown's flush.
+    let bench = Bench::new();
+    let payloads: Vec<String> = (1..=20).map(|key| format!("t:3:{key}")).collect();
+    let payloads: Vec<&str> = payloads.iter().map(String::as_str).collect();
+    let (script, progress) = Script::new("a", &payloads);
+    let (mut connections, mut drain) = bench.spawn(vec![script], threaded::QUEUE_DEPTH);
+    let mut out = Applied::default();
+    bench.publisher_loop.block_on(async {
+        until("all twenty queued", || {
+            progress.exhausted.load(Ordering::SeqCst) && drain.queued() == 20
+        })
+        .await;
+        let held = connections.stop().await;
+        assert_eq!(
+            drain
+                .finish(held, &bench.adapter, &mut out, Duration::ZERO)
+                .await,
+            20,
+            "a zero deadline publishes nothing"
+        );
+    });
+    assert!(out.events.is_empty());
+    assert_eq!(out.flushes, 1, "the deadline return did not end drained");
+}
+
+#[test]
 fn the_inline_helper_emits_what_the_threaded_path_emits() {
     // One connection, so the threaded path's order is the script's and the two
     // can be compared event for event: duplicates, a stale key and a repeated

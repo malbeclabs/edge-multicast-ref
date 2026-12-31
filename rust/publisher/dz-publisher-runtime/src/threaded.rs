@@ -1119,7 +1119,11 @@ impl Drain {
     /// the teardown runs, and what the deadline cuts off is counted rather
     /// than dropped without a word. The disconnect markers it cuts off are
     /// still applied, and publish nothing. Once the queue is empty, each batch
-    /// of what was held ends drained.
+    /// of what was held ends drained. A deadline return also ends drained
+    /// first: a batch that ended with [`BatchSink::batch_applied`] can leave a
+    /// held feed's datagram open, and it must leave through `drained`, where
+    /// its latency is observed and it counts as published, not through the
+    /// teardown's flush.
     pub async fn finish(
         &mut self,
         mut held: Held,
@@ -1133,17 +1137,22 @@ impl Drain {
             // polls what it wraps first, so a queue that stays ready would
             // keep publishing past the deadline.
             if tokio::time::Instant::now() >= until {
+                out.drained();
                 return self.apply_markers_only(&mut held, adapter);
             }
             match tokio::time::timeout_at(until, self.recv()).await {
                 Ok(0) => break,
                 Ok(_) => self.apply(adapter, out),
-                Err(_) => return self.apply_markers_only(&mut held, adapter),
+                Err(_) => {
+                    out.drained();
+                    return self.apply_markers_only(&mut held, adapter);
+                }
             }
         }
         for connection in 0..held.per_connection.len() {
             while !held.per_connection[connection].is_empty() {
                 if tokio::time::Instant::now() >= until {
+                    out.drained();
                     return self.apply_markers_only(&mut held, adapter);
                 }
                 let run = &mut held.per_connection[connection];
